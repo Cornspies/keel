@@ -64,10 +64,10 @@ async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 russh = "0.65"
 # The version russh uses; for verifying SSH commit signatures.
-ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["std", "ed25519", "p256", "p384", "p521", "rsa"] }
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ed25519", "p256", "p384", "p521", "rsa"] }
 pgp = { version = "0.21", default-features = false }
 tempfile = "3"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 
 # Debug builds of keel run with optimized dependencies 

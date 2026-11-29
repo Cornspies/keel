@@ -848,11 +848,14 @@ in pure Rust (SSH signatures with `ssh-key`, OpenPGP with `pgp`), against
 the SSH and GPG keys people added. A commit is verified when the signature
 is good, made by someone's key (and before it expired), and its committer
 email is that person's verified email (and, for GPG, one of the key's). SSH
-keys sign as well as authenticate. Uploaded GPG keys must carry valid
-self-signatures, so nobody can attach someone else's address; subkeys are
-looked up by their key IDs, but only subkeys that can sign and aren't revoked
-or expired are recorded, and a subkey's expiry is checked against the
-signature's time. Keys of disabled accounts don't verify anything.
+keys sign as well as authenticate; RSA keys need 1024 to 8192 bits. An RSA
+signature that leaves out leading zero bytes (gpg-agent makes one in 128 to
+256 like that) is padded first, as OpenSSH does. Uploaded GPG keys must
+carry valid self-signatures, so nobody can attach someone else's address;
+subkeys are looked up by their key IDs, but only subkeys that can sign and
+aren't revoked or expired are recorded, and a subkey's expiry is checked
+against the signature's time. Keys of disabled accounts don't verify
+anything.
 The commits keel makes (merge commits, squashes, rebased commits, edits in
 the browser, applied suggestions, wiki edits, repositories from templates)
 are signed with the server's own SSH key (`data/signing_ed25519_key`,

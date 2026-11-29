@@ -14,6 +14,12 @@ const ALLOWED_TYPES: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
+/// The sizes of RSA keys, in bits, that sign-ins and signed commits can be
+/// checked with: what the rsa crate takes (its `PublicKey::MIN_SIZE` and
+/// `MAX_SIZE`). A smaller or larger key could be added but never work.
+const MIN_RSA_BITS: usize = 1024;
+const MAX_RSA_BITS: usize = 8192;
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct SshKey {
     pub id: i64,
@@ -55,11 +61,30 @@ pub fn parse_public_key(line: &str) -> Result<ParsedKey> {
     if key.algorithm().as_str() != kind || key.to_bytes().ok().as_deref() != Some(blob.as_slice()) {
         return invalid("The key data does not match its type.");
     }
+    if let Some(rsa) = key.key_data().rsa() {
+        let bits = rsa_bits(rsa);
+        if bits < MIN_RSA_BITS {
+            return invalid(format!(
+                "RSA keys need at least {MIN_RSA_BITS} bits, and this one has {bits}. Make a new key, for example with “ssh-keygen -t ed25519”."
+            ));
+        }
+        if bits > MAX_RSA_BITS {
+            return invalid(format!("RSA keys can have at most {MAX_RSA_BITS} bits, and this one has {bits}."));
+        }
+    }
     Ok(ParsedKey {
         normalized: format!("{kind} {data}"),
         comment: parts.collect::<Vec<_>>().join(" "),
         fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&blob))),
     })
+}
+
+/// The size of an RSA key in bits, as `ssh-keygen -l` gives it: its
+/// modulus's (ssh-key's `key_size` rounds up to whole bytes).
+pub(crate) fn rsa_bits(key: &ssh_key::public::RsaPublicKey) -> usize {
+    let n = key.n().as_positive_bytes().unwrap_or_default();
+    let n = &n[n.iter().take_while(|&&b| b == 0).count()..];
+    n.first().map_or(0, |&top| n.len() * 8 - top.leading_zeros() as usize)
 }
 
 impl Core {
@@ -197,6 +222,39 @@ mod tests {
         let blob = STANDARD.decode(KEY.split(' ').nth(1).unwrap()).unwrap();
         let padded = format!("ssh-ed25519 {}", STANDARD.encode([blob.as_slice(), b"\0\0\0\x01x"].concat()));
         assert!(parse_public_key(&padded).is_err());
+    }
+
+    /// An `ssh-rsa` line whose modulus has `bits` bits: not a real key, but
+    /// parsing doesn't look further.
+    fn rsa_key(bits: usize) -> String {
+        let mut n = vec![0xff_u8; bits.div_ceil(8)];
+        n[0] >>= n.len() * 8 - bits;
+        let mut blob = Vec::new();
+        for part in [b"ssh-rsa".to_vec(), vec![1, 0, 1], if n[0] >= 0x80 { [vec![0], n].concat() } else { n }] {
+            blob.extend((part.len() as u32).to_be_bytes());
+            blob.extend(part);
+        }
+        format!("ssh-rsa {}", STANDARD.encode(blob))
+    }
+
+    #[test]
+    fn rsa_keys_need_a_size_that_works() {
+        // `ssh-keygen -t rsa -b 1024`, the smallest it makes: 1024 bits by `ssh-keygen -l`.
+        let real = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC4aKw5etctvPMxjS1fIlaOJHHIuTb9OfwMxQdU5p2rdcQxywhKXczFkBgirZhf6bbqdAXpN+IZPWBhOgXRPynOng2x811O1eBGJnX5bmqlfNDX4pQ/opBm6x447fiYDsqDsm3h6FauVQMcWRWG5uBQJZGrvLRIMWgOtrz+hwxarQ== ada@old";
+        assert_eq!(parse_public_key(real).unwrap().fingerprint, "SHA256:rJoJI01leAr2h08gm1FxeRwVpTmDbnRR5mA+xY70qls");
+        for bits in [1024, 1025, 3072, 8191, 8192] {
+            assert!(parse_public_key(&rsa_key(bits)).is_ok(), "{bits} bits");
+        }
+        for (bits, says) in [
+            (512, "at least 1024 bits, and this one has 512."),
+            (1016, "at least 1024 bits, and this one has 1016."),
+            (1023, "at least 1024 bits, and this one has 1023."),
+            (8193, "at most 8192 bits, and this one has 8193."),
+            (16384, "at most 8192 bits, and this one has 16384."),
+        ] {
+            let err = parse_public_key(&rsa_key(bits)).unwrap_err().to_string();
+            assert!(err.contains(says), "{bits} bits: {err}");
+        }
     }
 
     #[tokio::test]

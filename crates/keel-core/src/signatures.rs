@@ -292,7 +292,7 @@ fn parse_signature(signature: &[u8]) -> Parsed {
     if signature.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
         let Ok(sig) = ssh_key::SshSig::from_pem(signature) else { return Parsed::Malformed("SSH") };
         let fingerprint = sig.public_key().fingerprint(ssh_key::HashAlg::Sha256).to_string();
-        Parsed::Ssh { sig, fingerprint }
+        Parsed::Ssh { sig: padded_rsa(sig), fingerprint }
     } else if signature.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
         let Ok((sig, _)) = DetachedSignature::from_armor_single(signature) else { return Parsed::Malformed("GPG") };
         if sig.signature.typ() != Some(SignatureType::Binary) || !is_strong_pgp_hash(sig.signature.hash_alg()) {
@@ -323,6 +323,27 @@ fn parse_signature(signature: &[u8]) -> Parsed {
     } else {
         Parsed::Malformed("GPG")
     }
+}
+
+/// An RSA signature shorter than its key, padded with leading zeros to the
+/// key's length. The rsa crate checks only signatures of exactly that
+/// length, but some signers leave out leading zero bytes, which one
+/// signature in 128 to 256 has (depending on the key): gpg-agent as SSH
+/// agent does, in GnuPG 2.4 and older.
+/// OpenSSH pads them the same way, so git's own check (`ssh-keygen -Y
+/// verify`) finds them good.
+fn padded_rsa(sig: ssh_key::SshSig) -> ssh_key::SshSig {
+    let Some(key) = sig.public_key().rsa() else { return sig };
+    let len = crate::ssh_keys::rsa_bits(key).div_ceil(8);
+    let data = sig.signature().as_bytes();
+    // `SshSig::new` can't keep a reserved field; OpenSSH leaves it empty.
+    if !matches!(sig.algorithm(), ssh_key::Algorithm::Rsa { .. }) || data.len() >= len || !sig.reserved().is_empty() {
+        return sig;
+    }
+    let data = [vec![0; len - data.len()], data.to_vec()].concat();
+    ssh_key::Signature::new(sig.algorithm(), data)
+        .and_then(|s| ssh_key::SshSig::new(sig.public_key().clone(), sig.namespace(), sig.hash_alg(), s))
+        .unwrap_or(sig)
 }
 
 /// Checks a GPG signature against a stored key; the long key ID of the
@@ -803,6 +824,38 @@ mod tests {
             core.delete_gpg_key(ada.id, k.id).await.unwrap();
         }
         assert!(parse_gpg_key("nonsense").is_err());
+    }
+
+    /// Made by gpg-agent 2.4.9 as SSH agent, with `ssh-keygen -Y sign -n git`
+    /// and a 1024-bit RSA key: 127 bytes, its leading zero byte left out.
+    const AGENT_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQCrSOmzcl008EcQSuF5iQK9TPES3l6aw7iL60N7t+U3VkhII1r6t5fQy7tnc8AfZSMgcsWBKEN0XHhv1zT7V1TYSKnpMZOmpbIiRg74Drw4+7lN71q172WWwVgf1dIDlbdQcOwXJRv3DN2eAPM7Ri2CwQSJgn+2oxOvQJjslHNSVQ==";
+    const AGENT_SIGNED: &str = "tree 0000\nmessage 23\n";
+    const AGENT_SIGNATURE: &str = concat!(
+        "-----BEGIN SSH SIGNATURE-----\n",
+        "U1NIU0lHAAAAAQAAAJcAAAAHc3NoLXJzYQAAAAMBAAEAAACBAKtI6bNyXTTwRxBK4XmJAr\n",
+        "1M8RLeXprDuIvrQ3u35TdWSEgjWvq3l9DLu2dzwB9lIyByxYEoQ3RceG/XNPtXVNhIqekx\n",
+        "k6alsiJGDvgOvDj7uU3vWrXvZZbBWB/V0gOVt1Bw7BclG/cM3Z4A8ztGLYLBBImCf7ajE6\n",
+        "9AmOyUc1JVAAAAA2dpdAAAAAAAAAAGc2hhNTEyAAAAkwAAAAxyc2Etc2hhMi01MTIAAAB/\n",
+        "MZgMOEc64huBSm0GLjfuRu9z/Po5isGz+/2GQOU+hoD2TN0Exu7zEYiql2PTFeLfmfcb0E\n",
+        "sSOlpVWZTY3wmzy/2YtmhOm1ch/C0PoOfPgyu5/fVrF8eCXMarq2igs29axgdlhBUQ+tnK\n",
+        "rdHZuJ+oOQNbDTIlJIgZpl+/sockfA==\n",
+        "-----END SSH SIGNATURE-----\n",
+    );
+
+    #[test]
+    fn short_rsa_signatures_are_padded() {
+        let good = |sig: &ssh_key::SshSig, signed: &str| {
+            ssh_key::PublicKey::from(sig.public_key().clone()).verify("git", signed.as_bytes(), sig).is_ok()
+        };
+        let as_made = ssh_key::SshSig::from_pem(AGENT_SIGNATURE).unwrap();
+        assert_eq!(as_made.signature().as_bytes().len(), 127);
+        assert!(!good(&as_made, AGENT_SIGNED), "the rsa crate takes only signatures as long as the key");
+
+        let Parsed::Ssh { sig, fingerprint } = parse_signature(AGENT_SIGNATURE.as_bytes()) else { panic!("not SSH") };
+        assert_eq!(fingerprint, crate::parse_public_key(AGENT_KEY).unwrap().fingerprint);
+        assert_eq!(sig.signature().as_bytes().len(), 128);
+        assert!(good(&sig, AGENT_SIGNED));
+        assert!(!good(&sig, "tree 0000\nmessage 24\n"));
     }
 
     /// A key's expiry, addresses and uses come from its latest

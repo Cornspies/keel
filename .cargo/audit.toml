@@ -8,18 +8,10 @@
 
 [advisories]
 ignore = [
-    # SQLite before 3.54 can return uninitialized memory when it opens a
-    # database next to a crafted `-wal` file. Bundled by libsqlite3-sys
-    # before 0.39; sqlx 0.9.0 requires < 0.38. keel only opens its own
-    # database, in a data directory nobody else can write to (0700).
-    "RUSTSEC-2026-0459",
-
     # Marvin attack: timing side channel in RSA private-key operations.
-    # rsa 0.9 comes with pgp 0.21, and russh 0.65 pins rsa 0.10.0-rc.18.
-    # keel only verifies RSA signatures (SSH sign-ins, signed commits), and
-    # the keys it makes itself (SSH host key, commit signing key) are
-    # Ed25519. Don't replace the SSH host key with an RSA one while this
-    # is here.
+    # rsa 0.9 comes with pgp 0.21, which keel only uses to verify GPG
+    # signatures with public keys: no private key passes through it.
+    # russh and ssh-key use rsa 0.10, which is fixed.
     "RUSTSEC-2023-0071",
 
     # crypto-bigint before 0.7.6: operations meant to be constant-time
@@ -27,4 +19,20 @@ ignore = [
     # (cx448, elliptic-curve), which keel only uses to verify signatures
     # with public keys: no secrets pass through it.
     "RUSTSEC-2026-0387",
+
+    # Unmaintained crates that nothing has replaced yet. `cargo audit`
+    # only warns about these, but they're listed too, so that each has
+    # its reason and a new warning stands out.
+
+    # basic-toml: askama 0.16's template macros read askama.toml with it
+    # while keel is compiled. It isn't part of keel itself.
+    "RUSTSEC-2026-0374",
+
+    # bincode 1: syntect 5.3 reads the syntaxes and themes built into keel
+    # (two-face's) with it. keel reads no other syntax or theme files.
+    "RUSTSEC-2025-0141",
+
+    # chrono: russh-util 0.52 uses it only on wasm32, which keel isn't
+    # built for.
+    "RUSTSEC-2026-0543",
 ]
