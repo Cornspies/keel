@@ -254,10 +254,9 @@ impl Core {
         };
         let site = &self.config.site_name;
         let body = format!(
-            "Hi {name},\n\nPlease confirm that this is your email address on {site} by opening this link:\n\n\
+            "Hi {name},\n\nVerify your email address on {site}:\n\n\
              {base}/email/verify#token={token}\n\n\
-             Until then, you won't get notification emails. The link works for 7 days.\n\
-             If you didn't sign up, you can ignore this message.\n",
+             Valid for 7 days. Ignore this if you didn't request it.\n",
             name = user.username,
             base = self.config.base_url,
         );
@@ -318,10 +317,9 @@ impl Core {
         };
         let site = &self.config.site_name;
         let body = format!(
-            "Hi {name},\n\nSomeone (hopefully you) asked to reset the password of your account on {site}.\n\
-             To choose a new password, open this link within an hour:\n\n\
+            "Hi {name},\n\nReset your password on {site} (valid for 1 hour):\n\n\
              {base}/password/reset#token={token}\n\n\
-             If you didn't ask for this, ignore this message; your password stays the same.\n",
+             Ignore this if you didn't request a reset.\n",
             name = user.username,
             base = self.config.base_url,
         );
@@ -344,10 +342,9 @@ impl Core {
             .ok_or_else(|| Error::Invalid("The invitation couldn't be made; try again in a minute.".into()))?;
         let site = &self.config.site_name;
         let body = format!(
-            "Hi {name},\n\n{inviter} made you an account on {site}. Your username is {name}.\n\
-             To choose your password and sign in, open this link within 7 days:\n\n\
-             {base}/password/reset#token={token}\n\n\
-             After that, \"Forgot your password?\" on the sign-in page sends you a new link.\n",
+            "Hi {name},\n\n{inviter} made you an account on {site} (username: {name}).\n\
+             Set your password within 7 days:\n\n\
+             {base}/password/reset#token={token}\n",
             name = user.username,
             inviter = inviter.username,
             base = self.config.base_url,

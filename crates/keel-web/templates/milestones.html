@@ -15,7 +15,7 @@
   <a href="/{{ repo.owner }}/{{ repo.name }}/milestones?state=closed"{% if !show_open %} class="active"{% endif %}>{{ closed_count }} Closed</a>
 </nav>
 {% if milestones.is_empty() %}
-<p class="empty">{% if show_open %}No open milestones. Milestones group issues and pull requests, e.g. for a release{% if can_edit %} — <a href="/{{ repo.owner }}/{{ repo.name }}/milestones/new">create one</a>{% endif %}.{% else %}No closed milestones.{% endif %}</p>
+<p class="empty">{% if show_open %}No open milestones{% if can_edit %} — <a href="/{{ repo.owner }}/{{ repo.name }}/milestones/new">create one</a>{% endif %}.{% else %}No closed milestones.{% endif %}</p>
 {% else %}
 <ul class="card-list milestone-list">
   {% for m in milestones %}

@@ -6,14 +6,14 @@
 
 {% if org.is_none() %}
 <h2>About you</h2>
-<p class="hint">Shown on <a href="/{{ name }}">your profile</a>, to everyone.</p>
+<p class="hint">Public on <a href="/{{ name }}">your profile</a>.</p>
 {% else %}
-<h2>About the organization</h2>
-<p class="hint">Shown at the top of <a href="/{{ name }}">its pages</a>, to everyone.</p>
+<h2>About organization</h2>
+<p class="hint">Public on <a href="/{{ name }}">the organization page</a>.</p>
 {% endif %}
 <form method="post" action="{{ base }}/about" class="form narrow-left">
-  <label>Name <span class="hint">(optional) {% if org.is_none() %}The name people know you by.{% else %}Its full name, if not just {{ name }}.{% endif %}</span> <input name="full_name" value="{{ about.full_name }}" maxlength="100"{% if org.is_none() %} autocomplete="name"{% else %} autocomplete="organization"{% endif %}></label>
-  <label>{% if org.is_none() %}Bio{% else %}Description{% endif %} <span class="hint">(optional) Up to {{ max_bio }} characters.</span> <textarea name="bio" rows="3" maxlength="{{ max_bio }}">{{ about.bio }}</textarea></label>
+  <label>Name <span class="hint">(optional)</span> <input name="full_name" value="{{ about.full_name }}" maxlength="100"{% if org.is_none() %} autocomplete="name"{% else %} autocomplete="organization"{% endif %}></label>
+  <label>{% if org.is_none() %}Bio{% else %}Description{% endif %} <span class="hint">(optional, max {{ max_bio }} chars)</span> <textarea name="bio" rows="3" maxlength="{{ max_bio }}">{{ about.bio }}</textarea></label>
   <div class="form-row">
     <label>Location <span class="hint">(optional)</span> <input name="location" value="{{ about.location }}" maxlength="100"></label>
     <label>Website <span class="hint">(optional)</span> <input name="website" type="url" value="{{ about.website }}" placeholder="https://" maxlength="255"></label>
@@ -29,13 +29,13 @@
       <input type="file" name="avatar" accept="image/png,image/jpeg,image/gif,image/webp" required aria-label="Image">
       <button class="btn">Upload</button>
     </form>
-    <p class="hint">A square PNG, JPEG, GIF or WebP image, up to 1 MiB.{% if !has_avatar %} Until then, a pattern made from the name is shown.{% endif %}</p>
+    <p class="hint">Square PNG, JPEG, GIF, or WebP (max 1 MiB).</p>
     {% if has_avatar %}<form method="post" action="{{ base }}/avatar/delete"><button class="btn btn-small btn-danger">Remove picture</button></form>{% endif %}
   </div>
 </div>
 
 <h2 id="pins">Pinned repositories</h2>
-<p class="hint">Shown at the top of <a href="/{{ name }}">the profile</a>, up to {{ max_pins }}; private ones only to those who can see them.</p>
+<p class="hint">Up to {{ max_pins }} repositories shown on <a href="/{{ name }}">the profile</a> (private ones only to viewers with access).</p>
 {% if choices.is_empty() %}
 <p class="empty">No repositories to pin yet.</p>
 {% else %}

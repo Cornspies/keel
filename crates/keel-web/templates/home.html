@@ -3,8 +3,8 @@
 {% if first_run %}
 <section class="hero">
   <h1>Welcome to {{ page.site_name }}</h1>
-  <p>There are no accounts yet. The first account you create becomes the administrator.</p>
-  <p><a class="btn btn-primary" href="/register">Create the first account</a></p>
+  <p>The first account becomes the administrator.</p>
+  <p><a class="btn btn-primary" href="/register">Create first account</a></p>
 </section>
 {% endif %}
 
@@ -13,7 +13,7 @@
   <section class="dashboard-feed">
     <h2>Activity</h2>
     {% if feed.is_empty() %}
-    <p class="empty">Nothing yet. Activity in repositories you watch shows up here.</p>
+    <p class="empty">No activity yet in watched repositories.</p>
     {% else %}
     {% let events = feed %}{% include "feed.html" %}
     {% endif %}

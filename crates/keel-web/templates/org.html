@@ -14,7 +14,7 @@
     <section>
       <div class="person-section-head"><h2>Repositories</h2>{% if head.repo_count > recent.len() %}<a class="small" href="/{{ head.name }}?tab=repositories">View all {{ head.repo_count }}</a>{% endif %}</div>
       {% if recent.is_empty() %}
-      <p class="empty">No repositories yet{% if !head.is_member %} that you can see{% endif %}.{% if head.is_member %} <a href="/new?owner={{ head.name }}">Create the first one</a>.{% endif %}</p>
+      <p class="empty">No repositories{% if !head.is_member %} visible{% endif %}.{% if head.is_member %} <a href="/new?owner={{ head.name }}">New repository</a>.{% endif %}</p>
       {% else %}
       <ul class="card-list">{% for r in recent %}{% include "repo_card.html" %}{% endfor %}</ul>
       {% endif %}
@@ -44,7 +44,7 @@
 {% else if head.tab == "repositories" %}
 {% if head.repo_count > 0 %}{% include "repo_filter.html" %}{% endif %}
 {% if repos.is_empty() %}
-<p class="empty">{% if filter.narrowed() %}No repositories match. <a href="/{{ head.name }}?tab=repositories">Show all</a>{% else %}No repositories yet{% if !head.is_member %} that you can see{% endif %}.{% endif %}</p>
+<p class="empty">{% if filter.narrowed() %}No repositories match. <a href="/{{ head.name }}?tab=repositories">Show all</a>{% else %}No repositories{% if !head.is_member %} visible{% endif %}.{% endif %}</p>
 {% else %}
 <ul class="card-list">{% for r in repos %}{% include "repo_card.html" %}{% endfor %}</ul>
 {% endif %}

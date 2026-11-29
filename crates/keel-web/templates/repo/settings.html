@@ -6,9 +6,9 @@
   {% if let Some(e) = errors.general %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings" class="form">
     <label>Description <input name="description" value="{{ repo.description }}"></label>
-    <label>Topics <input name="topics" value="{{ repo.topics|join(" ") }}" placeholder="e.g. rust web cli" autocomplete="off"> <span class="hint">Separated by spaces. Lowercase letters, digits and hyphens. People find repositories by topic on the <a href="/explore">Explore</a> page.</span></label>
-    <label class="check"><input type="checkbox" name="private" {% if repo.is_private %}checked{% endif %}> Private <span class="hint">Only you can see and clone it.</span></label>
-    <label class="check"><input type="checkbox" name="template" {% if repo.is_template %}checked{% endif %}> Template repository <span class="hint">People who can see it can start new repositories with a copy of its files and labels.</span></label>
+    <label>Topics <input name="topics" value="{{ repo.topics|join(" ") }}" placeholder="e.g. rust web cli" autocomplete="off"> <span class="hint">Space-separated lowercase words with hyphens.</span></label>
+    <label class="check"><input type="checkbox" name="private" {% if repo.is_private %}checked{% endif %}> Private <span class="hint">Visible to collaborators only.</span></label>
+    <label class="check"><input type="checkbox" name="template" {% if repo.is_template %}checked{% endif %}> Template repository <span class="hint">Others can generate new repositories from its files and labels.</span></label>
     <button class="btn btn-primary">Save</button>
   </form>
 
@@ -18,11 +18,11 @@
     <input name="name" value="{{ repo.name }}" aria-label="Repository name" required>
     <button class="btn">Rename</button>
   </form>
-  <p class="hint">Links, clones and remotes using the old name keep working until another repository takes it.</p>
+  <p class="hint">Old links and clone URLs redirect until reused.</p>
 
   {% if let Some(m) = mirror %}
   <h2 id="mirror">Mirror</h2>
-  <p class="muted">This repository mirrors another one: keel fetches its branches and tags {% for (secs, label) in intervals %}{% if *secs == m.interval_secs %}{{ label }}{% endif %}{% endfor %}, and nobody can push to it.</p>
+  <p class="muted">Syncs branches and tags {% for (secs, label) in intervals %}{% if *secs == m.interval_secs %}{{ label }}{% endif %}{% endfor %} (read-only).</p>
   {% if let Some(e) = errors.mirror %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/mirror" class="form">
     <label>Clone URL <input name="url" value="{{ m.url }}" required></label>
@@ -34,13 +34,13 @@
     <button class="btn btn-primary">Save</button>
   </form>
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/mirror/stop" class="form">
-    <p class="hint">Stop mirroring to make it an ordinary repository that people can push to.</p>
+    <p class="hint">Convert to an ordinary writable repository.</p>
     <button class="btn">Stop mirroring</button>
   </form>
   {% endif %}
 
   <h2 id="push-mirrors">Push mirrors</h2>
-  <p class="muted">Push every change (branches, tags and Git LFS files) to repositories elsewhere, e.g. a backup on another server. Use an access token as the password.</p>
+  <p class="muted">Push branches, tags, and Git LFS files to external repositories. Use a token as the password.</p>
   {% if !push_mirrors.is_empty() %}
   <ul class="card-list">
     {% for m in push_mirrors %}
@@ -83,19 +83,19 @@
   {% endif %}
 
   <h2>Branch protection</h2>
-  <p class="muted">Require pull requests and approvals for important branches, and refuse force pushes: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/branches">manage rules</a>.</p>
+  <p class="muted">Require pull requests, approvals, checks, or verified commits: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/branches">manage rules</a>.</p>
 
   <h2>Deploy keys</h2>
-  <p class="muted">Give servers and CI SSH access to this repository only, read-only or with pushing: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/keys">manage deploy keys</a>.</p>
+  <p class="muted">Repository-scoped SSH keys for CI and servers: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/keys">manage deploy keys</a>.</p>
 
   <h2>Webhooks</h2>
-  <p class="muted">Tell other services, such as CI, when someone pushes or works on issues and pull requests: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/hooks">manage webhooks</a>.</p>
+  <p class="muted">Send repository events over HTTP: <a href="/{{ repo.owner }}/{{ repo.name }}/settings/hooks">manage webhooks</a>.</p>
 
   <h2>Labels</h2>
-  <p class="muted">Labels for issues and pull requests are managed on the <a href="/{{ repo.owner }}/{{ repo.name }}/labels">labels page</a>.</p>
+  <p class="muted">Manage issue and PR labels on the <a href="/{{ repo.owner }}/{{ repo.name }}/labels">labels page</a>.</p>
 
   <h2 id="collaborators">Collaborators</h2>
-  <p class="muted">{% if owned_by_org %}Members of <a href="/{{ repo.owner }}">{{ repo.owner }}</a> can push, and its owners administer this repository. {% endif %}Collaborators get access to this repository only: <strong>read</strong> to view and clone{% if repo.is_private %} (it is private){% endif %}, <strong>write</strong> to push, <strong>admin</strong> to also change these settings.</p>
+  <p class="muted">{% if owned_by_org %}Members of <a href="/{{ repo.owner }}">{{ repo.owner }}</a> can push and owners have admin access. {% endif %}Roles: <strong>read</strong>, <strong>write</strong> (push), <strong>admin</strong> (settings).</p>
   {% if !collaborators.is_empty() %}
   <ul class="card-list">
     {% for (id, username, role) in collaborators %}
@@ -121,14 +121,14 @@
   <div class="box danger-zone">
     {% if repo.archived.is_some() %}
     <h3>Unarchive</h3>
-    <p>Make <strong>{{ repo.owner }}/{{ repo.name }}</strong> writable again: pushes, issues, pull requests and comments.</p>
+    <p>Make <strong>{{ repo.owner }}/{{ repo.name }}</strong> writable again.</p>
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/archive" class="form">
       <input type="hidden" name="to" value="off">
       <button class="btn">Unarchive this repository</button>
     </form>
     {% else %}
     <h3>Archive</h3>
-    <p>Make <strong>{{ repo.owner }}/{{ repo.name }}</strong> read-only: nobody can push, open or comment on issues and pull requests, or change releases and the wiki. It stays visible, can be cloned and forked, and moves out of the way on Explore. You can unarchive it later.</p>
+    <p>Make <strong>{{ repo.owner }}/{{ repo.name }}</strong> read-only (hides from default Explore; reversible).</p>
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/archive" class="form">
       <input type="hidden" name="to" value="on">
       <button class="btn btn-danger">Archive this repository</button>
@@ -137,7 +137,7 @@
   </div>
   <div class="box danger-zone">
     <h3>Transfer</h3>
-    <p>Move <strong>{{ repo.owner }}/{{ repo.name }}</strong> to {% if transfer_targets.is_empty() %}another account. You can move repositories to yourself and to organizations you belong to; you have none to move it to.{% else %}your account or an organization you belong to. Its issues, pull requests, collaborators and settings come along; the old address redirects.{% endif %}</p>
+    <p>Move <strong>{{ repo.owner }}/{{ repo.name }}</strong> to {% if transfer_targets.is_empty() %}your account or an organization you belong to (none available).{% else %}your account or an organization you belong to (old URL redirects).{% endif %}</p>
     {% if let Some(e) = errors.transfer %}<p class="flash flash-error">{{ e }}</p>{% endif %}
     {% if !transfer_targets.is_empty() %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/transfer" class="form">
@@ -149,7 +149,7 @@
   </div>
   <div class="box danger-zone">
     <h3>Delete</h3>
-    <p>This permanently deletes <strong>{{ repo.owner }}/{{ repo.name }}</strong> and all of its history. It cannot be undone.</p>
+    <p>Permanently deletes <strong>{{ repo.owner }}/{{ repo.name }}</strong> and all history.</p>
     {% if let Some(e) = errors.delete %}<p class="flash flash-error">{{ e }}</p>{% endif %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/delete" class="form">
       <label>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm <input name="confirm" autocomplete="off" required></label>

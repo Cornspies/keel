@@ -1,21 +1,21 @@
 {% extends "base.html" %}
 {% macro rule_fields(r) %}
     <label>Branch name or pattern <input name="pattern" value="{{ r.pattern }}" placeholder="main or release/*" required class="mono"></label>
-    <p class="hint">In patterns, <span class="mono">*</span> matches any part of a name without slashes. A branch follows the rule for its exact name if there is one, otherwise the longest matching pattern.</p>
-    <label class="check"><input type="checkbox" name="require_pull"{% if r.require_pull %} checked{% endif %}> Require a pull request <span class="hint">Pushing to the branch is refused; changes are merged through pull requests.</span></label>
-    <label class="inline-number">Required approvals <input type="number" name="required_approvals" min="0" max="10" value="{{ r.required_approvals }}"> <span class="hint">from people with write access other than the author, before merging a pull request into it. Anyone with write access requesting changes also blocks merging.</span></label>
-    <label>Required checks <span class="hint">Status contexts that must succeed on the latest commit before merging, separated by commas.{% if !contexts.is_empty() %} Reported lately: <span class="mono">{{ contexts }}</span>.{% endif %}</span>
+    <p class="hint"><span class="mono">*</span> matches within one path segment. Exact name wins over longest pattern.</p>
+    <label class="check"><input type="checkbox" name="require_pull"{% if r.require_pull %} checked{% endif %}> Require a pull request <span class="hint">Blocks direct pushes.</span></label>
+    <label class="inline-number">Required approvals <input type="number" name="required_approvals" min="0" max="10" value="{{ r.required_approvals }}"> <span class="hint">from writers other than the author (change requests also block merging).</span></label>
+    <label>Required checks <span class="hint">Comma-separated status contexts on HEAD.{% if !contexts.is_empty() %} Recent: <span class="mono">{{ contexts }}</span>.{% endif %}</span>
       <input name="required_checks" value="{{ r.required_checks }}" placeholder="ci/build, lint" class="mono"></label>
-    <label class="check"><input type="checkbox" name="dismiss_stale"{% if r.dismiss_stale %} checked{% endif %}> Only count reviews of the latest commits <span class="hint">New commits in a pull request need a fresh review.</span></label>
-    <label class="check"><input type="checkbox" name="require_signed"{% if r.require_signed %} checked{% endif %}> Require verified commits <span class="hint">Every commit pushed or merged into the branch must be signed with a key someone added here, by them. Commits keel makes (merges, squashes, rebases, edits in the browser) are signed with the server’s key; merge commits also bring the pull request’s own commits, so those must be verified too.</span></label>
-    <label class="check"><input type="checkbox" name="allow_force_push"{% if r.allow_force_push %} checked{% endif %}> Allow force pushes and deleting the branch <span class="hint">Deleting only if pull requests aren't required.</span></label>
+    <label class="check"><input type="checkbox" name="dismiss_stale"{% if r.dismiss_stale %} checked{% endif %}> Dismiss stale reviews <span class="hint">New commits invalidate prior reviews.</span></label>
+    <label class="check"><input type="checkbox" name="require_signed"{% if r.require_signed %} checked{% endif %}> Require verified commits <span class="hint">Commits pushed or merged must carry verified signatures (merge commits verify PR commits too).</span></label>
+    <label class="check"><input type="checkbox" name="allow_force_push"{% if r.allow_force_push %} checked{% endif %}> Allow force pushes and deletion <span class="hint">Deletion requires direct pushes to be allowed.</span></label>
 {% endmacro %}
 {% block content %}
 {% include "repo/header.html" %}
 <div class="narrow-left">
   <p class="muted small"><a href="/{{ repo.owner }}/{{ repo.name }}/settings">Settings</a> / Branch protection</p>
   <h2>Branch protection</h2>
-  <p class="muted">Rules keep important branches safe: they can require pull requests and approvals, and refuse force pushes and deletion. They apply to everyone, including admins.</p>
+  <p class="muted">Applies to all users, including admins.</p>
   {% if !rules.is_empty() %}
   <ul class="card-list rule-list">
     {% for r in rules %}

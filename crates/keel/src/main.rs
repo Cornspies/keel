@@ -20,41 +20,39 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the web UI, git over HTTP and the SSH server.
+    /// Run the web UI, git over HTTP, and the SSH server.
     Serve(Box<ServeArgs>),
-    /// Copy a data directory, consistently, while the server runs. The copy
-    /// is a data directory itself: restore by pointing --data-dir at it.
+    /// Create a consistent online backup of a data directory.
     Backup {
-        /// The data directory to back up.
+        /// Source data directory.
         #[arg(long, env = "KEEL_DATA_DIR", default_value = "data")]
         data_dir: PathBuf,
-        /// Where to put the copy (a new or empty directory).
+        /// Destination directory (new or empty).
         out: PathBuf,
     },
-    /// Git hooks; run by git during pushes, not by people.
+    /// Internal git hook runner.
     #[command(hide = true)]
     Hook {
-        /// The hook, e.g. `pre-receive`.
+        /// Hook name, e.g. `pre-receive`.
         name: String,
     },
 }
 
 #[derive(clap::Args)]
 struct ServeArgs {
-    /// Where the database, repositories and SSH host key are stored.
+    /// Directory for database, repositories, and keys.
     #[arg(long, env = "KEEL_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
 
-    /// Address for the web UI and git over HTTP.
+    /// HTTP listen address.
     #[arg(long, env = "KEEL_HTTP_ADDR", default_value = "0.0.0.0:3000")]
     http_addr: SocketAddr,
 
-    /// Public URL of the web UI, used in clone URLs and links
-    /// [default: http://localhost:<http port>].
+    /// Public base URL for clone URLs and links [default: http://localhost:<http port>].
     #[arg(long, env = "KEEL_BASE_URL")]
     base_url: Option<String>,
 
-    /// Address for the built-in SSH server.
+    /// Built-in SSH listen address.
     #[arg(long, env = "KEEL_SSH_ADDR", default_value = "0.0.0.0:2222")]
     ssh_addr: SocketAddr,
 
@@ -62,108 +60,83 @@ struct ServeArgs {
     #[arg(long, env = "KEEL_NO_SSH")]
     no_ssh: bool,
 
-    /// Host name shown in SSH clone URLs [default: the host of --base-url].
+    /// Host name shown in SSH clone URLs [default: host of --base-url].
     #[arg(long, env = "KEEL_SSH_HOST")]
     ssh_host: Option<String>,
 
-    /// Port shown in SSH clone URLs, if it differs from the listen port
-    /// (e.g. when forwarding port 22) [default: the port of --ssh-addr].
+    /// Port shown in SSH clone URLs [default: port of --ssh-addr].
     #[arg(long, env = "KEEL_SSH_PORT")]
     ssh_port: Option<u16>,
 
-    /// Only allow the first account to sign up.
+    /// Disable public sign-ups after the first admin account.
     #[arg(long, env = "KEEL_CLOSED_REGISTRATION")]
     closed_registration: bool,
 
-    /// Name shown in the page header.
+    /// Site title shown in the header.
     #[arg(long, env = "KEEL_SITE_NAME", default_value = "keel")]
     site_name: String,
 
-    /// Let webhooks reach loopback and private network addresses (e.g. a
-    /// CI server on the same network). Off by default, so repository
-    /// admins can't use webhooks to probe the server's network.
+    /// Allow webhooks, mirrors, and imports to reach loopback and private networks.
     #[arg(long, env = "KEEL_WEBHOOK_ALLOW_PRIVATE")]
     webhook_allow_private: bool,
 
-    /// SMTP server for email (notifications, address verification,
-    /// password resets), e.g. smtps://user:password@smtp.example.com or
-    /// smtp://user:password@smtp.example.com:587?tls=required. Prefer the
-    /// environment variable, so the password doesn't show up in `ps`.
+    /// SMTP URL for outgoing email (prefer KEEL_SMTP_URL env var).
     #[arg(long, env = "KEEL_SMTP_URL", hide_env_values = true)]
     smtp_url: Option<String>,
 
-    /// The largest file Git LFS accepts, in MiB.
+    /// Maximum Git LFS and release asset file size, in MiB.
     #[arg(long, env = "KEEL_LFS_MAX_FILE_SIZE", default_value_t = 2048)]
     lfs_max_file_size: u64,
 
-    /// The largest push accepted, in MiB.
+    /// Maximum git push size, in MiB.
     #[arg(long, env = "KEEL_MAX_PUSH_SIZE", default_value_t = 4096)]
     max_push_size: u64,
 
-    /// Storage per account, in MiB: its repositories (with wikis), Git LFS
-    /// files and release files. Pushes, uploads, imports and mirrors stop
-    /// once it's used up. Administrators have no limit [default: none].
+    /// Storage quota per account in MiB (admins exempt) [default: none].
     #[arg(long, env = "KEEL_QUOTA")]
     quota: Option<u64>,
 
-    /// Repositories per account (forks, mirrors and imports included).
-    /// Administrators have no limit [default: none].
+    /// Repository limit per account (admins exempt) [default: none].
     #[arg(long, env = "KEEL_MAX_REPOS")]
     max_repos: Option<u64>,
 
-    /// Networks webhooks, mirrors and imports may not reach, besides
-    /// private ones, comma-separated (e.g. the server's own public address:
-    /// 203.0.113.7,2001:db8::7).
+    /// Additional comma-separated networks webhooks, mirrors, and imports cannot reach.
     #[arg(long, env = "KEEL_BLOCK_OUTBOUND", value_delimiter = ',', value_parser = parse_network)]
     block_outbound: Vec<Network>,
 
-    /// The key two-factor secrets, webhook secrets, mirror passwords and
-    /// import tokens are encrypted with in the database; created if
-    /// missing. Keep it outside the data directory to keep it out of its
-    /// backups [default: <data dir>/secret.key].
+    /// Encryption key file for stored secrets [default: <data dir>/secret.key].
     #[arg(long, env = "KEEL_SECRET_KEY_FILE")]
     secret_key_file: Option<PathBuf>,
 
-    /// Sign in with an OpenID Connect provider: its issuer URL. Register
-    /// keel there as a confidential client with the redirect URI
-    /// <base URL>/login/oidc/callback.
+    /// OpenID Connect issuer URL (confidential auth code flow).
     #[arg(long, env = "KEEL_OIDC_ISSUER", requires_all = ["oidc_client_id", "oidc_client_secret"])]
     oidc_issuer: Option<String>,
 
-    /// The client ID keel has at the provider.
+    /// OpenID Connect client ID.
     #[arg(long, env = "KEEL_OIDC_CLIENT_ID", requires = "oidc_issuer")]
     oidc_client_id: Option<String>,
 
-    /// The client secret keel has at the provider (prefer the environment
-    /// variable).
+    /// OpenID Connect client secret (prefer KEEL_OIDC_CLIENT_SECRET env var).
     #[arg(long, env = "KEEL_OIDC_CLIENT_SECRET", hide_env_values = true, requires = "oidc_issuer")]
     oidc_client_secret: Option<String>,
 
-    /// What the sign-in button calls the provider: "Sign in with <name>".
+    /// Label for the SSO button ("Sign in with <name>").
     #[arg(long, env = "KEEL_OIDC_NAME", default_value = "single sign-on")]
     oidc_name: String,
 
-    /// Create accounts for whoever the provider signs in, even with
-    /// --closed-registration (for a provider with only your own people).
+    /// Allow OIDC users to sign up even when registration is closed.
     #[arg(long, env = "KEEL_OIDC_ALLOW_SIGNUP")]
     oidc_allow_signup: bool,
 
-    /// Sign in to an existing account with the same address when both the
-    /// provider and keel verified it, connecting the two. Only for a
-    /// provider whose email_verified you trust: it vouches for every
-    /// account's address. Never for site administrators or accounts with
-    /// two-factor authentication. Without it, people connect existing
-    /// accounts in Settings → Security.
+    /// Auto-link OIDC logins to existing accounts with a verified matching email (never admins or 2FA).
     #[arg(long, env = "KEEL_OIDC_LINK_BY_EMAIL", requires = "oidc_issuer")]
     oidc_link_by_email: bool,
 
-    /// Serve Prometheus metrics at /metrics to requests with this bearer
-    /// token (off without one).
+    /// Bearer token protecting /metrics (and version info on /healthz).
     #[arg(long, env = "KEEL_METRICS_TOKEN", hide_env_values = true)]
     metrics_token: Option<String>,
 
-    /// The From address of emails [default: "<site name> <noreply@<host of
-    /// --base-url>>"].
+    /// Email From header [default: "<site name> <noreply@<base-url host>>"].
     #[arg(long, env = "KEEL_MAIL_FROM")]
     mail_from: Option<String>,
 }
@@ -193,10 +166,7 @@ fn main() -> anyhow::Result<()> {
                 report.took.as_secs_f64(),
             );
             if !data_dir.join("secret.key").is_file() {
-                println!(
-                    "The key the database's secrets are encrypted with isn't in the data directory \
-                     (--secret-key-file): keep a copy of it, a restore needs it."
-                );
+                println!("secret.key is outside the data directory (--secret-key-file); back it up separately for restores.");
             }
             Ok(())
         }
@@ -276,9 +246,7 @@ fn raise_open_file_limit() {
     });
     if soft < OPEN_FILES_NEEDED {
         tracing::warn!(
-            "keel may only have {soft} files and sockets open at once, and at its connection and git limits it can need \
-             about {OPEN_FILES_NEEDED}: past that, connections fail (\"Too many open files\"). Raise it (LimitNOFILE= \
-             under systemd, ulimit -n)."
+            "open file limit is {soft} (need ~{OPEN_FILES_NEEDED}); raise it via LimitNOFILE= or ulimit -n"
         );
     }
 }

@@ -3,9 +3,9 @@
 <div class="narrow">
   <h1>Create an account</h1>
   {% if !allowed %}
-  <p class="flash">Registration is closed on this server. Ask an administrator for an account.</p>
+  <p class="flash">Registration is closed. Ask an administrator for an account.</p>
   {% else %}
-  {% if first_user %}<p class="flash">This is the first account on this server, so it will be the administrator.</p>
+  {% if first_user %}<p class="flash">The first account becomes the administrator.</p>
   {% else if let Some(name) = page.sso_name %}
   <p><a class="btn btn-block" href="/login/oidc">Sign up with {{ name }}</a></p>
   <p class="muted small or-divider">or make an account here</p>
@@ -17,7 +17,7 @@
     <label>Password <input name="password" type="password" minlength="8" autocomplete="new-password" required>
       <span class="hint">At least 8 characters.</span></label>
     {% if needs_code %}<label>Setup code <input name="setup_code" class="mono" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" required>
-      <span class="hint">keel printed it when it started (look for “setup code” in its output or log). It proves you run this server.</span></label>{% endif %}
+      <span class="hint">Printed as “setup code” in the server log on startup.</span></label>{% endif %}
     <button class="btn btn-primary">Create account</button>
   </form>
   <p class="muted">Already have an account? <a href="/login">Sign in</a>.</p>

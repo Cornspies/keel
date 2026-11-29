@@ -6,7 +6,7 @@
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="{{ action }}" class="form">
     {% if crlf %}<input type="hidden" name="crlf" value="1">{% endif %}
-    <label>{% if editing %}Path <span class="hint">Change it to rename or move the file.</span>{% else %}Name <span class="hint">Add folders with “/”.</span>{% endif %}
+    <label>{% if editing %}Path <span class="hint">(edit to move or rename)</span>{% else %}Name <span class="hint">(use “/” for folders)</span>{% endif %}
       <input name="path" value="{{ path }}" class="mono" required maxlength="1024"{% if !editing %} autofocus{% endif %}></label>
     <label>Contents <textarea name="text" rows="24" class="mono code-editor" spellcheck="false"{% if editing %} autofocus{% endif %}>
 {{ text }}</textarea></label>

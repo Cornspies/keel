@@ -8,7 +8,7 @@
   <form method="post" action="{{ home.url }}{% if let Some(n) = number %}/{{ n }}/edit{% endif %}" class="form">
     <label>Name <input name="title" value="{{ title }}" maxlength="100" required autofocus></label>
     <label>Description <span class="hint">(optional) Markdown is supported.</span> <textarea name="description" rows="5">{{ description }}</textarea></label>
-    {% if number.is_none() %}<label class="check"><input type="checkbox" name="kanban"{% if kanban %} checked{% endif %}> Start with To do, In progress and Done columns <span class="hint">Closing an issue moves its card to Done; reopening it, back to To do.</span></label>{% endif %}
+    {% if number.is_none() %}<label class="check"><input type="checkbox" name="kanban"{% if kanban %} checked{% endif %}> Create To do, In progress, and Done columns <span class="hint">Moves closed issues to Done and reopened ones to To do.</span></label>{% endif %}
     <div class="row-actions"><a class="btn" href="{{ home.url }}{% if let Some(n) = number %}/{{ n }}{% endif %}">Cancel</a> <button class="btn btn-primary">{% if number.is_some() %}Save{% else %}Create project{% endif %}</button></div>
   </form>
 </div>

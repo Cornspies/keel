@@ -15,8 +15,8 @@
 {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 <form method="post" action="/admin/settings" class="form">
   <label class="check"><input type="checkbox" name="registration_closed"{% if settings.registration_closed || registration_forced_closed %} checked{% endif %}{% if registration_forced_closed %} disabled{% endif %}> Close sign-ups
-    <span class="hint">{% if registration_forced_closed %}Closed by <span class="mono">--closed-registration</span>.{% else %}Only administrators can create accounts (on the accounts page).{% endif %}</span></label>
-  <label>Notice on every page <span class="hint">(optional) e.g. planned maintenance. Plain text.</span>
+    <span class="hint">{% if registration_forced_closed %}Forced by <span class="mono">--closed-registration</span>.{% else %}Only admins can create accounts.{% endif %}</span></label>
+  <label>Site notice <span class="hint">(optional, plain text)</span>
     <input name="banner" value="{{ settings.banner }}" maxlength="500"></label>
   {% include "settings/confirm.html" %}
   <button class="btn btn-primary">Save</button>
@@ -28,6 +28,6 @@
   <dt>Data directory</dt><dd class="mono">{{ data_dir }}</dd>
   <dt>Email</dt><dd>{% if mail_enabled %}on{% else %}off (<span class="mono">--smtp-url</span>){% endif %}</dd>
   <dt>SSH</dt><dd>{% if ssh_enabled %}on{% else %}off{% endif %}</dd>
-  <dt>API</dt><dd><span class="mono">/api/v1</span> — see the README; authenticate with an access token.</dd>
+  <dt>API</dt><dd><span class="mono">/api/v1</span> (access token required).</dd>
 </dl>
 {% endblock %}

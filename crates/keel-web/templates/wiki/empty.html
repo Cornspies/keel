@@ -3,10 +3,10 @@
 {% include "repo/header.html" %}
 <div class="box empty-repo">
   <h2>This wiki has no pages yet</h2>
-  <p>A wiki holds documentation for {{ repo.name }}: Markdown pages anyone who can see the repository can read{% if wiki.can_write %}, and you can edit{% endif %}.</p>
+  <p>Documentation for {{ repo.name }} in Markdown{% if !wiki.can_write %} (read-only){% endif %}.</p>
   {% if wiki.can_write %}
   <p><a class="btn btn-primary" href="{{ wiki.base }}/_new">Create the first page</a></p>
-  <p>Or push pages from your computer — the wiki is a git repository of <span class="mono">.md</span> files, with <span class="mono">Home.md</span> as the front page:</p>
+  <p>Or push <span class="mono">.md</span> files (<span class="mono">Home.md</span> is the front page):</p>
   <pre class="cmd">git init -b main {{ repo.name }}.wiki
 cd {{ repo.name }}.wiki
 echo "# Welcome" &gt; Home.md

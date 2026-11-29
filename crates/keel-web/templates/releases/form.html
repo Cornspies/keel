@@ -19,12 +19,12 @@
     </div>
     <label>Title <span class="hint">(optional; the tag otherwise)</span> <input name="title" value="{{ title }}" maxlength="200"></label>
     <label>Notes <span class="hint">Markdown is supported.</span> <textarea name="notes" rows="10">{{ notes }}</textarea></label>
-    <label class="check"><input type="checkbox" name="prerelease"{% if prerelease %} checked{% endif %}> Pre-release <span class="hint">Not ready for everyone; never shown as the latest release.</span></label>
+    <label class="check"><input type="checkbox" name="prerelease"{% if prerelease %} checked{% endif %}> Pre-release <span class="hint">Excluded from "Latest release".</span></label>
     <div class="row-actions">
       <button class="btn" name="action" value="draft">Save draft</button>
       <button class="btn btn-primary" name="action" value="publish">Publish release</button>
     </div>
-    <p class="hint">Files can be attached after saving (as a draft, or to a published release).</p>
+    <p class="hint">Attach files after saving.</p>
   </form>
   {% when Some(r) %}
   <h2>Edit {{ r.name }} <span class="branch">{{ r.tag }}</span>{% if is_draft %} <span class="badge badge-danger">Draft</span>{% endif %}</h2>

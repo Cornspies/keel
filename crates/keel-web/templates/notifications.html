@@ -10,7 +10,7 @@
     <a href="/notifications?all=1"{% if show_all %} class="active"{% endif %}>All</a>
   </nav>
   {% if items.is_empty() %}
-  <p class="empty">{% if show_all %}No notifications yet. You'll hear about issues and pull requests you take part in, are mentioned or assigned in, and about repositories you watch.{% else %}All caught up.{% endif %}</p>
+  <p class="empty">{% if show_all %}No notifications yet.{% else %}All caught up.{% endif %}</p>
   {% else %}
   <ul class="card-list notification-list">
     {% for n in items %}

@@ -2,7 +2,7 @@
 {% block content %}
 {% include "repo/header.html" %}
 {% include "pulls/header.html" %}
-{% if outdated > 0 %}<p class="flash">{{ outdated }} {% if outdated == 1 %}comment is{% else %}comments are{% endif %} on lines that have changed since; see the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
+{% if outdated > 0 %}<p class="flash">{{ outdated }} outdated {% if outdated == 1 %}comment{% else %}comments{% endif %} shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% include "repo/diff.html" %}
 {% if let Some(ic) = inline %}{% if ic.can_comment %}
 <template id="inline-form-template">
@@ -20,13 +20,13 @@
   <div class="box-head">Finish your review</div>
   <div class="review-body">
     <label class="sr-only" for="review-body">Review comment</label>
-    <textarea id="review-body" name="body" rows="4" placeholder="Leave a comment on the whole change (optional for approvals)."></textarea>
+    <textarea id="review-body" name="body" rows="4" placeholder="Summary comment (optional for approvals)."></textarea>
     <fieldset class="review-verdicts">
       <legend class="sr-only">Verdict</legend>
       <label class="check"><input type="radio" name="verdict" value="comment" checked> Comment <span class="hint">General feedback.</span></label>
       {% if can_review %}
-      <label class="check"><input type="radio" name="verdict" value="approve"> Approve <span class="hint">These changes can be merged.</span></label>
-      <label class="check"><input type="radio" name="verdict" value="request_changes"> Request changes <span class="hint">Something must change first.</span></label>
+      <label class="check"><input type="radio" name="verdict" value="approve"> Approve <span class="hint">Ready to merge.</span></label>
+      <label class="check"><input type="radio" name="verdict" value="request_changes"> Request changes <span class="hint">Must address before merging.</span></label>
       {% endif %}
     </fieldset>
     <button class="btn btn-primary">Submit review</button>

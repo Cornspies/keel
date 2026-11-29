@@ -4,8 +4,8 @@
 <div class="narrow-left wide">
   <p class="muted small"><a href="{{ settings_url }}">{% if is_org %}{{ name }} settings{% else %}Settings{% endif %}</a> / Webhooks</p>
   <h2>Webhooks</h2>
-  {% if is_org %}<p class="muted">These get the events of every repository in <strong>{{ name }}</strong>.</p>{% endif %}
-  <p class="muted">keel POSTs a JSON payload to each URL when the chosen events happen. Payloads and headers follow GitHub's format (<span class="mono">X-GitHub-Event</span>, <span class="mono">X-Hub-Signature-256</span>), so most services that accept GitHub webhooks accept these.</p>
+  {% if is_org %}<p class="muted">Applies to every repository in <strong>{{ name }}</strong>.</p>{% endif %}
+  <p class="muted">Sends GitHub-format JSON POSTs (<span class="mono">X-GitHub-Event</span>, <span class="mono">X-Hub-Signature-256</span>).</p>
   {% if !hooks.is_empty() %}
   <ul class="card-list hook-list">
     {% for h in hooks %}
@@ -25,8 +25,8 @@
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="{{ base_url }}" class="form">
     <label>Payload URL <input name="url" value="{{ url }}" placeholder="https://ci.example.com/hooks/keel" required></label>
-    {% if !allow_private %}<p class="hint">Addresses on private networks (like localhost or 10.x.x.x) can't be used on this server.</p>{% endif %}
-    <label>Secret <span class="hint">(optional) Signs each delivery so the receiver can check it came from here.</span> <input name="secret" autocomplete="off"></label>
+    {% if !allow_private %}<p class="hint">Private/loopback addresses are blocked.</p>{% endif %}
+    <label>Secret <span class="hint">(optional) Signs deliveries with HMAC-SHA256.</span> <input name="secret" autocomplete="off"></label>
     {% include "repo/hook_events.html" %}
     <label class="check"><input type="checkbox" name="active" checked> Active</label>
     <button class="btn btn-primary">Add webhook</button>

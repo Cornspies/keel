@@ -28,7 +28,7 @@
   {% endif %}
   {% if conv.draft %}
   <div class="merge-status merge-draft"><strong>This pull request is still a draft.</strong>
-    <span class="muted">It can't be merged until it's marked ready for review.</span>
+    <span class="muted">Mark ready for review before merging.</span>
     {% if can_set_draft %}<form method="post" action="{{ pr.url }}/ready" class="inline"><button class="btn btn-small">Ready for review</button></form>{% endif %}
   </div>
   {% else %}
@@ -54,8 +54,8 @@
     </form>
     {% endif %}
   {% when MergeStatus::Conflicts(files) %}
-    <div class="merge-status merge-conflict"><strong>This branch has conflicts that must be resolved.</strong>
-      <span class="muted">Merge {{ pr.base_ref }} into {{ pr.head_label }} locally, fix the conflicts and push.</span></div>
+    <div class="merge-status merge-conflict"><strong>Conflicts must be resolved.</strong>
+      <span class="muted">Merge {{ pr.base_ref }} into {{ pr.head_label }} locally and push.</span></div>
     {% if !files.is_empty() %}<ul class="conflicts">{% for f in files %}<li class="mono">{{ f }}</li>{% endfor %}</ul>{% endif %}
   {% when MergeStatus::AlreadyMerged %}
     <div class="merge-status">{{ pr.base_ref }} already contains these commits; this pull request will be marked as merged.</div>

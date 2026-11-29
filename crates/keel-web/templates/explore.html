@@ -29,7 +29,7 @@
   <aside class="dashboard-side">
     <h2>Topics</h2>
     {% if topics.is_empty() %}
-    <p class="empty">No topics yet. Add some to a repository in its settings.</p>
+    <p class="empty">No topics yet.</p>
     {% else %}
     <p class="topics topic-cloud">{% for (t, n) in topics %}<a class="topic{% if let Some(cur) = topic %}{% if cur == t %} topic-current{% endif %}{% endif %}" href="/explore?topic={{ t }}" title="{{ n }} repositor{% if *n == 1 %}y{% else %}ies{% endif %}">{{ t }} <span class="topic-count">{{ n }}</span></a>{% endfor %}</p>
     {% endif %}

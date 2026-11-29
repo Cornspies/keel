@@ -1,7 +1,7 @@
 {% extends "admin/layout.html" %}
 {% block admin %}
 <h1>System</h1>
-{% if in_memory %}<p class="flash flash-warn">The data directory is in memory ({{ disk }}): everything in it is lost when the machine restarts. Use <span class="mono">--data-dir</span> on a disk.</p>{% endif %}
+{% if in_memory %}<p class="flash flash-warn">Data directory is in memory ({{ disk }}); set <span class="mono">--data-dir</span> to a disk path.</p>{% endif %}
 <div class="stat-grid">
   <div class="stat"><strong>{{ memory }}</strong> memory</div>
   <div class="stat"><strong>{{ threads }}</strong> threads<span class="muted small">{{ tasks }} async tasks</span></div>

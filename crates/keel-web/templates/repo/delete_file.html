@@ -4,7 +4,7 @@
 <div class="narrow-left wide">
   <h2>Delete <span class="mono">{{ path }}</span></h2>
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
-  <p class="muted">The file stays in the history and can be brought back.</p>
+  <p class="muted">The file remains in git history.</p>
   <form method="post" action="{{ action }}" class="form">
     {% include "repo/commit_box.html" %}
     <div class="row-actions">

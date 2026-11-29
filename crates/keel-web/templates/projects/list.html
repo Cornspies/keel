@@ -10,7 +10,7 @@
   {% if can_edit %}<a class="btn btn-primary" href="{{ home.url }}/new">New project</a>{% endif %}
 </div>
 {% if projects.is_empty() %}
-<p class="empty">{% if show_open %}No open projects. A project is a board of issues, pull requests and notes in columns{% if can_edit %} — <a href="{{ home.url }}/new">create one</a>{% endif %}.{% else %}No closed projects.{% endif %}</p>
+<p class="empty">{% if show_open %}No open projects{% if can_edit %} — <a href="{{ home.url }}/new">create one</a>{% endif %}.{% else %}No closed projects.{% endif %}</p>
 {% else %}
 <ul class="card-list milestone-list">
   {% for p in projects %}

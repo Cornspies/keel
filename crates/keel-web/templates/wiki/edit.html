@@ -8,7 +8,7 @@
   <form method="post" action="{{ action }}" class="form">
     <input type="hidden" name="base" value="{{ base }}">
     <label>Title <input name="title" value="{{ title }}" maxlength="100" required{% if editing.is_none() %} autofocus{% endif %}></label>
-    <label>Content <span class="hint">Markdown; link to other pages with <span class="mono">[[Page title]]</span> or <span class="mono">[[text|Page title]]</span>.</span>
+    <label>Content <span class="hint">Markdown; link pages via <span class="mono">[[Title]]</span> or <span class="mono">[[label|Title]]</span>.</span>
       <textarea name="text" rows="20" class="mono"{% if editing.is_some() %} autofocus{% endif %}>
 {{ text }}</textarea></label>
     <label>Edit message <span class="hint">(optional)</span> <input name="message" value="{{ message }}" maxlength="200" placeholder="{% if editing.is_some() %}Update {{ title }}{% else %}Create the page{% endif %}"></label>
@@ -20,7 +20,7 @@
   {% if let Some(name) = editing %}
   <h3 class="danger-title">Delete</h3>
   <form method="post" action="{{ wiki.base }}/{{ name }}/delete" class="form">
-    <p class="hint">Removes the page; it stays in the wiki's history.</p>
+    <p class="hint">Page remains in wiki git history.</p>
     <button class="btn btn-danger">Delete this page</button>
   </form>
   {% endif %}

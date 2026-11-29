@@ -4,7 +4,7 @@
 <div class="narrow-left">
   <p class="muted small"><a href="/{{ repo.owner }}/{{ repo.name }}/settings">Settings</a> / Deploy keys</p>
   <h2>Deploy keys</h2>
-  <p class="muted">SSH keys for servers and CI that need this repository only, without anyone's account. They're read-only unless allowed to push, and pushes with them follow the branch protection rules. A key can be the deploy key of one repository, and can't also be someone's SSH key.{% if let Some(url) = ssh_url %} Clone with <span class="mono">git clone {{ url }}</span>.{% endif %}</p>
+  <p class="muted">Per-repository SSH keys (read-only unless push is enabled; follows branch rules).{% if let Some(url) = ssh_url %} Clone: <span class="mono">git clone {{ url }}</span>.{% endif %}</p>
   {% if keys.is_empty() %}
   <p class="empty">No deploy keys yet.</p>
   {% else %}
@@ -27,8 +27,8 @@
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/keys" class="form">
     <label>Title <input name="title" value="{{ title }}" maxlength="100" placeholder="e.g. production server"></label>
     <label>Key <textarea name="key" rows="4" class="mono" required placeholder="ssh-ed25519 AAAA…">{{ key }}</textarea>
-      <span class="hint">The public key, e.g. the contents of <span class="mono">~/.ssh/id_ed25519.pub</span> on the server. Make one just for this: <span class="mono">ssh-keygen -t ed25519 -f deploy_key</span>.</span></label>
-    <label class="check"><input type="checkbox" name="write"{% if write %} checked{% endif %}> Allow pushing <span class="hint">Without this, the key can only clone and fetch.</span></label>
+      <span class="hint">Public key, e.g. from <span class="mono">ssh-keygen -t ed25519 -f deploy_key</span> (cannot match a user SSH key).</span></label>
+    <label class="check"><input type="checkbox" name="write"{% if write %} checked{% endif %}> Allow pushing <span class="hint">Read-only clone and fetch otherwise.</span></label>
     <button class="btn btn-primary">Add key</button>
   </form>
 </div>

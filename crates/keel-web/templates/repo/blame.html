@@ -38,7 +38,7 @@
   {% when BlameContent::Unavailable(why) %}
   <p class="blob-note">{{ why }} <a href="{{ blob_url }}">View the file</a></p>
   {% when BlameContent::TooSlow %}
-  <p class="blob-note">This file's history is too long to blame quickly. <a href="{{ history_url }}">See its history</a></p>
+  <p class="blob-note">History too long to blame. <a href="{{ history_url }}">View history</a></p>
   {% endmatch %}
 </div>
   </div>

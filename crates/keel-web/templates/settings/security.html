@@ -7,17 +7,17 @@
 {% if !codes.is_empty() %}
 <div class="box recovery-box">
   <h2>Your recovery codes</h2>
-  <p>Keep these somewhere safe, like a password manager. Each signs you in once if you lose your phone. They won't be shown again.</p>
+  <p>Save these single-use recovery codes safely. They won't be shown again.</p>
   <ul class="recovery-codes mono">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
 
 {% if enabled %}
-<p class="flash">Two-factor authentication is <strong>on</strong>. Signing in with your password also asks for a code from your authenticator app.</p>
-<p class="muted">Git over HTTP doesn't accept your password any more: use an <a href="/settings/tokens">access token</a> or an <a href="/settings/keys">SSH key</a>.</p>
+<p class="flash">Two-factor authentication is <strong>on</strong>.</p>
+<p class="muted">HTTP git requires an <a href="/settings/tokens">access token</a> or <a href="/settings/keys">SSH key</a> instead of your password.</p>
 
 <h2>Recovery codes</h2>
-<p class="muted">You have {{ codes_left }} unused recovery code{% if codes_left != 1 %}s{% endif %}. Making new ones replaces them all.</p>
+<p class="muted">{{ codes_left }} unused recovery code{% if codes_left != 1 %}s{% endif %} left. Regenerating replaces existing codes.</p>
 <form method="post" action="/settings/security/recovery" class="form form-inline">
   {% if page.has_password %}<input type="password" name="password" placeholder="Your password" aria-label="Your password" autocomplete="current-password" required>{% endif %}
   <input name="code" autocomplete="one-time-code" placeholder="Code from your app" aria-label="A code from your authenticator app, or a recovery code" required class="code-input">
@@ -32,11 +32,11 @@
 </form>
 {% else if let Some((secret, qr)) = setup %}
 <ol class="setup-steps">
-  <li>Scan this code with an authenticator app (such as Aegis, Google Authenticator, 1Password or Bitwarden):
+  <li>Scan with an authenticator app:
     <div class="qr"><img src="{{ qr }}" width="200" height="200" alt="QR code for your authenticator app"></div>
-    <p class="muted small">Can't scan it? Enter this key: <span class="mono secret">{{ secret }}</span></p>
+    <p class="muted small">Manual key: <span class="mono secret">{{ secret }}</span></p>
   </li>
-  <li>Enter the 6-digit code the app shows:
+  <li>Enter the 6-digit code:
     <form method="post" action="/settings/security/enable" class="form">
       {% include "settings/confirm.html" %}
       <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" placeholder="123456" aria-label="Code" required autofocus class="code-input">
@@ -45,7 +45,7 @@
   </li>
 </ol>
 {% else %}
-<p>Protect your account with a second step when signing in: a code from an authenticator app on your phone, so a stolen password alone isn't enough.</p>
+<p>Require an authenticator code in addition to your password when signing in.</p>
 <form method="post" action="/settings/security/setup" class="form">
   {% include "settings/confirm.html" %}
   <button class="btn btn-primary">Set up two-factor authentication</button>
@@ -55,14 +55,14 @@
 {% if let Some(sso) = sso %}
 <h2 id="sso">Single sign-on</h2>
 {% if let Some((email, since)) = sso.connected %}
-<p>Your account is connected to {{ sso.name }}{% if !email.is_empty() %} as <strong>{{ email }}</strong>{% endif %}, since {{ since }}: you can sign in with it.</p>
+<p>Account connected to {{ sso.name }}{% if !email.is_empty() %} as <strong>{{ email }}</strong>{% endif %} since {{ since }}.</p>
 {% if page.has_password %}
 <form method="post" action="/settings/security/sso/delete" class="form">
   {% include "settings/confirm.html" %}
   <button class="btn btn-danger">Disconnect</button>
 </form>
 {% else %}
-<p class="muted">To disconnect it, <a href="/settings/account">set a password</a> first, so you can still sign in.</p>
+<p class="muted"><a href="/settings/account">Set a password</a> before disconnecting.</p>
 {% endif %}
 {% else %}
 <p class="muted">Connect your account to {{ sso.name }} to sign in with it.</p>

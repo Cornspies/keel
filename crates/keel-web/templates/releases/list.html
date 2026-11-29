@@ -7,7 +7,7 @@
   {% if can_edit %}<a class="btn btn-primary" href="/{{ repo.owner }}/{{ repo.name }}/releases/new">New release</a>{% endif %}
 </div>
 {% if releases.is_empty() %}
-<p class="empty">No releases yet. Releases bundle notes and files for a version, attached to a tag{% if can_edit %} — <a href="/{{ repo.owner }}/{{ repo.name }}/releases/new">create the first one</a>{% endif %}.</p>
+<p class="empty">No releases yet{% if can_edit %} — <a href="/{{ repo.owner }}/{{ repo.name }}/releases/new">create one</a>{% endif %}.</p>
 {% endif %}
 {% for r in releases %}
 <article class="box release" id="release-{{ r.id }}">

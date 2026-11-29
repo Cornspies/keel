@@ -42,7 +42,7 @@
       <div class="person-section-head"><h2>{{ contributions }} contribution{% if contributions != 1 %}s{% endif %} in the last year</h2></div>
       <div class="box calendar-box">
         <div class="calendar-scroll">{{ calendar|safe }}</div>
-        <p class="calendar-legend muted small"><span>Commits pushed, issues and pull requests opened, releases and new repositories.</span><span class="spacer"></span>Less <span class="cal-key cal-0"></span><span class="cal-key cal-1"></span><span class="cal-key cal-2"></span><span class="cal-key cal-3"></span><span class="cal-key cal-4"></span> More</p>
+        <p class="calendar-legend muted small"><span>Commits, issues, pull requests, releases, and new repositories.</span><span class="spacer"></span>Less <span class="cal-key cal-0"></span><span class="cal-key cal-1"></span><span class="cal-key cal-2"></span><span class="cal-key cal-3"></span><span class="cal-key cal-4"></span> More</p>
       </div>
     </section>
     <section>
@@ -64,7 +64,7 @@
 
     {% else %}
     {% if starred.is_empty() %}
-    <p class="empty">{% if is_self %}You haven't{% else %}{{ username }} hasn't{% endif %} starred any repositories yet.{% if is_self %} Star repositories to keep track of them; <a href="/explore">explore</a> to find some.{% endif %}</p>
+    <p class="empty">{% if is_self %}No starred repositories yet. <a href="/explore">Explore repositories</a>.{% else %}{{ username }} hasn't starred any repositories yet.{% endif %}</p>
     {% else %}
     <ul class="card-list">{% for r in starred %}{% include "repo_card.html" %}{% endfor %}</ul>
     {% endif %}

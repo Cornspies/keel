@@ -10,7 +10,7 @@
   <label class="inline-label">compare <select name="head">{% for b in head_branches %}<option{% if *b == head %} selected{% endif %}>{{ b }}</option>{% endfor %}</select></label>
   <button class="btn">Compare</button>
 </form>
-{% if head_repos.len() == 1 && repo.parent.is_none() %}<p class="muted small">To propose changes without write access, <a href="/{{ repo.owner }}/{{ repo.name }}/fork">fork this repository</a>, push a branch to your fork and compare it here.</p>{% endif %}
+{% if head_repos.len() == 1 && repo.parent.is_none() %}<p class="muted small"><a href="/{{ repo.owner }}/{{ repo.name }}/fork">Fork this repository</a> to propose changes from your own copy.</p>{% endif %}
 
 {% if let Some(n) = notice %}
 <p class="empty">{{ n }}</p>

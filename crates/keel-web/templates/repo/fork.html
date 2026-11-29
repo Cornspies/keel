@@ -3,7 +3,7 @@
 {% include "repo/header.html" %}
 <div class="narrow-left">
   <h2>Fork {{ repo.owner }}/{{ repo.name }}</h2>
-  <p class="muted">A fork is your own copy of this repository. Push changes to it, then open a pull request to propose them here.</p>
+  <p class="muted">Create your own copy to push changes and open pull requests.</p>
   {% if !existing.is_empty() %}
   <p>You already have {% if existing.len() == 1 %}a fork{% else %}forks{% endif %}:</p>
   <ul class="card-list">{% for r in existing %}{% include "repo_card.html" %}{% endfor %}</ul>

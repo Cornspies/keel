@@ -40,11 +40,11 @@
   {% if let Some(u) = older_url %}<a class="btn" href="{{ u }}">Older →</a>{% endif %}
 </div>
 
-<h2>Invite someone</h2>
-<p class="muted">Makes their account and emails them a link to choose their own password, so you never know it. The link works for a week. Works even when sign-ups are closed.</p>
+<h2>Invite user</h2>
+<p class="muted">Creates an account and emails a 7-day password setup link (works even when sign-ups are closed).</p>
 <form method="post" action="/admin/users/invite" class="form narrow-left{% if !page.mail_enabled %} unavailable{% endif %}">
   <fieldset{% if !page.mail_enabled %} disabled{% endif %}>
-    {% if !page.mail_enabled %}<p class="hint">Invitations need email, which isn't set up on this server: start keel with <span class="mono">--smtp-url</span>. Until then, create accounts with a password below.</p>{% endif %}
+    {% if !page.mail_enabled %}<p class="hint">Requires email (<span class="mono">--smtp-url</span>). Create accounts with a password below instead.</p>{% endif %}
     <label>Username <input name="username" required autocomplete="off"></label>
     <label>Email <input type="email" name="email" required autocomplete="off"></label>
     {% include "settings/confirm.html" %}
@@ -52,14 +52,14 @@
   </fieldset>
 </form>
 
-<h2>Create an account with a password</h2>
-<p class="muted">Works even when sign-ups are closed. They get an email to verify their address{% if !page.mail_enabled %} (once email is set up){% endif %}.</p>
+<h2>Create account</h2>
+<p class="muted">Works even when sign-ups are closed.</p>
 <form method="post" action="/admin/users" class="form narrow-left">
   <label>Username <input name="username" value="{{ new_username }}" required autocomplete="off"></label>
   <label>Email <input type="email" name="email" value="{{ new_email }}" required autocomplete="off"></label>
-  <label>Password <span class="hint">At least 8 characters; ask them to change it.</span> <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
+  <label>Password <span class="hint">At least 8 characters.</span> <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
   {% if page.has_password %}<label>Your password <input name="confirm_password" type="password" autocomplete="current-password" required></label>
-  {% else %}<p class="hint">You sign in with {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}, without a password: this works for ten minutes after signing in.</p>
+  {% else %}<p class="hint">Confirmed for 10 minutes after signing in with {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}.</p>
   {% endif %}{% if page.totp_enabled %}<label>Authenticator or recovery code <input name="code" autocomplete="one-time-code" required></label>{% endif %}
   <button class="btn btn-primary">Create account</button>
 </form>
