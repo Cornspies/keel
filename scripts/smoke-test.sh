@@ -1494,6 +1494,10 @@ check "the API says so" is "$(curl -s "$API/repos/ada/linear" | field '["archive
 check "unarchive with the API" is "$(api "$RW" PATCH /repos/ada/linear -d '{"archived":false}' | field '["archived"]')" False
 check "writable again" git -C "$LW" push -q "$LIN" HEAD:refs/heads/late
 check "and of that" is "$(queued repository.unarchived)" 1
+# A description from before the 500-character limit.
+sqlite3 "$T/data/keel.db" "UPDATE repositories SET description = printf('%.501c', 'x') WHERE name = 'linear'"
+check "the API changes only what it's given" is "$(api "$RW" PATCH /repos/ada/linear -d '{"is_template":false}' | field '["description"].__len__()')" 501
+sqlite3 "$T/data/keel.db" "UPDATE repositories SET description = '' WHERE name = 'linear'"
 
 echo "== project boards"
 check "a board" is "$(curl -s -b "$T/ada" -H "$O" -o /dev/null -w '%{redirect_url}' -d title=Roadmap -d kanban=on "$B/ada/linear/projects")" "$B/ada/linear/projects/1"

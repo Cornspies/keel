@@ -123,14 +123,13 @@ impl Core {
             return invalid("A repository can't be forked into the account that owns it.");
         }
         self.check_storage(owner.id, self.repo_storage(source.id).await?).await?;
-        let fork = self
-            .insert_repo(owner, name, &source.description, source.is_private, Some(source))
-            .await?;
-        // Index, warm caches and write the commit-graph like after a push.
-        self.after_push(fork.id, None, None).await?;
-        Ok(fork)
+        self.insert_repo(owner, name, &source.description, source.is_private, Some(source)).await
     }
 
+    /// Makes a repository, empty or a fork of `fork_of`, in a task of its
+    /// own: copying a large repository takes a while, and a caller that
+    /// stops waiting (a request whose client went away) mustn't leave it
+    /// half made. It's made completely, or nothing of it is left.
     async fn insert_repo(
         &self,
         owner: &User,
@@ -145,8 +144,106 @@ impl Core {
         if description.chars().count() > 500 {
             return invalid("Descriptions can be at most 500 characters.");
         }
-        self.check_repo_limit(owner).await?;
+        // The row is added only once the repository is complete; until then
+        // the reservation holds the name and a place under the limit, so
+        // that a second request for either is refused before it copies.
+        let Some(reservation) = Reservation::new(&self.creating, owner.id, name) else {
+            return invalid(format!("{} already has a repository named “{name}”.", owner.username));
+        };
+        // Counted before the rows: one finished meanwhile is counted at
+        // least once.
+        let others = self.creating.count(owner.id) - 1;
+        self.check_repo_limit_with(&self.db, owner, others).await?;
+        let core = self.clone();
+        let (owner, name, description) = (owner.clone(), name.to_owned(), description.to_owned());
+        let fork_of = fork_of.cloned();
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            core.make_repo(&owner, &name, &description, is_private, fork_of.as_ref()).await
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    /// The work of [`insert_repo`](Self::insert_repo). The repository is
+    /// made on disk under a temporary name, outside the SQLite write lock,
+    /// and moved into place by the transaction that adds its row: nobody (a
+    /// backup, say) finds the row without the whole repository, and a
+    /// failure leaves neither.
+    async fn make_repo(
+        &self,
+        owner: &User,
+        name: &str,
+        description: &str,
+        is_private: bool,
+        fork_of: Option<&Repo>,
+    ) -> Result<Repo> {
+        let taken = || invalid(format!("{} already has a repository named “{name}”.", owner.username));
+        // Adding the row checks again, but this saves copying a repository for
+        // nothing.
+        let (exists,): (bool,) =
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE owner_id = ?1 AND name = ?2)")
+                .bind(owner.id)
+                .bind(name)
+                .fetch_one(&self.db)
+                .await?;
+        if exists {
+            return taken();
+        }
+        // Forks can read the large files their history points to, but not
+        // others their parent has (for history only the parent has, say).
+        // Most parents have none, and then the history isn't read.
+        let parent_has_lfs = match fork_of {
+            Some(parent) => {
+                let (any,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM lfs_objects WHERE repo_id = ?1)")
+                    .bind(parent.id)
+                    .fetch_one(&self.db)
+                    .await?;
+                any
+            }
+            None => false,
+        };
+        let staging = Staging::new(&self.config).map_err(anyhow::Error::from)?;
+        let staged = staging.0.join("repo.git");
+        let (source, target) = (fork_of.map(|r| self.repo_path(r)), staged.clone());
+        // The blocking task owns the staging directory until it's done, so
+        // that if this task is dropped (at shutdown), the directory is
+        // removed after git stops writing to it, not before.
+        let (staging, made) = tokio::task::spawn_blocking(move || {
+            let made = (|| -> Result<Vec<String>> {
+                let Some(source) = source else {
+                    keel_git::create_bare(&target, "main")?;
+                    return Ok(Vec::new());
+                };
+                keel_git::fork(&source, &target)?;
+                if !parent_has_lfs {
+                    return Ok(Vec::new());
+                }
+                let pointers = keel_git::GitRepo::open(&target)?.lfs_pointers_in_objects()?;
+                Ok(pointers.into_iter().map(|(oid, _)| oid).collect())
+            })();
+            (staging, made)
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        let lfs_oids = made?;
+
         let mut tx = self.write_tx().await?;
+        // Others may have been made while this one was.
+        self.check_repo_limit_in(&mut *tx, owner).await?;
+        if let Some(parent) = fork_of {
+            // Deleted meanwhile, its id may have been given to another
+            // repository (or would be to this one).
+            let (still,): (bool,) =
+                sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1 AND created_at = ?2)")
+                    .bind(parent.id)
+                    .bind(parent.created_at)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !still {
+                return invalid(format!("{}/{} was deleted while it was being forked.", parent.owner, parent.name));
+            }
+        }
         let now = now();
         let inserted = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO repositories (owner_id, name, description, is_private, created_at, updated_at, forked_from)
@@ -161,9 +258,7 @@ impl Core {
         .fetch_one(&mut *tx)
         .await;
         let (id,) = match inserted {
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                return invalid(format!("{} already has a repository named “{name}”.", owner.username));
-            }
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return taken(),
             r => r?,
         };
         // The name may have redirected to a renamed repository; not any more.
@@ -173,6 +268,22 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         insert_default_labels(&mut tx, id).await?;
+        if let Some(parent) = fork_of
+            && !lfs_oids.is_empty()
+        {
+            let json = serde_json::to_string(&lfs_oids).map_err(anyhow::Error::from)?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
+                 SELECT ?1, oid, size, ?3 FROM lfs_objects
+                 WHERE repo_id = ?2 AND oid IN (SELECT value FROM json_each(?4))",
+            )
+            .bind(id)
+            .bind(parent.id)
+            .bind(now)
+            .bind(json)
+            .execute(&mut *tx)
+            .await?;
+        }
         // People watch their own repositories.
         if !owner.is_org() {
             sqlx::query("INSERT INTO watches (user_id, repo_id, created_at) VALUES (?1, ?2, ?3)")
@@ -182,69 +293,26 @@ impl Core {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
-
-        // Initialize or fork outside the SQLite write lock, cleaning up on error.
         let path = self.config.repo_path(id);
-        let path_for_git = path.clone();
-        let source = fork_of.map(|r| self.repo_path(r));
-        let fork_lfs: Result<Vec<String>> = tokio::task::spawn_blocking(move || match source {
-            Some(source) => {
-                keel_git::fork(&source, &path_for_git)?;
-                let g = keel_git::GitRepo::open(&path_for_git)?;
-                let revs: Vec<(Option<keel_git::Oid>, keel_git::Oid)> = g
-                    .branches()?
-                    .into_iter()
-                    .chain(g.tags()?)
-                    .map(|r| (None, r.commit.id))
-                    .collect();
-                if revs.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut oids: Vec<String> = g.lfs_pointers(&revs)?.into_iter().map(|(o, _)| o).collect();
-                oids.sort();
-                oids.dedup();
-                Ok(oids)
-            }
-            None => {
-                keel_git::create_bare(&path_for_git, "main")?;
-                Ok(Vec::new())
-            }
-        })
-        .await
-        .map_err(anyhow::Error::from)?;
-        let finish_lfs = async {
-            let oids = fork_lfs?;
-            if let Some(parent) = fork_of
-                && !oids.is_empty()
-            {
-                let json = serde_json::to_string(&oids).map_err(anyhow::Error::from)?;
-                sqlx::query(
-                    "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
-                     SELECT ?1, oid, size, ?3 FROM lfs_objects
-                     WHERE repo_id = ?2 AND oid IN (SELECT value FROM json_each(?4))",
-                )
-                .bind(id)
-                .bind(parent.id)
-                .bind(now)
-                .bind(json)
-                .execute(&self.db)
-                .await?;
-            }
-            Ok::<_, Error>(())
+        if path.exists() {
+            return Err(anyhow::anyhow!("{} already exists", path.display()).into());
         }
-        .await;
-        if let Err(e) = finish_lfs {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(id).execute(&self.db).await;
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            return Err(e);
+        std::fs::rename(&staged, &path).map_err(anyhow::Error::from)?;
+        drop(staging);
+        if let Err(e) = tx.commit().await {
+            let _ = std::fs::remove_dir_all(&path);
+            return Err(e.into());
+        }
+        if fork_of.is_some() {
+            // Index, warm caches and write the commit-graph like after a push.
+            self.after_push(id, None, None).await?;
         }
         Ok(Repo {
             id,
             owner_id: owner.id,
             owner: owner.username.clone(),
             name: name.to_owned(),
-            description: description.trim().to_owned(),
+            description: description.to_owned(),
             is_private,
             created_at: now,
             updated_at: now,
@@ -366,13 +434,19 @@ impl Core {
         if description.chars().count() > 500 {
             return invalid("Descriptions can be at most 500 characters.");
         }
-        let (parent_private,): (bool,) = sqlx::query_as(
-            "SELECT COALESCE((SELECT p.is_private FROM repositories r JOIN repositories p ON p.id = r.forked_from
-                              WHERE r.id = ?1), 0)",
+        // Read in the transaction that writes, so that only the change that
+        // makes it private revokes mail.
+        let mut tx = self.write_tx().await?;
+        let row: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT r.is_private, COALESCE((SELECT p.is_private FROM repositories p WHERE p.id = r.forked_from), 0)
+             FROM repositories r WHERE r.id = ?1",
         )
         .bind(repo_id)
-        .fetch_one(&self.db)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some((was_private, parent_private)) = row else {
+            return Err(Error::NotFound);
+        };
         if parent_private && !is_private {
             return invalid("Forks of private repositories stay private.");
         }
@@ -380,10 +454,17 @@ impl Core {
             .bind(repo_id)
             .bind(description)
             .bind(is_private)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
-        if is_private {
-            self.revoke_pending_notification_mail(None, Some(repo_id)).await?;
+        // Saving the settings of a private repository shuts nobody out;
+        // making it private shuts out those who could only read it while it
+        // was public.
+        if is_private && !was_private {
+            self.revoke_mail_for_lost_access(&mut *tx, None, Some(repo_id)).await?;
+        }
+        tx.commit().await?;
+        if is_private != was_private {
+            // Whose unread counts include its notifications changed.
             self.unread_cache.invalidate_all();
         }
         Ok(())
@@ -647,6 +728,77 @@ impl Core {
     }
 }
 
+/// Names of the repositories being made, by owner id (see
+/// [`insert_repo`](Core::insert_repo)).
+#[derive(Default)]
+pub(crate) struct Creating(std::sync::Mutex<std::collections::HashMap<i64, Vec<String>>>);
+
+impl Creating {
+    /// How many repositories are being made for `owner_id`.
+    pub(crate) fn count(&self, owner_id: i64) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&owner_id).map_or(0, Vec::len)
+    }
+}
+
+/// A name in [`Creating`], given back when dropped.
+struct Reservation {
+    creating: std::sync::Arc<Creating>,
+    owner_id: i64,
+    name: String,
+}
+
+impl Reservation {
+    /// `None` when `name` is already being made for `owner_id`. Names
+    /// compare as the database's `NOCASE` does.
+    fn new(creating: &std::sync::Arc<Creating>, owner_id: i64, name: &str) -> Option<Self> {
+        let mut names = creating.0.lock().unwrap_or_else(|e| e.into_inner());
+        let names = names.entry(owner_id).or_default();
+        if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        names.push(name.to_owned());
+        Some(Self { creating: creating.clone(), owner_id, name: name.to_owned() })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut all = self.creating.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(names) = all.get_mut(&self.owner_id) {
+            if let Some(i) = names.iter().position(|n| *n == self.name) {
+                names.swap_remove(i);
+            }
+            if names.is_empty() {
+                all.remove(&self.owner_id);
+            }
+        }
+    }
+}
+
+/// A directory of its own under `repos/tmp` (on the same file system as
+/// the repositories, so they can be moved out of it) where a repository is
+/// made. Removed, with whatever a failed attempt left, when dropped; what a
+/// crash leaves there is removed when keel next starts.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(config: &crate::Config) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = config.repos_dir().join("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = tmp.join(format!("{}-{}-{n}", std::process::id(), now()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +917,182 @@ mod tests {
         assert_eq!(core.repo_by_id(fork.id).await.unwrap().unwrap().forked_from, None);
     }
 
+    /// Commits a version of `model.bin`, a Git LFS pointer to `oid`, on top
+    /// of `branch` of `repo` (which may not exist yet), and lets `repo`
+    /// read the object. Returns the commit.
+    async fn commit_model(core: &Core, repo: &Repo, branch: &str, oid: &str) -> keel_git::Oid {
+        let branch = branch.to_owned();
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 42\n");
+        let commit = core
+            .git(repo.id, move |g| {
+                let who = keel_git::Identity::new("ada", "ada@example.com");
+                g.commit_files(&branch, g.branch_tip(&branch), &[("model.bin", Some(pointer.as_bytes()))], "Model", &who)
+            })
+            .await
+            .unwrap();
+        core.lfs_link(repo.id, oid, 42).await.unwrap();
+        commit
+    }
+
+    /// Resolves once forking into bob/`name` is under way: its row is
+    /// there, or its copy is being made.
+    async fn forking_started(core: &Core, name: &str) {
+        let staging = core.config.repos_dir().join("tmp");
+        loop {
+            let copying = std::fs::read_dir(&staging).is_ok_and(|mut d| d.next().is_some());
+            if copying || core.repo("bob", name).await.unwrap().is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Whether `done` comes true within 30 seconds.
+    async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if done().await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn forks_read_large_files_from_their_whole_history() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let parent = core.create_repo(&ada, "assets", "", false).await.unwrap();
+        let [old, new, tagged, dropped, unused] = ["a", "b", "c", "d", "e"].map(|c| c.repeat(64));
+        // model.bin was `old`, then `new`. Only a tag reaches `tagged`, and
+        // nothing reaches `dropped` any more.
+        commit_model(&core, &parent, "main", &old).await;
+        let tip = commit_model(&core, &parent, "main", &new).await;
+        core.git(parent.id, move |g| g.update_ref("refs/heads/side", Some(tip), None)).await.unwrap();
+        let side = commit_model(&core, &parent, "side", &tagged).await;
+        commit_model(&core, &parent, "gone", &dropped).await;
+        core.git(parent.id, move |g| {
+            g.update_ref("refs/tags/v1", Some(side), None)?;
+            g.update_ref("refs/heads/side", None, None)?;
+            g.update_ref("refs/heads/gone", None, None)
+        })
+        .await
+        .unwrap();
+        core.lfs_link(parent.id, &unused, 42).await.unwrap();
+
+        let fork = core.fork_repo(&parent, &bob, "assets").await.unwrap();
+        let linked: Vec<(String,)> = sqlx::query_as("SELECT oid FROM lfs_objects WHERE repo_id = ?1 ORDER BY oid")
+            .bind(fork.id)
+            .fetch_all(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(linked, [(old,), (new,), (tagged,)]);
+    }
+
+    #[tokio::test]
+    async fn forks_are_finished_when_whoever_asked_stops_waiting() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let parent = core.create_repo(&ada, "assets", "", false).await.unwrap();
+        commit_model(&core, &parent, "main", &"a".repeat(64)).await;
+        commit_model(&core, &parent, "main", &"b".repeat(64)).await;
+
+        // The request is dropped (its client went away) half way.
+        tokio::select! {
+            _ = forking_started(&core, "assets") => {}
+            fork = core.fork_repo(&parent, &bob, "assets") => { fork.unwrap(); }
+        }
+        // The fork is finished anyway: with its large files, and measured
+        // for its owner's quota (as after a push).
+        let finished = eventually(async || {
+            let Some(fork) = core.repo("bob", "assets").await.unwrap() else { return false };
+            let (files, bytes): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM lfs_objects WHERE repo_id = ?1), disk_bytes FROM repositories WHERE id = ?1",
+            )
+            .bind(fork.id)
+            .fetch_one(&core.db)
+            .await
+            .unwrap();
+            files == 2 && bytes > 0
+        })
+        .await;
+        assert!(finished, "the fork wasn't finished");
+        let fork = core.repo("bob", "assets").await.unwrap().unwrap();
+        assert!(core.git(fork.id, |g| Ok(g.branch_tip("main"))).await.unwrap().is_some());
+        assert!(core.is_watching(bob.id, fork.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_forks_leave_nothing_behind() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let engine = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        commit_model(&core, &engine, "main", &"a".repeat(64)).await;
+        // Copying this one fails: its objects are gone.
+        let broken = core.create_repo(&ada, "broken", "", false).await.unwrap();
+        commit_model(&core, &broken, "main", &"a".repeat(64)).await;
+        std::fs::remove_dir_all(core.repo_path(&broken).join("objects")).unwrap();
+        // bob's repository was renamed; its old name redirects to it.
+        let renamed = core.create_repo(&bob, "old", "", false).await.unwrap();
+        let renamed = core.rename_repo(&renamed, "new").await.unwrap();
+        let repos_dir = core.config.repos_dir();
+        let on_disk = || {
+            let mut names: Vec<String> = std::fs::read_dir(&repos_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".git"))
+                .collect();
+            names.sort();
+            names
+        };
+        let before = on_disk();
+        let nothing_left = async || {
+            let staged = std::fs::read_dir(repos_dir.join("tmp")).is_ok_and(|mut d| d.next().is_some());
+            let (redirects,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repo_redirects WHERE owner_id = ?1 AND name = 'old'")
+                .bind(bob.id)
+                .fetch_one(&core.db)
+                .await
+                .unwrap();
+            !staged && on_disk() == before && redirects == 1
+        };
+        let old = async || core.repo_or_redirect("bob", "old").await.unwrap().map(|r| r.id);
+
+        assert!(core.fork_repo(&broken, &bob, "old").await.is_err());
+        assert!(nothing_left().await);
+        assert_eq!(old().await, Some(renamed.id), "the old name still redirects");
+
+        // Likewise when the request is dropped half way.
+        tokio::select! {
+            _ = forking_started(&core, "old") => {}
+            fork = core.fork_repo(&broken, &bob, "old") => assert!(fork.is_err()),
+        }
+        assert!(eventually(&nothing_left).await, "something was left behind");
+        assert_eq!(old().await, Some(renamed.id), "the old name still redirects");
+
+        // And when, after the request is dropped, the name turns out to be
+        // taken: a write holding the database keeps the copy from being added
+        // first.
+        let mut writer = core.write_tx().await.unwrap();
+        tokio::select! {
+            _ = forking_started(&core, "old") => {}
+            fork = core.fork_repo(&engine, &bob, "old") => panic!("forked with the database locked: {fork:?}"),
+        }
+        let (taken,): (i64,) = sqlx::query_as(
+            "INSERT INTO repositories (owner_id, name, created_at, updated_at) VALUES (?1, 'old', 0, 0) RETURNING id",
+        )
+        .bind(bob.id)
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        writer.commit().await.unwrap();
+        assert!(eventually(&nothing_left).await, "something was left behind");
+        assert_eq!(old().await, Some(taken));
+    }
+
     #[tokio::test]
     async fn fork_and_template_only_share_reachable_lfs() {
         let (core, _dir) = Core::for_tests().await;
@@ -801,5 +1129,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tpl_oids, vec![(used_oid,)]);
+    }
+
+    #[tokio::test]
+    async fn forks_under_way_hold_their_name_and_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::Config { data_dir: dir.path().to_owned(), max_repos: Some(1), ..crate::Config::default() };
+        let core = Core::open(config).await.unwrap();
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let parent = core.create_repo(&ada, "assets", "", false).await.unwrap();
+        commit_model(&core, &parent, "main", &"a".repeat(64)).await;
+
+        // A write holding the database keeps the first fork from being added.
+        let writer = core.write_tx().await.unwrap();
+        let first = tokio::spawn({
+            let (core, parent, bob) = (core.clone(), parent.clone(), bob.clone());
+            async move { core.fork_repo(&parent, &bob, "copy").await }
+        });
+        forking_started(&core, "copy").await;
+        // Others for the name, or past the limit, are refused at once, without
+        // copying the parent again.
+        let at_once = std::time::Duration::from_secs(5);
+        let again = tokio::time::timeout(at_once, core.fork_repo(&parent, &bob, "COPY")).await.expect("waited");
+        assert!(matches!(&again, Err(Error::Invalid(m)) if m.contains("already has a repository named")), "{again:?}");
+        let more = tokio::time::timeout(at_once, core.fork_repo(&parent, &bob, "other")).await.expect("waited");
+        assert!(matches!(&more, Err(Error::Invalid(m)) if m.contains("already has 1 repositories")), "{more:?}");
+        let copies = std::fs::read_dir(core.config.repos_dir().join("tmp")).unwrap().count();
+        assert_eq!(copies, 1, "copied the parent more than once");
+
+        drop(writer);
+        let fork = first.await.unwrap().unwrap();
+        assert!(matches!(core.fork_repo(&parent, &bob, "copy").await, Err(Error::Invalid(_))));
+        assert_eq!(core.repo("bob", "copy").await.unwrap().map(|r| r.id), Some(fork.id));
+        assert_eq!(core.creating.count(bob.id), 0);
+    }
+
+    #[tokio::test]
+    async fn forks_of_parents_deleted_meanwhile_are_refused() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let parent = core.create_repo(&ada, "assets", "", false).await.unwrap();
+        commit_model(&core, &parent, "main", &"a".repeat(64)).await;
+
+        let mut writer = core.write_tx().await.unwrap();
+        let fork = tokio::spawn({
+            let (core, parent, bob) = (core.clone(), parent.clone(), bob.clone());
+            async move { core.fork_repo(&parent, &bob, "assets").await }
+        });
+        forking_started(&core, "assets").await;
+        // Deleted while it's copied, the parent's id is free again: the fork
+        // would take it and be recorded as a fork of itself.
+        sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(parent.id).execute(&mut *writer).await.unwrap();
+        writer.commit().await.unwrap();
+        let fork = fork.await.unwrap();
+        assert!(matches!(&fork, Err(Error::Invalid(m)) if m.contains("was deleted while it was being forked")), "{fork:?}");
+        assert!(core.repo("bob", "assets").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_generations_keep_the_redirect() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let template = core.create_repo(&ada, "starter", "", false).await.unwrap();
+        commit_model(&core, &template, "main", &"a".repeat(64)).await;
+        core.set_template(template.id, true).await.unwrap();
+        let template = core.repo_by_id(template.id).await.unwrap().unwrap();
+        // Copying from it fails: its objects are gone.
+        std::fs::remove_dir_all(core.repo_path(&template).join("objects")).unwrap();
+        let renamed = core.create_repo(&bob, "old", "", false).await.unwrap();
+        let renamed = core.rename_repo(&renamed, "new").await.unwrap();
+
+        assert!(core.generate_repo(&template, &bob, &bob, "old", "", false, false).await.is_err());
+        assert!(core.repo("bob", "old").await.unwrap().is_none());
+        let old = core.repo_or_redirect("bob", "old").await.unwrap().map(|r| r.id);
+        assert_eq!(old, Some(renamed.id), "the old name still redirects");
     }
 }

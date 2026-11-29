@@ -79,12 +79,42 @@ impl Core {
         // As for forks: the copy (at most the template's size) must fit in
         // the owner's storage.
         self.check_storage(owner.id, self.repo_storage(template.id).await?).await?;
-        let repo = self.create_repo(owner, name, description, is_private).await?;
-        if let Err(e) = self.fill_from_template(template, &repo, actor, all_branches).await {
-            self.delete_repo(&repo).await?;
-            return Err(e);
-        }
-        Ok(Repo { template_id: Some(template.id), ..repo })
+        // In a task of its own, as for forks: a caller that stops waiting
+        // mustn't leave the repository half filled.
+        let core = self.clone();
+        let (template, actor, owner) = (template.clone(), actor.clone(), owner.clone());
+        let (name, description) = (name.trim().to_owned(), description.to_owned());
+        tokio::spawn(async move {
+            // Making the repository removes the redirect a renamed one left
+            // at the name; a failure puts it back.
+            let redirect: Option<(i64, i64)> =
+                sqlx::query_as("SELECT repo_id, created_at FROM repo_redirects WHERE owner_id = ?1 AND name = ?2")
+                    .bind(owner.id)
+                    .bind(&name)
+                    .fetch_optional(&core.db)
+                    .await?;
+            let repo = core.create_repo(&owner, &name, &description, is_private).await?;
+            if let Err(e) = core.fill_from_template(&template, &repo, &actor, all_branches).await {
+                core.delete_repo(&repo).await?;
+                if let Some((repo_id, created_at)) = redirect {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO repo_redirects (owner_id, name, repo_id, created_at)
+                         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM repositories WHERE id = ?3)
+                         AND NOT EXISTS (SELECT 1 FROM repositories WHERE owner_id = ?1 AND name = ?2)",
+                    )
+                    .bind(owner.id)
+                    .bind(&name)
+                    .bind(repo_id)
+                    .bind(created_at)
+                    .execute(&core.db)
+                    .await?;
+                }
+                return Err(e);
+            }
+            Ok(Repo { template_id: Some(template.id), ..repo })
+        })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 
     async fn fill_from_template(&self, template: &Repo, repo: &Repo, actor: &User, all_branches: bool) -> Result<()> {

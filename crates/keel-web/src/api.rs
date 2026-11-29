@@ -675,15 +675,24 @@ async fn create_repo_in(state: &AppState, user: &User, owner: &User, body: NewRe
     if !state.core.can_create_repo_in(owner, user).await? {
         return Err(error(StatusCode::FORBIDDEN, format!("You can't create repositories in {}", owner.username)));
     }
-    let r = match body.mirror_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        Some(url) => {
-            let interval = body.mirror_interval.unwrap_or(28_800);
-            let (user, pass) = (&body.mirror_username, &body.mirror_password);
-            state.core.create_mirror(owner, &body.name, &body.description, body.private, url, user, pass, interval).await?
-        }
-        None => state.core.create_repo(owner, &body.name, &body.description, body.private).await?,
-    };
-    state.core.repo_created_event(r.id, user, None).await?;
+    // In a task of its own, as on the web form: a client that goes away
+    // mustn't leave a plain repository where it asked for a mirror, or one
+    // missing from the feed.
+    let (core, actor, owner) = (state.core.clone(), user.clone(), owner.clone());
+    let r = tokio::spawn(async move {
+        let r = match body.mirror_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some(url) => {
+                let interval = body.mirror_interval.unwrap_or(28_800);
+                let (user, pass) = (&body.mirror_username, &body.mirror_password);
+                core.create_mirror(&owner, &body.name, &body.description, body.private, url, user, pass, interval).await?
+            }
+            None => core.create_repo(&owner, &body.name, &body.description, body.private).await?,
+        };
+        core.repo_created_event(r.id, &actor, None).await?;
+        Ok::<_, keel_core::Error>(r)
+    })
+    .await
+    .map_err(AppError::from)??;
     Ok((StatusCode::CREATED, Json(repo_value(state, &r).await?)).into_response())
 }
 
@@ -719,11 +728,16 @@ async fn generate(
     if !template.is_template {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("{owner}/{name} is not a template repository")));
     }
-    let r = state
-        .core
-        .generate_repo(&template, user, &target, &body.name, &body.description, body.private, body.include_all_branches)
-        .await?;
-    state.core.repo_created_event(r.id, user, None).await?;
+    // As in create_repo_in.
+    let (core, actor) = (state.core.clone(), user.clone());
+    let r = tokio::spawn(async move {
+        let (all, private) = (body.include_all_branches, body.private);
+        let r = core.generate_repo(&template, &actor, &target, &body.name, &body.description, private, all).await?;
+        core.repo_created_event(r.id, &actor, None).await?;
+        Ok::<_, keel_core::Error>(r)
+    })
+    .await
+    .map_err(AppError::from)??;
     Ok((StatusCode::CREATED, Json(repo_value(&state, &r).await?)).into_response())
 }
 
@@ -781,8 +795,15 @@ async fn migrate(State(state): State<AppState>, caller: Caller, Body(body): Body
     let source = keel_core::import_source(&body.clone_addr)?;
     let name = body.repo_name.clone().unwrap_or_else(|| source.name.clone());
     let options = keel_core::ImportOptions { issues: body.issues, releases: body.releases, wiki: body.wiki };
-    let r = state.core.create_import(&owner, user, &name, &body.description, body.private, &source, &body.auth_token, options).await?;
-    state.core.set_watching(user.id, r.id, true).await?;
+    // As in create_repo_in.
+    let (core, actor) = (state.core.clone(), user.clone());
+    let r = tokio::spawn(async move {
+        let r = core.create_import(&owner, &actor, &name, &body.description, body.private, &source, &body.auth_token, options).await?;
+        core.set_watching(actor.id, r.id, true).await?;
+        Ok::<_, keel_core::Error>(r)
+    })
+    .await
+    .map_err(AppError::from)??;
     Ok((StatusCode::CREATED, Json(repo_value(&state, &r).await?)).into_response())
 }
 
@@ -833,8 +854,12 @@ async fn update_repo(
 ) -> ApiResult<Json<Value>> {
     let (r, access) = find_repo_for_admin(&state, &caller, &owner, &name).await?;
     need(&caller, &r, access, Access::Admin)?;
-    let description = body.description.unwrap_or_else(|| r.description.clone());
-    state.core.update_repo(r.id, &description, body.private.unwrap_or(r.is_private)).await?;
+    // Only if asked to: writing back what was read above could undo a
+    // change made in the meantime, such as making it private.
+    if body.description.is_some() || body.private.is_some() {
+        let description = body.description.unwrap_or_else(|| r.description.clone());
+        state.core.update_repo(r.id, &description, body.private.unwrap_or(r.is_private)).await?;
+    }
     if let Some(t) = body.is_template {
         state.core.set_template(r.id, t).await?;
     }

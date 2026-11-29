@@ -160,11 +160,9 @@ impl Core {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1 AND repo_id = ?2")
-            .bind(user_id)
-            .bind(repo_id)
-            .execute(&mut *tx)
-            .await?;
+        // Their mail about it, unless they can still read it: it's public,
+        // say, or they're a member of its organization.
+        self.revoke_mail_for_lost_access(&mut *tx, Some(user_id), Some(repo_id)).await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user_id);
         Ok(())
@@ -278,15 +276,9 @@ impl Core {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "DELETE FROM mail_outbox
-             WHERE status = 'pending' AND priority = 0 AND user_id = ?1
-               AND repo_id IN (SELECT id FROM repositories WHERE owner_id = ?2)",
-        )
-        .bind(user_id)
-        .bind(org.id)
-        .execute(&mut *tx)
-        .await?;
+        // Their mail about repositories they can no longer read: the
+        // organization's private ones they don't collaborate on.
+        self.revoke_mail_for_lost_access(&mut *tx, Some(user_id), None).await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user_id);
         Ok(())

@@ -475,7 +475,14 @@ impl Core {
                 let merge_base = g.merge_base(base, head)?;
                 let who = Identity::new(&name, &email).signed_by(&*signer);
                 let commit = match g.merge(&base_ref, base, head, style, &message, &who) {
-                    Err(keel_git::Error::Rebase(why)) => return Ok(Err(why)),
+                    Err(keel_git::Error::Rebase(why)) => {
+                        return Ok(invalid(format!("Couldn’t rebase: {why}. Merge or squash it instead.")));
+                    }
+                    // E.g. a `.gitmodules` git would refuse in a push.
+                    Err(keel_git::Error::Refused(why)) => return Ok(invalid(format!("Can't merge: {why}."))),
+                    // E.g. no room for git to check what the merge makes:
+                    // not a change of branch.
+                    Err(e @ keel_git::Error::Io(_)) => return Ok(Err(e.into())),
                     commit => commit?,
                 };
                 g.update_ref(&pull_ref(number), Some(head), None)?;
@@ -483,8 +490,7 @@ impl Core {
             })
             .await;
         let (merge_base, commit) = match merged {
-            Ok(Ok(v)) => v,
-            Ok(Err(why)) => return invalid(format!("Couldn’t rebase: {why}. Merge or squash it instead.")),
+            Ok(result) => result?,
             Err(Error::Internal(e)) => {
                 tracing::info!("merge of {}/{}#{number} failed: {e:#}", repo.owner, repo.name);
                 return crate::conflict("Merging failed: the branches changed or conflict. Reload and try again.");
@@ -623,6 +629,58 @@ mod tests {
         assert_eq!(pull.merge_commit, Some(tip.to_string()));
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().state, "merged");
         assert_eq!(core.git(repo.id, |g| Ok(g.branch_tip("feature"))).await.unwrap(), None, "deleted");
+    }
+
+    #[tokio::test]
+    async fn merging_what_git_refuses() {
+        use std::os::unix::ffi::OsStrExt;
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        // Each side passes a push (fsck checks a section's name through its
+        // settings); merged, one names the section the other gives a URL.
+        // Also by names that aren't UTF-8, which git takes for
+        // `.gitmodules` up to the malformed bytes.
+        for (i, name) in [&b".gitmodules"[..], b".gitmodules\xff", b"lib/.gitmodules\x80"].into_iter().enumerate() {
+            let repo = core.create_repo(&ada, &format!("engine{i}"), "", false).await.unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                    .args(args)
+                    .current_dir(work.path())
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            let write = |text: &str| {
+                let path = work.path().join(std::ffi::OsStr::from_bytes(name));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            git(&["init", "-q", "-b", "main"]);
+            write("[submodule \"y\"]\n\t# a\n\t# b\n\t# c\n");
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "base"]);
+            git(&["checkout", "-qb", "feature"]);
+            write("[submodule \"y\"]\n\t# a\n\turl = https://example.com/y\n\t# c\n");
+            git(&["commit", "-qam", "feature"]);
+            git(&["checkout", "-q", "main"]);
+            write("[submodule \"../../.git/modules/evil\"]\n\t# a\n\t# b\n\t# c\n");
+            git(&["commit", "-qam", "main"]);
+            git(&["push", "-q", core.repo_path(&repo).to_str().unwrap(), "main", "feature"]);
+            let main = core.git(repo.id, |g| Ok(g.branch_tip("main"))).await.unwrap();
+
+            let issue = core.create_pull(&repo, &ada, "Add a URL", "", "main", &repo, "feature", false).await.unwrap();
+            let name = String::from_utf8_lossy(name);
+            let why = format!("Can't merge: git refuses {name} (gitmodulesName: disallowed submodule name: ../../.git/modules/evil).");
+            for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
+                let err = core.merge_pull(&repo, &issue, &ada, style, false, None).await.expect_err(&format!("{name:?} {style:?}"));
+                assert!(matches!(&err, Error::Invalid(w) if *w == why), "{name:?} {style:?}: {err}");
+                assert_eq!(core.git(repo.id, |g| Ok(g.branch_tip("main"))).await.unwrap(), main, "{name:?} {style:?}");
+            }
+            assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().state, "open");
+        }
     }
 
     #[tokio::test]

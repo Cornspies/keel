@@ -352,7 +352,8 @@ impl Core {
     pub async fn import_git(&self, repo_id: i64, remote: &MirrorRemote) -> Result<Vec<(String, u64)>> {
         self.check_repo_storage(repo_id, 1).await?;
         // git has no size limit for fetches (as it has for pushes), so the
-        // fetch is stopped once it brings more than the owner may still store.
+        // fetch is refused, keeping nothing, if it brings more than the
+        // owner may still store.
         let room = self.repo_storage_room(repo_id).await?;
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);

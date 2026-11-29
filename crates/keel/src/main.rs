@@ -1,9 +1,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use keel_core::{Config, Core, MailConfig, Network, SshConfig};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -344,19 +349,18 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(args.http_addr)
         .await
         .with_context(|| format!("binding {}", args.http_addr))?;
-    let listener = LimitedListener::new(listener, 1024);
     tracing::info!(
         "web UI listening on {} (public URL {})",
         args.http_addr,
         core.config.base_url
     );
-    let web = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+    let web = serve_http(listener, app, HTTP_LIMITS, shutdown_signal());
 
     if args.no_ssh {
-        web.await?;
+        web.await;
     } else {
         tokio::select! {
-            r = web => r?,
+            () = web => {}
             r = keel_ssh::serve(core, args.ssh_addr) => r?,
         }
     }
@@ -364,44 +368,279 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct TrackedStream {
-    inner: tokio::net::TcpStream,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+/// Limits on the web server's connections (see [`serve_http`]).
+#[derive(Clone, Copy)]
+struct HttpLimits {
+    /// Connections served at once.
+    connections: usize,
+    /// Connections past those that wait for a slot; any more are closed
+    /// right away.
+    waiting: usize,
+    /// How long they wait before they're answered with a 503.
+    wait: Duration,
+    /// How long a connection has to send a request's headers: from when it
+    /// gets its slot, and from the end of the previous response on a
+    /// kept-alive one. It's closed otherwise, so silent and idle connections
+    /// give their slots back.
+    request_head: Duration,
+    /// How long a request's handler may wait for the client to send more of
+    /// its body. The body fails then, which ends the request and closes the
+    /// connection: a client that stops sending one would otherwise keep its
+    /// slot for good. Longer than git over HTTP's own limit and nginx's
+    /// `client_body_timeout` (a minute each), so that those answer first.
+    body_stall: Duration,
+    /// How long a response may wait for the client to read some of it before
+    /// the connection is closed: a client that stops reading would otherwise
+    /// keep its slot for good. A write waits until the socket has room, which
+    /// the kernel reports only after a third of its send buffer drained:
+    /// close to a megabyte on loopback to a same-host proxy, so a slow client
+    /// that keeps reading can make one wait minutes. As long as archives and
+    /// git over HTTP wait for a client that takes none of an answer (ten
+    /// minutes each), so that this doesn't cut off what those keep going.
+    write_stall: Duration,
 }
 
-impl tokio::io::AsyncRead for TrackedStream {
+/// The web server's limits, which the README's "Behind nginx" describes.
+const HTTP_LIMITS: HttpLimits = HttpLimits {
+    connections: 1024,
+    waiting: 256,
+    wait: Duration::from_secs(2),
+    request_head: Duration::from_secs(30),
+    body_stall: Duration::from_secs(120),
+    write_stall: Duration::from_secs(10 * 60),
+};
+
+/// Serves `app` until `shutdown` completes, then lets the requests in
+/// progress finish: `axum::serve`, but with [`HttpLimits`]. That gives hyper
+/// no timer, which turns off hyper's deadline for request headers, and waits
+/// for each connection's first byte (to tell HTTP/1 from HTTP/2, which keel
+/// isn't built with) for as long as it takes.
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    limits: HttpLimits,
+    shutdown: impl Future<Output = ()>,
+) {
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(limits.request_head);
+    let slots = Arc::new(Semaphore::new(limits.connections));
+    let queue = Arc::new(Semaphore::new(limits.waiting));
+    let busy = busy();
+    // Tells the connections to finish up. Each holds a receiver, so the
+    // sender also tells when they all have.
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut warned: Option<std::time::Instant> = None;
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            stream = accept(&listener) => stream,
+            () = &mut shutdown => break,
+        };
+        if let Ok(slot) = slots.clone().try_acquire_owned() {
+            let io = TrackedStream::new(stream, slot, limits.write_stall);
+            tokio::spawn(serve_connection(http.clone(), app.clone(), io, limits.body_stall, stopping.clone()));
+            continue;
+        }
+        if warned.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            tracing::warn!(
+                "all {} web connections are in use: new ones get a 503 unless one closes within {:?}",
+                limits.connections,
+                limits.wait
+            );
+            warned = Some(std::time::Instant::now());
+        }
+        // Accepted rather than left in the kernel's backlog, so the client
+        // hears back soon either way.
+        let Ok(place) = queue.clone().try_acquire_owned() else {
+            continue; // closes it
+        };
+        let (http, app, busy) = (http.clone(), app.clone(), busy.clone());
+        let (slots, mut stopping) = (slots.clone(), stopping.clone());
+        tokio::spawn(async move {
+            let waited = tokio::select! {
+                slot = tokio::time::timeout(limits.wait, slots.acquire_owned()) => slot,
+                _ = stopping.changed() => return,
+            };
+            let (app, permit) = match waited {
+                Ok(Ok(slot)) => {
+                    drop(place);
+                    (app, slot)
+                }
+                // Its request is still read (within the same deadline), and
+                // answered with a 503 while it keeps its place.
+                _ => (busy, place),
+            };
+            let io = TrackedStream::new(stream, permit, limits.write_stall);
+            serve_connection(http, app, io, limits.body_stall, stopping).await;
+        });
+    }
+    drop(listener);
+    stop.send_replace(true);
+    drop(stopping);
+    stop.closed().await;
+}
+
+/// The next connection to `listener`, retrying after errors like
+/// `axum::serve`.
+async fn accept(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return stream,
+            // The client gave up already.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            // Most likely out of file descriptors: wait for some to close.
+            Err(e) => {
+                tracing::error!("accepting a web connection: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+/// Serves HTTP/1 on one connection until it's closed. Once `stopping`
+/// changes, it finishes the request in progress and closes.
+async fn serve_connection(
+    http: hyper::server::conn::http1::Builder,
+    app: axum::Router,
+    io: TrackedStream,
+    body_stall: Duration,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    let app = hyper_util::service::TowerToHyperService::new(app);
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        hyper::service::Service::call(&app, req.map(|body| RequestBody::new(body, body_stall)))
+    });
+    let conn = http.serve_connection(hyper_util::rt::TokioIo::new(io), service).with_upgrades();
+    let mut conn = std::pin::pin!(conn);
+    let result = tokio::select! {
+        result = conn.as_mut() => result,
+        _ = stopping.changed() => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(e) = result {
+        tracing::trace!("web connection: {e}");
+    }
+}
+
+/// What connections get when no slot frees up for them.
+fn busy() -> axum::Router {
+    axum::Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "10"), (axum::http::header::CONNECTION, "close")],
+            "Too many connections, try again in a moment.\n",
+        )
+    })
+}
+
+/// A deadline for waiting that gets nowhere: it starts when the waiting
+/// does, and starts over once something gets through, so a transfer that's
+/// slow but going isn't cut off however long it takes.
+struct Stall {
+    limit: Duration,
+    /// Whether there's been waiting since `deadline` was set.
+    waiting: bool,
+    /// Set again (not made anew) whenever waiting starts, which it does all
+    /// the time while data streams.
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Stall {
+    fn new(limit: Duration) -> Self {
+        Self { limit, waiting: false, deadline: Box::pin(tokio::time::sleep(limit)) }
+    }
+
+    /// Something got through: the next wait starts over.
+    fn progress(&mut self) {
+        self.waiting = false;
+    }
+
+    /// Whether waiting, since something last got through, has reached the
+    /// limit. Until it has, `cx` is woken when it does.
+    fn waited_out(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if !self.waiting {
+            self.waiting = true;
+            self.deadline.as_mut().reset(tokio::time::Instant::now() + self.limit);
+        }
+        self.deadline.as_mut().poll(cx).is_ready()
+    }
+}
+
+/// A connection's socket. It holds the connection's slot, and fails a write
+/// that has waited [`HttpLimits::write_stall`] for the client to read
+/// anything.
+struct TrackedStream<S = tokio::net::TcpStream> {
+    inner: S,
+    _permit: OwnedSemaphorePermit,
+    write_stall: Stall,
+}
+
+impl<S> TrackedStream<S> {
+    fn new(inner: S, permit: OwnedSemaphorePermit, write_stall: Duration) -> Self {
+        Self { inner, _permit: permit, write_stall: Stall::new(write_stall) }
+    }
+
+    /// A write's `poll`, or an error once writes have waited for
+    /// `write_stall` without getting anywhere.
+    fn unless_stalled<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if poll.is_ready() {
+            self.write_stall.progress();
+            poll
+        } else if self.write_stall.waited_out(cx) {
+            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the client stopped reading")))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedStream<S> {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
-impl tokio::io::AsyncWrite for TrackedStream {
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackedStream<S> {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.unless_stalled(cx, poll)
     }
 
-    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
     fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.unless_stalled(cx, poll)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -409,29 +648,59 @@ impl tokio::io::AsyncWrite for TrackedStream {
     }
 }
 
-struct LimitedListener {
-    inner: tokio::net::TcpListener,
-    limit: std::sync::Arc<tokio::sync::Semaphore>,
+/// A request's body. It fails once the handler has waited
+/// [`HttpLimits::body_stall`] for the client to send more of it, which ends
+/// the request; hyper then closes the connection, since the body wasn't
+/// read to the end. Only waiting for the client counts, so a handler that
+/// takes its time before reading the body, or between chunks, isn't cut off.
+struct RequestBody {
+    inner: hyper::body::Incoming,
+    body_stall: Duration,
+    /// Made once the handler first has to wait: most bodies are empty, or in
+    /// by the time they're read.
+    stall: Option<Stall>,
 }
 
-impl LimitedListener {
-    fn new(inner: tokio::net::TcpListener, max_connections: usize) -> Self {
-        Self { inner, limit: std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections)) }
+impl RequestBody {
+    fn new(inner: hyper::body::Incoming, body_stall: Duration) -> Self {
+        Self { inner, body_stall, stall: None }
     }
 }
 
-impl axum::serve::Listener for LimitedListener {
-    type Io = TrackedStream;
-    type Addr = SocketAddr;
+impl hyper::body::Body for RequestBody {
+    type Data = hyper::body::Bytes;
+    type Error = axum::BoxError;
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let permit = self.limit.clone().acquire_owned().await.expect("connection semaphore open");
-        let (inner, addr) = <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
-        (TrackedStream { inner, _permit: permit }, addr)
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                if let Some(stall) = &mut this.stall {
+                    stall.progress();
+                }
+                Poll::Ready(frame.map(|frame| frame.map_err(Into::into)))
+            }
+            Poll::Pending => {
+                let limit = this.body_stall;
+                if this.stall.get_or_insert_with(|| Stall::new(limit)).waited_out(cx) {
+                    let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "the client stopped sending");
+                    Poll::Ready(Some(Err(e.into())))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
     }
 
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -454,6 +723,12 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Context;
+    use std::time::Instant;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
     use super::*;
 
     #[test]
@@ -471,5 +746,350 @@ mod tests {
         assert_eq!(git_version("git version 2.45.windows.1"), Some((2, 45)));
         assert_eq!(git_version("nonsense"), None);
         assert!(git_version("git version 2.37.1").unwrap() < MIN_GIT);
+    }
+
+    /// Short limits, so the tests don't wait long.
+    const QUICK: HttpLimits = HttpLimits {
+        connections: 2,
+        waiting: 1,
+        wait: Duration::from_millis(200),
+        request_head: Duration::from_millis(300),
+        body_stall: Duration::from_millis(300),
+        write_stall: Duration::from_millis(300),
+    };
+    /// Longer than anything in the tests should take.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    const GET: &str = "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    const KEEP_ALIVE: &str = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    const SLOW: &str = "GET /slow HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    const BIG: &str = "GET /big HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    /// Heads of uploads whose bodies never come: with a length, chunked, and
+    /// waiting for hyper's `100 Continue` (sent once the handler reads).
+    const SILENT_BODIES: [&str; 3] = [
+        "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n",
+    ];
+
+    struct Server {
+        addr: SocketAddr,
+        stop: tokio::sync::oneshot::Sender<()>,
+        done: tokio::task::JoinHandle<()>,
+    }
+
+    /// Serves `/` ("hello"), `/slow` ([`Ticks`]), `/big` (64 MiB, more than
+    /// sockets buffer) and `/upload` (how much it got) with `limits`.
+    async fn start(limits: HttpLimits) -> Server {
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "hello" }))
+            .route("/slow", axum::routing::get(|| async { axum::body::Body::new(Ticks::new()) }))
+            .route("/big", axum::routing::get(|| async { vec![0u8; 64 << 20] }))
+            .route("/upload", axum::routing::post(|body: axum::body::Bytes| async move { format!("got {} bytes", body.len()) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let done = tokio::spawn(serve_http(listener, app, limits, async {
+            let _ = stopped.await;
+        }));
+        Server { addr, stop, done }
+    }
+
+    const TICKS: usize = 8;
+    const TICK: Duration = Duration::from_millis(100);
+
+    /// A response body of `TICKS` lines, `TICK` apart: it takes longer than
+    /// `QUICK`'s deadlines.
+    struct Ticks {
+        left: usize,
+        next: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl Ticks {
+        fn new() -> Self {
+            Self { left: TICKS, next: Box::pin(tokio::time::sleep(TICK)) }
+        }
+    }
+
+    impl hyper::body::Body for Ticks {
+        type Data = hyper::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if self.left == 0 {
+                return Poll::Ready(None);
+            }
+            std::task::ready!(self.next.as_mut().poll(cx));
+            self.left -= 1;
+            self.next.as_mut().reset(tokio::time::Instant::now() + TICK);
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(hyper::body::Bytes::from_static(b"tick\n")))))
+        }
+    }
+
+    /// Sends `request` on a new connection and returns what comes back
+    /// until the server closes it.
+    async fn exchange(addr: SocketAddr, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        // A connection closed at once may refuse it.
+        let _ = s.write_all(request.as_bytes()).await;
+        until_closed(&mut s).await
+    }
+
+    /// What the server sends on `s` until it closes it.
+    async fn until_closed(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+        let mut out = Vec::new();
+        tokio::time::timeout(PATIENCE, async {
+            // Closing with a request unread resets the connection.
+            let _ = s.read_to_end(&mut out).await;
+        })
+        .await
+        .expect("the server should close the connection");
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Reads the response to a `GET /` off a connection that stays open.
+    async fn read_hello(s: &mut TcpStream) -> String {
+        let mut got = Vec::new();
+        while !got.ends_with(b"hello") {
+            let mut buf = [0; 1024];
+            let n = tokio::time::timeout(PATIENCE, s.read(&mut buf)).await.expect("a response").unwrap();
+            assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[tokio::test]
+    async fn silent_connections_are_closed() {
+        let server = start(QUICK).await;
+        let started = Instant::now();
+        let mut silent = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(until_closed(&mut silent).await, "");
+        assert!(started.elapsed() >= QUICK.request_head);
+    }
+
+    #[tokio::test]
+    async fn trickled_headers_dont_extend_the_deadline() {
+        let server = start(QUICK).await;
+        let started = Instant::now();
+        let (mut from, mut to) = TcpStream::connect(server.addr).await.unwrap().into_split();
+        to.write_all(b"GET / HTTP/1.1\r\nHost: test\r\nX-Slow: ").await.unwrap();
+        tokio::spawn(async move {
+            while to.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert_eq!(until_closed(&mut from).await, "");
+        assert!(started.elapsed() >= QUICK.request_head);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_closed() {
+        let limits = HttpLimits { request_head: Duration::from_secs(1), ..QUICK };
+        let server = start(limits).await;
+        let mut s = TcpStream::connect(server.addr).await.unwrap();
+        s.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        assert!(read_hello(&mut s).await.starts_with("HTTP/1.1 200"));
+        // Kept alive, with the deadline starting over after each response.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        assert!(read_hello(&mut s).await.starts_with("HTTP/1.1 200"));
+        assert_eq!(until_closed(&mut s).await, "");
+    }
+
+    #[tokio::test]
+    async fn silent_connections_give_their_slots_back() {
+        // The review's case: silent connections take every slot.
+        let server = start(QUICK).await;
+        let mut silent = Vec::new();
+        for _ in 0..QUICK.connections {
+            silent.push(TcpStream::connect(server.addr).await.unwrap());
+        }
+        for s in &mut silent {
+            assert_eq!(until_closed(s).await, "");
+        }
+        let response = exchange(server.addr, GET).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn connections_wait_for_a_slot() {
+        let limits = HttpLimits { wait: PATIENCE, ..QUICK };
+        let server = start(limits).await;
+        let mut silent = Vec::new();
+        for _ in 0..limits.connections {
+            silent.push(TcpStream::connect(server.addr).await.unwrap());
+        }
+        // Served once a silent one times out.
+        let response = exchange(server.addr, GET).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_limit_get_a_503() {
+        // The silent connection keeps its slot for the whole test.
+        let limits = HttpLimits { connections: 1, request_head: PATIENCE, ..QUICK };
+        let server = start(limits).await;
+        let _silent = TcpStream::connect(server.addr).await.unwrap();
+        let started = Instant::now();
+        let response = exchange(server.addr, GET).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.to_ascii_lowercase().contains("retry-after:"), "{response}");
+        assert!(started.elapsed() >= limits.wait);
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_waiting_ones_are_closed() {
+        let limits = HttpLimits { connections: 1, waiting: 1, wait: PATIENCE, request_head: PATIENCE, ..QUICK };
+        let server = start(limits).await;
+        let _silent = TcpStream::connect(server.addr).await.unwrap();
+        let _waiting = TcpStream::connect(server.addr).await.unwrap();
+        let started = Instant::now();
+        assert_eq!(exchange(server.addr, GET).await, "");
+        // At once, rather than after waiting.
+        assert!(started.elapsed() < PATIENCE / 2);
+    }
+
+    #[tokio::test]
+    async fn silent_bodies_are_cut_off() {
+        let server = start(QUICK).await;
+        for head in SILENT_BODIES {
+            let started = Instant::now();
+            let response = exchange(server.addr, head).await;
+            assert!(started.elapsed() >= QUICK.body_stall, "{head}");
+            // Answered by the handler, whose body failed.
+            assert!(response.contains("HTTP/1.1 400"), "{head}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_bodies_give_their_slots_back() {
+        // The review's case, with heads that promise a body: they take every
+        // slot, then send nothing more.
+        let limits = HttpLimits { wait: PATIENCE, ..QUICK };
+        let server = start(limits).await;
+        let mut silent = Vec::new();
+        for head in SILENT_BODIES.iter().cycle().take(limits.connections) {
+            let mut s = TcpStream::connect(server.addr).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            silent.push(s);
+        }
+        // Served once one of theirs fails.
+        let response = exchange(server.addr, GET).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn slow_uploads_arent_cut_off() {
+        let server = start(QUICK).await;
+        let (mut from, mut to) = TcpStream::connect(server.addr).await.unwrap().into_split();
+        let head = format!("POST /upload HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {TICKS}\r\n\r\n");
+        to.write_all(head.as_bytes()).await.unwrap();
+        // A byte a tick: longer than every deadline in all, but never for long
+        // between bytes.
+        for _ in 0..TICKS {
+            tokio::time::sleep(TICK).await;
+            to.write_all(b"x").await.unwrap();
+        }
+        let response = until_closed(&mut from).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with(&format!("got {TICKS} bytes")), "{response}");
+    }
+
+    #[tokio::test]
+    async fn slow_responses_arent_cut_off() {
+        let server = start(QUICK).await;
+        let response = exchange(server.addr, SLOW).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(response.matches("tick").count(), TICKS);
+    }
+
+    #[tokio::test]
+    async fn writes_fail_once_the_client_stops_reading() {
+        let limit = Duration::from_millis(500);
+        let (server_side, mut client) = tokio::io::duplex(64);
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut io = TrackedStream::new(server_side, slot, limit);
+        // A client reading slowly: each write waits for it, but not for
+        // long, so they get through even though that takes longer than the limit.
+        let reader = tokio::spawn(async move {
+            let (mut got, mut buf) = (0, [0; 64]);
+            while got < 1600 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                got += client.read(&mut buf).await.unwrap();
+            }
+            client
+        });
+        let started = Instant::now();
+        tokio::time::timeout(PATIENCE, io.write_all(&[0; 1600])).await.expect("written").unwrap();
+        assert!(started.elapsed() > limit, "{:?}", started.elapsed());
+        let _client = reader.await.unwrap();
+        // One that stopped reading.
+        let started = Instant::now();
+        let err = tokio::time::timeout(PATIENCE, io.write_all(&[0; 640])).await.expect("failed").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[tokio::test]
+    async fn stalled_clients_give_their_slots_back() {
+        // Neither the deadline for headers nor the wait for a slot ends
+        // before the test does.
+        let limits = HttpLimits { connections: 1, wait: PATIENCE * 2, request_head: PATIENCE * 2, ..QUICK };
+        let server = start(limits).await;
+        // A client that asks for more than the sockets buffer, and reads none of it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let mut stalled = socket.connect(server.addr).await.unwrap();
+        stalled.write_all(BIG.as_bytes()).await.unwrap();
+        let response = exchange(server.addr, GET).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn shutting_down_finishes_requests_in_progress() {
+        // Deadlines that don't close anything during the test.
+        let limits = HttpLimits { request_head: PATIENCE * 2, ..QUICK };
+        let server = start(limits).await;
+        let mut idle = TcpStream::connect(server.addr).await.unwrap();
+        idle.write_all(KEEP_ALIVE.as_bytes()).await.unwrap();
+        read_hello(&mut idle).await;
+        let mut slow = TcpStream::connect(server.addr).await.unwrap();
+        slow.write_all(SLOW.as_bytes()).await.unwrap();
+        // Under way once the first tick is in.
+        let mut response = Vec::new();
+        while !response.ends_with(b"tick\n\r\n") {
+            let mut buf = [0; 1024];
+            let n = tokio::time::timeout(PATIENCE, slow.read(&mut buf)).await.expect("a tick").unwrap();
+            assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&response));
+            response.extend_from_slice(&buf[..n]);
+        }
+
+        server.stop.send(()).unwrap();
+        assert_eq!(until_closed(&mut idle).await, "");
+        let response = String::from_utf8_lossy(&response).into_owned() + &until_closed(&mut slow).await;
+        assert_eq!(response.matches("tick").count(), TICKS, "{response}");
+        tokio::time::timeout(PATIENCE, server.done).await.expect("stopped").unwrap();
+        assert!(TcpStream::connect(server.addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutting_down_doesnt_wait_for_silent_bodies() {
+        // A deadline for headers that doesn't close anything during the test.
+        let limits = HttpLimits { request_head: PATIENCE * 2, ..QUICK };
+        let server = start(limits).await;
+        let mut silent = TcpStream::connect(server.addr).await.unwrap();
+        silent.write_all(SILENT_BODIES[2].as_bytes()).await.unwrap();
+        // Under way once the handler asks for the body.
+        let mut buf = [0; 64];
+        let n = tokio::time::timeout(PATIENCE, silent.read(&mut buf)).await.expect("100 Continue").unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 100"), "{:?}", String::from_utf8_lossy(&buf[..n]));
+
+        server.stop.send(()).unwrap();
+        assert!(until_closed(&mut silent).await.contains("HTTP/1.1 400"));
+        tokio::time::timeout(PATIENCE, server.done).await.expect("stopped").unwrap();
     }
 }

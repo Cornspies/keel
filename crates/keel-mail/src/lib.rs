@@ -12,7 +12,19 @@ use lettre::message::Mailbox;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 const MAIL_CONCURRENCY: usize = 4;
-const MAIL_TIMEOUT: Duration = Duration::from_secs(30);
+/// lettre's timeout, which its async transport applies to the TCP connect
+/// alone, to each of the server's addresses in turn: the TLS handshake and
+/// the server's answers have no bound of their own in lettre. Also the
+/// bound on the check at startup, which only decides what to log.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most one message may take, from connecting to the answer to QUIT,
+/// and so the only bound on waiting for the server. A backstop for a
+/// connection that stopped answering, not a deadline for a slow server: a
+/// message given up on after the end of DATA may have been queued anyway,
+/// and is retried. So it's as long as the outbox lease allows (LEASE_SECS,
+/// 5 minutes, in keel_core::mail), less a minute: past the lease, the
+/// message would be claimed and sent again while this send still runs.
+const MAIL_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 
 /// The server's host if mail to it would go unencrypted over the network:
 /// `smtp://` without `?tls=required` (STARTTLS), to another machine.
@@ -51,7 +63,7 @@ impl Header for AutoSubmitted {
     }
 }
 
-/// A configured sender: the SMTP connection and the From address.
+/// A configured sender: the SMTP server and the From address.
 pub struct Mailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     from: Mailbox,
@@ -69,7 +81,7 @@ impl Mailer {
         }
         let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&config.smtp_url)
             .context("invalid SMTP URL (expected e.g. smtps://user:password@smtp.example.com)")?
-            .timeout(Some(Duration::from_secs(30)))
+            .timeout(Some(CONNECT_TIMEOUT))
             .build();
         let from = config
             .from
@@ -94,6 +106,14 @@ impl Mailer {
     }
 
     /// Sends one message. `Err((reason, permanent))` on failure.
+    ///
+    /// Each message gets a connection of its own, which closes when the send
+    /// ends or is dropped: lettre's transport is built without its pool (no
+    /// "pool" feature). The worker drops a send it gives up on (MAIL_TIMEOUT)
+    /// in the middle of the transaction, and the pool would take that
+    /// connection back for the next message, which would then read the late
+    /// answer to this one as its own, every answer after it one behind: a
+    /// message the server rejected could be recorded as sent.
     pub async fn send(&self, core: &Core, mail: &Mail) -> Result<(), (String, bool)> {
         let message = self.message(core, mail).map_err(|e| (e, true))?;
         self.transport
@@ -114,7 +134,7 @@ pub fn start(core: Core) -> anyhow::Result<()> {
     };
     let mailer = Arc::new(Mailer::new(&config)?);
     tokio::spawn(async move {
-        match tokio::time::timeout(MAIL_TIMEOUT, mailer.transport.test_connection()).await {
+        match tokio::time::timeout(CONNECT_TIMEOUT, mailer.transport.test_connection()).await {
             Ok(Ok(true)) => tracing::info!("email: connected to the SMTP server"),
             Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {
                 tracing::warn!("email: can't reach the SMTP server yet; mail will wait in the outbox");
@@ -143,6 +163,12 @@ pub fn start(core: Core) -> anyhow::Result<()> {
                                             (Err(e), permanent)
                                         }
                                         Err(_) => {
+                                            // Past the end of DATA the server may have queued the
+                                            // message anyway, and each retry can deliver it again.
+                                            // That includes one that took the message but never
+                                            // answers QUIT: lettre's send waits for that answer.
+                                            // The late answer goes nowhere: the connection closed
+                                            // with the send.
                                             let e = "timed out sending mail".to_owned();
                                             tracing::warn!(to = mail.to_addr, "sending mail failed: {e}");
                                             (Err(e), false)

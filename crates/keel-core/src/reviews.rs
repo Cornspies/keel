@@ -346,7 +346,7 @@ impl Core {
         let edited = self
             .git(head_repo.id, move |g| {
                 let Some(tip) = g.branch_tip(&branch) else {
-                    return Ok(Err("The branch of this pull request no longer exists."));
+                    return Ok(conflict("The branch of this pull request no longer exists."));
                 };
                 let mut outdated = false;
                 let who = Identity::new(&name, &email).signed_by(&*signer);
@@ -362,14 +362,17 @@ impl Core {
                 });
                 match result {
                     Ok(commit) => Ok(Ok(commit)),
-                    Err(_) if outdated => Ok(Err("The file changed since this was suggested.")),
+                    Err(_) if outdated => Ok(conflict("The file changed since this was suggested.")),
+                    // E.g. a `.gitmodules` git would refuse in a push.
+                    Err(keel_git::Error::Refused(why)) => Ok(invalid(format!("Can't apply this suggestion: {why}."))),
+                    // E.g. no room for git to check it: not a change of branch.
+                    Err(e @ keel_git::Error::Io(_)) => Ok(Err(e.into())),
                     Err(e) => Err(e),
                 }
             })
             .await;
         let commit = match edited {
-            Ok(Ok(commit)) => commit,
-            Ok(Err(msg)) => return conflict(msg),
+            Ok(result) => result?,
             // E.g. the file is gone, or someone pushed meanwhile.
             Err(Error::Internal(e)) => {
                 tracing::info!("applying suggestion {}: {e:#}", comment.id);
@@ -458,5 +461,47 @@ mod tests {
         let d2 = suggestion_digest("```suggestion\nb\n```").unwrap();
         assert_ne!(d1, d2);
         assert_eq!(suggestion_digest("plain text"), None);
+    }
+
+    #[tokio::test]
+    async fn suggestions_git_refuses() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let write = |path: &str, text: &str| crate::FileWrite { path: path.into(), content: Some(text.into()), from: None, new: true };
+        let edit = |files| crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "Add".into(), files };
+        core.commit_file_edit(&repo, &ada, edit(vec![write("README.md", "# Engine\n")])).await.unwrap();
+        let text = "[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = https://example.com/sub.git\n";
+        let mut branched = edit(vec![write(".gitmodules", text)]);
+        branched.new_branch = Some("sub".into());
+        let (_, head) = core.commit_file_edit(&repo, &ada, branched).await.unwrap();
+        let pull = core.create_pull(&repo, &ada, "Add sub", "", "main", &repo, "sub", false).await.unwrap();
+        let blob = core.git(repo.id, move |g| Ok(g.blob_info(head, ".gitmodules")?.unwrap().id)).await.unwrap();
+        let anchor = InlineAnchor {
+            path: ".gitmodules".into(),
+            new_side: true,
+            line: 3,
+            commit_id: head,
+            blob_id: blob,
+            hunk: "@@ -0,0 +1,3 @@\n+[submodule \"sub\"]\n+\tpath = vendor/sub\n+\turl = https://example.com/sub.git".into(),
+        };
+        let suggest = |body: &'static str| {
+            let (core, pull, ada, anchor) = (core.clone(), pull.clone(), ada.clone(), anchor.clone());
+            async move {
+                let id = core.add_inline_comment(&pull, &ada, &anchor, body).await.unwrap();
+                core.comment(pull.id, id).await.unwrap().unwrap()
+            }
+        };
+
+        let evil = suggest("```suggestion\n\turl = -uext::sh\n```").await;
+        let err = core.apply_suggestion(&pull, &evil, &ada, None).await.unwrap_err();
+        let refused = "Can't apply this suggestion: git refuses .gitmodules (gitmodulesUrl: disallowed submodule url: -uext::sh).";
+        assert!(matches!(&err, Error::Invalid(m) if m == refused), "{err}");
+        assert_eq!(core.git(repo.id, |g| Ok(g.branch_tip("sub"))).await.unwrap(), Some(head));
+
+        let fine = suggest("```suggestion\n\turl = ../sub.git\n```").await;
+        let commit = core.apply_suggestion(&pull, &fine, &ada, None).await.unwrap();
+        let text = core.git(repo.id, move |g| Ok(g.blob(commit, ".gitmodules", usize::MAX)?.unwrap().data)).await.unwrap();
+        assert!(String::from_utf8(text).unwrap().ends_with("\turl = ../sub.git\n"));
     }
 }

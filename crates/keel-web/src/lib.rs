@@ -131,9 +131,8 @@ pub struct Inner {
     blames: Cache<(Oid, String), Arc<keel_git::Blame>>,
     /// Limits how many blames run at once.
     blame_slots: tokio::sync::Semaphore,
-    /// Limits how many searches read all of a repository's files at once
-    /// (see `search`).
-    scan_slots: tokio::sync::Semaphore,
+    /// Limits how many searches read files at once (see `search`).
+    scan_slots: Arc<tokio::sync::Semaphore>,
     /// The single sign-on provider, if configured.
     oidc: Option<oidc::Provider>,
     /// Fetches images for [`images`], a few at a time.
@@ -150,8 +149,9 @@ pub struct Inner {
     storage: tokio::sync::Mutex<Option<(keel_core::StorageUsage, std::time::Instant)>>,
     /// Limits how many archives are built at once.
     archives: Arc<tokio::sync::Semaphore>,
-    /// Limits how many HTTP git operations run at once.
-    git_ops: Arc<tokio::sync::Semaphore>,
+    /// Turns to run git for HTTP requests, shared out between anonymous
+    /// requests and accounts.
+    git_ops: githttp::GitOps,
     /// Limits how many uploads of files into a repository are held in
     /// memory at once (see `edit::upload`).
     upload_slots: tokio::sync::Semaphore,
@@ -222,13 +222,13 @@ impl AppState {
                 })
                 .build(),
             blame_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
-            scan_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
+            scan_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
             mergeability: Cache::new(10_000),
             unread: Cache::new(100_000),
             started: std::time::Instant::now(),
             storage: tokio::sync::Mutex::new(None),
             archives: Arc::new(tokio::sync::Semaphore::new(archive::CONCURRENT_ARCHIVES)),
-            git_ops: Arc::new(tokio::sync::Semaphore::new(githttp::CONCURRENT_GIT_OPS)),
+            git_ops: githttp::GitOps::new(),
             upload_slots: tokio::sync::Semaphore::new(edit::CONCURRENT_UPLOADS),
         }))
     }

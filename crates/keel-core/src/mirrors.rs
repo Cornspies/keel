@@ -329,11 +329,13 @@ impl Core {
     /// like a push (webhooks, search, caches). Returns where it fetched from
     /// and the LFS files it needs (those the new commits point to, and
     /// earlier ones still missing); `None` if it isn't a mirror (any more).
-    /// Errors are for the mirror's page.
+    /// Errors are for the mirror's page; a fetch that fails changes nothing,
+    /// so the next sync brings (and handles) all of it.
     pub async fn fetch_mirror(&self, repo_id: i64) -> Result<Option<(MirrorRemote, Vec<(String, u64)>)>> {
         let Some(remote) = self.mirror_remote(repo_id).await? else { return Ok(None) };
         self.check_repo_storage(repo_id, 1).await?;
-        // Stopped once it brings more than the owner may still store.
+        // Refused, keeping nothing, if it brings more than the owner may
+        // still store.
         let room = self.repo_storage_room(repo_id).await?;
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);
@@ -345,8 +347,10 @@ impl Core {
             .collect();
         let mut wanted = self.lfs_pending(repo_id).await?;
         if !changes.is_empty() {
-            wanted.extend(self.git(repo_id, move |g| g.lfs_pointers(&changes)).await?);
+            // The refs moved: handle the push even if the LFS scan fails.
+            let pointers = self.git(repo_id, move |g| g.lfs_pointers(&changes)).await;
             self.after_push(repo_id, None, Some(before)).await?;
+            wanted.extend(pointers?);
         }
         wanted.sort();
         wanted.dedup();
@@ -682,5 +686,197 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Serves the repositories in `root` with `git http-backend` (git's
+    /// smart HTTP), one request per connection. Returns the URL.
+    fn serve(root: &std::path::Path) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let root = root.to_owned();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let root = root.clone();
+                std::thread::spawn(move || respond(&root, stream));
+            }
+        });
+        url
+    }
+
+    fn respond(root: &std::path::Path, mut stream: std::net::TcpStream) {
+        use std::io::{BufRead, Read, Write};
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut words = request.split_whitespace();
+        let (method, target) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut headers = std::collections::HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let Some((name, value)) = line.trim_end().split_once(':') else { break };
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        let header = |name: &str| headers.get(name).cloned().unwrap_or_default();
+        if header("expect").eq_ignore_ascii_case("100-continue") {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        }
+        let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
+        reader.read_exact(&mut body).unwrap();
+        let mut cgi = std::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("REQUEST_METHOD", method)
+            .env("PATH_INFO", path)
+            .env("QUERY_STRING", query)
+            .env("CONTENT_TYPE", header("content-type"))
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+            .env("GIT_PROTOCOL", header("git-protocol"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        cgi.stdin.take().unwrap().write_all(&body).unwrap();
+        let out = cgi.wait_with_output().unwrap().stdout;
+        // CGI headers (with the status, if not 200), then the body.
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n").expect("CGI headers");
+        let cgi_headers = String::from_utf8_lossy(&out[..end]);
+        let status = cgi_headers.lines().find_map(|l| l.strip_prefix("Status: ")).unwrap_or("200 OK");
+        let rest: String =
+            cgi_headers.lines().filter(|l| !l.starts_with("Status: ")).map(|l| format!("{l}\r\n")).collect();
+        stream.write_all(format!("HTTP/1.1 {status}\r\n{rest}Connection: close\r\n\r\n").as_bytes()).unwrap();
+        stream.write_all(&out[end + 4..]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn syncs_past_the_quota_change_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&work)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Ada")
+                .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+                .env("GIT_COMMITTER_NAME", "Ada")
+                .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // Many small files, so the pack's index is about as large again,
+        // and a Git LFS file.
+        git(&["init", "-q", "-b", "main"]);
+        for i in 0..400 {
+            std::fs::write(work.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        }
+        let oid = "a".repeat(64);
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 123\n");
+        std::fs::write(work.join("big.bin"), pointer).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "files"]);
+        git(&["clone", "-q", "--bare", ".", root.path().join("up.git").to_str().unwrap()]);
+        let url = format!("{}/up.git", serve(root.path()));
+        // How much a fetch of it brings, indexes included.
+        let probe = root.path().join("probe.git");
+        keel_git::create_bare(&probe, "main").unwrap();
+        let upstream = keel_git::Remote { url: &url, auth: None, pin: None };
+        keel_git::mirror_fetch(&probe, &upstream, FETCH_LIMIT, None).unwrap();
+        let packs = std::fs::read_dir(probe.join("objects/pack")).unwrap().flatten();
+        let fetched: u64 = packs.map(|f| f.metadata().unwrap().len()).sum();
+
+        let config = crate::Config {
+            data_dir: root.path().join("data"),
+            quota_bytes: Some(1 << 20),
+            webhook_allow_private: true,
+            ..crate::Config::default()
+        };
+        let core = Core::open(config).await.unwrap();
+        core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        // Bob has room for all of it but a byte.
+        let filler = core.create_repo(&bob, "filler", "", false).await.unwrap();
+        core.lfs_link(filler.id, &"f".repeat(64), (1 << 20) - (fetched - 1)).await.unwrap();
+        let mirror = core.create_mirror(&bob, "m", "", false, &url, "", "", 3600).await.unwrap();
+        let imported = core.create_repo(&bob, "imported", "", false).await.unwrap();
+        let remote = MirrorRemote { url: url.clone(), username: String::new(), password: String::new() };
+        // Refused, keeping nothing, so the next try is refused too (and the
+        // mirror's page still says why).
+        for _ in 0..2 {
+            core.sync_mirror(mirror.id).await.unwrap();
+            let error = core.mirror(mirror.id).await.unwrap().unwrap().last_error.unwrap_or_default();
+            assert!(error.contains("larger than"), "{error}");
+            assert!(core.ref_snapshot(mirror.id).await.unwrap().is_empty());
+            assert!(core.import_git(imported.id, &remote).await.is_err());
+            assert!(core.ref_snapshot(imported.id).await.unwrap().is_empty());
+        }
+
+        // With room, it arrives and is handled: the LFS file is wanted.
+        core.delete_repo(&filler).await.unwrap();
+        core.sync_mirror(mirror.id).await.unwrap();
+        assert_eq!(core.mirror(mirror.id).await.unwrap().unwrap().last_error, None);
+        assert_eq!(core.ref_snapshot(mirror.id).await.unwrap().len(), 1);
+        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), [(oid.clone(), 123)]);
+        assert_eq!(core.import_git(imported.id, &remote).await.unwrap(), [(oid, 123)]);
+        assert_eq!(core.ref_snapshot(imported.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn syncs_bringing_a_submodule_are_handled() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let up = root.path().join("up.git");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&work)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Ada")
+                .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+                .env("GIT_COMMITTER_NAME", "Ada")
+                .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        git(&["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()]);
+        git(&["push", "-q", "--mirror", up.to_str().unwrap()]);
+        let url = format!("{}/up.git", serve(root.path()));
+        let config = crate::Config {
+            data_dir: root.path().join("data"),
+            webhook_allow_private: true,
+            ..crate::Config::default()
+        };
+        let core = Core::open(config).await.unwrap();
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let mirror = core.create_mirror(&ada, "m", "", false, &url, "", "", 3600).await.unwrap();
+        core.sync_mirror(mirror.id).await.unwrap();
+        let first = core.ref_snapshot(mirror.id).await.unwrap();
+
+        // Upstream adds a submodule (whose commit the mirror never has) and
+        // a Git LFS file in one commit.
+        let oid = "d".repeat(64);
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 9\n");
+        std::fs::write(work.join("big.bin"), pointer).unwrap();
+        git(&["add", "big.bin"]);
+        git(&["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", "1".repeat(40))]);
+        git(&["commit", "-qm", "add a submodule"]);
+        git(&["push", "-q", "--mirror", up.to_str().unwrap()]);
+        core.sync_mirror(mirror.id).await.unwrap();
+        assert_eq!(core.mirror(mirror.id).await.unwrap().unwrap().last_error, None);
+        assert_ne!(core.ref_snapshot(mirror.id).await.unwrap(), first);
+        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), [(oid, 9)]);
     }
 }

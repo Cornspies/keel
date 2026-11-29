@@ -155,7 +155,8 @@ impl GitRepo {
     }
 
     /// Merges `head` into branch `base_branch`, which must still point at
-    /// `base`. Returns the new tip of the base branch.
+    /// `base`. Returns the new tip of the base branch, or
+    /// [`Error::Refused`] if git would refuse a file the merge makes.
     pub fn merge(
         &self,
         base_branch: &str,
@@ -174,9 +175,12 @@ impl GitRepo {
             return Err(Error::Other("the branches have conflicts".into()));
         };
         let tree = self.repo.find_tree(tree)?;
-        let mut parents = vec![self.repo.find_commit(base)?];
+        let (ours, theirs) = (self.repo.find_commit(base)?, self.repo.find_commit(head)?);
+        // Pushes don't check this tree: e.g. a `.gitmodules` git refuses.
+        self.fsck_new_files(&tree, &[ours.tree_id(), theirs.tree_id()])?;
+        let mut parents = vec![ours];
         if style == MergeStyle::Merge {
-            parents.push(self.repo.find_commit(head)?);
+            parents.push(theirs);
         }
         let sig = git2::Signature::now(who.name, who.email)?;
         // As `git commit -m` writes it.
@@ -228,6 +232,8 @@ impl GitRepo {
             )?;
             let message = String::from_utf8_lossy(commit.message_raw_bytes());
             let tree = self.repo.find_tree(tree)?;
+            // Each commit lands, not just the last one.
+            self.fsck_new_files(&tree, &[tip.tree_id(), commit.tree_id()])?;
             let new = self.create_commit(&author, &committer, &message, &tree, &[&tip], who)?;
             tip = self.repo.find_commit(new)?;
         }
@@ -406,6 +412,108 @@ mod tests {
         let clash = repo.branch_tip("clash").unwrap();
         let err = repo.rebase(tip, clash, &who).unwrap_err().to_string();
         assert!(err.contains("conflicts in b.txt"), "{err}");
+    }
+
+    #[test]
+    fn refusing_merged_gitmodules() {
+        // One side names the section, the other gives it a URL. Each is
+        // fine (fsck checks a name through its settings); merged, they make
+        // a `.gitmodules` git refuses. Also by names that aren't UTF-8,
+        // which git takes for `.gitmodules` up to the malformed bytes.
+        use std::os::unix::ffi::OsStrExt;
+        let unnamed = "[submodule \"y\"]\n\t# a\n\t# b\n\t# c\n";
+        let who = Identity::new("Ada", "ada@example.com");
+        for name in [&b".gitmodules"[..], b".gitmodules\xff", b"lib/.GITMODULES\xe2\x80"] {
+            let s = Scratch::new();
+            let write = |text: &str| {
+                let path = s.dir.path().join(std::ffi::OsStr::from_bytes(name));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(unnamed);
+            s.write("a.txt", "base\n");
+            s.commit("base");
+            s.git(&["checkout", "-q", "-b", "url"]);
+            write("[submodule \"y\"]\n\t# a\n\turl = https://example.com/y\n\t# c\n");
+            s.commit("url: add one");
+            // The URL taken back: only the first commit is bad on top of main.
+            s.git(&["checkout", "-q", "-b", "detour"]);
+            write(unnamed);
+            s.write("a.txt", "detour\n");
+            s.commit("detour: change a");
+            s.git(&["checkout", "-q", "main"]);
+            write("[submodule \"../../.git/modules/evil\"]\n\t# a\n\t# b\n\t# c\n");
+            s.commit("main: name it");
+            let repo = s.open();
+            let main = repo.branch_tip("main").unwrap();
+            let (url, detour) = (repo.branch_tip("url").unwrap(), repo.branch_tip("detour").unwrap());
+            let name = String::from_utf8_lossy(name);
+            let why = format!("git refuses {name} (gitmodulesName: disallowed submodule name: ../../.git/modules/evil)");
+            let refused = [(url, MergeStyle::Merge), (url, MergeStyle::Squash), (url, MergeStyle::Rebase), (detour, MergeStyle::Rebase)];
+            for (head, style) in refused {
+                let err = repo.merge("main", main, head, style, "m", &who).expect_err(&format!("{name:?} {style:?}"));
+                assert!(matches!(&err, Error::Refused(w) if *w == why), "{name:?} {style:?}: {err}");
+                assert_eq!(repo.branch_tip("main"), Some(main), "{name:?} {style:?}");
+            }
+            // The detour's end result keeps main's `.gitmodules`.
+            repo.merge("main", main, detour, MergeStyle::Squash, "Detour", &who).unwrap();
+            assert_eq!(s.git(&["show", "main:a.txt"]), "detour");
+            // Scratch repositories go in the objects folder, and are gone.
+            let objects = std::fs::read_dir(s.dir.path().join(".git/objects")).unwrap();
+            assert!(objects.map(|e| e.unwrap().file_name()).all(|n| !n.to_string_lossy().starts_with("tmp_")));
+        }
+
+        // Both sides changing `.gitmodules` as they may: merged and checked.
+        let modules = |a: &str, b: &str| {
+            format!("[submodule \"a\"]\n\tpath = a\n\turl = {a}\n\n[submodule \"b\"]\n\tpath = b\n\turl = {b}\n")
+        };
+        let s = Scratch::new();
+        s.write(".gitmodules", &modules("https://example.com/a", "https://example.com/b"));
+        s.commit("base");
+        s.git(&["checkout", "-q", "-b", "feature"]);
+        s.write(".gitmodules", &modules("https://example.org/a", "https://example.com/b"));
+        s.commit("feature: move a");
+        s.git(&["checkout", "-q", "main"]);
+        s.write(".gitmodules", &modules("https://example.com/a", "https://example.org/b"));
+        s.commit("main: move b");
+        let repo = s.open();
+        let main = repo.branch_tip("main").unwrap();
+        let feature = repo.branch_tip("feature").unwrap();
+        for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
+            repo.update_ref("refs/heads/main", Some(main), None).unwrap();
+            repo.merge("main", main, feature, style, "m", &who).unwrap();
+            let merged = modules("https://example.org/a", "https://example.org/b");
+            assert_eq!(s.git(&["show", "main:.gitmodules"]), merged.trim_end(), "{style:?}");
+        }
+
+        // A repository holding a `.gitmodules` git refuses from before (as
+        // an older keel's editor could commit one) stays mergeable, also
+        // when a pull request changes that file: only a file both sides
+        // change is new.
+        let bad = "[submodule \"x\"]\n\tpath = x\n\turl = -uext::sh\n";
+        let s = Scratch::new();
+        s.write(".gitmodules", bad);
+        s.write("a.txt", "base\n");
+        s.commit("base");
+        s.git(&["checkout", "-q", "-b", "unrelated"]);
+        s.write("a.txt", "unrelated\n");
+        s.commit("unrelated: change a");
+        s.git(&["checkout", "-q", "-b", "edit", "main"]);
+        s.write(".gitmodules", &format!("{bad}\tbranch = main\n"));
+        s.commit("edit: change .gitmodules");
+        s.git(&["checkout", "-q", "main"]);
+        s.write("b.txt", "main\n");
+        s.commit("main: add b");
+        let repo = s.open();
+        let main = repo.branch_tip("main").unwrap();
+        for (branch, file, text) in [("unrelated", "a.txt", "unrelated\n"), ("edit", ".gitmodules", &format!("{bad}\tbranch = main\n"))] {
+            let head = repo.branch_tip(branch).unwrap();
+            for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
+                repo.update_ref("refs/heads/main", Some(main), None).unwrap();
+                repo.merge("main", main, head, style, "m", &who).unwrap_or_else(|e| panic!("{branch} {style:?}: {e}"));
+                assert_eq!(s.git(&["show", &format!("main:{file}")]), text.trim_end(), "{branch} {style:?}");
+            }
+        }
     }
 
     #[test]

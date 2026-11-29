@@ -5,14 +5,18 @@
 //! `git-upload-pack` / `git-receive-pack` for permitted repositories.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::hash::Hash;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::Context as _;
 use bytes::Bytes;
 use keel_core::{Access, Core, User};
 use keel_git::{Service, git_command};
@@ -21,24 +25,97 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, SshId};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::Instant;
 
 /// Most simultaneous SSH connections accepted by the server.
-const MAX_SSH_CONNECTIONS: usize = 128;
+const MAX_SSH_CONNECTIONS: usize = 512;
+/// Most connections one address (see [`counted_as`]) may have open at once,
+/// signing in or signed in, and most one account (see [`Account`]) may
+/// have signed in: plenty for a CI host starting a few dozen jobs together,
+/// while taking every connection takes several addresses.
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 64;
+const MAX_CONNECTIONS_PER_ACCOUNT: usize = 64;
+/// How long a connection has to sign in, from when it's accepted.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that started no command for this long, and has no git
+/// running or waiting, is closed, however it answers keepalives.
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How often a connection checks that its key still signs in, so that
+/// removing the key or disabling its account also ends connections that
+/// only run git (which is checked before every command).
+const SIGNED_IN_CHECK: Duration = Duration::from_secs(60);
 /// Most git processes spawned at once across all SSH connections.
 const MAX_SSH_GIT: usize = 32;
-/// How long an SSH connection has to authenticate before disconnection.
-const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most of those one account (see [`Account`]) may have, and most one
+/// address may have (with however many accounts): taking them all takes
+/// several accounts from several addresses.
+const MAX_GIT_PER_ACCOUNT: usize = 8;
+const MAX_GIT_PER_ADDRESS: usize = 8;
+/// How long a git command waits for its turn before it's refused. Waiting
+/// takes no slot, and a burst of one account's commands (CI starting many
+/// jobs) takes turns within the account's share, so this is generous.
+const GIT_SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A git command that sends and receives nothing for this long is stopped,
+/// freeing its slot. Generous, as a client may compress a big push for a
+/// while before sending any of the pack.
+const GIT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long receive-pack waits for the client to start sending, once it
+/// advertised its refs: the client runs its pre-push hook in between (Git
+/// LFS's uploads the push's large files), which can take a while.
+const PRE_PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Most sessions (channels) one connection may have open at once.
 const MAX_CHANNELS: usize = 10;
 /// Longest `GIT_PROTOCOL` value accepted (`git_command` drops invalid ones
 /// anyway).
 const MAX_PROTOCOL: usize = 256;
 
-/// Runs the SSH server until the listener fails.
+/// The limits above, which tests shorten.
+#[derive(Clone, Copy)]
+struct Limits {
+    connections: usize,
+    connections_per_address: usize,
+    connections_per_account: usize,
+    pre_auth: Duration,
+    connection_idle: Duration,
+    signed_in_check: Duration,
+    git: usize,
+    git_per_account: usize,
+    git_per_address: usize,
+    git_wait: Duration,
+    git_idle: Duration,
+    pre_push: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    connections: MAX_SSH_CONNECTIONS,
+    connections_per_address: MAX_CONNECTIONS_PER_ADDRESS,
+    connections_per_account: MAX_CONNECTIONS_PER_ACCOUNT,
+    pre_auth: PRE_AUTH_TIMEOUT,
+    connection_idle: CONNECTION_IDLE_TIMEOUT,
+    signed_in_check: SIGNED_IN_CHECK,
+    git: MAX_SSH_GIT,
+    git_per_account: MAX_GIT_PER_ACCOUNT,
+    git_per_address: MAX_GIT_PER_ADDRESS,
+    git_wait: GIT_SLOT_TIMEOUT,
+    git_idle: GIT_IDLE_TIMEOUT,
+    pre_push: PRE_PUSH_TIMEOUT,
+};
+
+/// Runs the SSH server.
 pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
     let key = load_or_create_host_key(&core.config.ssh_host_key_path())?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("SSH server on {addr}"))?;
+    tracing::info!("SSH server listening on {addr}");
+    match run(core, key, listener, LIMITS).await {}
+}
+
+/// Serves the connections `listener` accepts.
+async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits) -> Infallible {
     let config = Arc::new(russh::server::Config {
         server_id: SshId::Standard("SSH-2.0-keel".into()),
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
@@ -51,23 +128,51 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
         nodelay: true,
         ..Default::default()
     });
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("SSH server on {addr}"))?;
-    let conn_limit = Arc::new(Semaphore::new(MAX_SSH_CONNECTIONS));
-    let git_limit = Arc::new(Semaphore::new(MAX_SSH_GIT));
-    tracing::info!("SSH server listening on {addr}");
+    let connections = Arc::new(Semaphore::new(limits.connections));
+    let addresses = Shares::new(limits.connections_per_address);
+    let accounts = Shares::new(limits.connections_per_account);
+    let git = GitLimits::new(&limits);
     loop {
-        let (stream, peer) = listener.accept().await.with_context(|| format!("accepting SSH on {addr}"))?;
-        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                // Out of file descriptors, say: wait for some to close
+                // rather than stop serving SSH (like axum does).
+                tracing::error!("accepting SSH connections: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
             tracing::debug!(%peer, "SSH connection limit reached");
             drop(stream);
             continue;
         };
-        let (authed_tx, authed_rx) = oneshot::channel();
+        let address = counted_as(peer.ip());
+        let Ok(place) = addresses.of(address).try_acquire_owned() else {
+            tracing::debug!(%peer, "too many SSH connections from this address");
+            drop(stream);
+            continue;
+        };
+        // russh only sets this on connections it accepts itself.
+        let _ = stream.set_nodelay(true);
+        let (close, closed) = oneshot::channel();
+        let stream = Guarded { socket: Some(Socket { _permit: permit, _place: place, stream }), close: closed };
+        let (signed_in, signs_in) = oneshot::channel();
+        let usage = Usage::new();
+        tokio::spawn(watch(usage.clone(), signs_in, close, limits, peer));
         let handler = Connection {
             core: core.clone(),
             peer: Some(peer),
+            address,
             user: None,
             deploy_key: None,
             fingerprint: None,
@@ -75,13 +180,15 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
             stdin: HashMap::new(),
             channels: Channels::default(),
             running: HashMap::new(),
-            git_limit: git_limit.clone(),
-            authed: Some(authed_tx),
+            git: git.clone(),
+            accounts: accounts.clone(),
+            place: None,
+            usage,
+            signed_in: Some(signed_in),
             revoked: Arc::new(AtomicBool::new(false)),
         };
         let config = config.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let session = match russh::server::run_stream(config, stream, handler).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -89,19 +196,330 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
                     return;
                 }
             };
-            let session_handle = session.handle();
-            let timer = tokio::spawn(async move {
-                if tokio::time::timeout(PRE_AUTH_TIMEOUT, authed_rx).await.is_err() {
-                    let _ = session_handle
-                        .disconnect(Disconnect::ByApplication, "Authentication timeout".into(), "en".into())
-                        .await;
-                }
-            });
             if let Err(e) = session.await {
                 tracing::debug!(%peer, "ssh session error: {e:#}");
             }
-            timer.abort();
         });
+    }
+}
+
+/// A connection's socket, which keel closes itself when [`watch`] says so.
+/// Asking russh to disconnect isn't enough: it reads the client's version
+/// line before handing out anything to ask with (waiting up to its
+/// inactivity timeout), doesn't act on `Handle::disconnect` during a key
+/// exchange (which a client can keep from finishing, resetting that timeout
+/// with `SSH_MSG_IGNORE`) or while output for any channel waits for the
+/// client to make room for it (which it may never do), and after
+/// disconnecting still waits for the client to close the connection. A
+/// closed socket ends all of that: russh's next read or write fails.
+struct Guarded {
+    /// `None` once closed.
+    socket: Option<Socket>,
+    /// Resolves (or fails, once [`watch`] is done with it) when the socket
+    /// is to close.
+    close: oneshot::Receiver<()>,
+}
+
+struct Socket {
+    /// The connection's slot, and its place among its address's; dropped
+    /// first, so they're free by the time the client sees the connection
+    /// close.
+    _permit: OwnedSemaphorePermit,
+    _place: OwnedSemaphorePermit,
+    stream: TcpStream,
+}
+
+impl Guarded {
+    /// The socket, unless it's to close, which closes it (and frees its
+    /// slots).
+    fn socket(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut TcpStream>> {
+        // (`close` can't be polled again once it resolved.)
+        if self.socket.is_some() && Pin::new(&mut self.close).poll(cx).is_ready() {
+            self.socket = None;
+        }
+        match &mut self.socket {
+            Some(socket) => Ok(Pin::new(&mut socket.stream)),
+            None => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "closed by keel")),
+        }
+    }
+
+    fn with_socket<T>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match self.get_mut().socket(cx) {
+            Ok(socket) => f(socket, cx),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl AsyncRead for Guarded {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.with_socket(cx, |socket, cx| socket.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for Guarded {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.with_socket(cx, |socket, cx| socket.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with_socket(cx, |socket, cx| socket.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with_socket(cx, |socket, cx| socket.poll_shutdown(cx))
+    }
+}
+
+/// Closes a connection (see [`Guarded`]) by returning, which drops `close`:
+/// when it hasn't signed in by its deadline, when it started no command
+/// for a while and has no git running or waiting, or when its key no
+/// longer signs in. Returns by itself once the connection is gone.
+async fn watch(
+    usage: Arc<Usage>,
+    signs_in: oneshot::Receiver<ExecSession>,
+    mut close: oneshot::Sender<()>,
+    limits: Limits,
+    peer: SocketAddr,
+) {
+    let deadline = usage.accepted + limits.pre_auth;
+    let mut auth = tokio::select! {
+        () = close.closed() => return,
+        () = tokio::time::sleep_until(deadline) => {
+            tracing::debug!(%peer, "SSH connection didn't sign in in time");
+            return;
+        }
+        auth = signs_in => match auth {
+            Ok(auth) => auth,
+            Err(_) => return,
+        },
+    };
+    let mut check = Instant::now() + limits.signed_in_check;
+    loop {
+        let wake = match usage.idle_since() {
+            Some(since) => check.min(since + limits.connection_idle),
+            None => check,
+        };
+        tokio::select! {
+            () = close.closed() => return,
+            () = tokio::time::sleep_until(wake) => {}
+        }
+        if usage.idle_since().is_some_and(|since| since.elapsed() >= limits.connection_idle) {
+            tracing::debug!(%peer, "closing an idle SSH connection");
+            return;
+        }
+        if Instant::now() >= check {
+            match auth.still_signed_in().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(%peer, "closing an SSH connection whose key no longer signs in");
+                    return;
+                }
+                Err(e) => tracing::warn!("ssh auth check: {e:#}"),
+            }
+            check = Instant::now() + limits.signed_in_check;
+        }
+    }
+}
+
+/// How busy a connection is: how many of its git commands are running or
+/// waiting for their turn, and when it last started or finished a command.
+struct Usage {
+    accepted: Instant,
+    busy: AtomicUsize,
+    /// Milliseconds after `accepted`.
+    last: AtomicU64,
+}
+
+/// One of a connection's git commands, running or waiting, which keeps the
+/// connection open until dropped.
+struct Busy(Arc<Usage>);
+
+impl Usage {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { accepted: Instant::now(), busy: AtomicUsize::new(0), last: AtomicU64::new(0) })
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.accepted.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(ms, Ordering::Relaxed);
+    }
+
+    fn busy(self: &Arc<Self>) -> Busy {
+        self.touch();
+        self.busy.fetch_add(1, Ordering::AcqRel);
+        Busy(self.clone())
+    }
+
+    /// Since when the connection has had nothing to do, if it has nothing.
+    fn idle_since(&self) -> Option<Instant> {
+        let idle = self.busy.load(Ordering::Acquire) == 0;
+        idle.then(|| self.accepted + Duration::from_millis(self.last.load(Ordering::Relaxed)))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.busy.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The address connections from `ip` count against: `ip` itself, or for
+/// IPv6, its /64 network, any address of which one host can usually use.
+fn counted_as(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        },
+        v4 => v4,
+    }
+}
+
+/// Whose share of connections and git slots a connection uses: a person's,
+/// which covers the deploy keys they added too (so adding keys doesn't add
+/// shares), or, for a deploy key whose creator's account is gone, its
+/// repository's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Account {
+    User(i64),
+    Repo(i64),
+}
+
+/// What a git command is told when its account's slots stayed taken while
+/// it waited.
+const TOO_MANY_GIT: &str = "keel: you have too many git commands running at once; try again when some have finished";
+/// When its address's did.
+const TOO_MANY_GIT_HERE: &str =
+    "keel: too many git commands are running from your address at once; try again when some have finished";
+/// When everyone's did.
+const GIT_BUSY: &str = "keel: the server is busy; try again in a moment";
+/// When it was stopped for being idle.
+const GIT_IDLE: &str = "keel: nothing was sent or received for too long, so git was stopped";
+
+/// How many of something each key (an account, an address) may have at
+/// once.
+#[derive(Clone)]
+struct Shares<K> {
+    each: usize,
+    /// Each key's share, while anything holds or waits for some of it.
+    shares: Arc<Mutex<HashMap<K, Weak<Semaphore>>>>,
+}
+
+impl<K: Copy + Eq + Hash> Shares<K> {
+    fn new(each: usize) -> Self {
+        Self { each, shares: Arc::default() }
+    }
+
+    /// `key`'s share.
+    fn of(&self, key: K) -> Arc<Semaphore> {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(share) = shares.get(&key).and_then(Weak::upgrade) {
+            return share;
+        }
+        // Forget keys with nothing held or waited for any more.
+        shares.retain(|_, share| share.strong_count() > 0);
+        let share = Arc::new(Semaphore::new(self.each));
+        shares.insert(key, Arc::downgrade(&share));
+        share
+    }
+}
+
+/// The limits on git commands, shared by all connections.
+#[derive(Clone)]
+struct GitLimits {
+    all: Arc<Semaphore>,
+    accounts: Shares<Account>,
+    addresses: Shares<IpAddr>,
+    wait: Duration,
+    idle: Duration,
+    pre_push: Duration,
+}
+
+/// A git command's slot, freed when dropped.
+struct GitSlot {
+    _account: OwnedSemaphorePermit,
+    _address: OwnedSemaphorePermit,
+    _any: OwnedSemaphorePermit,
+    _busy: Busy,
+    /// How long the command may go without data before it's stopped.
+    idle: Duration,
+    /// How long receive-pack may wait for the client to start sending.
+    pre_push: Duration,
+}
+
+impl GitLimits {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(limits.git)),
+            accounts: Shares::new(limits.git_per_account),
+            addresses: Shares::new(limits.git_per_address),
+            wait: limits.git_wait,
+            idle: limits.git_idle,
+            pre_push: limits.pre_push,
+        }
+    }
+
+    /// Waits for a slot for a command of `account`'s from `address` (see
+    /// [`counted_as`]), which keeps its connection `busy` meanwhile too:
+    /// one of the account's share, one of the address's, then one of all,
+    /// so that commands queueing behind their own share don't hold slots
+    /// others could use. After [`GitLimits::wait`], what to tell the client
+    /// instead.
+    async fn slot(&self, account: Account, address: IpAddr, busy: Busy) -> Result<GitSlot, &'static str> {
+        let deadline = Instant::now() + self.wait;
+        let take = |slots: Arc<Semaphore>| tokio::time::timeout_at(deadline, slots.acquire_owned());
+        let Ok(Ok(account)) = take(self.accounts.of(account)).await else { return Err(TOO_MANY_GIT) };
+        let Ok(Ok(address)) = take(self.addresses.of(address)).await else { return Err(TOO_MANY_GIT_HERE) };
+        let Ok(Ok(any)) = take(self.all.clone()).await else { return Err(GIT_BUSY) };
+        Ok(GitSlot { _account: account, _address: address, _any: any, _busy: busy, idle: self.idle, pre_push: self.pre_push })
+    }
+}
+
+/// When data last went through a git command's channel, either way, and
+/// whether the client sent any yet.
+#[derive(Clone)]
+struct Activity {
+    start: Instant,
+    /// Milliseconds after `start`.
+    last: Arc<AtomicU64>,
+    heard: Arc<AtomicBool>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self { start: Instant::now(), last: Arc::default(), heard: Arc::default() }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(ms, Ordering::Relaxed);
+    }
+
+    /// Notes data from the client.
+    fn heard(&self) {
+        self.heard.store(true, Ordering::Relaxed);
+        self.touch();
+    }
+
+    /// Resolves once nothing went through for `limit`, or before the client
+    /// sent anything, for `first`.
+    async fn idle_for(&self, limit: Duration, first: Duration) {
+        loop {
+            let now = if self.heard.load(Ordering::Relaxed) { limit } else { first };
+            let last = self.start + Duration::from_millis(self.last.load(Ordering::Relaxed));
+            if last.elapsed() >= now {
+                return;
+            }
+            // Looks again at least every `limit`: once the client sends
+            // something, that's the limit.
+            tokio::time::sleep_until((last + now).min(Instant::now() + limit)).await;
+        }
     }
 }
 
@@ -132,6 +550,8 @@ fn load_or_create_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
 struct Connection {
     core: Core,
     peer: Option<SocketAddr>,
+    /// `peer`'s address, as counted for limits (see [`counted_as`]).
+    address: IpAddr,
     user: Option<User>,
     /// Signed in with a repository's deploy key instead of a person's key.
     deploy_key: Option<keel_core::DeployKey>,
@@ -146,8 +566,14 @@ struct Connection {
     /// Dropped when the channel closes (or the connection does), which
     /// stops its git process.
     running: HashMap<ChannelId, oneshot::Sender<()>>,
-    git_limit: Arc<Semaphore>,
-    authed: Option<oneshot::Sender<()>>,
+    git: GitLimits,
+    /// Each account's places among signed-in connections.
+    accounts: Shares<Account>,
+    /// This connection's, once it signed in.
+    place: Option<OwnedSemaphorePermit>,
+    usage: Arc<Usage>,
+    /// Tells the connection's [`watch`] that it signed in.
+    signed_in: Option<oneshot::Sender<ExecSession>>,
     revoked: Arc<AtomicBool>,
 }
 
@@ -233,12 +659,29 @@ fn parse_lfs_command(cmd: &str) -> Option<(String, String, bool)> {
 /// since it signed in is told.
 const SIGNED_OUT: &str = "keel: this key is no longer accepted; it was removed, or its account was disabled";
 
+/// What a connection is told when its account already has as many as it
+/// may have.
+const TOO_MANY_CONNECTIONS: &str = "keel: you have too many SSH connections open; close some and try again";
+
+/// The key a command came with no longer signs in: the connection ends.
+struct SignedOut;
+
+/// Why a git command may not run.
+enum Refusal {
+    SignedOut,
+    /// What to tell the client.
+    Say(String),
+}
+
 #[derive(Clone)]
 struct ExecSession {
     core: Core,
     user: Option<User>,
     deploy_key: Option<keel_core::DeployKey>,
     fingerprint: Option<String>,
+    /// Where the connection comes from, as counted for limits.
+    address: IpAddr,
+    usage: Arc<Usage>,
 }
 
 impl ExecSession {
@@ -273,6 +716,15 @@ impl ExecSession {
             "keel: this deploy key is read-only"
         } else {
             push_refusal(repo)
+        }
+    }
+
+    /// Whose share of connections and git slots this connection uses.
+    fn account(&self) -> Option<Account> {
+        match (&self.user, &self.deploy_key) {
+            (Some(user), _) => Some(Account::User(user.id)),
+            (None, Some(key)) => Some(key.creator_id.map_or(Account::Repo(key.repo_id), Account::User)),
+            (None, None) => None,
         }
     }
 
@@ -313,68 +765,140 @@ impl ExecSession {
         Ok(())
     }
 
+    /// Runs `command` on `channel`, unless its key turns out to no longer
+    /// sign in. Dropping this stops it, git included.
+    async fn run(
+        &mut self,
+        command: &str,
+        protocol: Option<&str>,
+        git: &GitLimits,
+        handle: &Handle,
+        channel: ChannelId,
+        stdin: mpsc::Receiver<Bytes>,
+    ) -> Result<(), SignedOut> {
+        let Some(request) = parse_command(command) else {
+            // Nothing to wait for: decide at once.
+            match self.still_signed_in().await {
+                Ok(true) => {}
+                Ok(false) => return Err(SignedOut),
+                Err(e) => {
+                    tracing::error!("ssh auth check: {e:#}");
+                    Connection::fail(handle, channel, "keel: internal error").await;
+                    return Ok(());
+                }
+            }
+            match parse_lfs_command(command) {
+                Some(lfs) => {
+                    if let Err(e) = self.lfs_authenticate(channel, lfs, handle).await {
+                        tracing::error!("ssh lfs auth: {e:#}");
+                        Connection::fail(handle, channel, "keel: internal error").await;
+                    }
+                }
+                None => {
+                    Connection::fail(handle, channel, "keel: only git-upload-pack and git-receive-pack are supported").await;
+                }
+            }
+            return Ok(());
+        };
+        // What wouldn't be allowed anyway is refused at once, without waiting:
+        // refusals never hold a slot, as telling them takes as long as the
+        // client likes.
+        if let Err(refusal) = self.authorize(&request).await {
+            return refuse(handle, channel, refusal).await;
+        }
+        let Some(account) = self.account() else { return Err(SignedOut) };
+        let slot = match git.slot(account, self.address, self.usage.busy()).await {
+            Ok(slot) => slot,
+            Err(refusal) => {
+                tracing::info!(?account, address = %self.address, "refused an SSH git command: {refusal}");
+                Connection::fail(handle, channel, refusal).await;
+                return Ok(());
+            }
+        };
+        // Its turn came, maybe after a while: whether the key still signs in
+        // and what it may do are decided again, just before git starts.
+        let target = match self.authorize(&request).await {
+            Ok(target) => target,
+            Err(refusal) => {
+                drop(slot);
+                return refuse(handle, channel, refusal).await;
+            }
+        };
+        if let Err(e) = self.start_git(channel, request.service, target, protocol, handle, stdin, slot).await {
+            tracing::error!("ssh exec: {e:#}");
+            Connection::fail(handle, channel, "keel: internal error").await;
+        }
+        Ok(())
+    }
+
+    /// Whether the key still signs in and may run `request`: the repository
+    /// (or wiki) to run git for, or why not.
+    async fn authorize(&mut self, request: &GitRequest) -> Result<keel_core::GitTarget, Refusal> {
+        let decided = async {
+            // russh only opens sessions after signing in; this checks anyway.
+            if self.user.is_none() && self.deploy_key.is_none() {
+                return Ok(Err(Refusal::Say("keel: authentication required".into())));
+            }
+            if !self.still_signed_in().await? {
+                return Ok(Err(Refusal::SignedOut));
+            }
+            let target = self.core.git_target(&request.owner, &request.repo).await?;
+            let needed = if request.service.is_write() { Access::Write } else { Access::Read };
+            let access = match &target {
+                Some(t) => self.access(&t.repo, t.wiki).await?,
+                None => Access::None,
+            };
+            let target = match target {
+                Some(t) if access >= needed => t,
+                Some(t) if access == Access::Read => return Ok(Err(Refusal::Say(self.refusal(&t.repo).into()))),
+                _ => return Ok(Err(Refusal::Say("keel: repository not found".into()))),
+            };
+            if request.service == Service::ReceivePack && !target.wiki && self.core.is_mirror(target.repo.id).await? {
+                return Ok(Err(Refusal::Say("keel: this repository is a mirror; push to the repository it mirrors".into())));
+            }
+            anyhow::Ok(Ok(target))
+        };
+        decided.await.unwrap_or_else(|e| {
+            tracing::error!("ssh exec: {e:#}");
+            Err(Refusal::Say("keel: internal error".into()))
+        })
+    }
+
+    /// Runs git for `target`, which the key may do (see
+    /// [`ExecSession::authorize`]), with the slot it waited for.
     async fn start_git(
         &self,
         channel: ChannelId,
-        request: GitRequest,
+        service: Service,
+        target: keel_core::GitTarget,
         protocol: Option<&str>,
         handle: &Handle,
         mut stdin_rx: mpsc::Receiver<Bytes>,
-        mut stop: oneshot::Receiver<()>,
-        git_limit: Arc<Semaphore>,
+        slot: GitSlot,
     ) -> anyhow::Result<()> {
-        // russh only opens sessions after signing in; this checks anyway.
-        if self.user.is_none() && self.deploy_key.is_none() {
-            Connection::fail(handle, channel, "keel: authentication required").await;
-            return Ok(());
-        }
-        let target = self.core.git_target(&request.owner, &request.repo).await?;
-        let needed = if request.service.is_write() { Access::Write } else { Access::Read };
-        let access = match &target {
-            Some(t) => self.access(&t.repo, t.wiki).await?,
-            None => Access::None,
-        };
-        let target = match target {
-            Some(t) if access >= needed => t,
-            Some(t) if access == Access::Read => {
-                Connection::fail(handle, channel, self.refusal(&t.repo)).await;
-                return Ok(());
-            }
-            _ => {
-                Connection::fail(handle, channel, "keel: repository not found").await;
-                return Ok(());
-            }
-        };
-
-        if request.service == Service::ReceivePack && !target.wiki && self.core.is_mirror(target.repo.id).await? {
-            Connection::fail(handle, channel, "keel: this repository is a mirror; push to the repository it mirrors").await;
-            return Ok(());
-        }
-
-        let _git_permit = tokio::select! {
-            p = git_limit.acquire_owned() => match p {
-                Ok(p) => p,
-                Err(_) => return Ok(()),
-            },
-            _ = &mut stop => return Ok(()),
-        };
-
-        let kind = if request.service.is_write() { "receive-pack" } else { "upload-pack" };
+        let kind = if service.is_write() { "receive-pack" } else { "upload-pack" };
         self.core.metrics().git_operation(kind, "ssh");
 
-        let session = match self.core.git_session(&target, request.service.is_write()).await {
+        let session = match self.core.git_session(&target, service.is_write()).await {
             Ok(Some(session)) => session,
             Ok(None) => {
+                drop(slot);
                 Connection::fail(handle, channel, "keel: this wiki has no pages yet; push to it or create one on the web").await;
                 return Ok(());
             }
             Err(keel_core::Error::Invalid(msg)) => {
+                drop(slot);
                 Connection::fail(handle, channel, &format!("keel: {msg}")).await;
                 return Ok(());
             }
             Err(e) => return Err(e.into()),
         };
-        let mut cmd = tokio::process::Command::from(git_command(request.service, &session.path, false, false, protocol));
+        let mut cmd = tokio::process::Command::from(git_command(service, &session.path, false, false, protocol));
+        if service == Service::UploadPack {
+            // git stops by itself when idle too, but only in protocols v0
+            // and v1 (v2 ignores `--timeout`), hence the watchdog below.
+            cmd.arg(format!("--timeout={}", slot.idle.as_secs().max(1)));
+        }
         // Branch protection, enforced by a pre-receive hook.
         cmd.envs(session.env);
         let before = session.before;
@@ -385,27 +909,40 @@ impl ExecSession {
             anyhow::bail!("git stdio not captured");
         };
 
+        let activity = Activity::new();
+        let input = activity.clone();
         tokio::spawn(async move {
             while let Some(chunk) = stdin_rx.recv().await {
                 if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
+                input.heard();
             }
             // Dropping stdin sends EOF to git.
         });
 
         let pusher = self.user.as_ref().map(|u| u.id);
-        let service = request.service;
-        let out = pump(stdout, handle.clone(), channel, None);
-        let err = pump(stderr, handle.clone(), channel, Some(1));
+        let out = pump(stdout, handle.clone(), channel, None, &activity);
+        let err = pump(stderr, handle.clone(), channel, Some(1), &activity);
         let done = async {
             let _ = tokio::join!(out, err);
             child.wait().await
         };
+        // A push is quiet while the client runs its pre-push hook.
+        let first = if service == Service::ReceivePack { slot.pre_push } else { slot.idle };
+        // (Once the channel closes, this is dropped, and with it `child`,
+        // which kills git.)
         let status = tokio::select! {
             status = done => status,
-            // Nobody to talk to any more: dropping `child` kills git.
-            _ = &mut stop => return Ok(()),
+            // Nothing went either way for too long (git's `--timeout`
+            // doesn't cover pushes, nor fetches in protocol v2): stop git,
+            // freeing its slot for someone else.
+            () = activity.idle_for(slot.idle, first) => {
+                drop(child);
+                drop(slot);
+                Connection::fail(handle, channel, GIT_IDLE).await;
+                return Ok(());
+            }
         };
         let code = match status {
             Ok(status) => status.code().unwrap_or(1) as u32,
@@ -414,14 +951,32 @@ impl ExecSession {
                 1
             }
         };
-        if code == 0
-            && service == Service::ReceivePack
-            && let Err(e) = self.core.after_receive(&target, pusher, before).await
-        {
-            tracing::warn!("after push: {e}");
+        if code == 0 && service == Service::ReceivePack {
+            // Recorded whatever the client does meanwhile (closing the
+            // channel would drop this, but not the task).
+            let core = self.core.clone();
+            let recorded = tokio::spawn(async move {
+                if let Err(e) = core.after_receive(&target, pusher, before).await {
+                    tracing::warn!("after push: {e}");
+                }
+            });
+            let _ = recorded.await;
         }
+        drop(slot);
         finish(handle, channel, code).await;
         Ok(())
+    }
+}
+
+/// Tells the client why its git command may not run (unless it's signed
+/// out: the caller then ends the connection).
+async fn refuse(handle: &Handle, channel: ChannelId, refusal: Refusal) -> Result<(), SignedOut> {
+    match refusal {
+        Refusal::SignedOut => Err(SignedOut),
+        Refusal::Say(message) => {
+            Connection::fail(handle, channel, &message).await;
+            Ok(())
+        }
     }
 }
 
@@ -432,6 +987,8 @@ impl Connection {
             user: self.user.clone(),
             deploy_key: self.deploy_key.clone(),
             fingerprint: self.fingerprint.clone(),
+            address: self.address,
+            usage: self.usage.clone(),
         }
     }
 
@@ -484,8 +1041,8 @@ impl Connection {
 }
 
 /// Copies a git output stream to the SSH channel (stdout, or stderr when
-/// `ext` is `Some(1)`).
-async fn pump(mut from: impl AsyncRead + Unpin, handle: Handle, channel: ChannelId, ext: Option<u32>) {
+/// `ext` is `Some(1)`), noting in `activity` what went through.
+async fn pump(mut from: impl AsyncRead + Unpin, handle: Handle, channel: ChannelId, ext: Option<u32>, activity: &Activity) {
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         let n = match from.read(&mut buf).await {
@@ -500,6 +1057,7 @@ async fn pump(mut from: impl AsyncRead + Unpin, handle: Handle, channel: Channel
         if sent.is_err() {
             return;
         }
+        activity.touch();
     }
 }
 
@@ -528,21 +1086,35 @@ impl russh::server::Handler for Connection {
             tracing::info!(user = %user.username, peer = ?self.peer, "ssh login");
             self.user = Some(user);
             self.fingerprint = Some(fingerprint);
-            if let Some(tx) = self.authed.take() {
-                let _ = tx.send(());
-            }
             return Ok(Auth::Accept);
         }
         if let Some(key) = self.core.deploy_key_by_fingerprint(&fingerprint).await? {
             tracing::info!(repo = key.repo_id, key = key.id, peer = ?self.peer, "ssh login with a deploy key");
             self.deploy_key = Some(key);
             self.fingerprint = Some(fingerprint);
-            if let Some(tx) = self.authed.take() {
-                let _ = tx.send(());
-            }
             return Ok(Auth::Accept);
         }
         Ok(Auth::reject())
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        let auth = self.snapshot();
+        let Some(account) = auth.account() else { return Ok(()) };
+        let Ok(place) = self.accounts.of(account).try_acquire_owned() else {
+            tracing::info!(?account, peer = ?self.peer, "too many SSH connections for this account");
+            // Not signed in as far as `watch` knows, so it's closed at its
+            // deadline if the client doesn't leave.
+            session.disconnect(Disconnect::TooManyConnections, TOO_MANY_CONNECTIONS, "en")?;
+            return Ok(());
+        };
+        self.place = Some(place);
+        // It's idle from now on until it runs something, and no longer has a
+        // deadline to sign in by.
+        self.usage.touch();
+        if let Some(signed_in) = self.signed_in.take() {
+            let _ = signed_in.send(auth);
+        }
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -582,6 +1154,7 @@ impl russh::server::Handler for Connection {
             session.channel_failure(channel)?;
             return Ok(());
         }
+        self.usage.touch();
         if !self.still_signed_in().await? {
             return self.sign_out(channel, session);
         }
@@ -593,9 +1166,18 @@ impl russh::server::Handler for Connection {
         };
         let handle = session.handle();
         let message = format!("Hi {name}! You've successfully authenticated, but keel does not provide shell access.\r\n");
+        let (running_tx, mut stop_rx) = oneshot::channel();
+        self.running.insert(channel, running_tx);
         tokio::spawn(async move {
-            let _ = handle.extended_data(channel, 1, message.into_bytes()).await;
-            finish(&handle, channel, 1).await;
+            let greet = async {
+                let _ = handle.extended_data(channel, 1, message.into_bytes()).await;
+                finish(&handle, channel, 1).await;
+            };
+            // Or until the channel closes, if the client doesn't read it.
+            tokio::select! {
+                () = greet => {}
+                _ = &mut stop_rx => {}
+            }
         });
         Ok(())
     }
@@ -611,47 +1193,29 @@ impl russh::server::Handler for Connection {
             session.channel_failure(channel)?;
             return Ok(());
         }
+        // The connection is in use (see `watch`).
+        self.usage.touch();
         session.channel_success(channel)?;
         let handle = session.handle();
         let command = String::from_utf8_lossy(data).into_owned();
         let protocol = self.protocol.get(&channel).cloned();
         let (stdin_tx, stdin_rx) = mpsc::channel::<Bytes>(16);
-        let (running_tx, stop_rx) = oneshot::channel();
+        let (running_tx, mut stop_rx) = oneshot::channel();
         self.stdin.insert(channel, stdin_tx);
         self.running.insert(channel, running_tx);
         let mut auth = self.snapshot();
-        let git_limit = self.git_limit.clone();
+        let git = self.git.clone();
         let revoked = self.revoked.clone();
         tokio::spawn(async move {
-            match auth.still_signed_in().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    Self::fail_and_disconnect(&handle, channel, &revoked, stop_rx).await;
-                    return;
-                }
-                Err(e) => {
-                    tracing::error!("ssh auth check: {e:#}");
-                    Self::fail(&handle, channel, "keel: internal error").await;
-                    return;
-                }
-            }
-            if let Some(lfs) = parse_lfs_command(&command) {
-                if let Err(e) = auth.lfs_authenticate(channel, lfs, &handle).await {
-                    tracing::error!("ssh lfs auth: {e:#}");
-                    Self::fail(&handle, channel, "keel: internal error").await;
-                }
-                return;
-            }
-            let Some(request) = parse_command(&command) else {
-                Self::fail(&handle, channel, "keel: only git-upload-pack and git-receive-pack are supported").await;
-                return;
+            // Once the channel closes there's nobody to answer: dropping the
+            // command then also stops what it waits for (its turn, git, or
+            // the client reading what it's told), and frees its slot.
+            let ran = tokio::select! {
+                ran = auth.run(&command, protocol.as_deref(), &git, &handle, channel, stdin_rx) => ran,
+                _ = &mut stop_rx => return,
             };
-            if let Err(e) = auth
-                .start_git(channel, request, protocol.as_deref(), &handle, stdin_rx, stop_rx, git_limit)
-                .await
-            {
-                tracing::error!("ssh exec: {e:#}");
-                Self::fail(&handle, channel, "keel: internal error").await;
+            if let Err(SignedOut) = ran {
+                Self::fail_and_disconnect(&handle, channel, &revoked, stop_rx).await;
             }
         });
         Ok(())
@@ -693,6 +1257,7 @@ fn push_refusal(repo: &keel_core::Repo) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     #[test]
     fn parses_git_commands() {
@@ -729,5 +1294,647 @@ mod tests {
         assert!(!channels.start(98), "not open");
         channels.close(0);
         assert!(channels.open(99));
+    }
+
+    #[test]
+    fn addresses_are_counted_per_host() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(counted_as(ip("203.0.113.7")), ip("203.0.113.7"));
+        assert_eq!(counted_as(ip("::ffff:203.0.113.7")), ip("203.0.113.7"));
+        assert_eq!(counted_as(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+
+        let addresses = Shares::new(2);
+        let enter = |s: &str| addresses.of(counted_as(ip(s))).try_acquire_owned().ok();
+        let first = enter("2001:db8::1").unwrap();
+        let _second = enter("2001:db8::ffff:2").unwrap();
+        assert!(enter("2001:db8::3").is_none(), "the same /64");
+        let other = enter("2001:db8:0:1::1").expect("another /64");
+        drop(first);
+        let _third = enter("2001:db8::3").unwrap();
+        drop(other);
+        let _fourth = enter("2001:db8:0:2::1").unwrap();
+        assert_eq!(addresses.shares.lock().unwrap().len(), 2, "the /64 nobody uses any more is forgotten");
+    }
+
+    #[tokio::test]
+    async fn git_slots_are_counted_per_account_and_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let limits = Limits { git: 3, git_per_account: 1, git_per_address: 2, git_wait: Duration::from_millis(100), ..RELAXED };
+        let git = GitLimits::new(&limits);
+        let usage = Usage::new();
+        let slot = |account, address| git.slot(account, ip(address), usage.busy());
+        let ada = slot(Account::User(1), "192.0.2.1").await.unwrap();
+        assert_eq!(slot(Account::User(1), "192.0.2.2").await.err(), Some(TOO_MANY_GIT), "from anywhere");
+        let bob = slot(Account::User(2), "192.0.2.1").await.unwrap();
+        assert_eq!(slot(Account::Repo(1), "192.0.2.1").await.err(), Some(TOO_MANY_GIT_HERE));
+        let carol = slot(Account::Repo(1), "192.0.2.2").await.unwrap();
+        assert_eq!(slot(Account::User(3), "192.0.2.3").await.err(), Some(GIT_BUSY));
+        assert!(usage.idle_since().is_none(), "busy while git runs");
+        drop((ada, bob, carol));
+        assert!(usage.idle_since().is_some(), "refusals don't keep it busy");
+        let _dan = slot(Account::User(4), "192.0.2.4").await.unwrap();
+        assert_eq!(git.accounts.shares.lock().unwrap().len(), 1, "accounts with nothing running are forgotten");
+        assert_eq!(git.addresses.shares.lock().unwrap().len(), 1, "so are addresses");
+    }
+
+    /// Limits that stay out of a test's way; each test shortens what it's
+    /// about.
+    const RELAXED: Limits = Limits {
+        connections: 16,
+        connections_per_address: 16,
+        connections_per_account: 16,
+        pre_auth: Duration::from_secs(30),
+        connection_idle: Duration::from_secs(30),
+        signed_in_check: Duration::from_secs(30),
+        git: 8,
+        git_per_account: 8,
+        git_per_address: 8,
+        git_wait: Duration::from_secs(30),
+        git_idle: Duration::from_secs(30),
+        pre_push: Duration::from_secs(30),
+    };
+    /// Longer than anything a test waits for.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    struct Keel {
+        core: Core,
+        addr: SocketAddr,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A keel with its SSH server on 127.0.0.1.
+    async fn keel(limits: Limits) -> Keel {
+        let dir = tempfile::tempdir().unwrap();
+        let config = keel_core::Config { data_dir: dir.path().to_owned(), ..Default::default() };
+        let core = Core::open(config).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        tokio::spawn(run(core.clone(), key, listener, limits));
+        Keel { core, addr, _dir: dir }
+    }
+
+    /// Signs `name` up, with an SSH key (the first account is the
+    /// administrator).
+    async fn account(core: &Core, name: &str) -> (User, Arc<PrivateKey>) {
+        let user = core.register(name, &format!("{name}@example.com"), &format!("password-{name}")).await.unwrap();
+        let mut seed = [0; 32];
+        seed[..name.len()].copy_from_slice(name.as_bytes());
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+        core.add_ssh_key(user.id, name, &key.public_key().to_openssh().unwrap()).await.unwrap();
+        (user, Arc::new(key))
+    }
+
+    struct Client;
+
+    impl russh::client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, _: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// A client that notes why the server disconnected it.
+    struct Told(Arc<Mutex<Option<String>>>);
+
+    impl russh::client::Handler for Told {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, _: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        async fn disconnected(&mut self, reason: russh::client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+            match reason {
+                russh::client::DisconnectReason::ReceivedDisconnect(info) => {
+                    *self.0.lock().unwrap() = Some(info.message);
+                    Ok(())
+                }
+                russh::client::DisconnectReason::Error(e) => Err(e),
+            }
+        }
+    }
+
+    /// Waits until the server closed `ssh`.
+    async fn closed<H: russh::client::Handler>(ssh: &russh::client::Handle<H>) {
+        while !ssh.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn sign_in(addr: SocketAddr, key: &Arc<PrivateKey>) -> russh::client::Handle<Client> {
+        let config = Arc::new(russh::client::Config::default());
+        let mut ssh = russh::client::connect(config, addr, Client).await.unwrap();
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        assert!(ssh.authenticate_publickey("git", key).await.unwrap().success());
+        ssh
+    }
+
+    /// Signs in with a client that never makes room for anything the server
+    /// sends on its channels (a zero window), so nothing it's told arrives.
+    async fn sign_in_not_reading(addr: SocketAddr, key: &Arc<PrivateKey>) -> russh::client::Handle<Client> {
+        let config = Arc::new(russh::client::Config { window_size: 0, ..Default::default() });
+        let mut ssh = russh::client::connect(config, addr, Client).await.unwrap();
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        assert!(ssh.authenticate_publickey("git", key).await.unwrap().success());
+        ssh
+    }
+
+    async fn exec(ssh: &russh::client::Handle<Client>, command: &str) -> Channel<russh::client::Msg> {
+        let channel = ssh.channel_open_session().await.unwrap();
+        channel.exec(true, command).await.unwrap();
+        channel
+    }
+
+    /// Signs in over a connection from `local` (an address on the loopback
+    /// network).
+    async fn sign_in_from(local: [u8; 4], addr: SocketAddr, key: &Arc<PrivateKey>) -> russh::client::Handle<Client> {
+        let config = Arc::new(russh::client::Config::default());
+        let stream = connect_from(local, addr).await;
+        let mut ssh = russh::client::connect_stream(config, stream, Client).await.unwrap();
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        assert!(ssh.authenticate_publickey("git", key).await.unwrap().success());
+        ssh
+    }
+
+    /// Waits for git's first output on `channel`.
+    async fn git_started(channel: &mut Channel<russh::client::Msg>) {
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { .. }) => return,
+                Some(russh::ChannelMsg::ExtendedData { data, .. }) => panic!("{}", String::from_utf8_lossy(&data)),
+                Some(russh::ChannelMsg::ExitStatus { exit_status }) => panic!("exited with {exit_status}"),
+                Some(_) => {}
+                None => panic!("closed"),
+            }
+        }
+    }
+
+    /// What a command wrote (from now on), and its exit status.
+    #[derive(Debug, Default)]
+    struct Outcome {
+        stdout: Vec<u8>,
+        stderr: String,
+        status: Option<u32>,
+    }
+
+    async fn outcome(channel: &mut Channel<russh::client::Msg>) -> Outcome {
+        let mut outcome = Outcome::default();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => outcome.stdout.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, .. } => outcome.stderr.push_str(&String::from_utf8_lossy(&data)),
+                russh::ChannelMsg::ExitStatus { exit_status } => outcome.status = Some(exit_status),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// Reads until the server closes the connection: what it sent.
+    async fn read_to_close(from: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+        let mut sent = Vec::new();
+        // A reset (closing with what we sent unread) ends it too.
+        let _ = from.read_to_end(&mut sent).await;
+        sent
+    }
+
+    async fn connect_from(local: [u8; 4], addr: SocketAddr) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((local, 0))).unwrap();
+        socket.connect(addr).await.unwrap()
+    }
+
+    /// A connection that never signs in is closed at its deadline, which
+    /// counts from when it was accepted (russh would wait ten minutes for
+    /// the client's version line first), and its slot is free again.
+    #[tokio::test]
+    async fn silent_connections_are_closed_at_the_deadline() {
+        let keel = keel(Limits { connections: 1, pre_auth: Duration::from_millis(500), ..RELAXED }).await;
+        let connected = tokio::time::Instant::now();
+        let mut silent = tokio::net::TcpStream::connect(keel.addr).await.unwrap();
+        let mut hello = [0; 8];
+        silent.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"SSH-2.0-");
+        let mut refused = tokio::net::TcpStream::connect(keel.addr).await.unwrap();
+        assert_eq!(timeout(PATIENCE, read_to_close(&mut refused)).await.unwrap(), b"", "only one slot");
+
+        timeout(PATIENCE, read_to_close(&mut silent)).await.expect("closed at the deadline");
+        assert!(connected.elapsed() >= Duration::from_millis(500));
+        let mut next = tokio::net::TcpStream::connect(keel.addr).await.unwrap();
+        timeout(PATIENCE, next.read_exact(&mut hello)).await.unwrap().unwrap();
+        assert_eq!(&hello, b"SSH-2.0-", "the slot is free again");
+    }
+
+    /// A client that says hello and then stalls the key exchange (sending
+    /// SSH_MSG_IGNORE, which also resets russh's inactivity timer, and
+    /// during which russh doesn't act on `Handle::disconnect`) is cut off
+    /// at the deadline too.
+    #[tokio::test]
+    async fn stalled_handshakes_are_closed_at_the_deadline() {
+        let keel = keel(Limits { pre_auth: Duration::from_millis(500), ..RELAXED }).await;
+        let connected = tokio::time::Instant::now();
+        let (mut from, mut to) = tokio::net::TcpStream::connect(keel.addr).await.unwrap().into_split();
+        to.write_all(b"SSH-2.0-stalling\r\n").await.unwrap();
+        let stall = tokio::spawn(async move {
+            // SSH_MSG_IGNORE with an empty string, unencrypted.
+            const IGNORE: [u8; 16] = [0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            while to.write_all(&IGNORE).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let sent = timeout(PATIENCE, read_to_close(&mut from)).await.expect("closed at the deadline");
+        assert!(connected.elapsed() >= Duration::from_millis(500));
+        assert!(sent.starts_with(b"SSH-2.0-keel\r\n"));
+        stall.abort();
+    }
+
+    /// Waiting for a git slot ends: with a clear refusal if none frees up.
+    #[tokio::test]
+    async fn waiting_for_git_is_bounded() {
+        let keel = keel(Limits { git: 1, git_wait: Duration::from_millis(500), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut holding).await;
+
+        let bob_ssh = sign_in(keel.addr, &bob_key).await;
+        let asked = tokio::time::Instant::now();
+        let mut waiting = exec(&bob_ssh, "git-upload-pack 'ada/engine.git'").await;
+        let refused = timeout(PATIENCE, outcome(&mut waiting)).await.expect("not waiting forever");
+        assert!(asked.elapsed() >= Duration::from_millis(500));
+        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.status, Some(1));
+        assert!(refused.stderr.contains("the server is busy"), "{}", refused.stderr);
+    }
+
+    /// One account can't take every git slot.
+    #[tokio::test]
+    async fn git_slots_are_limited_per_account() {
+        let keel = keel(Limits { git: 4, git_per_account: 1, git_wait: Duration::from_millis(500), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut holding).await;
+
+        let mut another = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        let refused = timeout(PATIENCE, outcome(&mut another)).await.expect("not waiting forever");
+        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.status, Some(1));
+        assert!(refused.stderr.contains("too many git commands"), "{}", refused.stderr);
+
+        let bob_ssh = sign_in(keel.addr, &bob_key).await;
+        let mut others = exec(&bob_ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut others)).await.expect("others still get in");
+    }
+
+    /// A deploy key's git commands count as those of the person who added
+    /// it, so adding keys doesn't add slots.
+    #[tokio::test]
+    async fn deploy_keys_share_their_creators_git_slots() {
+        let keel = keel(Limits { git_per_account: 1, git_wait: Duration::from_millis(500), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let deploy = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[42; 32])));
+        let openssh = deploy.public_key().to_openssh().unwrap();
+        keel.core.add_deploy_key(&engine, &ada, "ci", &openssh, false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut holding).await;
+
+        let ci = sign_in(keel.addr, &deploy).await;
+        let mut fetch = exec(&ci, "git-upload-pack 'ada/engine.git'").await;
+        let refused = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
+        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.status, Some(1));
+        assert!(refused.stderr.contains("too many git commands"), "{}", refused.stderr);
+
+        let bob_ssh = sign_in(keel.addr, &bob_key).await;
+        let mut others = exec(&bob_ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut others)).await.expect("others still get in");
+    }
+
+    /// Nor can one host take every git slot, with however many accounts.
+    #[tokio::test]
+    async fn git_slots_are_limited_per_address() {
+        let keel = keel(Limits { git_per_address: 1, git_wait: Duration::from_millis(500), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        let (_, carol_key) = account(&keel.core, "carol").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut holding).await;
+
+        let bob_ssh = sign_in_from([127, 0, 0, 1], keel.addr, &bob_key).await;
+        let mut fetch = exec(&bob_ssh, "git-upload-pack 'ada/engine.git'").await;
+        let refused = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
+        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.status, Some(1));
+        assert!(refused.stderr.contains("from your address"), "{}", refused.stderr);
+
+        let carol_ssh = sign_in_from([127, 0, 0, 2], keel.addr, &carol_key).await;
+        let mut elsewhere = exec(&carol_ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut elsewhere)).await.expect("other hosts still get in");
+    }
+
+    /// With the real shares, one person with a deploy key, or one host with
+    /// several accounts, gets only so far: others still get in.
+    #[tokio::test]
+    async fn one_person_or_host_takes_only_a_share_of_git_slots() {
+        let shares = Limits { git: MAX_SSH_GIT, git_per_account: MAX_GIT_PER_ACCOUNT, git_per_address: MAX_GIT_PER_ADDRESS, ..RELAXED };
+        let keel = keel(Limits { git_wait: Duration::from_millis(500), ..shares }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let deploy = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[42; 32])));
+        let openssh = deploy.public_key().to_openssh().unwrap();
+        keel.core.add_deploy_key(&engine, &ada, "ci", &openssh, false).await.unwrap();
+        let ada_ssh = sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await;
+        let mut holding = Vec::new();
+        for _ in 0..MAX_GIT_PER_ACCOUNT {
+            let mut fetch = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+            git_started(&mut fetch).await;
+            holding.push(fetch);
+        }
+
+        let ci = sign_in_from([127, 0, 0, 2], keel.addr, &deploy).await;
+        let mut fetch = exec(&ci, "git-upload-pack 'ada/engine.git'").await;
+        let ci = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
+        assert!(ci.stderr.contains("too many git commands"), "{}", ci.stderr);
+        let bob_here = sign_in_from([127, 0, 0, 1], keel.addr, &bob_key).await;
+        let mut fetch = exec(&bob_here, "git-upload-pack 'ada/engine.git'").await;
+        let here = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
+        assert!(here.stderr.contains("from your address"), "{}", here.stderr);
+
+        let bob_there = sign_in_from([127, 0, 0, 3], keel.addr, &bob_key).await;
+        let mut fetch = exec(&bob_there, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut fetch)).await.expect("others still get in");
+    }
+
+    /// A git command that sends and receives nothing for too long is
+    /// stopped, which frees its slot. (In protocol v2, which git's own
+    /// `--timeout` doesn't cover.)
+    #[tokio::test]
+    async fn idle_git_commands_are_stopped() {
+        let keel = keel(Limits { git: 1, git_idle: Duration::from_millis(500), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let started = tokio::time::Instant::now();
+        let mut idle = ada_ssh.channel_open_session().await.unwrap();
+        idle.set_env(true, "GIT_PROTOCOL", "version=2").await.unwrap();
+        idle.exec(true, "git-upload-pack 'ada/engine.git'").await.unwrap();
+        git_started(&mut idle).await;
+        let bob_ssh = sign_in(keel.addr, &bob_key).await;
+        let mut next = exec(&bob_ssh, "git-upload-pack 'ada/engine.git'").await;
+
+        let stopped = timeout(PATIENCE, outcome(&mut idle)).await.expect("stopped");
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert_eq!(stopped.status, Some(1));
+        assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
+        timeout(PATIENCE, git_started(&mut next)).await.expect("the next one gets the slot");
+    }
+
+    /// A push may be quiet for a while before the client sends anything: it
+    /// runs its pre-push hook (Git LFS's uploads the large files) once
+    /// receive-pack advertised its refs. That's allowed, up to a point; once
+    /// the client started sending, the usual idle limit applies.
+    #[tokio::test]
+    async fn pushes_may_take_a_while_to_start() {
+        let keel = keel(Limits { git_idle: Duration::from_millis(300), pre_push: Duration::from_secs(3), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut push = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
+        git_started(&mut push).await;
+        // A slow hook, then nothing to push after all.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        push.data(&b"0000"[..]).await.unwrap();
+        push.eof().await.unwrap();
+        let pushed = timeout(PATIENCE, outcome(&mut push)).await.expect("done");
+        assert_eq!(pushed.status, Some(0), "{}", pushed.stderr);
+
+        let mut stalled = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
+        git_started(&mut stalled).await;
+        let advertised = tokio::time::Instant::now();
+        let stopped = timeout(PATIENCE, outcome(&mut stalled)).await.expect("stopped");
+        assert!(advertised.elapsed() >= Duration::from_secs(2), "{:?}", advertised.elapsed());
+        assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
+
+        let mut stalled = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
+        git_started(&mut stalled).await;
+        // Half a line, then nothing.
+        stalled.data(&b"00"[..]).await.unwrap();
+        let sent = tokio::time::Instant::now();
+        let stopped = timeout(PATIENCE, outcome(&mut stalled)).await.expect("stopped");
+        assert!(sent.elapsed() < Duration::from_secs(2), "{:?}", sent.elapsed());
+        assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
+    }
+
+    /// Git commands that keep going (here protocol v2 requests, which git's
+    /// own `--timeout` doesn't cover) run as long as they like.
+    #[tokio::test]
+    async fn active_git_commands_keep_running() {
+        let keel = keel(Limits { git_idle: Duration::from_secs(1), ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut channel = ada_ssh.channel_open_session().await.unwrap();
+        channel.set_env(true, "GIT_PROTOCOL", "version=2").await.unwrap();
+        channel.exec(true, "git-upload-pack 'ada/engine.git'").await.unwrap();
+        let mut requests = channel.make_writer();
+        let started = tokio::time::Instant::now();
+        let client = tokio::spawn(async move {
+            // For three times the idle limit, then the end of the session.
+            for _ in 0..30 {
+                requests.write_all(b"0014command=ls-refs\n0000").await.unwrap();
+                requests.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            requests.write_all(b"0000").await.unwrap();
+            requests.flush().await.unwrap();
+        });
+        let done = timeout(PATIENCE, outcome(&mut channel)).await.expect("done");
+        assert!(started.elapsed() >= Duration::from_secs(3));
+        assert_eq!(done.status, Some(0), "{}", done.stderr);
+        client.await.unwrap();
+    }
+
+    /// Whether a git command may run is decided when it gets its slot, not
+    /// when it starts waiting for one: meanwhile, its access may be gone or
+    /// its account disabled.
+    #[tokio::test]
+    async fn git_commands_are_authorized_when_they_get_their_slot() {
+        let keel = keel(Limits { git: 1, ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (bob, bob_key) = account(&keel.core, "bob").await;
+        let (carol, carol_key) = account(&keel.core, "carol").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        keel.core.set_collaborator(&engine, "bob", Access::Write).await.unwrap();
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut holding).await;
+
+        let bob_ssh = sign_in(keel.addr, &bob_key).await;
+        let mut push = exec(&bob_ssh, "git-receive-pack 'ada/engine.git'").await;
+        let carol_ssh = sign_in(keel.addr, &carol_key).await;
+        let mut fetch = exec(&carol_ssh, "git-upload-pack 'ada/engine.git'").await;
+        // Both wait for the slot (there's no telling when they started to).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        keel.core.remove_collaborator(engine.id, bob.id).await.unwrap();
+        keel.core.set_disabled(&ada, &carol, true).await.unwrap();
+        holding.close().await.unwrap();
+
+        let push = timeout(PATIENCE, outcome(&mut push)).await.expect("push answered");
+        assert!(push.stdout.is_empty(), "git ran");
+        assert_eq!(push.status, Some(1));
+        assert!(push.stderr.contains("permission to push"), "{}", push.stderr);
+        let fetch = timeout(PATIENCE, outcome(&mut fetch)).await.expect("fetch answered");
+        assert!(fetch.stdout.is_empty(), "git ran");
+        assert!(fetch.stderr.contains("no longer accepted"), "{}", fetch.stderr);
+    }
+
+    /// Refusals hold no git slot while they're being told, so a client that
+    /// never reads them can't keep slots that way: neither with refusals
+    /// decided before waiting (a repository that doesn't exist), nor with
+    /// ones decided when the command's turn came (access lost meanwhile).
+    #[tokio::test]
+    async fn refusals_hold_no_git_slot() {
+        let keel = keel(Limits { git: 1, ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, mallory_key) = account(&keel.core, "mallory").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let mallory = sign_in_not_reading(keel.addr, &mallory_key).await;
+        let mut unread = Vec::new();
+        for _ in 0..3 {
+            unread.push(exec(&mallory, "git-upload-pack 'nobody/nothing.git'").await);
+        }
+        let ada_ssh = sign_in(keel.addr, &ada_key).await;
+        let mut holding = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut holding)).await.expect("a slot is free");
+
+        unread.push(exec(&mallory, "git-upload-pack 'ada/engine.git'").await);
+        // Mallory's fetch waits for the slot (there's no telling when it
+        // started to), then the repository goes private.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        keel.core.update_repo(engine.id, "", true).await.unwrap();
+        holding.close().await.unwrap();
+        let mut next = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut next)).await.expect("the slot is free again");
+    }
+
+    /// One address can only have so many connections at once, signing in or
+    /// signed in; other addresses still get in.
+    #[tokio::test]
+    async fn connections_are_limited_per_address() {
+        let keel = keel(Limits { connections_per_address: 2, ..RELAXED }).await;
+        let (_, ada_key) = account(&keel.core, "ada").await;
+        let mut hello = [0; 8];
+        let mut first = connect_from([127, 0, 0, 1], keel.addr).await;
+        first.read_exact(&mut hello).await.unwrap();
+        let _ada = sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await;
+
+        let mut third = connect_from([127, 0, 0, 1], keel.addr).await;
+        assert_eq!(timeout(PATIENCE, read_to_close(&mut third)).await.unwrap(), b"", "refused");
+        let mut elsewhere = connect_from([127, 0, 0, 2], keel.addr).await;
+        timeout(PATIENCE, elsewhere.read_exact(&mut hello)).await.unwrap().unwrap();
+        assert_eq!(&hello, b"SSH-2.0-");
+    }
+
+    /// Signs in as `key` with a client that notes why it's turned away, if
+    /// it is: then once the server closed the connection.
+    async fn try_sign_in(addr: SocketAddr, key: &Arc<PrivateKey>) -> (russh::client::Handle<Told>, Arc<Mutex<Option<String>>>) {
+        let told = Arc::new(Mutex::new(None));
+        let config = Arc::new(russh::client::Config::default());
+        let mut ssh = russh::client::connect(config, addr, Told(told.clone())).await.unwrap();
+        let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
+        let signed_in = ssh.authenticate_publickey("git", key).await.is_ok_and(|a| a.success());
+        if signed_in && ssh.channel_open_session().await.is_ok() {
+            return (ssh, told);
+        }
+        timeout(PATIENCE, closed(&ssh)).await.expect("closed");
+        (ssh, told)
+    }
+
+    /// One account can only have so many connections signed in at once,
+    /// those of the deploy keys it added included; others still get in.
+    #[tokio::test]
+    async fn connections_are_limited_per_account() {
+        let keel = keel(Limits { connections_per_account: 2, ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let deploy = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[42; 32])));
+        let openssh = deploy.public_key().to_openssh().unwrap();
+        keel.core.add_deploy_key(&engine, &ada, "ci", &openssh, false).await.unwrap();
+        let first = sign_in(keel.addr, &ada_key).await;
+        let _second = sign_in(keel.addr, &deploy).await;
+
+        let (third, told) = try_sign_in(keel.addr, &ada_key).await;
+        assert!(third.is_closed(), "turned away");
+        let told = told.lock().unwrap().clone().unwrap_or_default();
+        assert!(told.contains("too many SSH connections"), "{told}");
+        let _bob = sign_in(keel.addr, &bob_key).await;
+
+        first.disconnect(Disconnect::ByApplication, "", "en").await.unwrap();
+        timeout(PATIENCE, async {
+            while try_sign_in(keel.addr, &ada_key).await.0.is_closed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("in again once one closed");
+    }
+
+    /// A connection that runs no command for a while is closed, however it
+    /// answers keepalives (also when all it does is not read what it was
+    /// told); one that runs git isn't, until it's done.
+    #[tokio::test]
+    async fn idle_connections_are_closed() {
+        let idle = Duration::from_millis(500);
+        let keel = keel(Limits { connection_idle: idle, ..RELAXED }).await;
+        let (ada, ada_key) = account(&keel.core, "ada").await;
+        let (_, mallory_key) = account(&keel.core, "mallory").await;
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let signed_in = tokio::time::Instant::now();
+        let quiet = sign_in(keel.addr, &ada_key).await;
+        let unread = sign_in_not_reading(keel.addr, &mallory_key).await;
+        let _refused = exec(&unread, "git-upload-pack 'nobody/nothing.git'").await;
+        let busy = sign_in(keel.addr, &ada_key).await;
+        let mut fetch = exec(&busy, "git-upload-pack 'ada/engine.git'").await;
+        git_started(&mut fetch).await;
+
+        timeout(PATIENCE, closed(&quiet)).await.expect("closed");
+        assert!(signed_in.elapsed() >= idle);
+        timeout(PATIENCE, closed(&unread)).await.expect("closed too");
+        assert!(!busy.is_closed(), "closed while git ran");
+        fetch.close().await.unwrap();
+        timeout(PATIENCE, closed(&busy)).await.expect("closed once done");
+    }
+
+    /// Disabling an account (or removing its key) ends its connections too,
+    /// also ones that are just running git.
+    #[tokio::test]
+    async fn connections_of_signed_out_keys_are_closed() {
+        let keel = keel(Limits { signed_in_check: Duration::from_millis(300), ..RELAXED }).await;
+        let (ada, _) = account(&keel.core, "ada").await;
+        let (mallory, mallory_key) = account(&keel.core, "mallory").await;
+        keel.core.create_repo(&mallory, "own", "", false).await.unwrap();
+        let quiet = sign_in(keel.addr, &mallory_key).await;
+        let busy = sign_in(keel.addr, &mallory_key).await;
+        let mut fetch = exec(&busy, "git-upload-pack 'mallory/own.git'").await;
+        git_started(&mut fetch).await;
+        keel.core.set_disabled(&ada, &mallory, true).await.unwrap();
+        timeout(PATIENCE, closed(&quiet)).await.expect("closed");
+        timeout(PATIENCE, closed(&busy)).await.expect("closed, git and all");
     }
 }

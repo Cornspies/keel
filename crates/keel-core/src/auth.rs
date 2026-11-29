@@ -5,14 +5,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_HASH_WAITERS: usize = 64;
+/// How long a password check waits for its turn before giving up.
+pub(crate) const HASH_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Password hashes running at once: one per CPU. Each takes about 19 MiB
 /// and tens of milliseconds, and without a limit a flood of sign-in attempts
 /// (which needs no account) would run hundreds at once on the blocking pool
 /// and exhaust memory. Excess ones wait their turn instead, up to a queue cap.
-const MAX_PASSWORD_BYTES: usize = 1024;
-const MAX_HASH_WAITERS: usize = 64;
-const HASH_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 fn hashing() -> &'static tokio::sync::Semaphore {
     static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     PERMITS.get_or_init(|| tokio::sync::Semaphore::new(hashing_permits()))
@@ -20,6 +21,12 @@ fn hashing() -> &'static tokio::sync::Semaphore {
 
 fn hashing_permits() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// Takes every turn to hash, so password checks wait until it's dropped.
+#[cfg(test)]
+pub(crate) async fn hold_hashing() -> tokio::sync::SemaphorePermit<'static> {
+    hashing().acquire_many(hashing_permits() as u32).await.expect("never closed")
 }
 
 async fn acquire_hash_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
@@ -42,33 +49,42 @@ async fn acquire_hash_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'s
     }
 }
 
-/// Argon2id is deliberately slow, so it runs on the blocking pool.
+/// Argon2id is deliberately slow, so it runs on the blocking pool, in turn.
+/// The turn goes along: a request that ends (its client went away, say)
+/// doesn't stop the hash, so it mustn't let another start beside it.
+async fn run_hash<T: Send + 'static>(hash: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    let permit = acquire_hash_permit().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash()
+    })
+    .await?
+}
+
 pub(crate) async fn hash_password(password: String) -> anyhow::Result<String> {
     if password.len() > MAX_PASSWORD_BYTES {
         anyhow::bail!("password too long");
     }
-    let _permit = acquire_hash_permit().await?;
-    tokio::task::spawn_blocking(move || {
+    run_hash(move || {
         Argon2::default()
             .hash_password(password.as_bytes())
             .map(|h| h.to_string())
             .map_err(|e| anyhow::anyhow!("hashing password: {e}"))
     })
-    .await?
+    .await
 }
 
 pub(crate) async fn verify_password(password: String, hash: String) -> anyhow::Result<bool> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Ok(false);
     }
-    let _permit = acquire_hash_permit().await?;
-    tokio::task::spawn_blocking(move || {
+    run_hash(move || {
         let parsed = PasswordHash::new(&hash).map_err(|e| anyhow::anyhow!("bad hash: {e}"))?;
         Ok(Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .is_ok())
     })
-    .await?
+    .await
 }
 
 /// A random 256-bit token, URL-safe base64 encoded.
@@ -97,5 +113,27 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(all);
         assert!(!waiting.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn ended_checks_keep_their_turn() {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let check = tokio::spawn(run_hash(move || {
+            let _ = started.send(());
+            let _ = finished.recv();
+            Ok(())
+        }));
+        running.await.unwrap();
+        // The request ends, say because its client went away, but its hash
+        // runs on: that turn isn't free for another one yet...
+        check.abort();
+        assert!(check.await.unwrap_err().is_cancelled());
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, hold_hashing()).await.is_err(), "turn given back while hashing");
+        // ...until the hash is done.
+        finish.send(()).unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        drop(tokio::time::timeout(wait, hold_hashing()).await.expect("turn never given back"));
     }
 }

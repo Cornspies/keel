@@ -1,6 +1,8 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use crate::auth::{hash_password, hash_token, new_token, verify_password};
+use crate::auth::{HASH_WAIT_TIMEOUT, hash_password, hash_token, new_token, verify_password};
 use crate::{Core, Result, invalid, now, validate_email, validate_username};
 
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
@@ -21,55 +23,248 @@ const MAX_LOGIN_FAILURES: usize = 10;
 const LOGIN_WINDOW_SECS: i64 = 15 * 60;
 const MAX_LOGIN_INPUT: usize = 254;
 pub(crate) const MAX_PASSWORD_INPUT: usize = 1024;
+/// How many names without an account have their wrong passwords
+/// remembered, besides any in use right then; see [`LoginFailures`].
+const MAX_UNKNOWN_LOGINS: usize = 100_000;
+/// How long a sign-in waits for the others in progress for the same
+/// account or name when they hold all of its tries: longer than a check
+/// waits for its turn to hash, so those are normally done by then.
+const LOGIN_WAIT: Duration = HASH_WAIT_TIMEOUT.saturating_add(Duration::from_secs(5));
 
 fn login_failure_key(raw: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(raw.as_bytes()).into()
 }
 
-/// Times of recent wrong passwords, keyed by SHA-256 of the lowercased
-/// account name in a bounded TTL cache.
-pub(crate) struct LoginFailures(moka::sync::Cache<[u8; 32], Vec<i64>>);
+/// Whose sign-ins count together.
+#[derive(Clone, Copy)]
+enum LoginKey {
+    /// An account, whichever of its name and email signs in: its id, and
+    /// when it was made, since SQLite gives the id of the newest account,
+    /// once deleted, to the next one.
+    Account(i64, i64),
+    /// A name or email without an account: SHA-256 of it with ASCII letters
+    /// lowercased, the only ones SQLite folds when looking it up.
+    Unknown([u8; 32]),
+}
 
-impl Default for LoginFailures {
-    fn default() -> Self {
-        Self(
-            moka::sync::Cache::builder()
-                .max_capacity(100_000)
-                .time_to_live(std::time::Duration::from_secs(LOGIN_WINDOW_SECS as u64))
-                .build(),
-        )
+/// The sign-ins with a password for one account or unknown name.
+#[derive(Default)]
+struct Attempts {
+    /// When wrong passwords were given, oldest first.
+    failed: Vec<i64>,
+    /// Sign-ins whose password is being checked, each holding a try.
+    checking: usize,
+    /// Wakes the sign-ins waiting for those; each holds a clone.
+    done: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Attempts {
+    /// Whether sign-ins are being checked or waiting.
+    fn busy(&self) -> bool {
+        self.checking > 0 || self.done.as_ref().is_some_and(|d| Arc::strong_count(d) > 1)
+    }
+
+    /// Nothing to remember: not busy, and no wrong password in the window.
+    fn idle(&self, now: i64) -> bool {
+        !self.busy() && self.failed.last().is_none_or(|&t| t <= now - LOGIN_WINDOW_SECS)
     }
 }
 
+/// Makes room in `map` for one more: once it has doubled since the last
+/// time (so this costs little per sign-in), drops what has nothing left to
+/// remember, and at `cap` all that isn't busy.
+fn make_room<K>(map: &mut HashMap<K, Attempts>, next: &mut usize, cap: usize, now: i64) {
+    if map.len() < *next {
+        return;
+    }
+    if map.len() >= cap {
+        map.retain(|_, a| a.busy());
+    } else {
+        map.retain(|_, a| !a.idle(now));
+    }
+    *next = if map.len() >= cap { 2 * map.len() } else { (2 * map.len()).max(1024).min(cap) };
+}
+
+/// Recent sign-ins with a password, to limit wrong ones. In memory: a
+/// restart forgets them, which is fine for slowing down guessing.
+///
+/// A sign-in holds one of the `MAX_LOGIN_FAILURES` tries while its
+/// password is checked, so parallel guesses can't get more. It counts as a
+/// failure only if the password was wrong: a right one clears the
+/// failures, and one that couldn't be checked (no turn to hash in time,
+/// say, or the request ended) gives its try back. A sign-in finding the
+/// tries left all held waits for those, rather than being refused as if
+/// they were wrong: parallel clones with the right password all get in.
+///
+/// Accounts are kept for the whole window, whatever else arrives: there
+/// are only as many as the database has. Names without an account count
+/// the same way, so that the answers don't tell which accounts exist, but
+/// anyone can make up any number of them: once there are
+/// `MAX_UNKNOWN_LOGINS`, those no sign-in is using right then are
+/// forgotten, failures and all. So made-up names can be told from
+/// accounts by giving each ten wrong passwords (locking the accounts out),
+/// then one each to `MAX_UNKNOWN_LOGINS` other names, then one more to
+/// each, all Argon2id checks. The other names do for a whole batch at
+/// once, so in a large one that's about eleven checks a name. Refusing new
+/// names when full instead would tell them apart at the first try.
+#[derive(Default)]
+pub(crate) struct LoginFailures {
+    /// By id and creation time; see [`LoginKey::Account`].
+    accounts: HashMap<(i64, i64), Attempts>,
+    unknown: HashMap<[u8; 32], Attempts>,
+    /// Sizes at which to make room again; see [`make_room`].
+    next_accounts: usize,
+    next_unknown: usize,
+}
+
+/// What a sign-in found when taking a try.
+enum Turn {
+    /// It holds one now.
+    Go,
+    /// Wrong passwords used them up: seconds until one is back.
+    Locked(i64),
+    /// Sign-ins in progress hold all that are left; completes when one of
+    /// them frees a try, or wrong passwords use up the last.
+    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+}
+
 impl LoginFailures {
-    /// Checks whether `key` is locked out; if not, atomically reserves a slot
-    /// for the in-flight attempt so concurrent bursts cannot slip past the cap.
-    fn reserve_or_locked(&self, key: &[u8; 32], now: i64) -> Option<i64> {
-        let mut times = self.0.get(key).unwrap_or_default();
-        times.retain(|&t| t > now - LOGIN_WINDOW_SECS);
-        if times.len() >= MAX_LOGIN_FAILURES {
-            self.0.insert(*key, times.clone());
-            return Some(times[0] + LOGIN_WINDOW_SECS - now);
+    fn attempts(&mut self, key: LoginKey, now: i64) -> &mut Attempts {
+        match key {
+            LoginKey::Account(id, made) => {
+                if !self.accounts.contains_key(&(id, made)) {
+                    make_room(&mut self.accounts, &mut self.next_accounts, usize::MAX, now);
+                }
+                self.accounts.entry((id, made)).or_default()
+            }
+            LoginKey::Unknown(name) => {
+                if !self.unknown.contains_key(&name) {
+                    make_room(&mut self.unknown, &mut self.next_unknown, MAX_UNKNOWN_LOGINS, now);
+                }
+                self.unknown.entry(name).or_default()
+            }
         }
-        times.push(now);
-        self.0.insert(*key, times);
-        None
     }
 
-    fn clear(&self, key: &[u8; 32]) {
-        self.0.invalidate(key);
+    /// Takes one of `key`'s tries for a sign-in whose password is about to
+    /// be checked.
+    fn take(&mut self, key: LoginKey, now: i64) -> Turn {
+        let a = self.attempts(key, now);
+        a.failed.retain(|&t| t > now - LOGIN_WINDOW_SECS);
+        if a.failed.len() >= MAX_LOGIN_FAILURES {
+            return Turn::Locked(a.failed[0] + LOGIN_WINDOW_SECS - now);
+        }
+        if a.failed.len() + a.checking >= MAX_LOGIN_FAILURES {
+            // In line before the lock is let go, so no try given back in
+            // between is missed.
+            let mut done = Box::pin(a.done.get_or_insert_default().clone().notified_owned());
+            done.as_mut().enable();
+            return Turn::Wait(done);
+        }
+        a.checking += 1;
+        Turn::Go
+    }
+
+    /// Ends a sign-in holding one of `key`'s tries: `Some(right)` once its
+    /// password was checked, `None` if it couldn't be.
+    fn finish(&mut self, key: LoginKey, right: Option<bool>, now: i64) {
+        let a = match key {
+            LoginKey::Account(id, made) => self.accounts.get_mut(&(id, made)),
+            LoginKey::Unknown(name) => self.unknown.get_mut(&name),
+        };
+        // Always there: entries are kept while busy.
+        let Some(a) = a else { return };
+        a.checking = a.checking.saturating_sub(1);
+        a.failed.retain(|&t| t > now - LOGIN_WINDOW_SECS);
+        match right {
+            Some(true) => a.failed.clear(),
+            Some(false) => a.failed.push(now),
+            None => {}
+        }
+        if let Some(done) = &a.done {
+            if right == Some(true) || a.failed.len() >= MAX_LOGIN_FAILURES {
+                // All tries are back, or none are left: news for everyone
+                // waiting.
+                done.notify_waiters();
+            } else if a.failed.len() + a.checking < MAX_LOGIN_FAILURES {
+                // One is free, for the first in line.
+                done.notify_one();
+            }
+        }
+        if a.idle(now) {
+            match key {
+                LoginKey::Account(id, made) => self.accounts.remove(&(id, made)),
+                LoginKey::Unknown(name) => self.unknown.remove(&name),
+            };
+        }
+    }
+
+    /// Forgets the wrong passwords given for a deleted account. Checks in
+    /// progress keep their tries, and what they find counts for it alone.
+    fn forget_account(&mut self, id: i64, made: i64, now: i64) {
+        if let Some(a) = self.accounts.get_mut(&(id, made)) {
+            a.failed.clear();
+            if a.idle(now) {
+                self.accounts.remove(&(id, made));
+            }
+        }
     }
 
     #[cfg(test)]
-    fn age_by(&self, secs: i64) {
-        let entries: Vec<([u8; 32], Vec<i64>)> = self.0.iter().map(|(k, v)| (*k, v)).collect();
-        for (k, mut times) in entries {
-            for t in &mut times {
-                *t -= secs;
-            }
-            self.0.insert(k, times);
+    fn age_by(&mut self, secs: i64) {
+        for a in self.accounts.values_mut().chain(self.unknown.values_mut()) {
+            a.failed.iter_mut().for_each(|t| *t -= secs);
         }
+    }
+}
+
+/// A try held while a sign-in's password is checked; see
+/// [`LoginFailures`]. Dropped before [`checked`](Self::checked), say
+/// because the check failed or the request ended, it's given back.
+struct LoginTry<'a> {
+    failures: &'a std::sync::Mutex<LoginFailures>,
+    key: LoginKey,
+    right: Option<bool>,
+}
+
+impl<'a> LoginTry<'a> {
+    /// Takes one of `key`'s tries, waiting up to `patience` while sign-ins
+    /// in progress hold all that are left.
+    async fn take(failures: &'a std::sync::Mutex<LoginFailures>, key: LoginKey, patience: Duration) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            let turn = failures.lock().unwrap_or_else(|e| e.into_inner()).take(key, now());
+            match turn {
+                Turn::Go => return Ok(Self { failures, key, right: None }),
+                Turn::Locked(wait) => {
+                    let minutes = (wait + 59) / 60;
+                    return invalid(format!(
+                        "Too many failed attempts; try again in {minutes} minute{}.",
+                        if minutes == 1 { "" } else { "s" }
+                    ));
+                }
+                // Not the message above: their passwords may well be right.
+                Turn::Wait(_) if tokio::time::Instant::now() >= deadline => {
+                    return invalid("Too many sign-ins at once; try again in a moment.");
+                }
+                // Then looks again, also when the time is up.
+                Turn::Wait(done) => {
+                    let _ = tokio::time::timeout_at(deadline, done).await;
+                }
+            }
+        }
+    }
+
+    /// Records how the check went: a wrong password counts.
+    fn checked(mut self, right: bool) {
+        self.right = Some(right);
+    }
+}
+
+impl Drop for LoginTry<'_> {
+    fn drop(&mut self) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).finish(self.key, self.right, now());
     }
 }
 
@@ -247,7 +442,9 @@ impl Core {
     /// Checks a username (or email) and password.
     pub async fn authenticate(&self, login: &str, password: &str) -> Result<Option<User>> {
         let trimmed = login.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_LOGIN_INPUT {
+        // Empty or too long to be anyone's: wrong without a lookup, and not
+        // remembered, since such requests cost nothing to send.
+        if trimmed.is_empty() || trimmed.len() > MAX_LOGIN_INPUT || password.len() > MAX_PASSWORD_INPUT {
             return Ok(None);
         }
         let user = sqlx::query_as::<_, User>(concat!(
@@ -259,19 +456,17 @@ impl Core {
         .fetch_optional(&self.db)
         .await?;
         // Counted by account, whichever name or email is used to sign in.
-        let key = login_failure_key(&user.as_ref().map_or(trimmed, |u| u.username.as_str()).to_lowercase());
-        // Reserve the slot before running Argon2id so concurrent bursts cannot bypass MAX_LOGIN_FAILURES.
-        let wait = self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).reserve_or_locked(&key, now());
-        if let Some(wait) = wait {
-            let minutes = (wait + 59) / 60;
-            return invalid(format!(
-                "Too many failed attempts; try again in {minutes} minute{}.",
-                if minutes == 1 { "" } else { "s" }
-            ));
-        }
-        if password.len() > MAX_PASSWORD_INPUT {
-            return Ok(None);
-        }
+        // Other names count together only if SQLite (NOCASE, which folds
+        // ASCII only) finds the same account for them, or none: otherwise
+        // locking one spelling out (say with a Kelvin sign for "k", which
+        // Unicode lowercases) would tell whether another has an account.
+        let key = match &user {
+            Some(u) => LoginKey::Account(u.id, u.created_at),
+            None => LoginKey::Unknown(login_failure_key(&trimmed.to_ascii_lowercase())),
+        };
+        // Taken before running Argon2id, so parallel guesses can't get past
+        // MAX_LOGIN_FAILURES; given back if the check doesn't finish.
+        let attempt = LoginTry::take(&self.login_failures, key, LOGIN_WAIT).await?;
         // Verify against a dummy hash for unknown users so response times
         // don't reveal which accounts exist.
         static DUMMY: OnceLock<String> = OnceLock::new();
@@ -287,10 +482,15 @@ impl Core {
             },
         };
         let ok = verify_password(password.to_owned(), hash).await? && user.as_ref().is_some_and(User::has_password);
-        if ok && user.is_some() {
-            self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).clear(&key);
-        }
+        attempt.checked(ok);
         Ok(user.filter(|_| ok))
+    }
+
+    /// Forgets the wrong passwords given for `user`, once deleted: SQLite
+    /// gives its id to the next account made, perhaps in the same second.
+    pub(crate) fn forget_login_failures(&self, user: &User) {
+        let mut failures = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures.forget_account(user.id, user.created_at, now());
     }
 
     pub async fn user_by_name(&self, username: &str) -> Result<Option<User>> {
@@ -474,6 +674,12 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use super::{LoginFailures, LoginKey, LoginTry, MAX_LOGIN_FAILURES, MAX_UNKNOWN_LOGINS, Turn, login_failure_key};
     use crate::{Core, Error};
 
     #[tokio::test]
@@ -557,5 +763,262 @@ mod tests {
             }
         }
         assert_eq!(errs, 5, "only 10 attempts admitted before lockout");
+    }
+
+    #[tokio::test]
+    async fn lockouts_dont_tell_which_accounts_exist() {
+        /// What signing in with `then` says after ten wrong passwords with
+        /// `first`, with or without `account`.
+        async fn answer(account: Option<(&str, &str)>, first: &str, then: &str) -> String {
+            let (core, _dir) = Core::for_tests().await;
+            if let Some((name, email)) = account {
+                core.register(name, email, "correct horse").await.unwrap();
+            }
+            for _ in 0..MAX_LOGIN_FAILURES {
+                assert!(core.authenticate(first, "wrong").await.unwrap().is_none());
+            }
+            match core.authenticate(then, "wrong").await {
+                Ok(None) => "wrong".into(),
+                Ok(Some(_)) => panic!("signed in"),
+                Err(e) => e.to_string(),
+            }
+        }
+        // SQLite folds the case of ASCII letters only: a Kelvin sign (which
+        // lowercases to "k") or an "É" doesn't find the account, so the
+        // spelling mustn't count with it, whether or not there is one.
+        let kate = ("kate", "kate@example.com");
+        for (account, first, then) in [
+            (kate, "\u{212A}ate", "kate"),
+            (kate, "\u{212A}ate@example.com", "kate@example.com"),
+            (("elodie", "\u{e9}lodie@example.com"), "\u{c9}lodie@example.com", "\u{e9}lodie@example.com"),
+            (kate, "KATE", "kate"),
+        ] {
+            let with = answer(Some(account), first, then).await;
+            assert_eq!(with, answer(None, first, then).await, "{first:?}, then {then:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_accounts_start_without_failures() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        // SQLite gives a deleted account's id to the next one made, but not
+        // its wrong passwords: neither those counted (even within the same
+        // second)...
+        let bob = core.register("bob", "bob@example.com", "battery staple").await.unwrap();
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(core.authenticate("bob", "wrong").await.unwrap().is_none());
+        }
+        core.delete_user(&ada, &bob).await.unwrap();
+        let carol = core.register("carol", "carol@example.com", "carols password").await.unwrap();
+        assert_eq!(carol.id, bob.id);
+        assert!(core.authenticate("carol", "carols password").await.unwrap().is_some());
+        // ...nor those still being checked when it's deleted (made a while
+        // before the next, as accounts that get deleted are).
+        sqlx::query("UPDATE users SET created_at = created_at - 60 WHERE id = ?1")
+            .bind(carol.id)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        let carol = core.user_by_id(carol.id).await.unwrap().unwrap();
+        let hashing = crate::auth::hold_hashing().await;
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..MAX_LOGIN_FAILURES {
+            let c = core.clone();
+            set.spawn(async move { c.authenticate("carol", "wrong").await });
+        }
+        until_in_progress(&core, LoginKey::Account(carol.id, carol.created_at), MAX_LOGIN_FAILURES, 0).await;
+        core.delete_user(&ada, &carol).await.unwrap();
+        drop(hashing);
+        while let Some(res) = set.join_next().await {
+            assert!(res.unwrap().unwrap().is_none());
+        }
+        let dave = core.register("dave", "dave@example.com", "daves password").await.unwrap();
+        assert_eq!(dave.id, carol.id);
+        assert!(core.authenticate("dave", "daves password").await.unwrap().is_some());
+    }
+
+    /// Sign-ins for `key` being checked, and waiting for those.
+    fn in_progress(core: &Core, key: LoginKey) -> (usize, usize) {
+        let failures = core.login_failures.lock().unwrap();
+        let attempts = match key {
+            LoginKey::Account(id, made) => failures.accounts.get(&(id, made)),
+            LoginKey::Unknown(name) => failures.unknown.get(&name),
+        };
+        attempts.map_or((0, 0), |a| (a.checking, a.done.as_ref().map_or(0, |d| Arc::strong_count(d) - 1)))
+    }
+
+    async fn until_in_progress(core: &Core, key: LoginKey, checking: usize, waiting: usize) {
+        for _ in 0..1000 {
+            if in_progress(core, key) == (checking, waiting) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{:?} in progress, not {:?}", in_progress(core, key), (checking, waiting));
+    }
+
+    #[tokio::test]
+    async fn parallel_sign_ins_wait_their_turn() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "battery staple").await.unwrap();
+        // Fifteen clones at once with the right password, say from CI: while
+        // ten are checked, the others wait for them...
+        let hashing = crate::auth::hold_hashing().await;
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..15 {
+            let c = core.clone();
+            set.spawn(async move { c.authenticate("ada", "correct horse").await });
+        }
+        until_in_progress(&core, LoginKey::Account(ada.id, ada.created_at), 10, 5).await;
+        drop(hashing);
+        // ...rather than being told the account is locked.
+        while let Some(res) = set.join_next().await {
+            assert_eq!(res.unwrap().unwrap().map(|u| u.id), Some(ada.id));
+        }
+        // Wrong ones still stop at ten: those waiting are told once the
+        // tenth is checked.
+        let hashing = crate::auth::hold_hashing().await;
+        for _ in 0..15 {
+            let c = core.clone();
+            set.spawn(async move { c.authenticate("bob", "wrong").await });
+        }
+        until_in_progress(&core, LoginKey::Account(bob.id, bob.created_at), 10, 5).await;
+        drop(hashing);
+        let (mut wrong, mut locked) = (0, 0);
+        while let Some(res) = set.join_next().await {
+            match res.unwrap() {
+                Ok(None) => wrong += 1,
+                Err(Error::Invalid(msg)) if msg.starts_with("Too many failed attempts") => locked += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((wrong, locked), (10, 5));
+    }
+
+    #[tokio::test]
+    async fn unchecked_passwords_give_their_try_back() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        let key = LoginKey::Account(ada.id, ada.created_at);
+        // A check that fails isn't a wrong password, whether it got no turn
+        // to hash in time or the hash can't be read: retrying through it
+        // doesn't lock the account.
+        sqlx::query("UPDATE users SET password_hash = 'unreadable' WHERE id = ?1")
+            .bind(ada.id)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        for _ in 0..2 * MAX_LOGIN_FAILURES {
+            let err = core.authenticate("ada", "correct horse").await.unwrap_err();
+            assert!(matches!(err, Error::Internal(_)), "{err}");
+        }
+        assert_eq!(in_progress(&core, key), (0, 0));
+        core.set_password(ada.id, "correct horse").await.unwrap();
+        // Nor is a request that ends while its password waits to be checked.
+        let hashing = crate::auth::hold_hashing().await;
+        let c = core.clone();
+        let ended = tokio::spawn(async move { c.authenticate("ada", "wrong").await });
+        until_in_progress(&core, key, 1, 0).await;
+        ended.abort();
+        assert!(ended.await.unwrap_err().is_cancelled());
+        drop(hashing);
+        assert!(core.login_failures.lock().unwrap().accounts.is_empty(), "nothing to remember");
+        assert!(core.authenticate("ada", "correct horse").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn too_long_passwords_arent_remembered() {
+        let (core, _dir) = Core::for_tests().await;
+        core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        // They cost nothing to send, so they mustn't fill the memory or
+        // lock anyone out.
+        let long = "x".repeat(super::MAX_PASSWORD_INPUT + 1);
+        for i in 0..3 * MAX_LOGIN_FAILURES {
+            assert!(core.authenticate("ada", &long).await.unwrap().is_none());
+            assert!(core.authenticate(&format!("nobody{i}"), &long).await.unwrap().is_none());
+        }
+        {
+            let failures = core.login_failures.lock().unwrap();
+            assert!(failures.accounts.is_empty() && failures.unknown.is_empty());
+        }
+        assert!(core.authenticate("ada", "correct horse").await.unwrap().is_some());
+    }
+
+    #[test]
+    fn made_up_names_dont_unlock_accounts() {
+        let mut failures = LoginFailures::default();
+        let now = crate::now();
+        let ada = LoginKey::Account(1, 0);
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(matches!(failures.take(ada, now), Turn::Go));
+            failures.finish(ada, Some(false), now);
+        }
+        let typo = login_failure_key("adaa");
+        assert!(matches!(failures.take(LoginKey::Unknown(typo), now), Turn::Go));
+        // Wrong passwords for far more made-up names than are kept: they
+        // take bounded memory...
+        for i in 0..2 * MAX_UNKNOWN_LOGINS as u64 {
+            let mut junk = [0; 32];
+            junk[..8].copy_from_slice(&i.to_le_bytes());
+            assert!(matches!(failures.take(LoginKey::Unknown(junk), now), Turn::Go));
+            failures.finish(LoginKey::Unknown(junk), Some(false), now);
+            assert!(failures.unknown.len() <= MAX_UNKNOWN_LOGINS);
+        }
+        // ...but accounts stay locked out, and names being checked are kept.
+        assert!(matches!(failures.take(ada, now), Turn::Locked(_)));
+        failures.finish(LoginKey::Unknown(typo), Some(false), now);
+        assert_eq!(failures.unknown[&typo].failed, [now]);
+    }
+
+    #[tokio::test]
+    async fn sign_ins_wait_for_tries_in_progress() {
+        let failures = std::sync::Mutex::new(LoginFailures::default());
+        let key = LoginKey::Unknown(login_failure_key("nobody"));
+        let mut held = Vec::new();
+        for _ in 0..MAX_LOGIN_FAILURES {
+            held.push(LoginTry::take(&failures, key, Duration::ZERO).await.unwrap());
+        }
+        // With all tries being checked, another sign-in waits, and gives up
+        // in the end without saying it's locked out.
+        let Err(err) = LoginTry::take(&failures, key, Duration::from_millis(50)).await else { panic!("got a try") };
+        assert_eq!(err.to_string(), "Too many sign-ins at once; try again in a moment.");
+        // It gets one given back by a check that didn't finish, at once...
+        let mut waiting = pin!(LoginTry::take(&failures, key, Duration::from_secs(10)));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        drop(held.pop());
+        let Poll::Ready(Ok(late)) = poll_once(waiting.as_mut()).await else { panic!("still waiting") };
+        // ...but not by wrong passwords: once the tenth is counted, those
+        // waiting are told.
+        let mut waiting = pin!(LoginTry::take(&failures, key, Duration::from_secs(10)));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        held.drain(..).chain([late]).for_each(|t| t.checked(false));
+        let Poll::Ready(Err(err)) = poll_once(waiting.as_mut()).await else { panic!("still waiting") };
+        assert!(err.to_string().starts_with("Too many failed attempts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tries_freed_over_time_go_to_those_waiting() {
+        let failures = std::sync::Mutex::new(LoginFailures::default());
+        let key = LoginKey::Account(1, 0);
+        for _ in 0..5 {
+            LoginTry::take(&failures, key, Duration::ZERO).await.unwrap().checked(false);
+        }
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(LoginTry::take(&failures, key, Duration::ZERO).await.unwrap());
+        }
+        let mut waiting = pin!(LoginTry::take(&failures, key, Duration::from_secs(10)));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        // Once the first wrong passwords are old, the next check to end,
+        // even with a wrong one, leaves room.
+        failures.lock().unwrap().age_by(super::LOGIN_WINDOW_SECS);
+        held.pop().unwrap().checked(false);
+        assert!(poll_once(waiting.as_mut()).await.is_ready());
+    }
+
+    async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
     }
 }

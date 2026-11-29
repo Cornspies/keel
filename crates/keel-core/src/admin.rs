@@ -292,6 +292,7 @@ impl Core {
         }
         sqlx::query("DELETE FROM users WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
         tx.commit().await?;
+        self.forget_login_failures(user);
         Ok(())
     }
 }

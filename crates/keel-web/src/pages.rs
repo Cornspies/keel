@@ -137,7 +137,8 @@ pub async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> A
     let error = match state.core.authenticate(&f.login, &f.password).await {
         Ok(Some(user)) => return crate::twofactor::sign_in(&state, &user, &next).await,
         Ok(None) => "Incorrect username or password.".to_owned(),
-        // Too many wrong passwords.
+        // Too many wrong passwords, or too many sign-ins at once; the
+        // message says what to do.
         Err(keel_core::Error::Invalid(msg)) => msg,
         Err(e) => return Err(e.into()),
     };
@@ -290,7 +291,7 @@ pub async fn new_repo_form(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct NewRepoForm {
     owner: Option<String>,
     name: String,
@@ -334,29 +335,32 @@ pub async fn new_repo(
         }
         None => None,
     };
-    let created = if let Some(template) = &template {
-        if f.mirror_url.trim().is_empty() {
-            let all = f.all_branches.is_some();
-            state.core.generate_repo(template, &user, &owner, &f.name, &f.description, is_private, all).await
+    // In a task of its own, so that if the browser stops waiting (copying a
+    // template takes a moment), the repository is still made whole, and
+    // watched and in the feed.
+    let (core, form, actor, new_owner) = (state.core.clone(), f.clone(), user.clone(), owner.clone());
+    let created = tokio::spawn(async move {
+        let repo = if let Some(template) = &template {
+            if !form.mirror_url.trim().is_empty() {
+                return Err(keel_core::Error::Invalid("Choose either a template or a repository to mirror.".into()));
+            }
+            let all = form.all_branches.is_some();
+            core.generate_repo(template, &actor, &new_owner, &form.name, &form.description, is_private, all).await?
+        } else if form.mirror_url.trim().is_empty() {
+            core.create_repo(&new_owner, &form.name, &form.description, is_private).await?
         } else {
-            Err(keel_core::Error::Invalid("Choose either a template or a repository to mirror.".into()))
-        }
-    } else if f.mirror_url.trim().is_empty() {
-        state.core.create_repo(&owner, &f.name, &f.description, is_private).await
-    } else {
-        let interval = f.mirror_interval.unwrap_or(8 * 3600);
-        state
-            .core
-            .create_mirror(&owner, &f.name, &f.description, is_private, &f.mirror_url, &f.mirror_username, &f.mirror_password, interval)
-            .await
-    };
+            let interval = form.mirror_interval.unwrap_or(8 * 3600);
+            let (url, username, password) = (&form.mirror_url, &form.mirror_username, &form.mirror_password);
+            core.create_mirror(&new_owner, &form.name, &form.description, is_private, url, username, password, interval).await?
+        };
+        // People watch repositories they create (also in organizations).
+        core.set_watching(actor.id, repo.id, true).await?;
+        core.repo_created_event(repo.id, &actor, None).await?;
+        Ok(repo)
+    })
+    .await?;
     match created {
-        Ok(repo) => {
-            // People watch repositories they create (also in organizations).
-            state.core.set_watching(user.id, repo.id, true).await?;
-            state.core.repo_created_event(repo.id, &user, None).await?;
-            Ok(Redirect::to(&format!("/{}/{}", repo.owner, repo.name)).into_response())
-        }
+        Ok(repo) => Ok(Redirect::to(&format!("/{}/{}", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => html(NewRepoPage {
             owners: possible_owners(&state, &user).await?,
             templates: template_names(&state, &user).await?,

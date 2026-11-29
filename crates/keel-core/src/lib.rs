@@ -213,6 +213,8 @@ pub struct Core {
     /// Held while a repository is repacked: one at a time, as each uses
     /// every core and plenty of disk.
     repack_lock: Arc<tokio::sync::Mutex<()>>,
+    /// See [`repos::Creating`].
+    creating: Arc<repos::Creating>,
 }
 
 /// Makes a data directory from before 0.15 (or one someone loosened)
@@ -257,6 +259,8 @@ impl Core {
             backup::private(&config.data_dir, 0o700)?;
         }
         std::fs::create_dir_all(config.repos_dir())?;
+        // Repositories half made when keel last stopped (see `repos::Staging`).
+        let _ = std::fs::remove_dir_all(config.repos_dir().join("tmp"));
         // Every path is built from `data_dir`; keep them all absolute. Git
         // resolves a relative `core.hooksPath` from the repository it runs
         // in, finds no hook there and silently skips branch protection.
@@ -357,6 +361,7 @@ impl Core {
                 .time_to_live(Duration::from_secs(5))
                 .build(),
             repack_lock: Arc::default(),
+            creating: Arc::default(),
         }
     }
 

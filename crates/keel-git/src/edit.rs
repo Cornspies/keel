@@ -40,11 +40,198 @@ pub fn replace_line(text: &str, line: usize, replacement: &str) -> Option<String
 /// shown line by line anywhere, so nothing asks for it.
 const MAX_EDITED_BYTES: usize = 16 * 1024 * 1024;
 
+/// How long git may take to check a file keel is about to commit.
+const FSCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// What the scratch repositories of such checks are called.
+const SCRATCH_PREFIX: &str = "tmp_keel-fsck-";
+/// Scratch repositories older than this were left behind: a check takes
+/// [`FSCK_TIMEOUT`] at most, and seconds to copy in what it checks.
+const STALE_SCRATCH: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Most of what git says about a refused file that's passed on (it quotes
+/// the values it refuses, which can be long).
+const MAX_REFUSAL: usize = 500;
+
+/// Whether git's fsck may take a tree entry named `name` (its bytes, which
+/// needn't be UTF-8) for `.gitmodules` or `.gitattributes` and check what
+/// it is and holds. Errs towards yes: fsck also knows them by the names
+/// file systems take for them, which this follows only roughly. macOS
+/// ignores some invisible characters, and to git such a name ends where
+/// its UTF-8 is malformed (here: all non-ASCII bytes are skipped); Windows
+/// ignores trailing dots and spaces and anything from a `:`, has short
+/// names like `GITMOD~1` (a `~` and a digit from 1 in the first eight
+/// bytes), and takes `\` for a folder separator.
+fn fsck_may_check(name: &[u8]) -> bool {
+    let ascii: Vec<u8> = name.iter().filter(|b| b.is_ascii()).map(u8::to_ascii_lowercase).collect();
+    [".gitmodules", ".gitattributes"].iter().any(|n| ascii.starts_with(n.as_bytes()))
+        || name.windows(2).take(7).any(|w| w[0] == b'~' && (b'1'..=b'9').contains(&w[1]))
+        || name.contains(&b'\\')
+}
+
+/// `.gitmodules` as git reads it from a checked-out file, if fsck reads the
+/// blob differently. Parsing a blob, git's config parser takes a 0xff byte
+/// for the end, and doesn't skip a byte order mark at the start (so nothing
+/// parses): what follows goes unchecked, in pushes too. Parsing a file, it
+/// reads on, and reads all bytes above 0x7f alike.
+fn as_checked_out(content: &[u8]) -> Option<Vec<u8>> {
+    let body = content.strip_prefix(b"\xef\xbb\xbf");
+    if body.is_none() && !content.contains(&0xff) {
+        return None;
+    }
+    Some(body.unwrap_or(content).iter().map(|&b| if b == 0xff { 0xfe } else { b }).collect())
+}
+
+/// Fails with [`Error::Refused`] if git would refuse a commit writing
+/// `content` to `path`, as `receive.fsckObjects` refuses such pushes: a
+/// `.gitmodules` whose submodule URLs or paths could be taken for options
+/// or whose names lead out of `.git/modules`, say, or a folder by that
+/// name. libgit2 commits whatever it's given, and which names and contents
+/// git refuses is for git to tell, so its fsck checks the file (also as
+/// [checked out](as_checked_out)) at the same path, byte for byte, in a
+/// scratch repository. Paths fsck doesn't look at need no git.
+///
+/// The scratch repository goes in the objects folder of `git_dir`, the
+/// repository the file is for, as git keeps a push's objects there while
+/// it checks them: keel can write there (it may not elsewhere). One that
+/// keel stopping mid-check leaves behind is removed by
+/// [`remove_stale_scratch`].
+fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<()> {
+    let names: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    if !names.iter().any(|n| fsck_may_check(n)) {
+        return Ok(());
+    }
+    // Of a folder, fsck checks only the name.
+    let content = if names.last().is_some_and(|n| fsck_may_check(n)) { content } else { b"" };
+    let mut scratch = tempfile::Builder::new();
+    scratch.prefix(SCRATCH_PREFIX);
+    // What's checked may be from a private repository.
+    #[cfg(unix)]
+    scratch.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let scratch = scratch.tempdir_in(git_dir.join("objects"))?;
+    let mut init = git2::RepositoryInitOptions::new();
+    let repo = git2::Repository::init_opts(scratch.path(), init.bare(true).external_template(false))?;
+    let checked_out = as_checked_out(content);
+    for data in std::iter::once(content).chain(checked_out.as_deref()) {
+        let mut id = repo.blob(data)?;
+        let mut mode = git2::FileMode::Blob;
+        for &name in names.iter().rev() {
+            let mut tree = repo.treebuilder(None)?;
+            tree.insert(name, id, mode.into())?;
+            id = tree.write()?;
+            mode = git2::FileMode::Tree;
+        }
+    }
+    drop(repo);
+    let mut cmd = crate::command();
+    // In English: what it says is read below.
+    cmd.env("LC_ALL", "C").arg("--git-dir").arg(scratch.path());
+    cmd.args(["fsck", "--strict", "--no-dangling", "--no-progress"]);
+    let out = crate::run_bounded(&mut cmd, FSCK_TIMEOUT, 64 * 1024, 64 * 1024)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // "error in blob <id>: gitmodulesUrl: disallowed submodule url: -x",
+    // for a bad name once per setting in its section.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut why: Vec<&str> = Vec::new();
+    for msg in stderr.lines().filter_map(|l| Some(l.strip_prefix("error in ")?.split_once(": ")?.1)) {
+        if !why.contains(&msg) {
+            why.push(msg);
+        }
+    }
+    if why.is_empty() {
+        return Err(Error::Other(format!("git fsck: {}", stderr.trim())));
+    }
+    let mut why = why.join("; ");
+    if why.len() > MAX_REFUSAL {
+        let end = (0..=MAX_REFUSAL).rev().find(|&i| why.is_char_boundary(i)).unwrap_or(0);
+        why.truncate(end);
+        why.push('…');
+    }
+    Err(Error::Refused(format!("git refuses {} ({why})", String::from_utf8_lossy(path))))
+}
+
+/// Removes the scratch repositories [`fsck_file`] left behind in the
+/// repository at `git_dir` when keel stopped during a check. They hold a
+/// copy of what was checked and count towards the owner's storage. git
+/// would remove them as it removes other `tmp_*` leftovers when it
+/// collects garbage, but it never does that here.
+pub(crate) fn remove_stale_scratch(git_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(git_dir.join("objects")) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(SCRATCH_PREFIX) {
+            continue;
+        }
+        // Not following links; one still in use is minutes old at most.
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age > STALE_SCRATCH);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+impl GitRepo {
+    /// Fails with [`Error::Refused`] if git would refuse a file in `tree`
+    /// that differs from the one at the same path in each of `sides`
+    /// (trees), such as the two a merge is of: merging lines can make a
+    /// `.gitmodules` git refuses of two it doesn't. A file that's the same
+    /// as on a side came with that side, so a repository holding bad files
+    /// from before is still mergeable.
+    pub(crate) fn fsck_new_files(&self, tree: &git2::Tree<'_>, sides: &[Oid]) -> Result<()> {
+        let mut new: Option<Vec<(Vec<u8>, Oid, git2::FileMode)>> = None;
+        for side in sides {
+            let side = self.repo.find_tree(*side)?;
+            let diff = self.repo.diff_tree_to_tree(Some(&side), Some(tree), None)?;
+            let changed: Vec<_> = diff
+                .deltas()
+                .filter(|d| d.status() != git2::Delta::Deleted && d.old_file().id() != d.new_file().id())
+                .filter_map(|d| {
+                    let f = d.new_file();
+                    // As bytes: git takes `.gitmodules` followed by
+                    // malformed UTF-8 for `.gitmodules`, but not what a
+                    // lossy conversion makes of it.
+                    let path = f.path_bytes()?;
+                    path.split(|&b| b == b'/').any(fsck_may_check).then(|| (path.to_vec(), f.id(), f.mode()))
+                })
+                .collect();
+            new = Some(match new {
+                None => changed,
+                Some(before) => before.into_iter().filter(|e| changed.iter().any(|c| c.0 == e.0)).collect(),
+            });
+        }
+        let mut folders: Vec<&[u8]> = Vec::new();
+        let new = new.unwrap_or_default();
+        for (path, id, mode) in &new {
+            let (folder, leaf) = match path.iter().rposition(|&b| b == b'/') {
+                Some(slash) => (&path[..slash], &path[slash + 1..]),
+                None => (&path[..0], &path[..]),
+            };
+            if !fsck_may_check(leaf) {
+                // Only the folders' names are checked: one file per folder.
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                    fsck_file(self.repo.path(), path, b"")?;
+                }
+                continue;
+            }
+            // Submodules have no content here.
+            let blob = (*mode != git2::FileMode::Commit).then(|| self.repo.find_blob(*id)).transpose()?;
+            fsck_file(self.repo.path(), path, blob.as_ref().map_or(&[][..], |b| b.content()))?;
+        }
+        Ok(())
+    }
+}
+
 impl GitRepo {
     /// Commits a new version of `path` on top of `branch`, which must still
     /// point at `tip`, and moves the branch. `edit` gets the file's current
     /// contents and blob id and returns the new contents, or an error to
-    /// abort. Returns the new commit.
+    /// abort. Returns the new commit, or [`Error::Refused`] if git would
+    /// refuse the new contents in a push.
     pub fn commit_file_edit(
         &self,
         branch: &str,
@@ -71,6 +258,7 @@ impl GitRepo {
         }
         let blob = self.repo.find_blob(entry.id())?;
         let content = edit(blob.content(), entry.id())?;
+        fsck_file(self.repo.path(), path.as_bytes(), &content)?;
         let new_blob = self.repo.blob(&content)?;
         let new_tree = git2::build::TreeUpdateBuilder::new()
             .upsert(path, new_blob, mode)
@@ -114,7 +302,8 @@ impl GitRepo {
 
     /// Commits `changes` on top of `parent` (none: a first commit) as the
     /// new tip of `branch`, which must still point at `old_tip`, or not
-    /// exist yet if that's `None`. Returns the new commit.
+    /// exist yet if that's `None`. Returns the new commit, or
+    /// [`Error::Refused`] for files git would refuse in a push.
     pub fn commit_changes(
         &self,
         branch: &str,
@@ -124,6 +313,11 @@ impl GitRepo {
         message: &str,
         who: &Identity<'_>,
     ) -> Result<Oid> {
+        for c in changes {
+            if let Some(data) = c.content {
+                fsck_file(self.repo.path(), c.path.as_bytes(), data)?;
+            }
+        }
         let parent = parent.map(|t| self.repo.find_commit(t)).transpose()?;
         let base = match &parent {
             Some(p) => p.tree()?,
@@ -259,6 +453,99 @@ mod tests {
         let clash = [FileChange { path: "bin", content: Some(b""), mode_of: None }];
         assert!(repo.commit_changes("topic", Some(fourth), Some(fourth), &clash, "Clash", &who).is_err());
         assert!(repo.commit_files("main", Some(first), &[("y.md", Some(b""))], "Stale", &who).is_err());
+    }
+
+    /// A `.gitmodules` git refuses: the URL would be taken for an option.
+    const EVIL: &[u8] = b"[submodule \"x\"]\n\tpath = x\n\turl = -uext::sh\n";
+
+    #[test]
+    fn refusing_what_git_refuses() {
+        let s = Scratch::new();
+        s.write("a.txt", "a\n");
+        let tip = s.commit("first");
+        let repo = s.open();
+        let who = Identity::new("Ada", "ada@example.com");
+        let long_line = format!("*.txt {}\n", "x".repeat(4096));
+        let bad: &[(&str, &[u8])] = &[
+            // A line reader sees a header line; git reads on after the `]`.
+            (".gitmodules", b"[submodule \"x\"] url = -uext::sh #]\n\tpath = x\n"),
+            // More than one space before the name.
+            (".gitmodules", b"[submodule  \"../../.git/modules/evil\"]\n\tpath = x\n\turl = https://example.com/x\n"),
+            (".gitmodules", b"[submodule \"a/../../b\"]\n\tpath = x\n\turl = https://example.com/x\n"),
+            (".gitmodules", b"[submodule \"x\"]\n\tpath = -x\n\turl = https://example.com/x\n"),
+            (".gitmodules", b"[submodule \"x\"]\n\tpath = x\n\turl = https://example.com/x\n\tupdate = !sh -c id\n"),
+            // fsck reads nothing past these; git reading the checked-out file does.
+            (".gitmodules", b"\xef\xbb\xbf[submodule \"../../.git/modules/evil\"]\n\tpath = x\n\turl = https://example.com/x\n"),
+            (".gitmodules", b"[submodule \"x\"]\n\tpath = x\n# \xff\n\turl = -uext::sh\n"),
+            // What Windows and macOS take for `.gitmodules`, anywhere.
+            (".gitmodules.", EVIL),
+            (".GITMODULES", EVIL),
+            (".gitmodules  ", EVIL),
+            (".gitmodules:x", EVIL),
+            ("GITMOD~1", EVIL),
+            ("gi7eba~1", EVIL),
+            ("\u{200c}.git\u{200c}modules", EVIL),
+            ("vendor/.gitmodules", EVIL),
+            // A folder by that name.
+            (".gitmodules/x", b""),
+            ("GITMOD~1/x", b""),
+            (".gitattributes", long_line.as_bytes()),
+        ];
+        for (path, content) in bad {
+            match repo.commit_files("main", Some(tip), &[(path, Some(content))], "Bad", &who) {
+                Err(Error::Refused(why)) => assert!(why.starts_with(&format!("git refuses {path} (")), "{why}"),
+                other => panic!("{path:?}: {other:?}"),
+            }
+        }
+        let renamed = [
+            FileChange { path: "a.txt", content: None, mode_of: None },
+            FileChange { path: ".gitmodules", content: Some(EVIL), mode_of: Some("a.txt") },
+        ];
+        assert!(matches!(repo.commit_changes("main", Some(tip), Some(tip), &renamed, "Rename", &who), Err(Error::Refused(_))));
+        let err = repo.commit_files("main", Some(tip), &[(".gitmodules", Some(b"[submodule \"x\"]\n\tpath = -x\n"))], "Bad", &who);
+        assert_eq!(err.unwrap_err().to_string(), "git refuses .gitmodules (gitmodulesPath: disallowed submodule path: -x)");
+        assert_eq!(repo.branch_tip("main"), Some(tip));
+        // Names in trees needn't be UTF-8 (as in merges): git takes these
+        // for `.gitmodules` up to the malformed bytes, not so the names a
+        // lossy conversion makes of them.
+        for path in [&b".gitmodules\xff"[..], b"lib/.GITMODULES\xe2\x80", b".gitmodules\xe2\x80\x8c\x80"] {
+            let err = fsck_file(repo.repo.path(), path, EVIL).unwrap_err().to_string();
+            let name = String::from_utf8_lossy(path);
+            assert_eq!(err, format!("git refuses {name} (gitmodulesUrl: disallowed submodule url: -uext::sh)"));
+            fsck_file(repo.repo.path(), name.as_bytes(), EVIL).unwrap();
+        }
+
+        // Whatever git takes.
+        let fine: &[(&str, &[u8])] = &[
+            (".gitmodules", b"[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = ../sub.git\n\tupdate = rebase\n\tbranch = main\n"),
+            ("docs/.gitmodules.md", EVIL),
+            ("x.gitmodules", EVIL),
+            ("notes.txt~", EVIL),
+            (".gitattributes", b"*.txt text eol=lf\n"),
+        ];
+        let mut tip = tip;
+        for (path, content) in fine {
+            tip = repo.commit_files("main", Some(tip), &[(path, Some(content))], "Fine", &who).unwrap();
+        }
+        // Edits too, as when applying a suggestion.
+        assert!(matches!(repo.commit_file_edit("main", tip, ".gitmodules", "Edit", &who, |_, _| Ok(EVIL.to_vec())), Err(Error::Refused(_))));
+        let ssh = |text: &[u8], _: Oid| Ok(String::from_utf8_lossy(text).replace("../sub.git", "git@example.com:sub.git").into_bytes());
+        repo.commit_file_edit("main", tip, ".gitmodules", "Edit", &who, ssh).unwrap();
+        s.git(&["fsck", "--strict"]);
+    }
+
+    #[test]
+    fn names_fsck_checks() {
+        let checked = [".gitmodules", ".GitModules", ".gitmodules . .", "gitmod~4", "~1234567", "GI7D29~1", "\u{feff}.gitattributes", "a\\.gitmodules"];
+        for name in checked.map(str::as_bytes).into_iter().chain([&b".gitmodules\xff"[..], b".GITATTRIBUTES\xe2\x80", b".gitmodules\xe2\x80\x8c\xff"]) {
+            assert!(fsck_may_check(name), "{:?}", String::from_utf8_lossy(name));
+        }
+        let unchecked = ["README.md", ".gitignore", ".github", "x.gitmodules", "notes.txt~", "gitmodules", "~$Report.docx", "~0", "abcdefg~1"];
+        for name in unchecked.map(str::as_bytes).into_iter().chain([&b"x\xff.gitmodules"[..], b"README\xff"]) {
+            assert!(!fsck_may_check(name), "{:?}", String::from_utf8_lossy(name));
+        }
+        assert_eq!(as_checked_out(EVIL), None);
+        assert_eq!(as_checked_out(b"\xef\xbb\xbfa\xff").as_deref(), Some(&b"a\xfe"[..]));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPu
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType, SubpacketData};
 use pgp::types::KeyDetails;
+use sha2::{Digest, Sha256};
 
 use crate::{Core, Error, Result, invalid, now};
 
@@ -211,12 +212,14 @@ impl Verification {
 }
 
 /// Whether signatures check out against keys, by commit and key (SSH: the
-/// fingerprint; GPG: the stored key's fingerprint): which can't change,
-/// and the cryptography is the slow part (RSA especially). `Some` holds
-/// the key ID that made a good signature. Who owns a key, and their
-/// email, are looked up each time.
+/// fingerprint; GPG: the stored key's version, see
+/// [`SignatureCache::parsed_gpg_key`]): which can't change, and the
+/// cryptography is the slow part (RSA especially). `Some` holds the key ID
+/// that made a good signature. Who owns a key, and their email, are looked
+/// up each time.
 pub(crate) struct SignatureCache {
     verifications: moka::sync::Cache<(Oid, String), Option<String>>,
+    /// Parsed GPG keys, by version.
     gpg_keys: moka::sync::Cache<String, Option<Arc<SignedPublicKey>>>,
 }
 
@@ -244,13 +247,19 @@ impl SignatureCache {
         result
     }
 
-    fn parsed_gpg_key(&self, fingerprint: &str, armored: &str) -> Option<Arc<SignedPublicKey>> {
-        if let Some(cached) = self.gpg_keys.get(fingerprint) {
-            return cached;
+    /// A stored GPG key's version, which it and the results checked with it
+    /// are cached by, and the key parsed. The version is a digest of the key
+    /// as stored, not its fingerprint: people update a key by deleting it
+    /// and adding its new export, with the same fingerprint but a new
+    /// expiry, new subkeys or revoked ones.
+    fn parsed_gpg_key(&self, armored: &str) -> (String, Option<Arc<SignedPublicKey>>) {
+        let version = hex::encode(Sha256::digest(armored.as_bytes()));
+        if let Some(cached) = self.gpg_keys.get(&version) {
+            return (version, cached);
         }
         let parsed = SignedPublicKey::from_string(armored).ok().map(|(k, _)| Arc::new(k));
-        self.gpg_keys.insert(fingerprint.to_owned(), parsed.clone());
-        parsed
+        self.gpg_keys.insert(version.clone(), parsed.clone());
+        (version, parsed)
     }
 }
 
@@ -471,6 +480,8 @@ impl Core {
         let cache = self.signature_cache.clone();
         let server = (self.signing_key.fingerprint.clone(), self.config.site_name.clone());
         let checked: Vec<(Oid, String, Verification)> = tokio::task::spawn_blocking(move || {
+            // By fingerprint, as the keys were all read at once (one stored
+            // key each): each is parsed once, however many commits it signed.
             let mut keys = HashMap::new();
             parsed
                 .into_iter()
@@ -510,7 +521,7 @@ fn check(
     (server_key, site): &(String, String),
     ssh_owners: &HashMap<String, String>,
     gpg_keys: &HashMap<String, GpgKeyRow>,
-    parsed_keys: &mut HashMap<String, Option<Arc<SignedPublicKey>>>,
+    parsed_keys: &mut HashMap<String, (String, Option<Arc<SignedPublicKey>>)>,
     cache: &SignatureCache,
 ) -> Verification {
     let unverified = |reason, kind, key: String, signer: Option<&String>| Verification {
@@ -566,11 +577,10 @@ fn check(
             let Some((owner, fingerprint, armored, expires_at, emails)) = ids.iter().find_map(|i| gpg_keys.get(i)) else {
                 return unverified("unknown_key", "GPG", shown, None);
             };
-            let key = parsed_keys
-                .entry(fingerprint.clone())
-                .or_insert_with(|| cache.parsed_gpg_key(fingerprint, armored))
-                .as_deref();
-            let checked = cache.get_or(s.id, fingerprint, || key.and_then(|k| check_gpg(&sig, &ids, k, &s.payload)));
+            let (version, key) =
+                parsed_keys.entry(fingerprint.clone()).or_insert_with(|| cache.parsed_gpg_key(armored));
+            let key = key.as_deref();
+            let checked = cache.get_or(s.id, version, || key.and_then(|k| check_gpg(&sig, &ids, k, &s.payload)));
             let Some(key_id) = checked else {
                 return unverified("invalid", "GPG", shown, Some(owner));
             };
@@ -832,5 +842,129 @@ mod tests {
         assert!(!primary_signs(&key));
         assert_eq!(primary_expiry(&key), None);
         let _ = Command::new("gpgconf").args(["--kill", "gpg-agent"]).env("GNUPGHOME", gnupg.path()).status();
+    }
+
+    /// People update a GPG key by deleting it and adding its new export,
+    /// with the same fingerprint: its new expiry and subkeys count at once.
+    #[tokio::test]
+    async fn updated_gpg_keys() {
+        if Command::new("gpg").arg("--version").output().is_err() {
+            return;
+        }
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bea = core.register("bea", "bea@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        let gnupg = tempfile::tempdir_in("/tmp").unwrap();
+        let home = [("GNUPGHOME", gnupg.path())];
+        run(w, &[], &["git", "init", "-q", "-b", "main"]);
+        run(w, &[], &["git", "config", "user.email", "ada@example.com"]);
+        // The keys change in the past, at `t0` and a day later; the commits
+        // are signed now.
+        let t0 = now() - 10 * 86400;
+        let gpg_at = |at: i64, args: &[&str]| {
+            let time = format!("{at}!");
+            let mut all = vec!["gpg", "--batch", "--quiet", "--passphrase", "", "--pinentry-mode", "loopback"];
+            all.extend(["--faked-system-time", &time]);
+            all.extend_from_slice(args);
+            run(w, &home, &all)
+        };
+        let gpg = |args: &[&str]| {
+            let mut all = vec!["gpg"];
+            all.extend_from_slice(args);
+            run(w, &home, &all)
+        };
+        let fingerprint = |uid: &str| {
+            let colons = gpg(&["--list-keys", "--with-colons", uid]);
+            colons.lines().find(|l| l.starts_with("fpr")).unwrap().split(':').nth(9).unwrap().to_owned()
+        };
+        let sign = |email: &str, key: &str, msg: &str| {
+            let env = [("GIT_COMMITTER_EMAIL", Path::new(email)), home[0]];
+            let key = format!("user.signingkey={key}");
+            let args =
+                ["git", "-c", "gpg.format=openpgp", "-c", &key, "commit", "-q", "--allow-empty", "-m", msg, "-S"];
+            run(w, &env, &args);
+            Oid::from_str(&run(w, &[], &["git", "rev-parse", "HEAD"])).unwrap()
+        };
+
+        // Ada's primary key only certifies, a subkey signs, and the key
+        // expired after two days. A day in, she extended it and added a
+        // second signing subkey.
+        gpg_at(t0, &["--quick-gen-key", "Ada <ada@example.com>", "ed25519", "cert", "2d"]);
+        let fpr = fingerprint("ada@example.com");
+        gpg_at(t0, &["--quick-add-key", &fpr, "ed25519", "sign", "never"]);
+        let expiring = gpg(&["--armor", "--export", &fpr]);
+        gpg_at(t0 + 86400, &["--quick-set-expire", &fpr, "1y"]);
+        gpg_at(t0 + 86400, &["--quick-add-key", &fpr, "ed25519", "sign", "never"]);
+        let extended = gpg(&["--armor", "--export", &fpr]);
+        let colons = gpg(&["--list-keys", "--with-colons", &fpr]);
+        let subkeys: Vec<&str> =
+            colons.lines().filter(|l| l.starts_with("sub:")).map(|l| l.split(':').nth(4).unwrap()).collect();
+        let by_first = sign("ada@example.com", &format!("{}!", subkeys[0]), "first subkey");
+        let by_second = sign("ada@example.com", &format!("{}!", subkeys[1]), "second subkey");
+        // The same signature also naming the second subkey as its issuer:
+        // that part isn't signed, so anyone can add it.
+        let raw = run(w, &[], &["git", "cat-file", "commit", &by_first.to_string()]);
+        let end = "-----END PGP SIGNATURE-----";
+        let (headers, rest) = raw.split_once("gpgsig ").unwrap();
+        let (armored, message) = rest.split_once(end).unwrap();
+        let armored = format!("{armored}{end}").replace("\n ", "\n");
+        let (mut sig, _) = DetachedSignature::from_armor_single(armored.as_bytes()).unwrap();
+        let second: [u8; 8] = hex::decode(subkeys[1]).unwrap().try_into().unwrap();
+        let issuer = pgp::packet::Subpacket::regular(SubpacketData::IssuerKeyId(second.into())).unwrap();
+        sig.signature.unhashed_subpacket_push(issuer).unwrap();
+        let armored = sig.to_armored_string(pgp::composed::ArmorOptions::default()).unwrap();
+        let crafted = format!("{headers}gpgsig {}{message}\n", armored.trim_end().replace('\n', "\n "));
+        std::fs::write(w.join("crafted"), crafted).unwrap();
+        let naming_second =
+            Oid::from_str(&run(w, &[], &["git", "hash-object", "-t", "commit", "-w", "crafted"])).unwrap();
+        run(w, &[], &["git", "branch", "crafted", &naming_second.to_string()]);
+        // Then she revoked the first subkey.
+        let mut revoke = Command::new("gpg")
+            .args(["--batch", "--yes", "--command-fd", "0", "--pinentry-mode", "loopback", "--passphrase", ""])
+            .args(["--edit-key", &fpr])
+            .env("GNUPGHOME", gnupg.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut revoke.stdin.take().unwrap(), b"key 1\nrevkey\ny\n0\n\ny\nsave\n").unwrap();
+        assert!(revoke.wait().unwrap().success());
+        let revoked = gpg(&["--armor", "--export", &fpr]);
+
+        // Bea's key never expired, until a day in she made it expire the
+        // day after.
+        gpg_at(t0, &["--quick-gen-key", "Bea <bea@example.com>", "ed25519", "sign", "never"]);
+        let unexpiring = gpg(&["--armor", "--export", "bea@example.com"]);
+        let by_bea = sign("bea@example.com", "bea@example.com", "bea");
+        gpg_at(t0 + 86400, &["--quick-set-expire", &fingerprint("bea@example.com"), "1d"]);
+        let shortened = gpg(&["--armor", "--export", "bea@example.com"]);
+        let _ = Command::new("gpgconf").args(["--kill", "gpg-agent"]).env("GNUPGHOME", gnupg.path()).status();
+        run(w, &[], &["git", "push", "-q", core.repo_path(&repo).to_str().unwrap(), "main", "crafted"]);
+
+        async fn update(core: &Core, user_id: i64, armored: &str) {
+            for key in core.gpg_keys(user_id).await.unwrap() {
+                core.delete_gpg_key(user_id, key.id).await.unwrap();
+            }
+            core.add_gpg_key(user_id, armored).await.unwrap();
+        }
+        let ids = [by_first, naming_second, by_second, by_bea];
+        let reasons = async || {
+            let found = core.verify_commits(repo.id, ids.to_vec()).await.unwrap();
+            ids.iter().map(|id| found[id].reason).collect::<Vec<_>>()
+        };
+        update(&core, ada.id, &expiring).await;
+        update(&core, bea.id, &unexpiring).await;
+        assert_eq!(reasons().await, ["expired_key", "expired_key", "unknown_key", "valid"]);
+        update(&core, ada.id, &extended).await;
+        update(&core, bea.id, &shortened).await;
+        assert_eq!(reasons().await, ["valid", "valid", "valid", "expired_key"]);
+        // The revoked subkey's signatures don't verify, even naming the
+        // other one.
+        update(&core, ada.id, &revoked).await;
+        assert_eq!(reasons().await, ["unknown_key", "invalid", "valid", "expired_key"]);
     }
 }

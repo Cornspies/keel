@@ -278,7 +278,9 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 /// Objects nothing refers to any more go into a pack of their own (a
 /// "cruft pack") and are deleted two weeks after they were last written,
 /// as `git gc` does: what a push or an edit that's still under way just
-/// wrote is never taken away from it.
+/// wrote is never taken away from it. Scratch repositories that checks of
+/// files keel was about to commit left behind are removed each time (see
+/// [`remove_stale_scratch`](crate::edit::remove_stale_scratch)).
 ///
 /// Takes seconds for most repositories and minutes for very large ones;
 /// reading and pushing carry on meanwhile. Does nothing if the repository
@@ -296,6 +298,7 @@ pub fn repack_if_due(path: &Path) -> Result<bool> {
         }
     }
     let _done = Done(key.clone());
+    crate::edit::remove_stale_scratch(path);
 
     let now = Packs::of(path);
     let unindexed = now.packs > 0 && !now.bitmap && !now.shared && !no_bitmap;
@@ -510,6 +513,29 @@ mod tests {
         assert!(GitRepo::open(&forked).unwrap().commit_summary(gone).is_err());
         assert!(repack_if_due(&forked).unwrap());
         assert!(Packs::of(&forked).bitmap && !repack_if_due(&forked).unwrap());
+    }
+
+    #[test]
+    fn removing_what_checks_left_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        // The scratch repository of a check keel stopped during two hours
+        // ago, one of a check under way, and git's of a push under way.
+        let objects = bare.join("objects");
+        for (name, age) in [("tmp_keel-fsck-AbC123", 7200), ("tmp_keel-fsck-XyZ789", 60), ("tmp_objdir-incoming-QrS456", 7200)] {
+            git2::Repository::init_bare(objects.join(name)).unwrap();
+            let made = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::open(objects.join(name)).unwrap().set_modified(made).unwrap();
+        }
+        assert!(!repack_if_due(&bare).unwrap(), "nothing to pack");
+        let mut left: Vec<String> = std::fs::read_dir(&objects)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("tmp_"))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["tmp_keel-fsck-XyZ789", "tmp_objdir-incoming-QrS456"]);
     }
 
     #[test]

@@ -186,6 +186,10 @@ pub enum Error {
     /// show.
     #[error("{0}")]
     Rebase(String),
+    /// Why git would refuse a file keel was to commit, as it refuses it in
+    /// a push (an unsafe `.gitmodules`, say); fine to show.
+    #[error("{0}")]
+    Refused(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

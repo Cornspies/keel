@@ -71,18 +71,22 @@ pub async fn create(State(state): State<AppState>, SignedIn(user): SignedIn, For
         return Err(AppError::Forbidden);
     }
     let options = ImportOptions { issues: f.issues.is_some(), releases: f.releases.is_some(), wiki: f.wiki.is_some() };
-    let created = async {
-        let source = keel_core::import_source(&f.url)?;
-        let name = if f.name.trim().is_empty() { source.name.clone() } else { f.name.trim().to_owned() };
-        let repo = state
-            .core
-            .create_import(&owner, &user, &name, &f.description, f.private.is_some(), &source, &f.token, options)
-            .await?;
-        state.core.set_watching(user.id, repo.id, true).await?;
-        state.core.repo_created_event(repo.id, &user, None).await?;
-        Ok::<_, keel_core::Error>(repo)
-    }
-    .await;
+    // In a task of its own, as on the new repository form: a client that
+    // goes away mustn't leave a plain repository with no import.
+    let created = tokio::spawn({
+        let (core, owner, user) = (state.core.clone(), owner.clone(), user.clone());
+        let (url, name, description, token) = (f.url.clone(), f.name.clone(), f.description.clone(), f.token.clone());
+        let private = f.private.is_some();
+        async move {
+            let source = keel_core::import_source(&url)?;
+            let name = if name.trim().is_empty() { source.name.clone() } else { name.trim().to_owned() };
+            let repo = core.create_import(&owner, &user, &name, &description, private, &source, &token, options).await?;
+            core.set_watching(user.id, repo.id, true).await?;
+            core.repo_created_event(repo.id, &user, None).await?;
+            Ok::<_, keel_core::Error>(repo)
+        }
+    })
+    .await?;
     match created {
         Ok(repo) => Ok(Redirect::to(&format!("/{}/{}", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => html(ImportPage {

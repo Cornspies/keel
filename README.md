@@ -57,7 +57,7 @@ One binary, one data directory, no external services.
   for branches by name or pattern.
 - **Commit statuses:** CI reports results through the API (GitHub's status
   API); they show on commits, branches and pull requests.
-- **Forks** that are created instantly and share disk space with the original.
+- **Forks**, with their Git LFS files.
 - **Archiving:** archived repositories are read-only (no pushes, issues,
   comments or merges) and stay out of the way on Explore.
 - **Templates:** mark a repository as a template, and start new ones with a
@@ -133,9 +133,10 @@ git push ssh://git@localhost:2222/<you>/<repo>.git main    # SSH: add your key u
 ```
 
 All state lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (bare
-repositories), `lfs/` (Git LFS files), the generated SSH host key, the key
-keel signs its commits with, `secret.key` (see below) and `search/` (the
-code search index, which is rebuilt automatically if deleted).
+repositories, put together in `repos/tmp` first), `lfs/` (Git LFS files),
+the generated SSH host key, the key keel signs its commits with,
+`secret.key` (see below) and `search/` (the code search index, which is
+rebuilt automatically if deleted).
 
 Secrets keel has to read back (two-factor secrets, webhook secrets, mirror
 passwords, import tokens) are stored encrypted (AES-256-GCM) with
@@ -299,9 +300,17 @@ limit_req_zone $binary_remote_addr zone=keel_login:10m rate=10r/m;
 # bursts of 60, which a clone or push (2–4 requests) is far from.
 map $http_authorization $keel_basic { "~^Basic " $binary_remote_addr; default ""; }
 limit_req_zone $keel_basic zone=keel_git:10m rate=60r/m;
+# Git requests in progress per client address: 8 at once, a quarter of the
+# git processes keel runs, so that one address can't take them all.
+map $uri $keel_git_addr { "~/(info/refs|git-upload-pack|git-receive-pack)$" $binary_remote_addr; default ""; }
+limit_conn_zone $keel_git_addr zone=keel_git_conn:10m;
 # Everything else: 20 a second, bursts of 100.
 limit_req_zone $binary_remote_addr zone=keel_all:10m rate=20r/s;
 limit_req_status 429;
+# Requests in progress per client address: 64 at once, so that one client
+# can't take up all of keel's connections.
+limit_conn_zone $binary_remote_addr zone=keel_conn:10m;
+limit_conn_status 429;
 
 server {
     listen 443 ssl http2;              # nginx 1.25.1+: `listen 443 ssl;` and `http2 on;`
@@ -311,12 +320,14 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     client_max_body_size 0;            # keel limits pushes (--max-push-size) and LFS files itself
+    proxy_http_version 1.1;            # so a download keel breaks off isn't passed on as whole
     proxy_request_buffering off;       # stream pushes to keel
     proxy_buffering off;               # stream clones back
     proxy_read_timeout 3600s;
     proxy_send_timeout 3600s;
     large_client_header_buffers 4 16k; # caps URL length
     proxy_set_header Host $host;
+    limit_conn keel_conn 64;
 
     # Where passwords and codes are checked: sign-in, its second step,
     # sign-up, and password resets.
@@ -328,6 +339,8 @@ server {
 
     location / {
         limit_req zone=keel_git burst=60 nodelay;   # only requests with Basic credentials
+        limit_conn keel_git_conn 8;                 # only git requests
+        limit_conn keel_conn 64;
         limit_req zone=keel_all burst=100 nodelay;
         proxy_pass http://127.0.0.1:3000;
     }
@@ -338,7 +351,21 @@ server { listen 80; server_name git.example.com; return 301 https://$host$reques
 The `keel_git` zone only counts requests that carry Basic credentials, since
 requests with an empty key aren't limited: that covers git over HTTP and
 Git LFS with a password or token, without slowing down browsing. Giving
-locations both zones applies both.
+locations both zones applies both. A location with a `limit_conn` of its
+own doesn't get the server's, so `location /` names `keel_conn` again.
+
+keel itself serves 1024 connections at once. It closes one that doesn't send
+a request's headers within 30 seconds (of opening, or of its previous
+response), one whose client stops sending a request's body for two minutes
+(the request fails), and one whose client reads nothing of a response for
+ten minutes (as for archives, so slow readers that keep going aren't cut
+off), so silent, idle and stalled connections give their place back. Past
+1024, new connections wait up to two seconds for a place, then get a `503`;
+past 256 waiting, they're closed at once. That still lets one client take
+every place, with enough connections, or with ones that send or read a
+little now and then: like requests, connections are limited per address by
+the proxy (`keel_conn` counts requests in progress, each of which holds a
+connection to keel), or by a firewall.
 
 Check it from another machine: quick wrong sign-ins get `429` once the burst
 of five is used up:
@@ -538,14 +565,19 @@ for a typical branch) are scanned directly. So results are exact for any
 branch, and for the default branch right after a push. Regular expressions
 (`fn \w+\(`, or a query written `/like this/`) use the trigrams of the
 literal text every match must contain; one without any (like `\d+`) can only
-search within a repository, by scanning it (a few such scans run at a time,
-like blames). The `regex` crate guarantees
-linear-time matching, so no pattern can stall the server. Queries are at most
-256 characters.
+search within a repository, by scanning it. Searches read files at most one
+per two CPUs at a time, like blames (others wait their turn); once the client
+goes away, a search normally stops after the file it's reading. The `regex`
+crate guarantees linear-time matching, so no pattern can stall the server.
+Queries are at most 256 characters.
 
-**Forks** are `git clone --bare --local` copies whose objects are hardlinked,
-so forking git.git takes about 40 ms and almost no disk space, and a fork
-never depends on its parent (deleting either is safe). Forks of private
+**Forks** are `git clone --bare --no-local` copies of what the parent's
+branches and tags reach, and a fork never depends on its parent (deleting
+either is safe). A fork is made in `repos/tmp` and moved into place together
+with its database row, so if the browser stops waiting for a large one it's
+still finished, and one that fails leaves nothing behind (what a crash
+leaves in `repos/tmp` is removed when keel next starts). While it's made, its
+name and its place under `--max-repos` are taken. Forks of private
 repositories stay private.
 
 **Pull requests** come from a branch of the same repository, or of a fork of
@@ -575,9 +607,13 @@ otherwise it's shown as outdated in the conversation, with the diff lines it
 was made on (stored with it).
 
 **Pull mirrors** are fetched by a background worker (`keel-mirror`) with
-`git fetch --prune` (so branches and tags deleted upstream go too), every
-1–24 hours or on "Sync now", with a 10-minute limit. Changes are handled like
-a push: webhooks, search indexing and caches follow. Mirrors can't be pushed
+`git fetch`, every 1–24 hours or on "Sync now", with a 10-minute limit. git
+fetches into a quarantine (a repository inside the mirror's, borrowing its
+objects): only once everything arrived and fits in the owner's storage do
+the objects move in and the branches and tags change, all at once (those
+deleted upstream go too). A sync that fails or is stopped changes nothing,
+so the next one brings it all again. Changes are handled like a push:
+webhooks, search indexing and caches follow. Mirrors can't be pushed
 to and don't take pull requests; "Stop mirroring" turns one into an ordinary
 repository. **Push mirrors** get branches and tags pushed (`git push --prune`)
 whenever they change, or on "Push now"; failures are retried after 1 min,
@@ -602,10 +638,11 @@ batch API and basic transfers. Files are stored once by SHA-256 (under
 `data/lfs`), and uploads are hashed while they stream to disk and refused if
 the content doesn't match. Each repository has its own list of the files it
 may serve, so knowing a file's hash isn't enough to read it from another
-repository. Forks start with their parent's list, and merging a pull request
-adds the files its changes point to. Unused files are deleted when
-repositories are. Transfers are authorized with short-lived signed tokens,
-which over SSH come from `git-lfs-authenticate`. File locking follows the
+repository. Forks start with the files on their parent's list that their
+history points to, and merging a pull request adds the files its changes
+point to. Unused files are deleted when repositories are. Transfers are
+authorized with short-lived signed tokens, which over SSH come from
+`git-lfs-authenticate`. File locking follows the
 LFS locking API: `git lfs lock` takes a file, and git-lfs then refuses to push
 others' changes to it (it checks with the server before every push); owners
 unlock their files, repository admins can break anyone's lock (`--force`, or
@@ -616,7 +653,13 @@ locked them, and "Raw" serves their content.
 `.tar.gz`) are streamed straight from `git archive`, with every file under
 `<repo>-<name>/`. At most four are built at once, so a burst of downloads
 can't take over the CPU, and git stops when a download makes no progress
-for a minute, so clients that stop reading don't keep a turn. LFS files are included as pointers.
+for 10 minutes, so clients that stop reading don't keep a turn for good.
+Slow ones that keep reading at 4 KB/s or more aren't cut off, though the
+kernel's buffering means their progress only shows about every megabyte.
+If git is stopped or fails, the response
+breaks off before its end, so browsers report the download failed and
+caches don't keep part of an archive (HTTP/1.0 can't show that, so
+archives sent over it aren't cached at all). LFS files are included as pointers.
 
 **Releases** belong to a tag. A draft is only visible to people with write
 access; publishing it creates its tag (at the chosen branch) if the tag
@@ -669,7 +712,11 @@ held in memory until they're committed, so two are received at a time (others
 wait their turn), each within ten minutes, and nothing is kept of one that's
 too big or more than its owner may still store. File names that Windows or
 macOS would take for `.git` (`.git.`, `git~1`, `.git` with invisible
-characters) are refused, as git refuses them in pushes.
+characters) are refused, as git refuses them in pushes. So are `.gitmodules`
+and `.gitattributes` files git would refuse, under any name it takes for
+them (a submodule URL or path starting with `-`, say): git checks them
+before keel commits them, also when applying a suggestion or merging a pull
+request.
 
 **Templates** are read from the default branch where GitHub and Gitea look
 for them: `.keel/`, `.github/`, `.gitea/`, the top level or `docs/`, with
@@ -853,7 +900,10 @@ refs are snapshotted before `git receive-pack` runs and compared afterwards.
 
 **Email** goes through an outbox table in SQLite, like webhooks, and a
 background sender (retries after 1 min, 5 min, 30 min and 2 h; addresses the
-server rejects permanently aren't retried). Notification emails are plain
+server rejects permanently aren't retried). Each message gets its own SMTP
+connection, and the server 4 minutes to accept it and answer QUIT; a message
+that takes longer is retried, so it may arrive more than once (up to five
+times, if the server is always that slow). Notification emails are plain
 text, quote the comment, and carry `References` headers per issue so mail
 clients thread them. They only go to verified addresses (verified by a link
 sent at sign-up or after changing the address, or by a password reset), so
@@ -958,7 +1008,11 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
   plant a session of their own.
 - After ten wrong passwords for an account (by name or email) within 15
   minutes, signing in with its password (on the web and over git HTTP) is
-  refused for the rest of those 15 minutes. The count is kept in memory.
+  refused for the rest of those 15 minutes. Passwords still being checked
+  hold one of the ten each, so parallel guesses can't get more, and
+  sign-ins that find all ten held wait for them (up to 15 seconds) rather
+  than being refused: parallel clones with the right password all get in.
+  The count is kept in memory.
 - Changing the email address, adding SSH or GPG keys and creating access
   tokens ask for the password, so a stolen session can't be turned into
   lasting access. Through the API, only a token created to manage keys
@@ -1021,17 +1075,58 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
   (in its header and in the activity feed).
 - Only `git-upload-pack` and `git-receive-pack` can be run over SSH, once
   per channel, with at most ten channels per connection; git stops when its
-  channel or connection closes. Repositories never run their own hooks (only
-  keel's branch protection hook), and `GIT_PROTOCOL` values are validated
-  before being passed to git. A connection can stay open for days, so
-  before every command keel checks that the key it signed in with is still
-  there and its account not disabled, and otherwise ends the connection.
+  channel or connection closes, or after ten minutes without data either
+  way (for a push, an hour until the client starts sending: its pre-push
+  hook, which for Git LFS uploads the large files, runs before that).
+  Repositories never run their own hooks (only keel's branch protection
+  hook), and `GIT_PROTOCOL` values are validated before being passed to
+  git. A connection can stay open for as long as it's used, so before
+  every command, and every minute, keel checks that the key it signed in
+  with is still there and its account not disabled, and otherwise ends the
+  connection. For git, that and what the key may do are checked before the
+  command waits for its turn (so a refusal never takes one) and again when
+  its turn comes.
+- The SSH server takes at most 512 connections: 64 from any one address
+  (for IPv6, one /64 network), and 64 signed in as any one account (a
+  deploy key's count as those of the person who added it). Each has 30
+  seconds from connecting to sign in, and is closed after ten minutes
+  without a command and with no git running, whatever keepalives it
+  answers. At most 32 git commands run at once over SSH, and at most 8 for
+  any one account and 8 from any one address; others wait their turn for
+  up to five minutes, and are then refused with a message saying why. So
+  taking every connection or git slot takes several addresses (and for
+  git, several accounts).
 - Gzip-compressed git requests are decompressed as they stream into git, and
   refused (`413`) past 64 MiB, as are uncompressed fetch requests (which
   only list what the client has and wants). Pushes are limited to
   `--max-push-size` (`receive.maxInputSize`), and git checks every pushed
   and fetched object (`receive.fsckObjects`, `fetch.fsckObjects`), so
   malformed objects and trees with `.git` entries are refused.
+- Git over HTTP runs at most 32 git processes at once. Anonymous requests
+  share half of these turns and each account may have a quarter, and a turn
+  that frees up goes to the waiting request whose account (or anonymous
+  requests, together) has the fewest. Requests wait for a turn for up to 10
+  seconds, or two minutes for one of their own account's, then get `503`
+  with `Retry-After`: git shows keel's message for the first request of a
+  clone, fetch or push, and `HTTP 503` for later ones. The account, access,
+  branch rules and quota are checked again when a request's turn comes.
+  Git only signs in when it has to, so it fetches public repositories
+  anonymously unless `http.proactiveAuth` is `basic`.
+- A fetch's request is read before its turn (up to 256 KiB, which is all of
+  nearly every one), so a client sending it slowly holds up nobody, and a
+  request must keep coming at 1 KiB/s on average, after a minute's grace,
+  or it fails (`408`). When every turn is taken, a request whose client
+  has fallen a minute behind 16 KiB/s, sending the request or taking the
+  answer (at 8 KiB/s, that takes two minutes), gives its turn to a waiting
+  request from an account with at least two fewer, or, if it's anonymous,
+  to another anonymous one. Otherwise git is stopped once the client has
+  taken none of the answer for ten minutes (one reading slower than about
+  2 KB/s can look like that, as what's on its way waits in a few MB of
+  buffers), and after six hours in any case. keel doesn't limit by address
+  (see "Behind nginx"): one client can still hold all of the anonymous
+  turns, or with several accounts (registration is open by default) more,
+  by keeping each transfer going at 16 KiB/s; the proxy's limit on git
+  requests per address stops that.
 - Quotas (`--quota`, `--max-repos`; off by default, and site administrators'
   accounts are exempt): repositories, forks, mirrors, imports and transfers
   past the repository limit are refused; pushes (over HTTP and SSH), LFS
@@ -1039,7 +1134,8 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
   the browser (files, suggestions, wiki pages), mirror syncs and imports
   are refused once an account is out of storage. Uploads are checked as
   they're recorded, so several at once can't share the same room, and a
-  mirror sync or import stops once git has fetched more than the room left.
+  mirror sync or import stops once git has fetched more than the room left
+  (pack indexes included), keeping none of it.
   Git data is measured after each push, so a push can go over by at most
   `--max-push-size`. LFS files count once per account, however many of its
   repositories have them.

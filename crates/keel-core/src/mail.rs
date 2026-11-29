@@ -91,19 +91,36 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) async fn revoke_pending_notification_mail(&self, user_id: Option<i64>, repo_id: Option<i64>) -> Result<()> {
-        if user_id.is_none() && repo_id.is_none() {
-            return Ok(());
-        }
+    /// Drops notification mail still waiting to go to someone who can no
+    /// longer read the repository it's about, as
+    /// [`granted_access`](Self::granted_access) decides: after it was made
+    /// private, or they were removed from it. Everyone who can still read it
+    /// (its owner, a collaborator, a member of its organization, a site
+    /// administrator, or anyone if it's public) keeps theirs. `user_id` and
+    /// `repo_id` narrow which mail is looked at.
+    pub(crate) async fn revoke_mail_for_lost_access<'c>(
+        &self,
+        db: impl sqlx::SqliteExecutor<'c>,
+        user_id: Option<i64>,
+        repo_id: Option<i64>,
+    ) -> Result<()> {
         sqlx::query(
             "DELETE FROM mail_outbox
              WHERE status = 'pending' AND priority = 0
                AND (?1 IS NULL OR user_id = ?1)
-               AND (?2 IS NULL OR repo_id = ?2)",
+               AND (?2 IS NULL OR repo_id = ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM repositories r JOIN users u ON u.id = mail_outbox.user_id
+                   WHERE r.id = mail_outbox.repo_id
+                     AND (r.is_private = 0
+                          OR (u.disabled_at IS NULL
+                              AND (u.is_admin OR u.id = r.owner_id
+                                   OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id = r.id AND c.user_id = u.id)
+                                   OR EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.owner_id AND m.user_id = u.id)))))",
         )
         .bind(user_id)
         .bind(repo_id)
-        .execute(&self.db)
+        .execute(db)
         .await?;
         Ok(())
     }
@@ -473,6 +490,31 @@ mod tests {
         body.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_owned()
     }
 
+    /// Accounts with verified addresses (the first is the site administrator).
+    async fn verified<const N: usize>(core: &Core, names: [&str; N]) -> [User; N] {
+        let mut out = Vec::new();
+        for name in names {
+            let user = core.register(name, &format!("{name}@example.com"), "password1").await.unwrap();
+            sqlx::query("UPDATE users SET email_verified_at = 1 WHERE id = ?1").bind(user.id).execute(&core.db).await.unwrap();
+            out.push(user);
+        }
+        let Ok(users) = out.try_into() else { unreachable!() };
+        users
+    }
+
+    /// Notification mail waiting to be sent, as `recipient:repository`.
+    async fn pending(core: &Core) -> Vec<String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT u.username || ':' || r.name FROM mail_outbox m
+             JOIN users u ON u.id = m.user_id JOIN repositories r ON r.id = m.repo_id
+             WHERE m.status = 'pending' AND m.priority = 0 ORDER BY 1",
+        )
+        .fetch_all(&core.db)
+        .await
+        .unwrap();
+        rows.into_iter().map(|(s,)| s).collect()
+    }
+
     #[tokio::test]
     async fn verification_and_reset() {
         let (core, _dir) = mail_core().await;
@@ -572,5 +614,73 @@ mod tests {
         assert_eq!(mail.iter().map(|m| m.to_addr.as_str()).collect::<Vec<_>>(), ["bob@example.com"]);
         assert!(mail[0].body.contains("Thanks @bob"));
         assert!(mail[0].body.contains("because you were mentioned"), "the strongest reason");
+    }
+
+    #[tokio::test]
+    async fn saving_settings_keeps_queued_mail() {
+        let (core, _dir) = mail_core().await;
+        let [ada, _bob] = verified(&core, ["ada", "bob"]).await;
+        let app = core.create_repo(&ada, "app", "", true).await.unwrap();
+        core.set_collaborator(&app, "bob", crate::Access::Read).await.unwrap();
+        core.create_issue(app.id, &ada, "Plans", "cc @bob").await.unwrap();
+        assert_eq!(pending(&core).await, ["bob:app"]);
+
+        // Saved unchanged or with a new description, it stays private, and
+        // bob can still read it.
+        core.update_repo(app.id, "", true).await.unwrap();
+        core.update_repo(app.id, "The app", true).await.unwrap();
+        core.set_archived(app.id, true, Some(ada.id)).await.unwrap();
+        assert_eq!(pending(&core).await, ["bob:app"]);
+    }
+
+    #[tokio::test]
+    async fn making_a_repository_private_revokes_mail_to_outsiders() {
+        let (core, _dir) = mail_core().await;
+        let [_sysop, ada, _bob, eve, sam] = verified(&core, ["sysop", "ada", "bob", "eve", "sam"]).await;
+        let engine = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&engine, "bob", crate::Access::Read).await.unwrap();
+        core.create_issue(engine.id, &eve, "Crash", "cc @ada @bob @sysop @sam").await.unwrap();
+        assert_eq!(pending(&core).await, ["ada:engine", "bob:engine", "sam:engine", "sysop:engine"]);
+        assert_eq!(core.unread_notifications(sam.id).await.unwrap(), 1);
+
+        // The owner, a collaborator and the site administrator can still
+        // read it; sam could only while it was public.
+        core.update_repo(engine.id, "", true).await.unwrap();
+        assert_eq!(pending(&core).await, ["ada:engine", "bob:engine", "sysop:engine"]);
+        assert_eq!(core.unread_notifications(sam.id).await.unwrap(), 0);
+
+        // Public again, it's in sam's inbox again.
+        core.update_repo(engine.id, "", false).await.unwrap();
+        assert_eq!(core.unread_notifications(sam.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn removing_someone_revokes_only_mail_they_lost_access_to() {
+        let (core, _dir) = mail_core().await;
+        let [ada, bob] = verified(&core, ["ada", "bob"]).await;
+        let acme = core.create_org(&ada, "acme").await.unwrap();
+        core.set_org_member(&acme, "bob", crate::OrgRole::Member).await.unwrap();
+        let app = core.create_repo(&acme, "app", "", true).await.unwrap();
+        let tool = core.create_repo(&acme, "tool", "", true).await.unwrap();
+        let site = core.create_repo(&acme, "site", "", false).await.unwrap();
+        core.set_collaborator(&app, "bob", crate::Access::Write).await.unwrap();
+        core.set_collaborator(&tool, "bob", crate::Access::Read).await.unwrap();
+        for repo in [&app, &tool, &site] {
+            core.create_issue(repo.id, &ada, "Plans", "cc @bob").await.unwrap();
+        }
+        assert_eq!(pending(&core).await, ["bob:app", "bob:site", "bob:tool"]);
+
+        // Bob is still a member of acme.
+        core.remove_collaborator(app.id, bob.id).await.unwrap();
+        assert_eq!(pending(&core).await, ["bob:app", "bob:site", "bob:tool"]);
+        assert_eq!(core.unread_notifications(bob.id).await.unwrap(), 3);
+
+        // Leaving it, he can still read tool (a collaborator) and site (public).
+        core.remove_org_member(&acme, bob.id).await.unwrap();
+        assert_eq!(pending(&core).await, ["bob:site", "bob:tool"]);
+        assert_eq!(core.unread_notifications(bob.id).await.unwrap(), 2);
+        core.remove_collaborator(tool.id, bob.id).await.unwrap();
+        assert_eq!(pending(&core).await, ["bob:site"]);
+        assert_eq!(core.unread_notifications(bob.id).await.unwrap(), 1);
     }
 }

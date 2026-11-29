@@ -14,3 +14,6 @@ tokio.workspace = true
 tracing.workspace = true
 russh.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

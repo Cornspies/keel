@@ -26,14 +26,33 @@ async fn used_by<'c>(db: impl sqlx::SqliteExecutor<'c>, owner_id: i64) -> Result
 }
 
 impl Core {
-    /// Errors when `owner` may not have another repository.
+    /// Errors when `owner` may not have another repository, counting the
+    /// ones being made for it.
     pub(crate) async fn check_repo_limit(&self, owner: &User) -> Result<()> {
+        self.check_repo_limit_with(&self.db, owner, self.creating.count(owner.id)).await
+    }
+
+    /// [`check_repo_limit`](Self::check_repo_limit) in the write
+    /// transaction that adds the repository, so that repositories made at
+    /// the same time can't each take the last place.
+    pub(crate) async fn check_repo_limit_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, owner: &User) -> Result<()> {
+        self.check_repo_limit_with(db, owner, 0).await
+    }
+
+    /// Errors when `owner`'s repositories and `pending` more would reach
+    /// the limit.
+    pub(crate) async fn check_repo_limit_with<'c>(
+        &self,
+        db: impl sqlx::SqliteExecutor<'c>,
+        owner: &User,
+        pending: usize,
+    ) -> Result<()> {
         let Some(max) = self.config.max_repos.filter(|_| !owner.is_admin) else { return Ok(()) };
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories WHERE owner_id = ?1")
             .bind(owner.id)
-            .fetch_one(&self.db)
+            .fetch_one(db)
             .await?;
-        if count as u64 >= max {
+        if count.max(0) as u64 + pending as u64 >= max {
             return invalid(format!("{} already has {max} repositories, the most this server allows.", owner.username));
         }
         Ok(())
@@ -224,6 +243,17 @@ mod tests {
         assert!(core.transfer_repo(&source, &bob, &org).await.is_err());
         core.delete_repo(&source).await.unwrap();
         core.create_repo(&bob, "c", "", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repository_limit_for_repositories_made_at_once() {
+        let (core, _dir) = limited(1 << 30, 1).await;
+        core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        // Each can pass the first check before the other is added.
+        let (a, b) = tokio::join!(core.create_repo(&bob, "a", "", false), core.create_repo(&bob, "b", "", false));
+        assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(core.repos_of(bob.id, Some(&bob)).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
