@@ -247,8 +247,67 @@ fn git_version(output: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+/// About how many files and sockets keel can have open at its limits: 1024
+/// web connections and 256 more waiting for a place, 512 SSH connections,
+/// three pipes to each of 64 git processes, and the database, the search
+/// index, mail and webhooks, with room to spare.
+#[cfg(unix)]
+const OPEN_FILES_NEEDED: libc::rlim_t = 4096;
+/// What keel raises its limit on open files to, if it may.
+#[cfg(unix)]
+const OPEN_FILES_WANTED: libc::rlim_t = 65536;
+
+/// Raises the limit on open files towards what the system allows
+/// ([`OPEN_FILES_WANTED`] at most), as it's often 1024: below what keel's
+/// connections can take, and past it accepting them fails ("Too many open
+/// files"), for the web and SSH alike, before keel's own limits are
+/// reached. Warns if it stays below [`OPEN_FILES_NEEDED`].
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit only writes to `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let soft = raised_open_file_limit(limit.rlim_cur, limit.rlim_max, |soft| {
+        let raised = libc::rlimit { rlim_cur: soft, rlim_max: limit.rlim_max };
+        // SAFETY: setrlimit only reads `raised`.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 }
+    });
+    if soft < OPEN_FILES_NEEDED {
+        tracing::warn!(
+            "keel may only have {soft} files and sockets open at once, and at its connection and git limits it can need \
+             about {OPEN_FILES_NEEDED}: past that, connections fail (\"Too many open files\"). Raise it (LimitNOFILE= \
+             under systemd, ulimit -n)."
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() {}
+
+/// Raises the limit on open files from `soft` towards `hard`, to
+/// [`OPEN_FILES_WANTED`] at most and never lower, with `set`, which says
+/// whether the system took a limit; returns the limit then. Some systems
+/// take less than their hard limit (macOS no more than
+/// `kern.maxfilesperproc`), so a refused limit is tried again halved. In
+/// `rlim_t`, which isn't `u64` everywhere (`i64` on FreeBSD, 32 bits on
+/// some systems).
+#[cfg(unix)]
+fn raised_open_file_limit(soft: libc::rlim_t, hard: libc::rlim_t, mut set: impl FnMut(libc::rlim_t) -> bool) -> libc::rlim_t {
+    let mut wanted = OPEN_FILES_WANTED.min(hard);
+    while wanted > soft {
+        if set(wanted) {
+            return wanted;
+        }
+        wanted /= 2;
+    }
+    soft
+}
+
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     check_git()?;
+    raise_open_file_limit();
     let base_url = args
         .base_url
         .unwrap_or_else(|| format!("http://localhost:{}", args.http_addr.port()))
@@ -730,6 +789,38 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_limits_are_raised_as_far_as_allowed() {
+        let raised = |soft, hard| raised_open_file_limit(soft, hard, |_| true);
+        assert_eq!(raised(1024, 524_288), OPEN_FILES_WANTED);
+        assert_eq!(raised(1024, 8192), 8192);
+        assert_eq!(raised(1024, libc::RLIM_INFINITY), OPEN_FILES_WANTED, "unlimited");
+        assert_eq!(raised(1024, 1024), 1024);
+        assert_eq!(raised(1 << 20, 1 << 20), 1 << 20, "never lowered");
+        // A system that takes less than its hard limit, as macOS does:
+        // as much as it takes, halving what it refused.
+        let mut tried = Vec::new();
+        let taken = raised_open_file_limit(256, libc::RLIM_INFINITY, |limit| {
+            tried.push(limit);
+            limit <= 24_576
+        });
+        assert_eq!((taken, tried), (16_384, vec![65_536, 32_768, 16_384]));
+        // One that takes no more, down to where the limit already is.
+        let mut tried = Vec::new();
+        let taken = raised_open_file_limit(4096, 524_288, |limit| {
+            tried.push(limit);
+            false
+        });
+        assert_eq!((taken, tried), (4096, vec![65_536, 32_768, 16_384, 8192]));
+        // This system.
+        raise_open_file_limit();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit only writes to `limit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert!(limit.rlim_cur >= OPEN_FILES_WANTED.min(limit.rlim_max));
+    }
 
     #[test]
     fn hosts() {

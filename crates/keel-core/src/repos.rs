@@ -294,15 +294,24 @@ impl Core {
                 .await?;
         }
         let path = self.config.repo_path(id);
-        if path.exists() {
-            return Err(anyhow::anyhow!("{} already exists", path.display()).into());
+        // No other repository has the id, so anything at its paths is left
+        // over: by a crash after the rename below, before the commit, or
+        // during a delete, or by an older keel's delete that couldn't remove
+        // everything. Ids are given out again, so it's moved out of the way,
+        // not left to stop every repository after this one.
+        if let Some(leftovers) = self.move_away(id).map_err(anyhow::Error::from)? {
+            tracing::warn!(repo = id, "moved what was left at {} out of the way, to be removed", path.display());
+            leftovers.remove_later(id);
         }
         std::fs::rename(&staged, &path).map_err(anyhow::Error::from)?;
-        drop(staging);
         if let Err(e) = tx.commit().await {
-            let _ = std::fs::remove_dir_all(&path);
+            // Back into the staging directory, which goes with it.
+            if std::fs::rename(&path, &staged).is_err() {
+                let _ = std::fs::remove_dir_all(&path);
+            }
             return Err(e.into());
         }
+        drop(staging);
         if fork_of.is_some() {
             // Index, warm caches and write the commit-graph like after a push.
             self.after_push(id, None, None).await?;
@@ -708,23 +717,101 @@ impl Core {
         }
         self.unread_cache.invalidate_all();
         self.emit(crate::RepoEvent::Deleted { repo_id: repo.id });
-        let path = self.repo_path(repo);
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path))
-            .await
-            .map_err(anyhow::Error::from)?
-            .map_err(anyhow::Error::from)?;
-        self.delete_wiki(repo.id).await;
-        // Large files and release files only it used can go.
-        let core = self.clone();
+        // In a task of its own, so that a caller who stops waiting doesn't
+        // leave the files where the next repository given the id goes.
+        let (core, id) = (self.clone(), repo.id);
         tokio::spawn(async move {
-            if let Err(e) = core.prune_lfs().await {
-                tracing::warn!("pruning LFS objects: {e}");
+            if let Err(e) = core.remove_files(id).await {
+                tracing::warn!(repo = id, "removing the deleted repository's files: {e}");
             }
-            if let Err(e) = core.prune_release_assets().await {
-                tracing::warn!("pruning release files: {e}");
+            // Large files and release files only it used can go.
+            tokio::spawn(async move {
+                if let Err(e) = core.prune_lfs().await {
+                    tracing::warn!("pruning LFS objects: {e}");
+                }
+                if let Err(e) = core.prune_release_assets().await {
+                    tracing::warn!("pruning release files: {e}");
+                }
+            });
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+
+    /// Removes the files of deleted repository `id`, and of its wiki.
+    /// They're moved out of their paths first, holding the database so that
+    /// the id isn't given to another repository meanwhile: unlike removing,
+    /// moving can't fail half way (removing does when git still writes into
+    /// them, say). What a failed removal leaves is then in `repos/tmp`,
+    /// which keel empties when it next starts, and not where the next
+    /// repository with the id goes.
+    async fn remove_files(&self, id: i64) -> Result<()> {
+        let moved = {
+            let mut tx = self.write_tx().await?;
+            let (given,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if given {
+                // To a new repository, which moved them out of its way.
+                return Ok(());
+            }
+            self.move_away(id).map_err(anyhow::Error::from)?
+        };
+        if let Some(moved) = moved {
+            moved.remove(id).await;
+        }
+        Ok(())
+    }
+
+    /// Moves the directories of repository `id` and of its wiki, those that
+    /// exist, into a directory of their own under `repos/tmp` (renaming
+    /// them; it's on the same file system). Only for an id no repository
+    /// has, while holding the database.
+    fn move_away(&self, id: i64) -> std::io::Result<Option<Moved>> {
+        let mut moved: Option<Moved> = None;
+        for (path, name) in [(self.config.repo_path(id), "repo.git"), (self.wiki_path(id), "wiki.git")] {
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            let into = match &moved {
+                Some(moved) => &moved.0,
+                None => &moved.insert(Moved(tmp_dir(&self.config)?)).0,
+            };
+            std::fs::rename(&path, into.join(name))?;
+        }
+        Ok(moved)
+    }
+}
+
+/// Files of a repository that no longer has a row, moved by
+/// [`move_away`](Core::move_away) into this directory under `repos/tmp`.
+/// Nothing removes them when this is dropped: keel does when it next
+/// starts.
+struct Moved(PathBuf);
+
+impl Moved {
+    /// Removes them. If that fails (git still writing into them, say), it's
+    /// tried once more a little later, in the background.
+    async fn remove(self, repo_id: i64) {
+        let dir = self.0.clone();
+        if let Ok(Ok(())) = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let dir = self.0.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await {
+                tracing::warn!(repo = repo_id, "removing {}: {e}; keel removes it when it next starts", self.0.display());
             }
         });
-        Ok(())
+    }
+
+    /// [`remove`](Self::remove) in a task of its own.
+    fn remove_later(self, repo_id: i64) {
+        tokio::spawn(self.remove(repo_id));
     }
 }
 
@@ -783,13 +870,7 @@ struct Staging(PathBuf);
 
 impl Staging {
     fn new(config: &crate::Config) -> std::io::Result<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let tmp = config.repos_dir().join("tmp");
-        std::fs::create_dir_all(&tmp)?;
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = tmp.join(format!("{}-{}-{n}", std::process::id(), now()));
-        std::fs::create_dir(&dir)?;
-        Ok(Self(dir))
+        Ok(Self(tmp_dir(config)?))
     }
 }
 
@@ -797,6 +878,17 @@ impl Drop for Staging {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Makes a new directory under `repos/tmp`.
+fn tmp_dir(config: &crate::Config) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = config.repos_dir().join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = tmp.join(format!("{}-{}-{n}", std::process::id(), now()));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -1186,6 +1278,125 @@ mod tests {
         let fork = fork.await.unwrap();
         assert!(matches!(&fork, Err(Error::Invalid(m)) if m.contains("was deleted while it was being forked")), "{fork:?}");
         assert!(core.repo("bob", "assets").await.unwrap().is_none());
+    }
+
+    /// Whether `repos/tmp` is empty (or gone).
+    fn nothing_staged(core: &Core) -> bool {
+        std::fs::read_dir(core.config.repos_dir().join("tmp")).map_or(true, |mut d| d.next().is_none())
+    }
+
+    #[tokio::test]
+    async fn leftovers_at_the_next_id_dont_stop_new_repositories() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let newest = core.create_repo(&ada, "scratch", "", false).await.unwrap();
+        core.delete_repo(&newest).await.unwrap();
+        // What a delete that failed half way (or a crash after a repository
+        // was moved into place, before its row was added) leaves at the id
+        // the next repository gets.
+        let (path, wiki) = (core.repo_path(&newest), core.wiki_path(newest.id));
+        std::fs::create_dir_all(path.join("objects/pack")).unwrap();
+        std::fs::write(path.join("objects/pack/tmp_pack_left"), "left").unwrap();
+        keel_git::create_bare(&wiki, "main").unwrap();
+
+        let next = core.create_repo(&bob, "next", "", false).await.unwrap();
+        assert_eq!(next.id, newest.id, "ids are given out again");
+        assert!(!core.repo_path(&next).join("objects/pack/tmp_pack_left").exists());
+        assert!(core.git(next.id, |g| Ok(g.branch_tip("main"))).await.unwrap().is_none());
+        assert!(!core.has_wiki(next.id), "the new repository has the old one's wiki");
+        assert!(eventually(async || nothing_staged(&core)).await, "the leftovers weren't removed");
+        let fork = core.fork_repo(&next, &ada, "next").await.unwrap();
+        assert!(core.repo_path(&fork).join("HEAD").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deletes_that_cant_remove_everything_leave_nothing_in_the_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let newest = core.create_repo(&ada, "scratch", "", false).await.unwrap();
+        core.ensure_wiki(newest.id).await.unwrap();
+        // A directory whose files can't be removed (made by root, say).
+        let stuck = core.repo_path(&newest).join("objects/stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("file"), "x").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(stuck.join("file")).is_ok() {
+            return; // Running as root: nothing can't be removed.
+        }
+
+        core.delete_repo(&newest).await.unwrap();
+        assert!(core.repo_by_id(newest.id).await.unwrap().is_none());
+        assert!(!core.repo_path(&newest).exists() && !core.has_wiki(newest.id));
+        let next = core.create_repo(&ada, "next", "", false).await.unwrap();
+        assert_eq!(next.id, newest.id);
+        assert!(!core.has_wiki(next.id));
+        // What couldn't be removed waits in repos/tmp, which keel empties
+        // when it next starts.
+        assert!(!nothing_staged(&core));
+        for entry in walkdir(&core.config.repos_dir().join("tmp")) {
+            let _ = std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// The directories under `dir`, `dir` included.
+    #[cfg(unix)]
+    fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut found = vec![dir.to_owned()];
+        let mut i = 0;
+        while i < found.len() {
+            if let Ok(entries) = std::fs::read_dir(&found[i]) {
+                found.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+            }
+            i += 1;
+        }
+        found
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forks_deleted_at_once_leave_creating_working() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let engine = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let who = keel_git::Identity::new("ada", "ada@example.com");
+        core.git(engine.id, move |g| {
+            for i in 0..20 {
+                let (name, content) = (format!("d{}/f{i}.txt", i % 5), format!("{i}\n").repeat(2000));
+                g.commit_files("main", g.branch_tip("main"), &[(name.as_str(), Some(content.as_bytes()))], "c", &who)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Each fork is deleted while its maintenance (after_push) may still
+        // write into it.
+        let mut tasks = Vec::new();
+        for w in 0..4 {
+            let (core, engine) = (core.clone(), engine.clone());
+            tasks.push(tokio::spawn(async move {
+                let user = core.register(&format!("u{w}"), &format!("u{w}@example.com"), "password1").await.unwrap();
+                for i in 0..10 {
+                    let fork = core.fork_repo(&engine, &user, &format!("f{i}")).await.unwrap();
+                    core.delete_repo(&fork).await.unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        // Only the repositories that are left have directories.
+        let mut on_disk: Vec<String> = std::fs::read_dir(core.config.repos_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".git"))
+            .collect();
+        on_disk.sort();
+        assert_eq!(on_disk, [format!("{}.git", engine.id)]);
+        let next = core.create_repo(&ada, "next", "", false).await.unwrap();
+        assert!(core.repo_path(&next).join("HEAD").is_file());
     }
 
     #[tokio::test]

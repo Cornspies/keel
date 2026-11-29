@@ -261,6 +261,16 @@ impl Core {
         std::fs::create_dir_all(config.repos_dir())?;
         // Repositories half made when keel last stopped (see `repos::Staging`).
         let _ = std::fs::remove_dir_all(config.repos_dir().join("tmp"));
+        // And what mirror syncs and imports cut off then fetched: the next
+        // sync would remove it, but a repository that's no longer a mirror
+        // gets none.
+        for repo in std::fs::read_dir(config.repos_dir())?.flatten() {
+            if repo.file_name().to_string_lossy().ends_with(".git")
+                && let Err(e) = keel_git::remove_leftover_fetch(&repo.path())
+            {
+                tracing::warn!("{}: {e}", repo.path().display());
+            }
+        }
         // Every path is built from `data_dir`; keep them all absolute. Git
         // resolves a relative `core.hooksPath` from the repository it runs
         // in, finds no hook there and silently skips branch protection.

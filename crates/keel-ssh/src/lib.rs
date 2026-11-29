@@ -35,8 +35,10 @@ const MAX_SSH_CONNECTIONS: usize = 512;
 /// Most connections one address (see [`counted_as`]) may have open at once,
 /// signing in or signed in, and most one account (see [`Account`]) may
 /// have signed in: plenty for a CI host starting a few dozen jobs together,
-/// while taking every connection takes several addresses.
-const MAX_CONNECTIONS_PER_ADDRESS: usize = 64;
+/// while taking every connection takes several addresses. An address may
+/// have more than an account, so that one account can't keep out everyone
+/// else behind the same address (an office's, a NAT's, a shared CI host's).
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 128;
 const MAX_CONNECTIONS_PER_ACCOUNT: usize = 64;
 /// How long a connection has to sign in, from when it's accepted.
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,20 +53,23 @@ const SIGNED_IN_CHECK: Duration = Duration::from_secs(60);
 const MAX_SSH_GIT: usize = 32;
 /// Most of those one account (see [`Account`]) may have, and most one
 /// address may have (with however many accounts): taking them all takes
-/// several accounts from several addresses.
+/// several accounts from several addresses. As with connections, an
+/// address may have more than one account.
 const MAX_GIT_PER_ACCOUNT: usize = 8;
-const MAX_GIT_PER_ADDRESS: usize = 8;
+const MAX_GIT_PER_ADDRESS: usize = 16;
+const _: () = assert!(MAX_CONNECTIONS_PER_ADDRESS > MAX_CONNECTIONS_PER_ACCOUNT && MAX_GIT_PER_ADDRESS > MAX_GIT_PER_ACCOUNT);
 /// How long a git command waits for its turn before it's refused. Waiting
 /// takes no slot, and a burst of one account's commands (CI starting many
 /// jobs) takes turns within the account's share, so this is generous.
 const GIT_SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A git command that sends and receives nothing for this long is stopped,
-/// freeing its slot. Generous, as a client may compress a big push for a
-/// while before sending any of the pack.
+/// freeing its slot.
 const GIT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// How long receive-pack waits for the client to start sending, once it
-/// advertised its refs: the client runs its pre-push hook in between (Git
-/// LFS's uploads the push's large files), which can take a while.
+/// How long receive-pack may go without data until the client's pack
+/// starts, instead: once receive-pack advertised its refs, the client runs
+/// its pre-push hook (Git LFS's uploads the push's large files), says what
+/// to update, and then compresses what it sends, each of which can take a
+/// while.
 const PRE_PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Most sessions (channels) one connection may have open at once.
 const MAX_CHANNELS: usize = 10;
@@ -132,6 +137,7 @@ async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits)
     let addresses = Shares::new(limits.connections_per_address);
     let accounts = Shares::new(limits.connections_per_account);
     let git = GitLimits::new(&limits);
+    let (mut full, mut crowded) = (Warning::default(), Warning::default());
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -151,14 +157,27 @@ async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits)
                 continue;
             }
         };
+        // Refused before the SSH greeting: the client only sees the
+        // connection close, so the log says why.
         let Ok(permit) = connections.clone().try_acquire_owned() else {
-            tracing::debug!(%peer, "SSH connection limit reached");
+            if full.due() {
+                tracing::warn!("all {} SSH connections are in use: new ones are refused until some close", limits.connections);
+            }
             drop(stream);
             continue;
         };
         let address = counted_as(peer.ip());
         let Ok(place) = addresses.of(address).try_acquire_owned() else {
-            tracing::debug!(%peer, "too many SSH connections from this address");
+            if crowded.due() {
+                let from = match address {
+                    IpAddr::V6(network) => format!("{network}/64"),
+                    v4 => v4.to_string(),
+                };
+                tracing::warn!(
+                    "{} SSH connections are open from {from}, as many as one address may have: new ones from there are refused until some close",
+                    limits.connections_per_address
+                );
+            }
             drop(stream);
             continue;
         };
@@ -186,6 +205,7 @@ async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits)
             usage,
             signed_in: Some(signed_in),
             revoked: Arc::new(AtomicBool::new(false)),
+            offered_rsa: OfferedRsa::default(),
         };
         let config = config.clone();
         tokio::spawn(async move {
@@ -200,6 +220,22 @@ async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits)
                 tracing::debug!(%peer, "ssh session error: {e:#}");
             }
         });
+    }
+}
+
+/// When a kind of refusal was last logged: at most once a minute, as they
+/// come in floods.
+#[derive(Default)]
+struct Warning(Option<Instant>);
+
+impl Warning {
+    /// Whether to log one now.
+    fn due(&mut self) -> bool {
+        if self.0.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return false;
+        }
+        self.0 = Some(Instant::now());
+        true
     }
 }
 
@@ -449,7 +485,8 @@ struct GitSlot {
     _busy: Busy,
     /// How long the command may go without data before it's stopped.
     idle: Duration,
-    /// How long receive-pack may wait for the client to start sending.
+    /// How long receive-pack may go without data until the client's pack
+    /// starts.
     pre_push: Duration,
 }
 
@@ -482,7 +519,8 @@ impl GitLimits {
 }
 
 /// When data last went through a git command's channel, either way, and
-/// whether the client sent any yet.
+/// whether the client started sending (for a push, its pack: see
+/// [`PackStart`]).
 #[derive(Clone)]
 struct Activity {
     start: Instant,
@@ -501,14 +539,14 @@ impl Activity {
         self.last.store(ms, Ordering::Relaxed);
     }
 
-    /// Notes data from the client.
+    /// Notes data from the client, which started sending.
     fn heard(&self) {
         self.heard.store(true, Ordering::Relaxed);
         self.touch();
     }
 
     /// Resolves once nothing went through for `limit`, or before the client
-    /// sent anything, for `first`.
+    /// started sending, for `first`.
     async fn idle_for(&self, limit: Duration, first: Duration) {
         loop {
             let now = if self.heard.load(Ordering::Relaxed) { limit } else { first };
@@ -520,6 +558,48 @@ impl Activity {
             // something, that's the limit.
             tokio::time::sleep_until((last + now).min(Instant::now() + limit)).await;
         }
+    }
+}
+
+/// Tells where the pack starts in what a client sends `git receive-pack`:
+/// after the pkt-lines saying what to update (with any push options,
+/// shallow lines or push certificate), which a client sends before it
+/// compresses the objects it pushes.
+#[derive(Default)]
+struct PackStart {
+    /// What's left of the current pkt-line.
+    rest: usize,
+    /// The next pkt-line's length, while it's incomplete.
+    length: Vec<u8>,
+    started: bool,
+}
+
+impl PackStart {
+    /// Reads `chunk`, the next of what the client sends: whether the pack
+    /// (or anything else that isn't a pkt-line) has started, in it or
+    /// before.
+    fn started(&mut self, mut chunk: &[u8]) -> bool {
+        while !self.started && !chunk.is_empty() {
+            if self.rest > 0 {
+                let n = self.rest.min(chunk.len());
+                self.rest -= n;
+                chunk = &chunk[n..];
+                continue;
+            }
+            let n = (4 - self.length.len()).min(chunk.len());
+            self.length.extend_from_slice(&chunk[..n]);
+            chunk = &chunk[n..];
+            // Four hex digits, which count themselves (a flush packet is
+            // `0000`); a pack starts with `PACK`.
+            if !self.length.iter().all(u8::is_ascii_hexdigit) {
+                self.started = true;
+            } else if self.length.len() == 4 {
+                let length = self.length.iter().fold(0, |n, &digit| n * 16 + (digit as char).to_digit(16).unwrap_or(0));
+                self.rest = (length as usize).saturating_sub(4);
+                self.length.clear();
+            }
+        }
+        self.started
     }
 }
 
@@ -575,6 +655,60 @@ struct Connection {
     /// Tells the connection's [`watch`] that it signed in.
     signed_in: Option<oneshot::Sender<ExecSession>>,
     revoked: Arc<AtomicBool>,
+    offered_rsa: OfferedRsa,
+}
+
+/// An RSA key that may sign in, which the client offered, while no
+/// signature made with it has verified. russh checks signatures itself and
+/// says nothing of one that doesn't verify, and RSA keys in gpg-agent (as
+/// SSH agent, before GnuPG 2.5.19) make one in 128 to 256 that it can't
+/// check: with a leading zero byte left out, which OpenSSH pads back but the
+/// rsa crate refuses. That looks random to whoever gets `Permission
+/// denied`, so keel logs it (see [`unverified`]).
+#[derive(Default)]
+struct OfferedRsa(Option<String>);
+
+impl OfferedRsa {
+    /// The key with `fingerprint` is offered, an RSA key if `rsa`, which may
+    /// sign in if `accepted`. Returns the one offered before it, if no
+    /// signature made with that verified.
+    fn offered(&mut self, fingerprint: &str, rsa: bool, accepted: bool) -> Option<String> {
+        let before = self.0.take().filter(|before| before != fingerprint);
+        if rsa && accepted {
+            self.0 = Some(fingerprint.to_owned());
+        }
+        before
+    }
+
+    /// A signature verified.
+    fn verified(&mut self) {
+        self.0 = None;
+    }
+
+    /// The connection ends: the key offered last, if no signature made with
+    /// it verified.
+    fn ended(&mut self) -> Option<String> {
+        self.0.take()
+    }
+}
+
+/// Logs that the client offered the RSA key with `fingerprint`, which may
+/// sign in, and no signature made with it verified (see [`OfferedRsa`]).
+fn unverified(peer: Option<SocketAddr>, fingerprint: &str) {
+    tracing::info!(
+        ?peer,
+        key = %fingerprint,
+        "an RSA key that may sign in was offered, but no signature made with it verified: if gpg-agent holds it \
+         (GnuPG before 2.5.19), one sign-in in 128 to 256 fails like this, and trying again works"
+    );
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(fingerprint) = self.offered_rsa.ended() {
+            unverified(self.peer, &fingerprint);
+        }
+    }
 }
 
 /// Which channels a connection has open, and which of them already ran a
@@ -911,12 +1045,20 @@ impl ExecSession {
 
         let activity = Activity::new();
         let input = activity.clone();
+        // A push says what to update before it compresses what it sends, so
+        // it may be quiet until its pack starts, not just until it sends
+        // something.
+        let mut pack = (service == Service::ReceivePack).then(PackStart::default);
         tokio::spawn(async move {
             while let Some(chunk) = stdin_rx.recv().await {
                 if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
-                input.heard();
+                if pack.as_mut().is_none_or(|pack| pack.started(&chunk)) {
+                    input.heard();
+                } else {
+                    input.touch();
+                }
             }
             // Dropping stdin sends EOF to git.
         });
@@ -928,7 +1070,8 @@ impl ExecSession {
             let _ = tokio::join!(out, err);
             child.wait().await
         };
-        // A push is quiet while the client runs its pre-push hook.
+        // A push is quiet while the client runs its pre-push hook, and while
+        // it compresses what it sends.
         let first = if service == Service::ReceivePack { slot.pre_push } else { slot.idle };
         // (Once the channel closes, this is dropped, and with it `child`,
         // which kills git.)
@@ -1073,14 +1216,16 @@ impl russh::server::Handler for Connection {
     async fn auth_publickey_offered(&mut self, _user: &str, offer: PublicKeyOffer<'_>) -> Result<Auth, Self::Error> {
         // Skip the signature round-trip for keys we don't know.
         let fingerprint = offer.public_key.fingerprint(HashAlg::Sha256).to_string();
-        Ok(if self.core.ssh_key_signs_in(&fingerprint).await? || self.core.deploy_key_exists(&fingerprint).await? {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        let accepted = self.core.ssh_key_signs_in(&fingerprint).await? || self.core.deploy_key_exists(&fingerprint).await?;
+        let rsa = matches!(offer.public_key.algorithm(), russh::keys::Algorithm::Rsa { .. });
+        if let Some(before) = self.offered_rsa.offered(&fingerprint, rsa, accepted) {
+            unverified(self.peer, &before);
+        }
+        Ok(if accepted { Auth::Accept } else { Auth::reject() })
     }
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        self.offered_rsa.verified();
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
         if let Some(user) = self.core.user_by_ssh_fingerprint(&fingerprint).await? {
             tracing::info!(user = %user.username, peer = ?self.peer, "ssh login");
@@ -1335,6 +1480,62 @@ mod tests {
         let _dan = slot(Account::User(4), "192.0.2.4").await.unwrap();
         assert_eq!(git.accounts.shares.lock().unwrap().len(), 1, "accounts with nothing running are forgotten");
         assert_eq!(git.addresses.shares.lock().unwrap().len(), 1, "so are addresses");
+    }
+
+    #[test]
+    fn rsa_keys_whose_signatures_dont_verify_are_noticed() {
+        let mut offered = OfferedRsa::default();
+        // Offered, then signed in with.
+        assert_eq!(offered.offered("rsa", true, true), None);
+        offered.verified();
+        assert_eq!(offered.ended(), None);
+        // Offered (again, before its signature came), then another key: no
+        // signature made with the first verified.
+        assert_eq!(offered.offered("rsa", true, true), None);
+        assert_eq!(offered.offered("rsa", true, true), None);
+        assert_eq!(offered.offered("ed25519", false, true).as_deref(), Some("rsa"));
+        assert_eq!(offered.ended(), None);
+        // Offered, then the client gave up.
+        offered.offered("rsa", true, true);
+        assert_eq!(offered.ended().as_deref(), Some("rsa"));
+        // Only RSA keys that may sign in count.
+        assert_eq!(offered.offered("unknown", true, false), None);
+        assert_eq!(offered.offered("ed25519", false, true), None);
+        assert_eq!(offered.ended(), None);
+    }
+
+    /// RSA keys sign in too (with SHA-2 signatures).
+    #[tokio::test]
+    async fn rsa_keys_sign_in() {
+        let keel = keel(RELAXED).await;
+        let ada = keel.core.register("ada", "ada@example.com", "password-ada").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("id_rsa");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let key = Arc::new(PrivateKey::read_openssh_file(&file).unwrap());
+        keel.core.add_ssh_key(ada.id, "rsa", &key.public_key().to_openssh().unwrap()).await.unwrap();
+        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let config = Arc::new(russh::client::Config::default());
+        let mut ssh = russh::client::connect(config, keel.addr, Client).await.unwrap();
+        let hash = ssh.best_supported_rsa_hash().await.unwrap().flatten();
+        let signed = russh::keys::PrivateKeyWithHashAlg::new(key, hash);
+        assert!(ssh.authenticate_publickey("git", signed).await.unwrap().success());
+        let mut fetch = exec(&ssh, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut fetch)).await.expect("git runs");
+    }
+
+    #[test]
+    fn refusals_are_logged_once_a_minute() {
+        let mut warning = Warning::default();
+        assert!(warning.due());
+        assert!(!warning.due(), "not again at once");
+        warning.0 = Some(Instant::now() - Duration::from_secs(61));
+        assert!(warning.due(), "again a minute later");
     }
 
     /// Limits that stay out of a test's way; each test shortens what it's
@@ -1646,19 +1847,22 @@ mod tests {
     }
 
     /// With the real shares, one person with a deploy key, or one host with
-    /// several accounts, gets only so far: others still get in.
+    /// several accounts, gets only so far: others still get in. And one
+    /// account doesn't take its address's whole share: others behind the
+    /// same address (an office's) still get in too.
     #[tokio::test]
     async fn one_person_or_host_takes_only_a_share_of_git_slots() {
         let shares = Limits { git: MAX_SSH_GIT, git_per_account: MAX_GIT_PER_ACCOUNT, git_per_address: MAX_GIT_PER_ADDRESS, ..RELAXED };
         let keel = keel(Limits { git_wait: Duration::from_millis(500), ..shares }).await;
         let (ada, ada_key) = account(&keel.core, "ada").await;
         let (_, bob_key) = account(&keel.core, "bob").await;
+        let (_, carol_key) = account(&keel.core, "carol").await;
         let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
         let deploy = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[42; 32])));
         let openssh = deploy.public_key().to_openssh().unwrap();
         keel.core.add_deploy_key(&engine, &ada, "ci", &openssh, false).await.unwrap();
-        let ada_ssh = sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await;
         let mut holding = Vec::new();
+        let ada_ssh = sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await;
         for _ in 0..MAX_GIT_PER_ACCOUNT {
             let mut fetch = exec(&ada_ssh, "git-upload-pack 'ada/engine.git'").await;
             git_started(&mut fetch).await;
@@ -1669,14 +1873,49 @@ mod tests {
         let mut fetch = exec(&ci, "git-upload-pack 'ada/engine.git'").await;
         let ci = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
         assert!(ci.stderr.contains("too many git commands"), "{}", ci.stderr);
+        // Bob, at ada's address, gets in, and gets the rest of its share...
         let bob_here = sign_in_from([127, 0, 0, 1], keel.addr, &bob_key).await;
         let mut fetch = exec(&bob_here, "git-upload-pack 'ada/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut fetch)).await.expect("others at the address still get in");
+        holding.push(fetch);
+        for _ in MAX_GIT_PER_ACCOUNT + 1..MAX_GIT_PER_ADDRESS {
+            let mut fetch = exec(&bob_here, "git-upload-pack 'ada/engine.git'").await;
+            timeout(PATIENCE, git_started(&mut fetch)).await.expect("others at the address still get in");
+            holding.push(fetch);
+        }
+        // ...and then nobody else there gets in.
+        let carol_here = sign_in_from([127, 0, 0, 1], keel.addr, &carol_key).await;
+        let mut fetch = exec(&carol_here, "git-upload-pack 'ada/engine.git'").await;
         let here = timeout(PATIENCE, outcome(&mut fetch)).await.expect("not waiting forever");
         assert!(here.stderr.contains("from your address"), "{}", here.stderr);
 
-        let bob_there = sign_in_from([127, 0, 0, 3], keel.addr, &bob_key).await;
-        let mut fetch = exec(&bob_there, "git-upload-pack 'ada/engine.git'").await;
+        let carol_there = sign_in_from([127, 0, 0, 3], keel.addr, &carol_key).await;
+        let mut fetch = exec(&carol_there, "git-upload-pack 'ada/engine.git'").await;
         timeout(PATIENCE, git_started(&mut fetch)).await.expect("others still get in");
+    }
+
+    /// Likewise for connections: one account's take only part of its
+    /// address's share.
+    #[tokio::test]
+    async fn one_account_takes_only_part_of_its_addresss_connections() {
+        let shares = Limits {
+            connections: MAX_SSH_CONNECTIONS,
+            connections_per_address: MAX_CONNECTIONS_PER_ADDRESS,
+            connections_per_account: MAX_CONNECTIONS_PER_ACCOUNT,
+            ..RELAXED
+        };
+        let keel = keel(shares).await;
+        let (_, ada_key) = account(&keel.core, "ada").await;
+        let (_, bob_key) = account(&keel.core, "bob").await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_ACCOUNT {
+            open.push(sign_in_from([127, 0, 0, 1], keel.addr, &ada_key).await);
+        }
+        let (more, told) = try_sign_in(keel.addr, &ada_key).await;
+        assert!(more.is_closed(), "turned away");
+        let told = told.lock().unwrap().clone().unwrap_or_default();
+        assert!(told.contains("too many SSH connections"), "{told}");
+        let _bob = sign_in_from([127, 0, 0, 1], keel.addr, &bob_key).await;
     }
 
     /// A git command that sends and receives nothing for too long is
@@ -1704,15 +1943,65 @@ mod tests {
         timeout(PATIENCE, git_started(&mut next)).await.expect("the next one gets the slot");
     }
 
-    /// A push may be quiet for a while before the client sends anything: it
-    /// runs its pre-push hook (Git LFS's uploads the large files) once
-    /// receive-pack advertised its refs. That's allowed, up to a point; once
-    /// the client started sending, the usual idle limit applies.
+    /// What `git push` sends receive-pack to create `branch` at a new
+    /// commit: the commands saying so, then the pack. And the commit.
+    fn push_request(branch: &str) -> (Vec<u8>, Vec<u8>, String) {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str], input: &[u8]| -> Vec<u8> {
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=ada", "-c", "user.email=ada@example.com"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            out.stdout
+        };
+        git(&["init", "-q"], b"");
+        git(&["commit", "-q", "--allow-empty", "-m", branch], b"");
+        let commit = String::from_utf8(git(&["rev-parse", "HEAD"], b"")).unwrap().trim().to_owned();
+        let pack = git(&["pack-objects", "-q", "--stdout", "--revs"], b"HEAD\n");
+        let command = format!("{} {commit} refs/heads/{branch}\0report-status\n", "0".repeat(40));
+        (format!("{:04x}{command}0000", command.len() + 4).into_bytes(), pack, commit)
+    }
+
+    #[test]
+    fn packs_are_told_from_what_comes_before() {
+        let (commands, pack, _) = push_request("main");
+        let options = b"0010push-option\n0000";
+        let pushed = [&commands[..], options, &pack].concat();
+        let before = commands.len() + options.len();
+        // However it's split up.
+        for size in [1, 3, 4, 5, 64, pushed.len()] {
+            let mut start = PackStart::default();
+            let mut seen = 0;
+            for chunk in pushed.chunks(size) {
+                seen += chunk.len();
+                assert_eq!(start.started(chunk), seen > before, "chunks of {size}, {seen} bytes in");
+            }
+        }
+        // Only deleting a branch sends no pack.
+        assert!(!PackStart::default().started(&commands));
+    }
+
+    /// A push may be quiet for a while: before the client sends anything,
+    /// as it runs its pre-push hook (Git LFS's uploads the large files) once
+    /// receive-pack advertised its refs, and after it said what to update,
+    /// as it compresses what it sends. That's allowed, up to a point; once
+    /// the pack started, the usual idle limit applies.
     #[tokio::test]
     async fn pushes_may_take_a_while_to_start() {
         let keel = keel(Limits { git_idle: Duration::from_millis(300), pre_push: Duration::from_secs(3), ..RELAXED }).await;
         let (ada, ada_key) = account(&keel.core, "ada").await;
-        keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
         let ada_ssh = sign_in(keel.addr, &ada_key).await;
         let mut push = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
         git_started(&mut push).await;
@@ -1723,6 +2012,20 @@ mod tests {
         let pushed = timeout(PATIENCE, outcome(&mut push)).await.expect("done");
         assert_eq!(pushed.status, Some(0), "{}", pushed.stderr);
 
+        // A slow hook, the commands, slow compression, then the pack.
+        let (commands, pack, commit) = push_request("main");
+        let mut push = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
+        git_started(&mut push).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        push.data(&commands[..]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        push.data(&pack[..]).await.unwrap();
+        push.eof().await.unwrap();
+        let pushed = timeout(PATIENCE, outcome(&mut push)).await.expect("done");
+        assert_eq!(pushed.status, Some(0), "{}", pushed.stderr);
+        let main = keel_git::GitRepo::open(&keel.core.repo_path(&engine)).unwrap().branch_tip("main");
+        assert_eq!(main.map(|c| c.to_string()), Some(commit));
+
         let mut stalled = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
         git_started(&mut stalled).await;
         let advertised = tokio::time::Instant::now();
@@ -1730,10 +2033,20 @@ mod tests {
         assert!(advertised.elapsed() >= Duration::from_secs(2), "{:?}", advertised.elapsed());
         assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
 
+        // The commands, then nothing: the client may still be compressing.
+        let (commands, pack, _) = push_request("other");
         let mut stalled = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
         git_started(&mut stalled).await;
-        // Half a line, then nothing.
-        stalled.data(&b"00"[..]).await.unwrap();
+        stalled.data(&commands[..]).await.unwrap();
+        let sent = tokio::time::Instant::now();
+        let stopped = timeout(PATIENCE, outcome(&mut stalled)).await.expect("stopped");
+        assert!(sent.elapsed() >= Duration::from_secs(2), "{:?}", sent.elapsed());
+        assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
+
+        // The start of the pack, then nothing.
+        let mut stalled = exec(&ada_ssh, "git-receive-pack 'ada/engine.git'").await;
+        git_started(&mut stalled).await;
+        stalled.data(&[&commands[..], &pack[..pack.len() / 2]].concat()[..]).await.unwrap();
         let sent = tokio::time::Instant::now();
         let stopped = timeout(PATIENCE, outcome(&mut stalled)).await.expect("stopped");
         assert!(sent.elapsed() < Duration::from_secs(2), "{:?}", sent.elapsed());

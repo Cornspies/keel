@@ -24,6 +24,9 @@ pub(crate) struct ProcessStats {
     pub peak_memory: Option<u64>,
     pub threads: Option<u64>,
     pub open_files: Option<u64>,
+    /// How many files it may have open (see `raise_open_file_limit` in
+    /// keel's `main.rs`).
+    pub open_files_limit: Option<u64>,
     /// CPU time used since starting.
     pub cpu: Option<Duration>,
     /// git processes keel started that are still running (clones, pushes,
@@ -63,6 +66,11 @@ mod linux {
         Some(if parts.next() == Some("kB") { n * 1024 } else { n })
     }
 
+    /// The soft limit on open files in `/proc/<pid>/limits`.
+    fn open_files_limit(limits: &str) -> Option<u64> {
+        limits.lines().find_map(|l| l.strip_prefix("Max open files"))?.split_whitespace().next()?.parse().ok()
+    }
+
     /// Fields of a `/proc/<pid>/stat` line after the command name, which may
     /// itself contain spaces and parentheses.
     fn stat_fields(stat: &str) -> Option<(&str, Vec<&str>)> {
@@ -95,6 +103,7 @@ mod linux {
             peak_memory: field(&status, "VmHWM"),
             threads: field(&status, "Threads"),
             open_files: std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count() as u64),
+            open_files_limit: std::fs::read_to_string("/proc/self/limits").ok().as_deref().and_then(open_files_limit),
             cpu,
             git_processes,
             system_memory: field(&meminfo, "MemAvailable").zip(field(&meminfo, "MemTotal")),
@@ -116,8 +125,12 @@ mod linux {
             assert_eq!(field(status, "Vm"), None);
             let (name, f) = stat_fields("123 (git (odd) name) S 99 1 1 0").unwrap();
             assert_eq!((name, f[1]), ("git (odd) name", "99"));
+            let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
+                          Max open files            65536                524288               files\n";
+            assert_eq!(open_files_limit(limits), Some(65536));
             let me = read();
             assert!(me.memory.unwrap() > 0 && me.threads.unwrap() >= 1 && me.open_files.unwrap() > 0);
+            assert!(me.open_files_limit.unwrap() >= me.open_files.unwrap());
             assert!(me.cpu.is_some() && me.system_memory.is_some());
         }
     }
@@ -220,7 +233,13 @@ pub async fn system(State(state): State<AppState>, SignedIn(user): SignedIn) -> 
         row("Machine memory", p.system_memory.map_or_else(dash, |(free, all)| format!("{} free of {}", size(free), size(all)))),
         row("Async tasks", format!("{tasks} on {workers} workers, {} queued, {busy_share:.1}% busy", metrics.global_queue_depth())),
         row("git processes", p.git_processes.map_or_else(dash, |n| n.to_string())),
-        row("Open files", p.open_files.map_or_else(dash, |n| n.to_string())),
+        row(
+            "Open files",
+            p.open_files.map_or_else(dash, |n| match p.open_files_limit {
+                Some(limit) => format!("{n} of at most {limit}"),
+                None => n.to_string(),
+            }),
+        ),
         row("Database connections", format!("{} of 8 ({} idle)", pool.size(), pool.num_idle())),
         row("CPU time", p.cpu.map_or_else(dash, duration)),
         row("Load average", p.load.clone().unwrap_or_else(dash)),

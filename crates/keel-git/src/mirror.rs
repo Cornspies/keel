@@ -253,15 +253,29 @@ fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Opti
 }
 
 /// Where a fetch puts what it brings until it's checked: a repository of
-/// its own at `incoming.git` in the one fetched into, with that one's
+/// its own at [`INCOMING`] in the one fetched into, with that one's
 /// configuration (its fsck checks) and borrowing its objects, so that git
-/// only asks the remote for what's new. Removed when dropped, or by the
-/// next fetch if the server stopped meanwhile.
+/// only asks the remote for what's new. Removed when dropped, or if the
+/// server stopped meanwhile, by the next fetch or
+/// [`remove_leftover_fetch`].
 struct Incoming(PathBuf);
+
+const INCOMING: &str = "incoming.git";
+
+/// Removes what a fetch into the repository at `repo` that was cut off
+/// (keel stopped, say) left, if anything: for when no fetch into it may
+/// come any more (it's no longer a mirror), or none is running (keel is
+/// starting).
+pub fn remove_leftover_fetch(repo: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(repo.join(INCOMING)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
 
 impl Incoming {
     fn create(repo: &Path) -> Result<Self> {
-        let dir = repo.join("incoming.git");
+        let dir = repo.join(INCOMING);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }

@@ -29,7 +29,7 @@ pub use edit::{FileChange, replace_line};
 pub use files::{FileChanges, FileRef, cat_blob_command};
 pub use merge::{Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
-pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer};
+pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer, remove_leftover_fetch};
 pub use push::{RefChange, Refs, ref_changes};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;

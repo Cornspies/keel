@@ -494,16 +494,6 @@ impl Core {
         self.after_wiki_change(&target.repo, pusher, changes).await;
         Ok(())
     }
-
-    /// Deletes the wiki of a deleted repository.
-    pub(crate) async fn delete_wiki(&self, repo_id: i64) {
-        let path = self.wiki_path(repo_id);
-        if path.exists()
-            && let Ok(Err(e)) = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await
-        {
-            tracing::warn!(repo = repo_id, "deleting the wiki: {e}");
-        }
-    }
 }
 
 /// The branch web edits go to and its tip, if it exists.

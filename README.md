@@ -133,7 +133,8 @@ git push ssh://git@localhost:2222/<you>/<repo>.git main    # SSH: add your key u
 ```
 
 All state lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (bare
-repositories, put together in `repos/tmp` first), `lfs/` (Git LFS files),
+repositories; `repos/tmp` holds those being made or removed, and keel empties
+it when it starts), `lfs/` (Git LFS files),
 the generated SSH host key, the key keel signs its commits with,
 `secret.key` (see below) and `search/` (the code search index, which is
 rebuilt automatically if deleted).
@@ -300,8 +301,9 @@ limit_req_zone $binary_remote_addr zone=keel_login:10m rate=10r/m;
 # bursts of 60, which a clone or push (2–4 requests) is far from.
 map $http_authorization $keel_basic { "~^Basic " $binary_remote_addr; default ""; }
 limit_req_zone $keel_basic zone=keel_git:10m rate=60r/m;
-# Git requests in progress per client address: 8 at once, a quarter of the
-# git processes keel runs, so that one address can't take them all.
+# Git requests in progress per client address: 16 at once, half of the git
+# processes keel runs, so that one address can't take them all (see below
+# for hosts that run more at once).
 map $uri $keel_git_addr { "~/(info/refs|git-upload-pack|git-receive-pack)$" $binary_remote_addr; default ""; }
 limit_conn_zone $keel_git_addr zone=keel_git_conn:10m;
 # Everything else: 20 a second, bursts of 100.
@@ -339,7 +341,7 @@ server {
 
     location / {
         limit_req zone=keel_git burst=60 nodelay;   # only requests with Basic credentials
-        limit_conn keel_git_conn 8;                 # only git requests
+        limit_conn keel_git_conn 16;                # only git requests
         limit_conn keel_conn 64;
         limit_req zone=keel_all burst=100 nodelay;
         proxy_pass http://127.0.0.1:3000;
@@ -354,6 +356,22 @@ Git LFS with a password or token, without slowing down browsing. Giving
 locations both zones applies both. A location with a `limit_conn` of its
 own doesn't get the server's, so `location /` names `keel_conn` again.
 
+nginx doesn't queue requests over a `limit_conn`: it answers them at once
+with `429`, which git only tries again if `http.maxRetries` is set. keel
+itself lets git requests wait for a turn (see "Security"), so
+`keel_git_conn` only has to keep one address from taking every turn. A host
+that runs more than 16 git requests at once, a CI runner say, needs a
+higher limit or none; to leave it out, use this instead of the `map` for
+`$keel_git_addr` above:
+
+```nginx
+geo $keel_git_limited { default 1; 192.0.2.10 0; }  # CI runners: not limited
+map "$keel_git_limited$uri" $keel_git_addr {
+    "~^1.*/(info/refs|git-upload-pack|git-receive-pack)$" $binary_remote_addr;
+    default "";
+}
+```
+
 keel itself serves 1024 connections at once. It closes one that doesn't send
 a request's headers within 30 seconds (of opening, or of its previous
 response), one whose client stops sending a request's body for two minutes
@@ -365,7 +383,13 @@ past 256 waiting, they're closed at once. That still lets one client take
 every place, with enough connections, or with ones that send or read a
 little now and then: like requests, connections are limited per address by
 the proxy (`keel_conn` counts requests in progress, each of which holds a
-connection to keel), or by a firewall.
+connection to keel), or by a firewall. All of that, with SSH's connections
+and the pipes to git, can take about 4096 open files, more than the usual
+default limit of 1024: keel raises its own limit as far as the system
+allows (up to 65536) when it starts, and warns if that's still too few.
+Under systemd, the default allows it; otherwise raise the hard limit
+(`LimitNOFILE=`, or `ulimit -Hn`). The System page shows how many keel has
+open, and may have.
 
 Check it from another machine: quick wrong sign-ins get `429` once the burst
 of five is used up:
@@ -378,10 +402,15 @@ done; echo
 # 200 200 200 200 200 200 429 429 …
 ```
 
-People behind one address (an office, a university) share its limits; if
-that's a problem, raise the rates or give their network its own zone with a
-`geo` block. Prefer SSH keys or tokens for git: neither is limited per
-account, and SSH doesn't go through nginx at all.
+People behind one address (an office, a university, a NAT, or containers
+whose published ports hide the client's address) share its limits; if
+that's a problem, raise them or give their network a zone of its own (or
+none) with a `geo` block. Git with an SSH key or a token never runs into
+the lockout for wrong passwords, but an account runs at most 8 git
+operations at once over HTTP, and 8 over SSH (see "Security"). SSH doesn't
+go through nginx: keel limits it per address itself, to 128 connections
+and 16 git commands (for IPv6, per /64 network), which nothing here can
+raise, and it logs when it turns connections away at that limit.
 
 ### JSON API
 
@@ -850,7 +879,13 @@ is good, made by someone's key (and before it expired), and its committer
 email is that person's verified email (and, for GPG, one of the key's). SSH
 keys sign as well as authenticate; RSA keys need 1024 to 8192 bits. An RSA
 signature that leaves out leading zero bytes (gpg-agent makes one in 128 to
-256 like that) is padded first, as OpenSSH does. Uploaded GPG keys must
+256 like that) is padded first, as OpenSSH does. Only on commits, though:
+signing in over SSH is checked before keel sees the signature, so with an
+RSA key in gpg-agent (GnuPG 2.4 and older, and 2.5 before 2.5.19, as with
+OpenPGP cards and YubiKeys) one sign-in in 128 to 256 fails with
+`Permission denied (publickey)`. Trying again works; Ed25519 keys and newer
+GnuPG aren't affected. keel logs it when a key that may sign in was offered
+but no signature made with it verified. Uploaded GPG keys must
 carry valid self-signatures, so nobody can attach someone else's address;
 subkeys are looked up by their key IDs, but only subkeys that can sign and
 aren't revoked or expired are recorded, and a subkey's expiry is checked
@@ -1079,8 +1114,9 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
 - Only `git-upload-pack` and `git-receive-pack` can be run over SSH, once
   per channel, with at most ten channels per connection; git stops when its
   channel or connection closes, or after ten minutes without data either
-  way (for a push, an hour until the client starts sending: its pre-push
-  hook, which for Git LFS uploads the large files, runs before that).
+  way (for a push, an hour until its pack starts: before that, the client
+  runs its pre-push hook, which for Git LFS uploads the large files, and
+  compresses what it sends).
   Repositories never run their own hooks (only keel's branch protection
   hook), and `GIT_PROTOCOL` values are validated before being passed to
   git. A connection can stay open for as long as it's used, so before
@@ -1088,17 +1124,24 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
   with is still there and its account not disabled, and otherwise ends the
   connection. For git, that and what the key may do are checked before the
   command waits for its turn (so a refusal never takes one) and again when
-  its turn comes.
-- The SSH server takes at most 512 connections: 64 from any one address
+  its turn comes. With an RSA key held by gpg-agent (GnuPG before 2.5.19),
+  one sign-in in 128 to 256 fails, and trying again works (see "Verified
+  commits").
+- The SSH server takes at most 512 connections: 128 from any one address
   (for IPv6, one /64 network), and 64 signed in as any one account (a
   deploy key's count as those of the person who added it). Each has 30
-  seconds from connecting to sign in, and is closed after ten minutes
-  without a command and with no git running, whatever keepalives it
-  answers. At most 32 git commands run at once over SSH, and at most 8 for
-  any one account and 8 from any one address; others wait their turn for
-  up to five minutes, and are then refused with a message saying why. So
-  taking every connection or git slot takes several addresses (and for
-  git, several accounts).
+  seconds from connecting to sign in, which includes the client's own
+  prompts (to accept a new host key, or for a passphrase or a security
+  key's PIN), and is closed after ten minutes without a command and with
+  no git running, whatever keepalives it answers. At most 32 git commands
+  run at once over SSH, and at most 8 for any one account and 16 from any
+  one address; others wait their turn for up to five minutes, and are then
+  refused with a message saying why. So taking every connection takes four
+  addresses, and every git slot two addresses and four accounts, while one
+  account only gets half of its address's share: others behind the same
+  address (an office's, a NAT's, a CI host's) still get in. A connection
+  turned away at either limit is closed before the SSH greeting, so its
+  client only sees it close; keel logs that, at most once a minute.
 - Gzip-compressed git requests are decompressed as they stream into git, and
   refused (`413`) past 64 MiB, as are uncompressed fetch requests (which
   only list what the client has and wants). Pushes are limited to
@@ -1108,11 +1151,12 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
 - Git over HTTP runs at most 32 git processes at once. Anonymous requests
   share half of these turns and each account may have a quarter, and a turn
   that frees up goes to the waiting request whose account (or anonymous
-  requests, together) has the fewest. Requests wait for a turn for up to 10
-  seconds, or two minutes for one of their own account's, then get `503`
-  with `Retry-After`: git shows keel's message for the first request of a
-  clone, fetch or push, and `HTTP 503` for later ones. The account, access,
-  branch rules and quota are checked again when a request's turn comes.
+  requests, together) has the fewest. Requests wait for a turn for up to
+  two minutes (waiting holds no turn, and git never tries a `503` again),
+  then get `503` with `Retry-After`: git shows keel's message for the first
+  request of a clone, fetch or push, and `HTTP 503` for later ones. The
+  account, access, branch rules and quota are checked again when a
+  request's turn comes.
   Git only signs in when it has to, so it fetches public repositories
   anonymously unless `http.proactiveAuth` is `basic`.
 - A fetch's request is read before its turn (up to 256 KiB, which is all of
@@ -1122,14 +1166,17 @@ file changed (`If-None-Match`) is answered from its id, and raw files over
   has fallen a minute behind 16 KiB/s, sending the request or taking the
   answer (at 8 KiB/s, that takes two minutes), gives its turn to a waiting
   request from an account with at least two fewer, or, if it's anonymous,
-  to another anonymous one. Otherwise git is stopped once the client has
-  taken none of the answer for ten minutes (one reading slower than about
-  2 KB/s can look like that, as what's on its way waits in a few MB of
-  buffers), and after six hours in any case. keel doesn't limit by address
-  (see "Behind nginx"): one client can still hold all of the anonymous
-  turns, or with several accounts (registration is open by default) more,
-  by keeping each transfer going at 16 KiB/s; the proxy's limit on git
-  requests per address stops that.
+  to another anonymous one, so the turn of an account that has only one
+  never does. Otherwise git is stopped once the client has taken none of
+  the answer for ten minutes (one reading slower than about 2 KB/s can
+  look like that, as what's on its way waits in a few MB of buffers), and
+  after six hours in any case. keel doesn't limit by address (see "Behind
+  nginx"): one client can still hold all of the anonymous turns by keeping
+  each transfer going at 16 KiB/s, and with accounts of its own
+  (registration is open by default; see `--closed-registration`) every
+  turn, with 32 accounts at one turn each by reading each answer slowly (a
+  KB/s or two is enough). The proxy's limit on git requests per address
+  bounds how many of those one address can hold.
 - Quotas (`--quota`, `--max-repos`; off by default, and site administrators'
   accounts are exempt): repositories, forks, mirrors, imports and transfers
   past the repository limit are refused; pushes (over HTTP and SSH), LFS

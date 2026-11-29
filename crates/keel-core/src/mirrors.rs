@@ -270,6 +270,12 @@ impl Core {
     /// Turns a mirror into an ordinary repository.
     pub async fn stop_mirroring(&self, repo_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM mirrors WHERE repo_id = ?1").bind(repo_id).execute(&self.db).await?;
+        // What a sync cut off by a restart left (no sync removes it now), or
+        // one under way is fetching, which then fails.
+        let path = self.config.repo_path(repo_id);
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || keel_git::remove_leftover_fetch(&path)).await {
+            tracing::warn!(repo = repo_id, "removing what a sync fetched: {e}");
+        }
         Ok(())
     }
 
@@ -624,6 +630,27 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn what_syncs_cut_off_left_is_removed() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let [once, still] = [core.create_repo(&ada, "once", "", false).await.unwrap(), core.create_repo(&ada, "still", "", false).await.unwrap()];
+        // What a sync that keel stopped in the middle of left.
+        let left = |repo: &crate::Repo| core.repo_path(repo).join("incoming.git");
+        for repo in [&once, &still] {
+            std::fs::create_dir_all(left(repo).join("objects/pack")).unwrap();
+            std::fs::write(left(repo).join("objects/pack/pack-1.pack"), "PACK").unwrap();
+        }
+        // No longer a mirror, it gets no sync that would remove it.
+        core.stop_mirroring(once.id).await.unwrap();
+        assert!(!left(&once).exists());
+        // Nor would a mirror whose syncs stopped; keel removes it when it
+        // next starts.
+        let again = Core::open(crate::Config::clone(&core.config)).await.unwrap();
+        assert!(!left(&still).exists());
+        assert!(again.repo_path(&still).join("HEAD").is_file());
+    }
 
     #[test]
     fn urls() {

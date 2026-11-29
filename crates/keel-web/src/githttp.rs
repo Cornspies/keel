@@ -34,13 +34,14 @@ const CONCURRENT_GIT_OPS: usize = 32;
 /// one account can take them all.
 const ANONYMOUS_GIT_OPS: usize = CONCURRENT_GIT_OPS / 2;
 const GIT_OPS_PER_ACCOUNT: usize = CONCURRENT_GIT_OPS / 4;
-/// How long a request waits for its turn before it's turned away (`503`,
-/// with this as `Retry-After`)...
-const TURN_WAIT: Duration = Duration::from_secs(10);
-/// ...or, when its account has all the turns it may have, for one of those:
-/// that holds up nobody else, and lets jobs that share an account (CI with
-/// one token) take turns.
-const ACCOUNT_WAIT: Duration = Duration::from_secs(2 * 60);
+/// How long a request waits for its turn before it's turned away (`503`).
+/// Waiting holds no turn and no git, and slow requests give theirs to those
+/// waiting (see [`Turn::give_way`]), while git never tries a `503` again: a
+/// short wait would fail CI jobs that clone at once, more of them than
+/// there are turns, or that share an account (one token).
+const TURN_WAIT: Duration = Duration::from_secs(2 * 60);
+/// When to try again, for git's `503`: `Retry-After`.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
 /// How far behind a client may fall, sending its request or taking the
 /// answer. A request this far behind [`MIN_REQUEST_RATE`] fails, and one
 /// this far behind [`SLOW_RATE`], either way, gives its turn to a waiting
@@ -83,7 +84,6 @@ struct Limits {
     anonymous: usize,
     per_account: usize,
     wait: Duration,
-    account_wait: Duration,
     idle: Duration,
     slow_rate: u32,
     unread: Duration,
@@ -96,7 +96,6 @@ impl Default for Limits {
             anonymous: ANONYMOUS_GIT_OPS,
             per_account: GIT_OPS_PER_ACCOUNT,
             wait: TURN_WAIT,
-            account_wait: ACCOUNT_WAIT,
             idle: IDLE_LIMIT,
             slow_rate: SLOW_RATE,
             unread: UNREAD_LIMIT,
@@ -232,14 +231,13 @@ impl GitOps {
                 turns.start(who);
                 return Ok(Turn { shared: self.0.clone(), who, giving_way: false });
             }
-            let own = who.is_some() && turns.held(who) >= limits.cap(who);
             let (ready, rx) = oneshot::channel();
             let id = turns.next_id;
             turns.next_id += 1;
             turns.waiting.push_back(Waiter { id, who, ready });
-            Waiting { shared: &self.0, id, who, ready: rx, done: false, wait: if own { limits.account_wait } else { limits.wait } }
+            Waiting { shared: &self.0, id, who, ready: rx, done: false }
         };
-        let _ = tokio::time::timeout(waiting.wait, &mut waiting.ready).await;
+        let _ = tokio::time::timeout(limits.wait, &mut waiting.ready).await;
         waiting.finish()
     }
 }
@@ -251,7 +249,6 @@ struct Waiting<'a> {
     id: u64,
     who: Option<i64>,
     ready: oneshot::Receiver<()>,
-    wait: Duration,
     done: bool,
 }
 
@@ -340,7 +337,7 @@ fn busy(why: Busy) -> Response {
 
 fn try_again(msg: &str) -> Response {
     let mut res = text(StatusCode::SERVICE_UNAVAILABLE, msg);
-    res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(TURN_WAIT.as_secs()));
+    res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER.as_secs()));
     res
 }
 
@@ -1090,7 +1087,7 @@ mod tests {
 
     #[tokio::test]
     async fn turns_are_shared() {
-        let ops = GitOps::with_limits(Limits { all: 4, anonymous: 2, per_account: 2, wait: ms(200), account_wait: ms(200), ..Limits::default() });
+        let ops = GitOps::with_limits(Limits { all: 4, anonymous: 2, per_account: 2, wait: ms(200), ..Limits::default() });
         // Anonymous requests have half the turns, and so does an account here.
         let anonymous = [ops.turn(None).await.unwrap(), ops.turn(None).await.unwrap()];
         assert_eq!(ops.turn(None).await.err(), Some(Busy::Server));
@@ -1147,23 +1144,62 @@ mod tests {
         drop((bob, other));
     }
 
+    /// CI jobs, more of them at once than there are turns for them, each
+    /// taking a while: those that don't get a turn at once queue for one,
+    /// anonymous (cloning a public repository) or not, rather than fail.
+    #[tokio::test(start_paused = true)]
+    async fn ci_jobs_wait_for_their_turns() {
+        let ops = GitOps::new();
+        let job = |who: Option<i64>| {
+            let ops = ops.clone();
+            tokio::spawn(async move {
+                let turn = ops.turn(who).await?;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(turn);
+                Ok::<_, Busy>(())
+            })
+        };
+        // Anonymous jobs, and with them jobs sharing one token: more than
+        // either may have, and with the server full.
+        let jobs: Vec<_> = (0..3 * ANONYMOUS_GIT_OPS)
+            .map(|_| job(None))
+            .chain((0..3 * GIT_OPS_PER_ACCOUNT).map(|_| job(Some(1))))
+            .chain((0..CONCURRENT_GIT_OPS).map(|i| job(Some(2 + i as i64))))
+            .collect();
+        for job in jobs {
+            job.await.unwrap().unwrap();
+        }
+        // The wait has an end, though.
+        let mut held = Vec::new();
+        for _ in 0..ANONYMOUS_GIT_OPS {
+            held.push(ops.turn(None).await.unwrap());
+        }
+        let started = tokio::time::Instant::now();
+        assert_eq!(ops.turn(None).await.err(), Some(Busy::Server));
+        let waited = started.elapsed();
+        assert!(waited >= TURN_WAIT && waited < TURN_WAIT + Duration::from_secs(1), "{waited:?}");
+        drop(held);
+    }
+
     #[tokio::test]
-    async fn accounts_wait_longer_for_their_own_turns() {
-        let limits = Limits { all: 4, per_account: 1, wait: ms(100), account_wait: ms(600), ..Limits::default() };
-        let ops = GitOps::with_limits(limits);
-        let ada = ops.turn(Some(1)).await.unwrap();
-        // Ada's next request waits for her turn, longer than for a free one...
-        let o = ops.clone();
-        let next = tokio::spawn(async move { o.turn(Some(1)).await });
+    async fn requests_wait_for_turns_and_say_why_they_got_none() {
+        let ops = GitOps::with_limits(Limits { all: 2, anonymous: 1, per_account: 1, wait: ms(600), ..Limits::default() });
+        let (ada, anonymous) = (ops.turn(Some(1)).await.unwrap(), ops.turn(None).await.unwrap());
+        // Ada's next request waits for her turn, an anonymous one for theirs,
+        // and bob's for a free one.
+        let waiter = |who: Option<i64>| {
+            let ops = ops.clone();
+            tokio::spawn(async move { ops.turn(who).await })
+        };
+        let (next, other, bob) = (waiter(Some(1)), waiter(None), waiter(Some(2)));
         tokio::time::sleep(ms(300)).await;
-        assert!(!next.is_finished());
-        drop(ada);
-        let ada = next.await.unwrap().unwrap();
-        // ...but not for ever.
-        let started = Instant::now();
+        assert!(!next.is_finished() && !other.is_finished() && !bob.is_finished());
+        drop((ada, anonymous));
+        let (next, other) = (next.await.unwrap().unwrap(), other.await.unwrap().unwrap());
+        // Bob waited for longer than that, and got none.
+        assert_eq!(bob.await.unwrap().err(), Some(Busy::Server));
         assert_eq!(ops.turn(Some(1)).await.err(), Some(Busy::Account));
-        assert!(started.elapsed() >= ms(600));
-        drop(ada);
+        drop((next, other));
     }
 
     #[tokio::test]
@@ -1485,7 +1521,6 @@ mod tests {
             idle: ms(300),
             slow_rate: 4 << 20,
             unread: Duration::from_secs(20),
-            ..Limits::default()
         };
         let (state, repo, _dir) = server(GitOps::with_limits(limits), &[]).await;
         let size = 8 << 20;

@@ -294,6 +294,18 @@ pub async fn upload(
     }
 }
 
+/// Whether `e`, a request body's error, is the client's falling behind.
+fn timed_out(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}
+
 /// Writes an upload to a temporary file while hashing it. Returns the guarded
 /// file (for `lfs_store` to move into place) and its size, or the response for
 /// a bad upload. `room` is how much more the repository's owner may store, if
@@ -312,7 +324,19 @@ async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> 
         let mut size = 0u64;
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(std::io::Error::other)?;
+            // The client stopped sending (see `RequestBody` in keel's
+            // main.rs) or went away: its failure, not the server's.
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    tracing::debug!("lfs upload: {e}");
+                    return Ok(Err(if timed_out(&e) {
+                        fail(StatusCode::REQUEST_TIMEOUT, "The rest of the upload didn't arrive in time")
+                    } else {
+                        fail(StatusCode::BAD_REQUEST, "The upload didn't arrive")
+                    }));
+                }
+            };
             size += chunk.len() as u64;
             if size > max {
                 let msg = format!("Larger than this server's limit of {} MiB", max >> 20);
@@ -519,5 +543,32 @@ pub async fn unlock(
     match state.core.delete_lfs_lock(repo.id, lock.id).await {
         Ok(()) => reply(StatusCode::OK, json!({ "lock": lock_json(&lock) })),
         Err(e) => internal(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An upload whose client stops sending, or goes away, is the client's
+    /// failure: `408` or `400`, not `500`.
+    #[tokio::test]
+    async fn uploads_that_dont_arrive_are_the_clients_failure() {
+        let dir = std::env::temp_dir().join(format!("keel-web-lfs-{}", std::process::id()));
+        let config = keel_core::Config { data_dir: dir.clone(), ..keel_core::Config::default() };
+        let state = AppState::build(keel_core::Core::open(config).await.unwrap());
+        let oid = "a".repeat(64);
+        for (kind, status) in [
+            (std::io::ErrorKind::TimedOut, StatusCode::REQUEST_TIMEOUT),
+            (std::io::ErrorKind::ConnectionReset, StatusCode::BAD_REQUEST),
+        ] {
+            let chunks: Vec<std::io::Result<bytes::Bytes>> =
+                vec![Ok(bytes::Bytes::from_static(b"some")), Err(std::io::Error::new(kind, "the client stopped sending"))];
+            let body = Body::from_stream(futures_util::stream::iter(chunks));
+            let res = receive(&state, &oid, body, None).await.unwrap().err().expect("refused");
+            assert_eq!(res.status(), status, "{kind:?}");
+        }
+        assert!(std::fs::read_dir(state.core.lfs_tmp_dir()).unwrap().next().is_none(), "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
