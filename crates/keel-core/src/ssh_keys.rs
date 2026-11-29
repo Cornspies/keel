@@ -65,14 +65,19 @@ pub fn parse_public_key(line: &str) -> Result<ParsedKey> {
 impl Core {
     pub async fn add_ssh_key(&self, user_id: i64, name: &str, key: &str) -> Result<SshKey> {
         let parsed = parse_public_key(key)?;
-        if self.deploy_key_exists(&parsed.fingerprint).await? {
-            return invalid("This key is a repository's deploy key. Use another key for your account.");
-        }
         let name = match name.trim() {
             "" if parsed.comment.is_empty() => "SSH key",
             "" => parsed.comment.as_str(),
             n => n,
         };
+        let mut tx = self.write_tx().await?;
+        let deploy: Option<(i64,)> = sqlx::query_as("SELECT id FROM deploy_keys WHERE fingerprint = ?1")
+            .bind(&parsed.fingerprint)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if deploy.is_some() {
+            return invalid("This key is a repository's deploy key. Use another key for your account.");
+        }
         let result = sqlx::query_as::<_, SshKey>(
             "INSERT INTO ssh_keys (user_id, name, fingerprint, public_key, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5) RETURNING *",
@@ -82,13 +87,17 @@ impl Core {
         .bind(&parsed.fingerprint)
         .bind(&parsed.normalized)
         .bind(now())
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await;
         match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 invalid("This key is already in use.")
             }
-            r => Ok(r?),
+            r => {
+                let row = r?;
+                tx.commit().await?;
+                Ok(row)
+            }
         }
     }
 
@@ -135,17 +144,34 @@ impl Core {
 
     /// Finds the owner of a key by fingerprint and records that it was used.
     pub async fn user_by_ssh_fingerprint(&self, fingerprint: &str) -> Result<Option<User>> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "UPDATE ssh_keys SET last_used_at = ?2 WHERE fingerprint = ?1 RETURNING user_id",
-        )
+        #[derive(sqlx::FromRow)]
+        struct SshAuthRow {
+            key_id: i64,
+            key_last_used_at: Option<i64>,
+            #[sqlx(flatten)]
+            user: User,
+        }
+        let row: Option<SshAuthRow> = sqlx::query_as(concat!(
+            "SELECT k.id AS key_id, k.last_used_at AS key_last_used_at, ",
+            user_columns!(u),
+            " FROM ssh_keys k JOIN users u ON u.id = k.user_id
+              WHERE k.fingerprint = ?1 AND u.disabled_at IS NULL"
+        ))
         .bind(fingerprint)
-        .bind(now())
         .fetch_optional(&self.db)
         .await?;
-        let Some((user_id,)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
-        Ok(self.user_by_id(user_id).await?.filter(|u| !u.disabled))
+        let current = now();
+        if row.key_last_used_at.is_none_or(|t| current - t >= 60) {
+            sqlx::query("UPDATE ssh_keys SET last_used_at = ?2 WHERE id = ?1")
+                .bind(row.key_id)
+                .bind(current)
+                .execute(&self.db)
+                .await?;
+        }
+        Ok(Some(row.user))
     }
 }
 

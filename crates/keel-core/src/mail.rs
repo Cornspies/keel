@@ -5,8 +5,12 @@
 //! Notification emails only go to verified addresses, so nobody can sign up
 //! with someone else's address and have keel mail them.
 
-use crate::auth::{hash_token, new_token};
+use crate::auth::{hash_password, hash_token, new_token};
 use crate::{Core, Error, Issue, Repo, Result, User, invalid, now};
+
+/// Higher priority ensures password reset, verification, and invite mail isn't
+/// starved behind bulk notification mail.
+pub(crate) const PRIORITY_TRANSACTIONAL: i64 = 10;
 
 /// Retry delays after each failed attempt; then the mail is given up.
 const RETRY_DELAYS: &[i64] = &[60, 300, 1800, 7200];
@@ -55,22 +59,52 @@ impl Core {
     }
 
     /// Queues a message (dropped if mail isn't configured).
-    pub(crate) async fn queue_mail(&self, to: &str, subject: &str, body: &str, thread: Option<&str>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn queue_mail_with(
+        &self,
+        to: &str,
+        subject: &str,
+        body: &str,
+        thread: Option<&str>,
+        priority: i64,
+        user_id: Option<i64>,
+        repo_id: Option<i64>,
+    ) -> Result<()> {
         if !self.mail_enabled() || to.is_empty() {
             return Ok(());
         }
         sqlx::query(
-            "INSERT INTO mail_outbox (to_addr, subject, body, thread, next_attempt_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO mail_outbox (to_addr, subject, body, thread, priority, user_id, repo_id, next_attempt_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
         )
         .bind(to)
         .bind(subject)
         .bind(body)
         .bind(thread)
+        .bind(priority)
+        .bind(user_id)
+        .bind(repo_id)
         .bind(now())
         .execute(&self.db)
         .await?;
         self.mail_wakeup.notify_one();
+        Ok(())
+    }
+
+    pub(crate) async fn revoke_pending_notification_mail(&self, user_id: Option<i64>, repo_id: Option<i64>) -> Result<()> {
+        if user_id.is_none() && repo_id.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "DELETE FROM mail_outbox
+             WHERE status = 'pending' AND priority = 0
+               AND (?1 IS NULL OR user_id = ?1)
+               AND (?2 IS NULL OR repo_id = ?2)",
+        )
+        .bind(user_id)
+        .bind(repo_id)
+        .execute(&self.db)
+        .await?;
         Ok(())
     }
 
@@ -90,7 +124,7 @@ impl Core {
         Ok(sqlx::query_as(
             "UPDATE mail_outbox SET next_attempt_at = ?1 + ?3
              WHERE id IN (SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= ?1
-                          ORDER BY next_attempt_at LIMIT ?2)
+                          ORDER BY priority DESC, next_attempt_at ASC, id ASC LIMIT ?2)
              RETURNING id, to_addr, subject, body, thread, attempts",
         )
         .bind(now)
@@ -118,7 +152,8 @@ impl Core {
         };
         sqlx::query(
             "UPDATE mail_outbox SET status = ?2, attempts = attempts + 1, next_attempt_at = ?3, error = ?4,
-                sent_at = CASE WHEN ?2 = 'sent' THEN ?5 END
+                sent_at = CASE WHEN ?2 = 'sent' THEN ?5 END,
+                body = CASE WHEN ?2 != 'pending' THEN '' ELSE body END
              WHERE id = ?1",
         )
         .bind(mail.id)
@@ -146,13 +181,15 @@ impl Core {
 
     /// Creates a single-use link token, unless one was sent very recently.
     async fn email_token(&self, user: &User, purpose: &str, ttl: i64) -> Result<Option<String>> {
+        let current = now();
+        let mut tx = self.write_tx().await?;
         let (recent,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = ?2 AND created_at > ?3",
         )
         .bind(user.id)
         .bind(purpose)
-        .bind(now() - RESEND_AFTER)
-        .fetch_one(&self.db)
+        .bind(current - RESEND_AFTER)
+        .fetch_one(&mut *tx)
         .await?;
         if recent > 0 {
             return Ok(None);
@@ -166,15 +203,16 @@ impl Core {
         .bind(user.id)
         .bind(purpose)
         .bind(&user.email)
-        .bind(now())
-        .bind(now() + ttl)
-        .execute(&self.db)
+        .bind(current)
+        .bind(current + ttl)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(Some(token))
     }
 
     /// The user an unexpired token of `purpose` belongs to, if it was sent
-    /// to their current address.
+    /// to their current address and the account is active.
     async fn token_user(&self, token: &str, purpose: &str) -> Result<Option<User>> {
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT user_id, email FROM email_tokens WHERE token_hash = ?1 AND purpose = ?2 AND expires_at > ?3",
@@ -185,13 +223,13 @@ impl Core {
         .fetch_optional(&self.db)
         .await?;
         let Some((user_id, email)) = row else { return Ok(None) };
-        Ok(self.user_by_id(user_id).await?.filter(|u| u.email.eq_ignore_ascii_case(&email)))
+        Ok(self.user_by_id(user_id).await?.filter(|u| !u.disabled && u.email.eq_ignore_ascii_case(&email)))
     }
 
     /// Emails a link that verifies the user's address. Returns whether one
     /// was sent (not if mail is off, or one was sent a moment ago).
     pub async fn send_verification(&self, user: &User) -> Result<bool> {
-        if !self.mail_enabled() || user.email_verified || user.is_org() {
+        if !self.mail_enabled() || user.email_verified || user.is_org() || user.disabled {
             return Ok(false);
         }
         let Some(token) = self.email_token(user, "verify", VERIFY_TTL).await? else {
@@ -206,30 +244,40 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.queue_mail(&user.email, &format!("[{site}] Verify your email address"), &body, None).await?;
+        self.queue_mail_with(&user.email, &format!("[{site}] Verify your email address"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await?;
         Ok(true)
     }
 
     /// Marks the address a verification link was sent to as verified.
     pub async fn verify_email(&self, token: &str) -> Result<User> {
-        let Some(user) = self.token_user(token, "verify").await? else {
+        let current = now();
+        let mut tx = self.write_tx().await?;
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "DELETE FROM email_tokens
+             WHERE token_hash = ?1 AND purpose = 'verify' AND expires_at > ?2
+             RETURNING user_id, email",
+        )
+        .bind(hash_token(token))
+        .bind(current)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((user_id, email)) = row else {
             return invalid("This link is invalid or has expired. You can request a new one in your account settings.");
         };
-        self.mark_verified(user.id, token).await?;
-        self.user_by_id(user.id).await?.ok_or(Error::NotFound)
-    }
-
-    async fn mark_verified(&self, user_id: i64, token: &str) -> Result<()> {
-        sqlx::query("UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?2) WHERE id = ?1")
-            .bind(user_id)
-            .bind(now())
-            .execute(&self.db)
-            .await?;
-        sqlx::query("DELETE FROM email_tokens WHERE token_hash = ?1")
-            .bind(hash_token(token))
-            .execute(&self.db)
-            .await?;
-        Ok(())
+        let updated = sqlx::query(
+            "UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?2)
+             WHERE id = ?1 AND lower(email) = lower(?3) AND disabled_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(current)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return invalid("This link is invalid or has expired. You can request a new one in your account settings.");
+        }
+        tx.commit().await?;
+        self.user_by_id(user_id).await?.ok_or(Error::NotFound)
     }
 
     /// Emails a password reset link to the account with this address, if
@@ -242,7 +290,7 @@ impl Core {
         let user: Option<User> = sqlx::query_as(concat!(
             "SELECT ",
             user_columns!(),
-            " FROM users WHERE kind = 'user' AND email = ?1"
+            " FROM users WHERE kind = 'user' AND disabled_at IS NULL AND email = ?1"
         ))
         .bind(email.trim())
         .fetch_optional(&self.db)
@@ -260,7 +308,7 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.queue_mail(&user.email, &format!("[{site}] Reset your password"), &body, None).await
+        self.queue_mail_with(&user.email, &format!("[{site}] Reset your password"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await
     }
 
     /// Creates an account for someone else and emails them a link to choose
@@ -287,7 +335,7 @@ impl Core {
             inviter = inviter.username,
             base = self.config.base_url,
         );
-        self.queue_mail(&user.email, &format!("[{site}] You're invited"), &body, None).await?;
+        self.queue_mail_with(&user.email, &format!("[{site}] You're invited"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await?;
         Ok(user)
     }
 
@@ -299,13 +347,52 @@ impl Core {
     /// Sets a new password with a reset link, signs out all sessions and
     /// returns the user (who also proved they receive mail there).
     pub async fn reset_password(&self, token: &str, new: &str) -> Result<User> {
-        let Some(user) = self.token_user(token, "reset").await? else {
+        if new.chars().count() < 8 {
+            return invalid("Passwords must be at least 8 characters long.");
+        }
+        if new.len() > crate::users::MAX_PASSWORD_INPUT {
+            return invalid("Passwords must be at most 1024 bytes long.");
+        }
+        if self.token_user(token, "reset").await?.is_none() {
+            return invalid("This link is invalid or has expired. Request a new one.");
+        }
+        let hash = hash_password(new.to_owned()).await?;
+        let current = now();
+        let mut tx = self.write_tx().await?;
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "DELETE FROM email_tokens
+             WHERE token_hash = ?1 AND purpose = 'reset' AND expires_at > ?2
+             RETURNING user_id, email",
+        )
+        .bind(hash_token(token))
+        .bind(current)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((user_id, email)) = row else {
             return invalid("This link is invalid or has expired. Request a new one.");
         };
-        // This also deletes the account's other reset links.
-        self.set_password(user.id, new).await?;
-        self.mark_verified(user.id, token).await?;
-        self.user_by_id(user.id).await?.ok_or(Error::NotFound)
+        let updated = sqlx::query(
+            "UPDATE users
+             SET password_hash = ?2, email_verified_at = COALESCE(email_verified_at, ?3)
+             WHERE id = ?1 AND lower(email) = lower(?4) AND disabled_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .bind(current)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return invalid("This link is invalid or has expired. Request a new one.");
+        }
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?1").bind(user_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM login_challenges WHERE user_id = ?1").bind(user_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.user_by_id(user_id).await?.ok_or(Error::NotFound)
     }
 
     pub async fn set_email_notifications(&self, user_id: i64, setting: &str) -> Result<()> {
@@ -363,7 +450,7 @@ impl Core {
         );
         let subject = format!("[{full}] {} (#{})", issue.title, issue.number);
         let thread = format!("<{full}/{kind}/{}@{}>", issue.number, self.mail_domain());
-        self.queue_mail(&user.email, &subject, &body, Some(&thread)).await
+        self.queue_mail_with(&user.email, &subject, &body, Some(&thread), 0, Some(user.id), Some(repo.id)).await
     }
 }
 

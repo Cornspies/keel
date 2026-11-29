@@ -164,6 +164,13 @@ impl Core {
     /// Wrong codes count towards the same lockout as when signing in.
     /// `Some` is the reason the change is refused.
     pub async fn confirm_second_factor(&self, user_id: i64, code: &str) -> Result<Option<&'static str>> {
+        let enabled: Option<(bool,)> = sqlx::query_as("SELECT totp_secret IS NOT NULL FROM users WHERE id = ?1")
+            .bind(user_id)
+            .fetch_optional(&self.db)
+            .await?;
+        if !enabled.is_some_and(|(on,)| on) {
+            return Ok(None);
+        }
         if code.trim().is_empty() {
             return Ok(Some("Enter a code from your authenticator app, or a recovery code."));
         }
@@ -474,5 +481,6 @@ mod tests {
         core.disable_totp(ada.id).await.unwrap();
         assert!(!core.user_by_id(ada.id).await.unwrap().unwrap().totp_enabled);
         assert_eq!(core.recovery_codes_left(ada.id).await.unwrap(), 0);
+        assert_eq!(core.confirm_second_factor(ada.id, "").await.unwrap(), None);
     }
 }

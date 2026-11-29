@@ -24,10 +24,10 @@
     <details class="dropdown dropdown-right">
       <summary class="btn btn-small">Manage</summary>
       <div class="dropdown-menu dropdown-wide admin-actions">
-        <form method="post" action="/admin/users/{{ u.id }}/admin"><input type="hidden" name="to" value="{% if u.is_admin %}off{% else %}on{% endif %}"><button class="linkish">{% if u.is_admin %}Remove administrator rights{% else %}Make administrator{% endif %}</button></form>
-        <form method="post" action="/admin/users/{{ u.id }}/disable"><input type="hidden" name="to" value="{% if u.disabled %}off{% else %}on{% endif %}"><button class="linkish">{% if u.disabled %}Enable account{% else %}Disable account (signs them out){% endif %}</button></form>
-        {% if u.two_factor %}<form method="post" action="/admin/users/{{ u.id }}/2fa"><button class="linkish" title="If they lost their phone and recovery codes">Turn off two-factor authentication</button></form>{% endif %}
-        <form method="post" action="/admin/users/{{ u.id }}/delete"><button class="linkish danger-text" title="Only accounts without repositories">Delete account</button></form>
+        <form method="post" action="/admin/users/{{ u.id }}/admin" class="form"><input type="hidden" name="to" value="{% if u.is_admin %}off{% else %}on{% endif %}">{% include "settings/confirm.html" %}<button class="linkish">{% if u.is_admin %}Remove administrator rights{% else %}Make administrator{% endif %}</button></form>
+        <form method="post" action="/admin/users/{{ u.id }}/disable" class="form"><input type="hidden" name="to" value="{% if u.disabled %}off{% else %}on{% endif %}">{% include "settings/confirm.html" %}<button class="linkish">{% if u.disabled %}Enable account{% else %}Disable account (signs them out){% endif %}</button></form>
+        {% if u.two_factor %}<form method="post" action="/admin/users/{{ u.id }}/2fa" class="form">{% include "settings/confirm.html" %}<button class="linkish" title="If they lost their phone and recovery codes">Turn off two-factor authentication</button></form>{% endif %}
+        <form method="post" action="/admin/users/{{ u.id }}/delete" class="form">{% include "settings/confirm.html" %}<button class="linkish danger-text" title="Only accounts without repositories">Delete account</button></form>
       </div>
     </details>
     {% else %}<span class="muted small">you</span>{% endif %}
@@ -47,6 +47,7 @@
     {% if !page.mail_enabled %}<p class="hint">Invitations need email, which isn't set up on this server: start keel with <span class="mono">--smtp-url</span>. Until then, create accounts with a password below.</p>{% endif %}
     <label>Username <input name="username" required autocomplete="off"></label>
     <label>Email <input type="email" name="email" required autocomplete="off"></label>
+    {% include "settings/confirm.html" %}
     <button class="btn btn-primary">Send invitation</button>
   </fieldset>
 </form>
@@ -57,6 +58,9 @@
   <label>Username <input name="username" value="{{ new_username }}" required autocomplete="off"></label>
   <label>Email <input type="email" name="email" value="{{ new_email }}" required autocomplete="off"></label>
   <label>Password <span class="hint">At least 8 characters; ask them to change it.</span> <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
+  {% if page.has_password %}<label>Your password <input name="confirm_password" type="password" autocomplete="current-password" required></label>
+  {% else %}<p class="hint">You sign in with {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}, without a password: this works for ten minutes after signing in.</p>
+  {% endif %}{% if page.totp_enabled %}<label>Authenticator or recovery code <input name="code" autocomplete="one-time-code" required></label>{% endif %}
   <button class="btn btn-primary">Create account</button>
 </form>
 {% endblock %}

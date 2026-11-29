@@ -68,8 +68,10 @@ async fn results(
     if pulls.is_some() {
         parsed.pulls = pulls;
     }
+    let page = page.clamp(1, 100_000);
     let repo_id = repo.map(|r| r.id);
-    let (hits, total) = state.core.search_issues(viewer, repo_id, &parsed, (page - 1) * PER_PAGE, PER_PAGE).await?;
+    let offset = page.saturating_sub(1).saturating_mul(PER_PAGE);
+    let (hits, total) = state.core.search_issues(viewer, repo_id, &parsed, offset, PER_PAGE).await?;
     let count = |s: StateFilter| {
         let q = IssueQuery { state: Some(s), ..parsed.clone() };
         async move { Ok::<_, keel_core::Error>(state.core.search_issues(viewer, repo_id, &q, 0, 0).await?.1) }
@@ -100,7 +102,7 @@ async fn results(
         open_url: search_url(base, &with_state(q, Some("is:open")), None),
         closed_url: search_url(base, &with_state(q, Some("is:closed")), None),
         newer_url: (page > 1).then(|| search_url(base, q, Some(page - 1))),
-        older_url: (page * PER_PAGE < total).then(|| search_url(base, q, Some(page + 1))),
+        older_url: (page.saturating_mul(PER_PAGE) < total).then(|| search_url(base, q, Some(page + 1))),
         q: q.to_owned(),
         rows,
         total,
@@ -160,7 +162,7 @@ async fn global(state: AppState, viewer: Option<User>, q: SearchQuery, pulls: bo
     let (kind, base) = if pulls { ("is:pr", "/pulls") } else { ("is:issue", "/issues") };
     let default = if viewer.is_some() { format!("is:open {kind} involves:@me") } else { format!("is:open {kind}") };
     let text = q.q.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).unwrap_or(default);
-    let page = q.page.unwrap_or(1).max(1);
+    let page = q.page.unwrap_or(1).clamp(1, 100_000);
     let res = results(&state, viewer.as_ref(), None, &text, None, page, base).await?;
     let mut shortcuts = vec![("Involving you", "involves:@me"), ("Created", "author:@me"), ("Assigned", "assignee:@me")];
     if pulls {

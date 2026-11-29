@@ -617,7 +617,8 @@ check "connecting in settings asks for the password" contains "$(curl -s -b "$T/
 check "and then works" contains "$(curl -s -b "$T/ada" -c "$T/ada" -L -H "$O" -d password=password-ada "$B/settings/security/sso")" "connected to Example ID"
 check "settings show the connection" contains "$(curl -s -b "$T/ada" "$B/settings/security")" "connected to Example ID as <strong>ada@example.com</strong>"
 check "the owner is told" mail_to ada@example.com "Example ID was connected to your account"
-check "which can be undone" is "$(post "$T/ada" /settings/security/sso/delete x=1)" 303
+check "disconnecting SSO needs the password" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B/settings/security/sso/delete")" "Your password is incorrect"
+check "which can be undone" is "$(post "$T/ada" /settings/security/sso/delete password=password-ada)" 303
 curl -s -c "$T/half" -o /dev/null "$B/login/oidc"
 check "a forged state is refused" contains "$(curl -s -b "$T/half" "$B/login/oidc/callback?code=x&state=forged")" "match the one started here"
 check "so is a callback without a sign-in" contains "$(curl -s "$B/login/oidc/callback?code=x&state=y")" "took too long"
@@ -661,10 +662,15 @@ check "lines offer suggestions" contains "$FILES" "Suggest a change"
 check "bob suggests a change" is "$(post "$T/bob" /ada/engine/pull/$PP/comments path=config.txt side=new line=1 "head=$HEAD" body=$'Faster:\n```suggestion\nspeed = 2\n```')" 303
 check "it shows as a change" contains "$(curl -s "$B/ada/engine/pull/$PP/files")" "Suggested change"
 check "readers can't apply it" bash -c "! curl -s -b '$T/eve2' '$B/ada/engine/pull/$PP/files' | grep -q 'Apply suggestion'"
-APPLY=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP/files" | grep -o 'pull/[0-9]*/comments/[0-9]*/apply' | head -1)
-check "ada applies it" is "$(post "$T/ada" "/ada/engine/$APPLY" x=1)" 303
+FILES_VIEW=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP/files")
+APPLY=$(grep -o 'pull/[0-9]*/comments/[0-9]*/apply' <<<"$FILES_VIEW" | head -1)
+EXPECTED=$(grep -o 'name="expected" value="[0-9a-f]*"' <<<"$FILES_VIEW" | head -1 | cut -d'"' -f4)
+check "wrong expected digest doesn't apply it" contains "$(curl -s -b "$T/ada" -H "$O" -d expected=0000000000000000000000000000000000000000000000000000000000000000 "$B/ada/engine/$APPLY")" "edited"
+check "and leaves the branch unchanged" bash -c "! curl -s '$B/ada/engine/raw/tune/config.txt' | grep -q 'speed = 2'"
+check "ada applies it" is "$(post "$T/ada" "/ada/engine/$APPLY" "expected=$EXPECTED")" 303
 check "the branch has the change" is "$(curl -s "$B/ada/engine/raw/tune/config.txt")" "speed = 2"
-check "applying twice is refused" is "$(post "$T/ada" "/ada/engine/$APPLY" x=1)" 400
+check "applying twice is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED" "$B/ada/engine/$APPLY")" "file changed"
+check "stale head is rejected on web review" contains "$(curl -s -b "$T/bob" -H "$O" -d verdict=approve -d head=0000000000000000000000000000000000000000 "$B/ada/engine/pull/$PP/review")" "New commits were pushed"
 check "bob approves" is "$(post "$T/bob" /ada/engine/pull/$PP/review verdict=approve)" 303
 check "the request is done" bash -c "! curl -s '$B/ada/engine/pulls?review_requested=bob' | grep -q 'Tune speed'"
 check "merge box counts the approval" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP")" "1 approving review"
@@ -699,7 +705,10 @@ api_status() { # api_status <token> <method> <path> [curl args...]
     curl -s -o /dev/null -w '%{http_code}' -X "$m" -H "Authorization: Bearer $tok" -H "Content-Type: application/json" "$@" "$API$p"
 }
 field() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
-check "version" contains "$(curl -s "$API/version")" '"version"'
+check "version needs authentication" is "$(status "$API/version")" 401
+check "version" contains "$(api "$RO" GET /version)" '"version"'
+check "API sets nosniff and no-store" bash -c "hdr=\$(curl -s -D - -o /dev/null -H 'Authorization: Bearer $RO' '$API/version'); grep -iq '^x-content-type-options: nosniff' <<<\"\$hdr\" && grep -iq '^cache-control: private, no-store' <<<\"\$hdr\""
+check "HTML sets nosniff and no-store" bash -c "hdr=\$(curl -s -D - -o /dev/null '$B/explore'); grep -iq '^x-content-type-options: nosniff' <<<\"\$hdr\" && grep -iq '^cache-control: private, no-store' <<<\"\$hdr\""
 check "anonymous /user needs a token" is "$(status "$API/user")" 401
 check "bad tokens are refused" contains "$(api keel_nope GET /user)" "Bad credentials"
 check "passwords don't work" is "$(curl -s -o /dev/null -w '%{http_code}' -u ada:password-ada "$API/user")" 401
@@ -731,7 +740,9 @@ check "it says why it can't be merged yet" contains "$(curl -s "$API/repos/ada/e
 check "merging is refused" is "$(api_status "$RW" PUT "/repos/ada/engine/pulls/$AP/merge" -d '{}')" 405
 page=$(curl -s -b "$T/bob" -H "$O" --data-urlencode "name=api" --data-urlencode "write=on" --data-urlencode "password=password-new" "$B/settings/tokens")
 BOBTOK=$(grep -o 'value="keel_[A-Za-z0-9_-]*"' <<<"$page" | cut -d'"' -f2)
+check "stale commit_id is rejected on API review" is "$(api_status "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE","commit_id":"0000000000000000000000000000000000000000"}')" 409
 check "bob approves through the API" is "$(api "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE"}' | field '["state"]')" APPROVED
+check "stale sha is rejected on API merge" is "$(api_status "$RW" PUT "/repos/ada/engine/pulls/$AP/merge" -d '{"sha":"0000000000000000000000000000000000000000"}')" 409
 check "merge through the API" is "$(api "$RW" PUT "/repos/ada/engine/pulls/$AP/merge" -d '{"merge_method":"squash","delete_branch":true}' | field '["merged"]')" True
 check "main has it" is "$(curl -s "$B/ada/engine/raw/main/api.txt")" api
 check "create a repository" is "$(api_status "$RW" POST /user/repos -d '{"name":"from-api","private":true}')" 201
@@ -742,7 +753,8 @@ NEWKEY="{\"title\":\"api\",\"key\":\"$(cat "$T/apikey.pub")\"}"
 check "everyday tokens can't add SSH keys" contains "$(api "$RW" POST /user/keys -d "$NEWKEY")" "can't change SSH or GPG keys"
 check "nor GPG keys" is "$(api_status "$RW" POST /user/gpg_keys -d '{"armored_public_key":"x"}')" 403
 check "tokens that manage keys must be able to push" contains "$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=keys" --data-urlencode "keys=on" --data-urlencode "password=password-ada" "$B/settings/tokens")" "needs to allow pushing"
-page=$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=keys" --data-urlencode "write=on" --data-urlencode "keys=on" --data-urlencode "password=password-ada" "$B/settings/tokens")
+check "admin key-managing tokens also need administration" contains "$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=keys" --data-urlencode "write=on" --data-urlencode "keys=on" --data-urlencode "password=password-ada" "$B/settings/tokens")" "site administration"
+page=$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=keys" --data-urlencode "write=on" --data-urlencode "admin=on" --data-urlencode "keys=on" --data-urlencode "password=password-ada" "$B/settings/tokens")
 KEYTOK=$(grep -o 'value="keel_[A-Za-z0-9_-]*"' <<<"$page" | cut -d'"' -f2)
 check "a token made for it adds them" is "$(api_status "$KEYTOK" POST /user/keys -d "$NEWKEY")" 201
 KID=$(api "$RW" GET /user/keys | python3 -c 'import json,sys; print([k["id"] for k in json.load(sys.stdin) if k["title"] == "api"][0])')
@@ -768,24 +780,27 @@ check "Git LFS works with them" contains "$($DEPLOY_SSH git@127.0.0.1 git-lfs-au
 LFS_TOKEN=$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine download | field '["header"]["Authorization"]')
 check "for downloads" is "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: $LFS_TOKEN" -H "Content-Type: application/vnd.git-lfs+json" -d '{"operation":"download","objects":[]}' "$B/ada/engine.git/info/lfs/objects/batch")" 200
 check "not uploads, read-only" contains "$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine upload 2>&1)" "read-only"
-check "a person's key can't be one" is "$(api_status "$RW" POST /repos/ada/engine/keys -d "{\"key\":\"$(cat "$T/key.pub")\"}")" 422
-check "the API adds keys that push" is "$(api "$RW" POST /repos/ada/engine/keys -d "{\"title\":\"pusher\",\"key\":\"$(cat "$T/deploy2.pub")\",\"read_only\":false}" | field '["read_only"]')" False
+check "everyday tokens can't add deploy keys" is "$(api_status "$RW" POST /repos/ada/engine/keys -d "{\"title\":\"nope\",\"key\":\"$(cat "$T/deploy2.pub")\"}")" 403
+check "a person's key can't be one" is "$(api_status "$KEYTOK" POST /repos/ada/engine/keys -d "{\"key\":\"$(cat "$T/key.pub")\"}")" 422
+check "the API adds keys that push" is "$(api "$KEYTOK" POST /repos/ada/engine/keys -d "{\"title\":\"pusher\",\"key\":\"$(cat "$T/deploy2.pub")\",\"read_only\":false}" | field '["read_only"]')" False
 check "and lists them" is "$(api "$RW" GET /repos/ada/engine/keys | field '[1]["title"]')" pusher
 check "a writing key pushes" bash -c "cd '$T/deployed' && GIT_SSH_COMMAND='$DEPLOY2_SSH' git push -q origin from-ci"
 check "the branch is there" contains "$(git ls-remote "$B/ada/engine.git")" refs/heads/from-ci
 echo ci >"$T/deployed/ci.txt" && git -C "$T/deployed" add -A && git -C "$T/deployed" -c user.name=CI -c user.email=ci@example.com commit -qm "From CI"
 check "branch protection still applies" contains "$(cd "$T/deployed" && GIT_SSH_COMMAND="$DEPLOY2_SSH" git push origin HEAD:main 2>&1)" "protected"
 DK=$(api "$RW" GET /repos/ada/engine/keys | field '[1]["id"]')
-check "deleting a key" is "$(api_status "$RW" DELETE "/repos/ada/engine/keys/$DK")" 204
+check "everyday tokens can't delete deploy keys" is "$(api_status "$RW" DELETE "/repos/ada/engine/keys/$DK")" 403
+check "deleting a key" is "$(api_status "$KEYTOK" DELETE "/repos/ada/engine/keys/$DK")" 204
 check "stops it working" bash -c "! GIT_SSH_COMMAND='$DEPLOY2_SSH' git ls-remote '$SSH_URL/ada/engine.git' 2>/dev/null"
 
 echo "== administration"
 check "others don't see it" is "$(status -b "$T/bob" "$B/admin")" 404
 check "overview" contains "$(curl -s -b "$T/ada" "$B/admin")" "accounts"
-check "close sign-ups and post a notice" is "$(post "$T/ada" /admin/settings registration_closed=on banner="Maintenance tonight")" 303
+check "admin settings require confirmation" contains "$(curl -s -b "$T/ada" -H "$O" -d registration_closed=on -d banner=x "$B/admin/settings")" "password"
+check "close sign-ups and post a notice" is "$(post "$T/ada" /admin/settings registration_closed=on banner="Maintenance tonight" password=password-ada)" 303
 check "the notice shows everywhere" contains "$(curl -s "$B/ada/engine")" "Maintenance tonight"
 check "sign-ups are closed" contains "$(curl -s -H "$O" -d "username=yan&email=yan@example.com&password=password-yan" "$B/register")" "closed"
-check "admins still create accounts" is "$(post "$T/ada" /admin/users username=zed email=zed@example.com password=password-zed)" 303
+check "admins still create accounts" is "$(post "$T/ada" /admin/users username=zed email=zed@example.com password=password-zed confirm_password=password-ada)" 303
 check "the new account signs in" is "$(curl -s -o /dev/null -w '%{http_code}' -c "$T/zed" -H "$O" -d "login=zed&password=password-zed" "$B/login")" 303
 Z=$(curl -s -b "$T/ada" "$B/admin/users?q=zed" | grep -o 'admin/users/[0-9]*/disable' | head -1 | grep -o '[0-9]*')
 ssh-keygen -q -t ed25519 -N "" -C zed -f "$T/zedkey"
@@ -793,15 +808,15 @@ post "$T/zed" /settings/keys "key=$(cat "$T/zedkey.pub")" password=password-zed 
 ZED_SSH="ssh -i $T/zedkey -S $T/zed.sock -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSH_PORT"
 $ZED_SSH -M -N -f git@127.0.0.1
 check "an SSH connection it keeps open works" bash -c "GIT_SSH_COMMAND='$ZED_SSH' git ls-remote '$SSH_URL/ada/engine.git' >/dev/null"
-check "disable it" is "$(post "$T/ada" "/admin/users/$Z/disable" to=on)" 303
+check "disable it" is "$(post "$T/ada" "/admin/users/$Z/disable" to=on password=password-ada)" 303
 check "which signs it out" is "$(status -b "$T/zed" "$B/settings/account")" 303
 check "also from SSH connections that were open" contains "$(GIT_SSH_COMMAND="$ZED_SSH" git ls-remote "$SSH_URL/ada/engine.git" 2>&1)" "no longer accepted"
 $ZED_SSH -O exit git@127.0.0.1 2>/dev/null
 check "and keeps it out" contains "$(curl -s -H "$O" -d "login=zed&password=password-zed" "$B/login")" "Incorrect"
-check "the last admin stays" contains "$(curl -s -b "$T/ada" -H "$O" -d to=off "$B/admin/users/1/admin")" "at least one administrator"
-check "delete the account" is "$(post "$T/ada" "/admin/users/$Z/delete" x=1)" 303
+check "the last admin stays" contains "$(curl -s -b "$T/ada" -H "$O" -d to=off -d password=password-ada "$B/admin/users/1/admin")" "at least one administrator"
+check "delete the account" is "$(post "$T/ada" "/admin/users/$Z/delete" password=password-ada)" 303
 check "it's gone" is "$(status "$B/zed")" 404
-check "admins invite people" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d "username=ivy&email=ivy@example.com" "$B/admin/users/invite")" "$B/admin/users?invited=ivy"
+check "admins invite people" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d "username=ivy&email=ivy@example.com&password=password-ada" "$B/admin/users/invite")" "$B/admin/users?invited=ivy"
 check "who get a link to choose a password" mail_to ivy@example.com "ada made you an account"
 INVITE=$(grep -o 'token=[A-Za-z0-9_-]*' "$(mail_to ivy@example.com 'made you an account')" | head -1 | cut -d= -f2)
 check "and choose one" is "$(curl -s -o /dev/null -w '%{http_code}' -c "$T/ivy" -H "$O" --data-urlencode "token=$INVITE" -d "new=password-ivy&confirm=password-ivy" "$B/password/reset")" 303
@@ -809,7 +824,7 @@ check "then sign in with it" is "$(curl -s -o /dev/null -w '%{http_code}' -H "$O
 check "the system page shows memory and storage" contains "$(curl -s -b "$T/ada" "$B/admin/system")" "Machine memory"
 check "with the repositories' share" contains "$(curl -s -b "$T/ada" "$B/admin/system")" "<th scope=\"row\">Repositories</th>"
 check "for administrators only" is "$(status -b "$T/bob" "$B/admin/system")" 404
-check "reopen sign-ups" is "$(post "$T/ada" /admin/settings banner=)" 303
+check "reopen sign-ups" is "$(post "$T/ada" /admin/settings banner= password=password-ada)" 303
 check "the notice is gone" bash -c "! curl -s '$B/' | grep -q 'Maintenance tonight'"
 
 echo "== commit statuses"
@@ -840,7 +855,8 @@ check "now it merges" is "$(api "$RW" PUT "/repos/ada/engine/pulls/$CP/merge" | 
 
 echo "== two-factor authentication"
 signup tia "$T/tia"
-check "set it up" is "$(post "$T/tia" /settings/security/setup x=1)" 303
+check "setting up 2FA needs the password" contains "$(curl -s -b "$T/tia" -H "$O" -d x=1 "$B/settings/security/setup")" "password"
+check "set it up" is "$(post "$T/tia" /settings/security/setup password=password-tia)" 303
 SECRET=$(curl -s -b "$T/tia" "$B/settings/security" | grep -o 'class="mono secret">[A-Z2-7 ]*' | cut -d'>' -f2 | tr -d ' ')
 totp() { # totp <steps from now>: the code for $SECRET
     python3 -c 'import base64,hmac,hashlib,struct,sys,time
@@ -850,8 +866,8 @@ o = h[19] & 15
 print("%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7fffffff) % 1000000))' "$SECRET" "${1:-0}"
 }
 check "the page shows a key" is "${#SECRET}" 32
-check "a wrong code doesn't turn it on" contains "$(curl -s -b "$T/tia" -H "$O" -d code=00000x "$B/settings/security/enable")" "isn"
-page=$(curl -s -b "$T/tia" -H "$O" -d "code=$(totp 0)" "$B/settings/security/enable")
+check "a wrong code doesn't turn it on" contains "$(curl -s -b "$T/tia" -H "$O" -d password=password-tia -d code=00000x "$B/settings/security/enable")" "isn"
+page=$(curl -s -b "$T/tia" -H "$O" -d password=password-tia -d "code=$(totp 0)" "$B/settings/security/enable")
 check "the right one does" contains "$page" "Your recovery codes"
 RCODE=$(grep -o '<li>[a-z2-7]\{5\}-[a-z2-7]\{5\}</li>' <<<"$page" | head -1 | sed 's/<[^>]*>//g')
 check "signing in asks for a code" is "$(curl -s -o /dev/null -w '%{redirect_url}' -c "$T/tia2" -H "$O" -d "login=tia&password=password-tia" "$B/login")" "$B/login/2fa?next=%2F"
@@ -868,7 +884,7 @@ check "turning it off needs a code too" contains "$(curl -s -b "$T/tia2" -H "$O"
 check "a wrong one doesn't do" contains "$(curl -s -b "$T/tia2" -H "$O" -d password=password-tia -d code=000000 "$B/settings/security/disable")" "isn"
 check "so it's still on" contains "$(curl -s -b "$T/tia2" "$B/settings/security")" "<strong>on</strong>"
 TIA=$(curl -s -b "$T/ada" "$B/admin/users?q=tia" | grep -o 'admin/users/[0-9]*/2fa' | head -1 | cut -d/ -f3)
-check "admins can turn it off" is "$(post "$T/ada" "/admin/users/$TIA/2fa" x=1)" 303
+check "admins can turn it off" is "$(post "$T/ada" "/admin/users/$TIA/2fa" password=password-ada)" 303
 check "then the password is enough" is "$(curl -s -o /dev/null -w '%{redirect_url}' -H "$O" -d "login=tia&password=password-tia" "$B/login")" "$B/"
 
 echo "== mirrors"

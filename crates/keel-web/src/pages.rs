@@ -325,7 +325,13 @@ pub async fn new_repo(
         return Err(AppError::Forbidden);
     }
     let template = match f.template.split_once('/') {
-        Some((o, n)) => Some(state.core.repo(o, n).await?.ok_or(AppError::NotFound)?),
+        Some((o, n)) => {
+            let t = state.core.repo(o, n).await?.ok_or(AppError::NotFound)?;
+            if !t.is_template || state.core.access(&t, Some(&user)).await? == keel_core::Access::None {
+                return Err(AppError::NotFound);
+            }
+            Some(t)
+        }
         None => None,
     };
     let created = if let Some(template) = &template {
@@ -493,7 +499,7 @@ pub async fn user(
         Some("stars") => "stars",
         _ => "overview",
     };
-    let page_no = q.page.unwrap_or(1).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let profile = state.core.profile(user.id).await?;
     let mut page = UserPage {
         website_label: crate::orgs::website_label(&profile.website),
@@ -524,7 +530,7 @@ pub async fn user(
             page.repos = crate::profile::cards_with_languages(&state, &repos, crate::orgs::LANGUAGE_SAMPLE).await?;
         }
         "stars" => {
-            let mut starred = state.core.starred_repos(user.id, viewer.as_ref(), (page_no - 1) * STARRED_PAGE, STARRED_PAGE + 1).await?;
+            let mut starred = state.core.starred_repos(user.id, viewer.as_ref(), page_no.saturating_sub(1).saturating_mul(STARRED_PAGE), STARRED_PAGE + 1).await?;
             let more = starred.len() as i64 > STARRED_PAGE;
             starred.truncate(STARRED_PAGE as usize);
             page.starred = cards(&starred);

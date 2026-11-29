@@ -81,7 +81,7 @@ impl Core {
         }
     }
 
-    async fn issue_by_id(&self, issue_id: i64) -> Result<Option<(Issue, Repo)>> {
+    pub(crate) async fn issue_by_id(&self, issue_id: i64) -> Result<Option<(Issue, Repo)>> {
         let row: Option<(i64, i64)> = sqlx::query_as("SELECT repo_id, number FROM issues WHERE id = ?1")
             .bind(issue_id)
             .fetch_optional(&self.db)
@@ -151,7 +151,7 @@ impl Core {
         });
         if issue.is_pull {
             payload["number"] = json!(issue.number);
-            payload["pull_request"] = self.pull_json(&repo, &issue).await?;
+            payload["pull_request"] = self.pull_json(&repo, &issue, None).await?;
         } else {
             payload["issue"] = self.issue_json(&repo, &issue).await?;
         }
@@ -184,7 +184,7 @@ impl Core {
             "inline" => (
                 "pull_request_review_comment",
                 "created",
-                json!({ "action": "created", "comment": comment_json, "pull_request": self.pull_json(&repo, &issue).await? }),
+                json!({ "action": "created", "comment": comment_json, "pull_request": self.pull_json(&repo, &issue, None).await? }),
             ),
             "approved" | "changes_requested" => (
                 "pull_request_review",
@@ -199,7 +199,7 @@ impl Core {
                         "html_url": comment_json["html_url"],
                         "submitted_at": time(comment.created_at),
                     },
-                    "pull_request": self.pull_json(&repo, &issue).await?,
+                    "pull_request": self.pull_json(&repo, &issue, None).await?,
                 }),
             ),
             _ => (
@@ -526,7 +526,7 @@ impl Core {
         Ok(v)
     }
 
-    pub async fn pull_json(&self, repo: &Repo, issue: &Issue) -> Result<Value> {
+    pub async fn pull_json(&self, repo: &Repo, issue: &Issue, viewer: Option<&crate::User>) -> Result<Value> {
         let Some(pull) = self.pull(issue.id).await? else {
             return self.issue_json(repo, issue).await;
         };
@@ -537,9 +537,13 @@ impl Core {
             .await?;
         let head_repo = match pull.head_repo_id {
             Some(id) if id == repo.id => Some(repo.clone()),
-            // A private head's name and description stay out of a public
-            // base's payloads.
-            Some(id) => self.repo_by_id(id).await?.filter(|h| !h.is_private || repo.is_private),
+            // A private head's identity stays out of PR payloads unless the
+            // viewer can read that head repository.
+            Some(id) => match self.repo_by_id(id).await? {
+                Some(h) if !h.is_private => Some(h),
+                Some(h) if self.access(&h, viewer).await? != crate::Access::None => Some(h),
+                _ => None,
+            },
             None => None,
         };
         let side = |r: Option<&Repo>, branch: &str, sha: Option<Oid>, label: String| {
@@ -563,7 +567,12 @@ impl Core {
             }),
             None => Value::Null,
         };
-        v["head"] = side(head_repo.as_ref(), &pull.head_ref, head_sha, pull.head_label(issue));
+        let head_label = if pull.head_repo_id == Some(repo.id) || head_repo.is_some() {
+            pull.head_label(issue)
+        } else {
+            format!("unknown:{}", pull.head_ref)
+        };
+        v["head"] = side(head_repo.as_ref(), &pull.head_ref, head_sha, head_label);
         let reviewers = self.review_requests(issue.id).await?;
         v["requested_reviewers"] = reviewers.iter().map(|(_, name)| self.login_json(Some(name))).collect();
         v["base"] = side(Some(repo), &pull.base_ref, base_sha, format!("{}:{}", repo.owner, pull.base_ref));

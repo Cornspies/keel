@@ -9,6 +9,7 @@ serde_json.workspace = true
 keel-core.workspace = true
 keel-git.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 russh.workspace = true

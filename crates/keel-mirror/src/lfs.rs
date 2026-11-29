@@ -191,7 +191,8 @@ async fn fetch(core: &Core, client: &reqwest::Client, repo_id: i64, remote: &Mir
     }
     let tmp_dir = core.lfs_tmp_dir();
     tokio::fs::create_dir_all(&tmp_dir).await.map_err(|e| e.to_string())?;
-    let tmp = tmp_dir.join(format!("mirror-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp_guard = crate::TempFile::new(tmp_dir.join(format!("mirror-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
+    let tmp = tmp_guard.path().to_path_buf();
     let result = async {
         let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
         let (mut hasher, mut got) = (Sha256::new(), 0u64);
@@ -216,6 +217,7 @@ async fn fetch(core: &Core, client: &reqwest::Client, repo_id: i64, remote: &Mir
     }
     .await;
     let _ = tokio::fs::remove_file(&tmp).await;
+    drop(tmp_guard);
     result
 }
 

@@ -36,6 +36,10 @@ pub const WEBHOOK_EVENTS: &[(&str, &str)] = &[
 const RETRY_DELAYS: &[i64] = &[30, 120, 600, 3600];
 /// Deliveries kept per hook for the log.
 const KEEP_DELIVERIES: i64 = 100;
+/// Maximum pending deliveries buffered per hook before dropping new ones.
+const MAX_PENDING_DELIVERIES: i64 = 500;
+/// Maximum webhooks allowed per repository or organization.
+const MAX_WEBHOOKS: i64 = 20;
 /// How long a claimed delivery is reserved for its attempt.
 const LEASE_SECS: i64 = 120;
 
@@ -73,11 +77,32 @@ impl Webhook {
     }
 
     pub fn event_list(&self) -> Vec<String> {
-        if self.events == "*" {
-            return WEBHOOK_EVENTS.iter().map(|(e, _)| (*e).to_owned()).collect();
-        }
-        self.events.split(',').filter(|e| !e.is_empty()).map(str::to_owned).collect()
+        event_list_of(&self.events)
     }
+}
+
+/// Summary row for webhook listings, omitting encrypted secrets.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct WebhookSummary {
+    pub id: i64,
+    pub url: String,
+    pub events: String,
+    pub active: bool,
+    pub last_status: Option<String>,
+    pub last_attempts: Option<i64>,
+}
+
+impl WebhookSummary {
+    pub fn event_list(&self) -> Vec<String> {
+        event_list_of(&self.events)
+    }
+}
+
+fn event_list_of(events: &str) -> Vec<String> {
+    if events == "*" {
+        return WEBHOOK_EVENTS.iter().map(|(e, _)| (*e).to_owned()).collect();
+    }
+    events.split(',').filter(|e| !e.is_empty()).map(str::to_owned).collect()
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -203,46 +228,91 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
 /// Whether URL parsers take `host` for an IPv4 address (the URL standard's
 /// "ends in a number"). They accept more forms than `IpAddr` does: `127.1`,
 /// `0x7f.0.0.1`, `2130706433`.
-fn ends_in_number(host: &str) -> bool {
+pub(crate) fn ends_in_number(host: &str) -> bool {
     let last = host.strip_suffix('.').unwrap_or(host).rsplit('.').next().unwrap_or_default();
     let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
     (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())) || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn raw_authority_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    Some(match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
+    })
+}
+
+fn origin_tuple(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_owned(), host, port))
+}
+
 /// Checks a hook URL as far as possible without resolving it (delivery
-/// checks resolved addresses again).
-fn validate_url(url: &str, outbound: &Outbound) -> Result<()> {
+/// checks resolved addresses again), and returns its canonical URL string.
+fn validate_url(url: &str, outbound: &Outbound) -> Result<String> {
     let allow_private = outbound.allow_private;
     let url = url.trim();
-    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
-        return invalid("Webhook URLs start with http:// or https://.");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || url.len() > 2048 || url.contains(char::is_whitespace) {
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return invalid("That doesn't look like a valid URL.");
     }
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    let Some(raw_host) = raw_authority_host(url) else {
+        return invalid("Webhook URLs start with http:// or https://.");
     };
-    // The checks below parse the host as written, which only recognizes
-    // IPv4 addresses as four decimal numbers: other forms are refused.
-    if ends_in_number(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
+    if raw_host.is_empty() {
+        return invalid("That doesn't look like a valid URL.");
+    }
+    // Reject non-canonical IPv4 spellings before `url::Url` normalizes them.
+    if ends_in_number(raw_host) && raw_host.parse::<std::net::Ipv4Addr>().is_err() {
         return invalid("Write IP addresses as four numbers, like 192.0.2.10.");
     }
-    if !allow_private {
-        let local = host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost");
-        if local || host.parse::<IpAddr>().is_ok_and(is_private_ip) {
-            return invalid(
-                "Webhooks can't reach private or local addresses on this server \
-                 (the administrator can allow it with --webhook-allow-private).",
-            );
+    let parsed = url::Url::parse(url).map_err(|_| Error::Invalid("That doesn't look like a valid URL.".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return invalid("Webhook URLs start with http:// or https://.");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return invalid("Leave credentials out of the webhook URL.");
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if !allow_private && is_private_ip(ip) {
+                return invalid(
+                    "Webhooks can't reach private or local addresses on this server \
+                     (the administrator can allow it with --webhook-allow-private).",
+                );
+            }
+            if !outbound.allows(ip) {
+                return invalid("Webhooks can't reach that address on this server.");
+            }
         }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if !allow_private && is_private_ip(ip) {
+                return invalid(
+                    "Webhooks can't reach private or local addresses on this server \
+                     (the administrator can allow it with --webhook-allow-private).",
+                );
+            }
+            if !outbound.allows(ip) {
+                return invalid("Webhooks can't reach that address on this server.");
+            }
+        }
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            if !allow_private && (lower == "localhost" || lower.ends_with(".localhost")) {
+                return invalid(
+                    "Webhooks can't reach private or local addresses on this server \
+                     (the administrator can allow it with --webhook-allow-private).",
+                );
+            }
+        }
+        None => return invalid("That doesn't look like a valid URL."),
     }
-    if host.parse::<IpAddr>().is_ok_and(|ip| !outbound.allows(ip)) {
-        return invalid("Webhooks can't reach that address on this server.");
-    }
-    Ok(())
+    Ok(parsed.into())
 }
 
 fn validate_events(events: &[String]) -> Result<String> {
@@ -289,6 +359,27 @@ impl Core {
         hooks.into_iter().map(|h| self.reveal_hook(h)).collect()
     }
 
+    /// Lightweight summary list for webhook settings UI (omits secrets and
+    /// fetches latest delivery status without N+1 queries).
+    pub async fn webhooks_summary(&self, owner: HookOwner) -> Result<Vec<WebhookSummary>> {
+        let (repo, org) = match owner {
+            HookOwner::Repo(id) => (Some(id), None),
+            HookOwner::Org(id) => (None, Some(id)),
+        };
+        Ok(sqlx::query_as(
+            "SELECT w.id, w.url, w.events, w.active,
+                    (SELECT d.status FROM webhook_deliveries d WHERE d.hook_id = w.id ORDER BY d.id DESC LIMIT 1) AS last_status,
+                    (SELECT d.attempts FROM webhook_deliveries d WHERE d.hook_id = w.id ORDER BY d.id DESC LIMIT 1) AS last_attempts
+             FROM webhooks w
+             WHERE w.repo_id IS ?1 AND w.org_id IS ?2
+             ORDER BY w.id",
+        )
+        .bind(repo)
+        .bind(org)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
     /// Decrypts a hook's secret, as loaded from the database.
     fn reveal_hook(&self, mut hook: Webhook) -> Result<Webhook> {
         hook.secret = self.unseal(Purpose::Webhook, &hook.secret)?;
@@ -322,31 +413,43 @@ impl Core {
         events: &[String],
         active: bool,
     ) -> Result<Webhook> {
-        validate_url(url, &self.config.outbound())?;
+        let canonical = validate_url(url, &self.config.outbound())?;
         let events = validate_events(events)?;
         let (repo, org) = match owner {
             HookOwner::Repo(id) => (Some(id), None),
             HookOwner::Org(id) => (None, Some(id)),
         };
+        let sealed = self.seal(Purpose::Webhook, secret.trim())?;
+        let mut tx = self.write_tx().await?;
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM webhooks WHERE repo_id IS ?1 AND org_id IS ?2")
+            .bind(repo)
+            .bind(org)
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= MAX_WEBHOOKS {
+            return invalid(format!("At most {MAX_WEBHOOKS} webhooks can be added."));
+        }
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO webhooks (repo_id, org_id, url, secret, events, active, created_at)
              VALUES (?1, ?7, ?2, ?3, ?4, ?5, ?6) RETURNING id",
         )
         .bind(repo)
-        .bind(url.trim())
-        .bind(self.seal(Purpose::Webhook, secret.trim())?)
+        .bind(&canonical)
+        .bind(sealed)
         .bind(events)
         .bind(active)
         .bind(now())
         .bind(org)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         let hook = self.webhook(owner, id).await?.ok_or(Error::NotFound)?;
-        self.ping_webhook(&hook).await?;
+        self.enqueue_ping(&hook).await?;
         Ok(hook)
     }
 
-    /// Updates a hook; `secret` = `None` keeps the current one.
+    /// Updates a hook; `secret` = `None` keeps the current one unless the
+    /// URL's origin changed or downgraded from HTTPS to HTTP.
     pub async fn update_webhook(
         &self,
         hook: &Webhook,
@@ -355,14 +458,23 @@ impl Core {
         events: &[String],
         active: bool,
     ) -> Result<()> {
-        validate_url(url, &self.config.outbound())?;
+        let canonical = validate_url(url, &self.config.outbound())?;
         let events = validate_events(events)?;
+        let origin_changed = match (origin_tuple(&hook.url), origin_tuple(&canonical)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        };
+        let effective_secret = match secret {
+            Some(s) => Some(s),
+            None if origin_changed => Some(""),
+            None => None,
+        };
         sqlx::query(
             "UPDATE webhooks SET url = ?2, secret = COALESCE(?3, secret), events = ?4, active = ?5 WHERE id = ?1",
         )
         .bind(hook.id)
-        .bind(url.trim())
-        .bind(secret.map(|s| self.seal(Purpose::Webhook, s.trim())).transpose()?)
+        .bind(&canonical)
+        .bind(effective_secret.map(|s| self.seal(Purpose::Webhook, s.trim())).transpose()?)
         .bind(events)
         .bind(active)
         .execute(&self.db)
@@ -375,8 +487,21 @@ impl Core {
         Ok(())
     }
 
-    /// Queues a `ping` to check that a hook is reachable.
+    fn check_throttle(&self, kind: u8, id: i64) -> Result<()> {
+        if self.webhook_throttle.contains_key(&(kind, id)) {
+            return invalid("Please wait a few seconds before trying again.");
+        }
+        self.webhook_throttle.insert((kind, id), ());
+        Ok(())
+    }
+
+    /// Queues a `ping` to check that a hook is reachable (rate-limited).
     pub async fn ping_webhook(&self, hook: &Webhook) -> Result<()> {
+        self.check_throttle(0, hook.id)?;
+        self.enqueue_ping(hook).await
+    }
+
+    async fn enqueue_ping(&self, hook: &Webhook) -> Result<()> {
         let kind = match hook.owner() {
             HookOwner::Repo(_) => "Repository",
             HookOwner::Org(_) => "Organization",
@@ -421,6 +546,16 @@ impl Core {
     }
 
     async fn insert_delivery(&self, hook_id: i64, event: &str, action: &str, payload: &str) -> Result<()> {
+        let (pending,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE hook_id = ?1 AND status = 'pending'",
+        )
+        .bind(hook_id)
+        .fetch_one(&self.db)
+        .await?;
+        if pending >= MAX_PENDING_DELIVERIES {
+            tracing::warn!(hook = hook_id, "dropping webhook delivery: pending queue full");
+            return Ok(());
+        }
         let now = now();
         sqlx::query(
             "INSERT INTO webhook_deliveries (hook_id, guid, event, action, payload, next_attempt_at, created_at)
@@ -471,8 +606,10 @@ impl Core {
         .await?)
     }
 
-    /// Queues a delivery again, as a new delivery with the same payload.
+    /// Queues a delivery again, as a new delivery with the same payload
+    /// (rate-limited).
     pub async fn redeliver(&self, delivery: &Delivery) -> Result<()> {
+        self.check_throttle(1, delivery.id)?;
         self.insert_delivery(delivery.hook_id, &delivery.event, &delivery.action, &delivery.payload).await
     }
 
@@ -498,17 +635,26 @@ impl Core {
         .bind(LEASE_SECS)
         .fetch_all(&self.db)
         .await?;
-        let mut out = Vec::with_capacity(due.len());
-        for d in due {
-            let hook: Option<Webhook> = sqlx::query_as("SELECT * FROM webhooks WHERE id = ?1")
-                .bind(d.hook_id)
-                .fetch_optional(&self.db)
-                .await?;
-            if let Some(hook) = hook {
-                out.push((d, self.reveal_hook(hook)?));
-            }
+        if due.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let mut ids: Vec<i64> = due.iter().map(|d| d.hook_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let hooks: Vec<Webhook> = sqlx::query_as(
+            "SELECT * FROM webhooks WHERE id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(serde_json::to_string(&ids).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        let mut by_id = std::collections::HashMap::with_capacity(hooks.len());
+        for hook in hooks {
+            by_id.insert(hook.id, self.reveal_hook(hook)?);
+        }
+        Ok(due
+            .into_iter()
+            .filter_map(|d| by_id.get(&d.hook_id).cloned().map(|hook| (d, hook)))
+            .collect())
     }
 
     /// When the next queued delivery is due, if any.
@@ -682,5 +828,69 @@ mod tests {
         let events: Vec<String> = core.deliveries(hook.id, 10).await.unwrap().into_iter().map(|d| d.payload).collect();
         assert_eq!(events.len(), 2);
         assert!(events[0].contains("In acme"));
+    }
+
+    #[tokio::test]
+    async fn url_canonicalization_limits_secret_clear_and_throttle() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "app", "", false).await.unwrap();
+
+        let hook = core
+            .create_webhook(
+                HookOwner::Repo(repo.id),
+                "HTTPS://CI.EXAMPLE.COM:443/hook",
+                "topsecret",
+                &["push".into()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hook.url, "https://ci.example.com/hook");
+
+        // Same-origin update with secret = None keeps the secret.
+        core.update_webhook(&hook, "https://ci.example.com/v2", None, &["push".into()], true)
+            .await
+            .unwrap();
+        let kept = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
+        assert_eq!(kept.secret, "topsecret");
+        assert_eq!(kept.url, "https://ci.example.com/v2");
+
+        // Scheme downgrade or host change with secret = None clears the secret.
+        core.update_webhook(&kept, "http://ci.example.com/v2", None, &["push".into()], true)
+            .await
+            .unwrap();
+        let cleared = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
+        assert_eq!(cleared.secret, "");
+
+        let summary = core.webhooks_summary(HookOwner::Repo(repo.id)).await.unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].id, hook.id);
+        assert_eq!(summary[0].url, "http://ci.example.com/v2");
+
+        // Immediate repeat ping and redeliver are throttled.
+        core.ping_webhook(&cleared).await.unwrap();
+        assert!(core.ping_webhook(&cleared).await.is_err(), "second immediate ping throttled");
+        let deliveries = core.deliveries(hook.id, 10).await.unwrap();
+        core.redeliver(&deliveries[0]).await.unwrap();
+        assert!(core.redeliver(&deliveries[0]).await.is_err(), "second immediate redeliver throttled");
+
+        // Enforces MAX_WEBHOOKS (20) per owner.
+        for i in 1..MAX_WEBHOOKS {
+            core.create_webhook(
+                HookOwner::Repo(repo.id),
+                &format!("https://ci.example.com/hook/{i}"),
+                "",
+                &["push".into()],
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            core.create_webhook(HookOwner::Repo(repo.id), "https://ci.example.com/overflow", "", &["push".into()], true)
+                .await
+                .is_err()
+        );
     }
 }

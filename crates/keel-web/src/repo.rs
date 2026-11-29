@@ -181,7 +181,7 @@ impl RepoView {
         default_rev: &str,
     ) -> AppResult<Self> {
         let cfg = &state.core.config;
-        let counts = state.core.issue_counts(repo.id).await?;
+        let stats = state.core.repo_header_stats(repo.id, viewer.map(|v| v.id)).await?;
         let parent = match repo.forked_from {
             // A parent that's private (now) stays unnamed to those who
             // can't see it.
@@ -202,7 +202,6 @@ impl RepoView {
             url: m.url,
         });
         let import = state.core.import(repo.id).await?.filter(|i| i.worth_showing());
-        let (open_projects, closed_projects) = state.core.project_counts(keel_core::ProjectOwner::Repo(repo.id)).await?;
         Ok(Self {
             import: import.map(|i| ImportView {
                 running: i.in_progress(),
@@ -212,28 +211,22 @@ impl RepoView {
                 progress: i.progress,
                 url: i.url,
             }),
-            releases: state.core.release_count(repo.id).await?,
+            releases: stats.releases,
             topics: repo.topics().map(str::to_owned).collect(),
             wiki_tab: access >= Access::Write || state.core.has_wiki(repo.id),
-            open_projects,
-            projects_tab: access >= Access::Write || open_projects + closed_projects > 0,
+            open_projects: stats.open_projects,
+            projects_tab: access >= Access::Write || stats.open_projects + stats.closed_projects > 0,
             mirror,
             parent,
             is_template: repo.is_template,
             template: state.core.template_of(repo, viewer).await?.map(|t| format!("{}/{}", t.owner, t.name)),
-            fork_count: state.core.fork_count(repo.id).await?,
-            watchers: state.core.watcher_count(repo.id).await?,
-            watching: match viewer {
-                Some(v) => Some(state.core.is_watching(v.id, repo.id).await?),
-                None => None,
-            },
+            fork_count: stats.fork_count,
+            watchers: stats.watchers,
+            watching: viewer.map(|_| stats.watching),
             stars: repo.stars,
-            starred: match viewer {
-                Some(v) => Some(state.core.is_starred(v.id, repo.id).await?),
-                None => None,
-            },
-            open_issues: counts.open_issues,
-            open_pulls: counts.open_pulls,
+            starred: viewer.map(|_| stats.starred),
+            open_issues: stats.open_issues,
+            open_pulls: stats.open_pulls,
             owner: repo.owner.clone(),
             name: repo.name.clone(),
             description: repo.description.clone(),
@@ -654,7 +647,14 @@ pub async fn last_commits_json(
 ) -> AppResult {
     let (repo, _) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
-    let r = with_git(&state, &repo, move |g| g.resolve_rev_path(&rest).ok_or(AppError::NotFound)).await?;
+    let r = with_git(&state, &repo, move |g| {
+        let r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
+        if !r.path.is_empty() && !g.is_dir(r.commit, &r.path)? {
+            return Err(AppError::NotFound);
+        }
+        Ok(r)
+    })
+    .await?;
     let found = last_commits_for(&state, &repo, r.commit, &r.path, BACKGROUND_WALK)
         .await?
         .unwrap_or_default();
@@ -786,29 +786,34 @@ pub async fn blob(
                     };
                     BlobContent::Rendered(render_text_doc(&st, &filename, blob, &links))
                 }
-                Some(blob) => BlobContent::Lines(highlighted(&st, blob, &filename)),
+                Some(_) => BlobContent::Lines(Arc::default()),
             }
         };
-        let line_count = match (&content, &blob) {
-            (BlobContent::Lines(l), _) => l.len(),
-            (_, Some(blob)) => bytecount_lines(&blob.data),
+        let needs_highlight = matches!(content, BlobContent::Lines(_));
+        let line_count = match &blob {
+            Some(blob) => bytecount_lines(&blob.data),
             // Not read, so not counted.
-            (_, None) => 0,
+            None => 0,
         };
         let latest = g.log(r.commit, &r.path, 0, 1)?.into_iter().next();
         let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
-        Ok(Ok((r, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))
+        Ok(Ok((r, filename, blob, needs_highlight, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))
     })
     .await?;
 
-    let (r, default_branch, size, line_count, mut content, is_markdown, latest, refs, lfs, image, tree) = match result {
+    let (r, filename, blob, needs_highlight, default_branch, size, mut line_count, mut content, is_markdown, latest, refs, lfs, image, tree) = match result {
         Ok(v) => v,
         Err(r) => {
             return Ok(Redirect::to(&format!("{base}/tree/{}/{}", encode_path(&r.rev), encode_path(&r.path)))
                 .into_response());
         }
     };
+    if needs_highlight && let Some(blob) = &blob {
+        let lines = highlighted(&state, blob.id, blob.data.clone(), filename).await?;
+        line_count = lines.len();
+        content = BlobContent::Lines(lines);
+    }
     // For LFS files, the size of the file rather than of its pointer.
     let shown_size = match &lfs {
         Some((_, s)) => human_size(*s as usize),
@@ -859,15 +864,18 @@ pub async fn blob(
 }
 
 /// The lines of a text file as highlighted HTML, cached by blob.
-pub(crate) fn highlighted(state: &AppState, blob: &keel_git::Blob, filename: &str) -> Arc<Vec<String>> {
-    let key = (blob.id, filename.to_owned());
+pub(crate) async fn highlighted(state: &AppState, blob_id: Oid, data: Vec<u8>, filename: String) -> AppResult<Arc<Vec<String>>> {
+    let key = (blob_id, filename.clone());
     if let Some(hit) = state.highlighted.get(&key) {
-        return hit;
+        return Ok(hit);
     }
-    let text = String::from_utf8_lossy(&blob.data);
-    let lines = Arc::new(render::highlight_lines(filename, &text));
+    let lines = tokio::task::spawn_blocking(move || {
+        let text = String::from_utf8_lossy(&data);
+        Arc::new(render::highlight_lines(&filename, &text))
+    })
+    .await?;
     state.highlighted.insert(key, lines.clone());
-    lines
+    Ok(lines)
 }
 
 fn bytecount_lines(data: &[u8]) -> usize {
@@ -913,21 +921,32 @@ pub async fn raw(
     .await?;
 
     // Git LFS: the file itself rather than its pointer, if it's stored.
-    if let Some((oid, size)) = pointer
-        && state.core.lfs_object(repo.id, &oid).await?.is_some()
+    if let Some((oid, _)) = pointer
+        && let Some(db_size) = state.core.lfs_object(repo.id, &oid).await?
     {
-        let content_type = match extension(&r.path).as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "pdf" => "application/pdf",
-            _ => "application/octet-stream",
+        let etag = format!("\"{oid}\"");
+        let cache = if repo.is_private { "private, no-cache" } else { "public, no-cache" };
+        let mut res = if headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+        {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            let content_type = match extension(&r.path).as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "pdf" => "application/pdf",
+                _ => "application/octet-stream",
+            };
+            crate::lfs::serve_object(&state, &oid, db_size, content_type).await
         };
-        let mut res = crate::lfs::serve_object(&state, &oid, size, content_type).await;
         let h = res.headers_mut();
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(if repo.is_private { "private, no-cache" } else { "public, no-cache" }));
+        h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         if download {
             h.insert(header::CONTENT_DISPOSITION, attachment(&r.path));
         }
@@ -1064,7 +1083,7 @@ pub async fn commits(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
-    let page_no = q.page.unwrap_or(1).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let link_base = base.clone();
     let author = q.author.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty() && a.len() <= 254);
     let by = author.clone();
@@ -1072,7 +1091,7 @@ pub async fn commits(
     let (r, default_branch, mut list, refs) = with_git(&state, &repo, move |g| {
         let r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
         // One extra to know whether there is an older page.
-        let (skip, limit) = ((page_no - 1) * COMMITS_PER_PAGE, COMMITS_PER_PAGE + 1);
+        let (skip, limit) = (page_no.saturating_sub(1).saturating_mul(COMMITS_PER_PAGE), COMMITS_PER_PAGE + 1);
         let list = match &by {
             Some(email) => g.log_by(r.commit, &r.path, email, skip, limit)?,
             None => g.log(r.commit, &r.path, skip, limit)?,

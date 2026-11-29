@@ -125,8 +125,8 @@ pub async fn list(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let can_edit = access >= Access::Write;
-    let page_no = q.page.unwrap_or(1).max(1);
-    let mut releases = state.core.releases(repo.id, can_edit, (page_no - 1) * PER_PAGE, PER_PAGE + 1).await?;
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let mut releases = state.core.releases(repo.id, can_edit, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1).await?;
     let more = releases.len() as i64 > PER_PAGE;
     releases.truncate(PER_PAGE as usize);
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
@@ -386,8 +386,8 @@ pub async fn delete(
 }
 
 /// Streams an upload to a temporary file next to the release files,
-/// refusing it past the size limit. Returns its path and size.
-pub(crate) async fn receive_upload<S, E>(state: &AppState, room: Option<u64>, mut chunks: S) -> AppResult<Result<(std::path::PathBuf, u64), String>>
+/// refusing it past the size limit. Returns its guarded temp file and size.
+pub(crate) async fn receive_upload<S, E>(state: &AppState, room: Option<u64>, mut chunks: S) -> AppResult<Result<(crate::TempFile, u64), String>>
 where
     S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Display,
@@ -395,28 +395,25 @@ where
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = state.core.config.data_dir.join("releases");
     tokio::fs::create_dir_all(&dir).await?;
-    let tmp = dir.join(format!("upload-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = crate::TempFile::new(dir.join(format!("upload-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
     let max = state.core.config.lfs_max_bytes;
-    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut file = tokio::fs::File::create(tmp.path()).await?;
     let mut size = 0u64;
     while let Some(chunk) = chunks.next().await {
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
                 return Ok(Err(format!("The upload failed: {e}")));
             }
         };
         size += chunk.len() as u64;
         if size > max {
             drop(file);
-            let _ = tokio::fs::remove_file(&tmp).await;
             return Ok(Err(format!("Files can be at most {}.", human_size(max as usize))));
         }
         // Stop as soon as it can't fit, rather than after receiving it all.
         if room.is_some_and(|r| size > r) {
             drop(file);
-            let _ = tokio::fs::remove_file(&tmp).await;
             return Ok(Err("The repository's owner is out of storage on this server.".into()));
         }
         file.write_all(&chunk).await?;
@@ -445,24 +442,28 @@ pub async fn upload(
         let content_type = field.content_type().unwrap_or("application/octet-stream").to_owned();
         let stream = field.map(|c| c.map_err(|e| e.body_text()));
         let room = state.core.storage_room(repo.owner_id).await?;
-        let (tmp, size) = match receive_upload(&state, room, Box::pin(stream)).await? {
+        let (mut tmp, size) = match receive_upload(&state, room, Box::pin(stream)).await? {
             Ok(v) => v,
             Err(msg) => {
                 error = Some(msg);
                 break;
             }
         };
-        match state.core.add_release_asset(&release, &user, &file_name, &content_type, &tmp, size).await {
-            Ok(_) => {}
+        match state.core.check_repo_storage(repo.id, size).await {
+            Ok(()) => {}
             Err(keel_core::Error::Invalid(msg)) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
                 error = Some(msg);
                 break;
             }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e.into());
+            Err(e) => return Err(e.into()),
+        }
+        match state.core.add_release_asset(&release, &user, &file_name, &content_type, tmp.path(), size).await {
+            Ok(_) => tmp.persist(),
+            Err(keel_core::Error::Invalid(msg)) => {
+                error = Some(msg);
+                break;
             }
+            Err(e) => return Err(e.into()),
         }
     }
     match error {

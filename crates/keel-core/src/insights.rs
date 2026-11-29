@@ -11,9 +11,6 @@ use keel_git::{CommitStamp, GitRepo, Oid};
 
 use crate::{Core, Repo, Result};
 
-/// Repositories whose counts are kept.
-const CACHED: usize = 64;
-
 pub const DAY: i64 = 86_400;
 
 #[derive(Clone, Debug, Default)]
@@ -43,7 +40,11 @@ impl RepoActivity {
     }
 
     fn add(&mut self, stamps: &[CommitStamp]) {
+        let max_time = crate::now().saturating_add(DAY);
         for s in stamps {
+            if !(0..=max_time).contains(&s.time) {
+                continue;
+            }
             let day = s.time.div_euclid(DAY);
             *self.days.entry(day).or_default() += 1;
             let p = self.people.entry(s.email.to_lowercase()).or_default();
@@ -79,7 +80,7 @@ impl Core {
             Unchanged,
             Counted(RepoActivity),
         }
-        let cached = self.activity_cache.lock().expect("not poisoned").get(&repo.id).cloned();
+        let cached = self.activity_cache.get(&repo.id);
         let (path, known) = (self.repo_path(repo), cached.clone());
         let outcome = tokio::task::spawn_blocking(move || -> keel_git::Result<Outcome> {
             let git = GitRepo::open(&path)?;
@@ -102,22 +103,15 @@ impl Core {
         })
         .await
         .map_err(anyhow::Error::from)??;
-        let mut cache = self.activity_cache.lock().expect("not poisoned");
         match outcome {
             Outcome::Empty => {
-                cache.remove(&repo.id);
+                self.activity_cache.invalidate(&repo.id);
                 Ok(None)
             }
             Outcome::Unchanged => Ok(cached),
             Outcome::Counted(fresh) => {
                 let fresh = Arc::new(fresh);
-                if cache.len() >= CACHED && !cache.contains_key(&repo.id) {
-                    // Any one will do; counting again is cheap enough.
-                    if let Some(&evict) = cache.keys().next() {
-                        cache.remove(&evict);
-                    }
-                }
-                cache.insert(repo.id, fresh.clone());
+                self.activity_cache.insert(repo.id, fresh.clone());
                 Ok(Some(fresh))
             }
         }

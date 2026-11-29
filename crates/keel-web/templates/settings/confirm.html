@@ -1,3 +1,4 @@
 {% if page.has_password %}<label>Your password <input name="password" type="password" autocomplete="current-password" required></label>
 {% else %}<p class="hint">You sign in with {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}, without a password: this works for ten minutes after signing in.</p>
+{% endif %}{% if page.totp_enabled %}<label>Authenticator or recovery code <input name="code" autocomplete="one-time-code" required></label>
 {% endif %}

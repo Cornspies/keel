@@ -37,7 +37,8 @@
     <p class="muted small">Can't scan it? Enter this key: <span class="mono secret">{{ secret }}</span></p>
   </li>
   <li>Enter the 6-digit code the app shows:
-    <form method="post" action="/settings/security/enable" class="form form-inline">
+    <form method="post" action="/settings/security/enable" class="form">
+      {% include "settings/confirm.html" %}
       <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" placeholder="123456" aria-label="Code" required autofocus class="code-input">
       <button class="btn btn-primary">Turn on</button>
     </form>
@@ -45,7 +46,10 @@
 </ol>
 {% else %}
 <p>Protect your account with a second step when signing in: a code from an authenticator app on your phone, so a stolen password alone isn't enough.</p>
-<form method="post" action="/settings/security/setup" class="form"><button class="btn btn-primary">Set up two-factor authentication</button></form>
+<form method="post" action="/settings/security/setup" class="form">
+  {% include "settings/confirm.html" %}
+  <button class="btn btn-primary">Set up two-factor authentication</button>
+</form>
 {% endif %}
 
 {% if let Some(sso) = sso %}
@@ -53,13 +57,19 @@
 {% if let Some((email, since)) = sso.connected %}
 <p>Your account is connected to {{ sso.name }}{% if !email.is_empty() %} as <strong>{{ email }}</strong>{% endif %}, since {{ since }}: you can sign in with it.</p>
 {% if page.has_password %}
-<form method="post" action="/settings/security/sso/delete" class="form form-inline"><input type="hidden" name="x" value="1"><button class="btn btn-danger">Disconnect</button></form>
+<form method="post" action="/settings/security/sso/delete" class="form">
+  {% include "settings/confirm.html" %}
+  <button class="btn btn-danger">Disconnect</button>
+</form>
 {% else %}
 <p class="muted">To disconnect it, <a href="/settings/account">set a password</a> first, so you can still sign in.</p>
 {% endif %}
 {% else %}
 <p class="muted">Connect your account to {{ sso.name }} to sign in with it.</p>
-<form method="post" action="/settings/security/sso" class="form form-inline">{% if page.has_password %}<input type="password" name="password" placeholder="Your password" aria-label="Your password" autocomplete="current-password" required>{% else %}<input type="hidden" name="x" value="1">{% endif %}<button class="btn">Connect {{ sso.name }}</button></form>
+<form method="post" action="/settings/security/sso" class="form">
+  {% include "settings/confirm.html" %}
+  <button class="btn">Connect {{ sso.name }}</button>
+</form>
 {% endif %}
 {% endif %}
 {% endblock %}

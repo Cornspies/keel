@@ -44,6 +44,26 @@ pub(crate) async fn read_capped(mut res: reqwest::Response, max: usize) -> Resul
     Ok(body)
 }
 
+pub(crate) struct TempFile(Option<std::path::PathBuf>);
+
+impl TempFile {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.as_deref().expect("temp file active")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn message(e: keel_core::Error) -> String {
     match e {
         keel_core::Error::Invalid(m) => m,

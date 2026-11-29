@@ -183,13 +183,14 @@ async fn hooks_page(
     chosen: Vec<String>,
 ) -> AppResult {
     let mut hooks = Vec::new();
-    for h in state.core.webhooks(scope.owner()).await? {
-        let last = state.core.deliveries(h.id, 1).await?.into_iter().next().map(|d| match d.status.as_str() {
-            "ok" => "ok",
-            "failed" => "failed",
-            _ if d.attempts > 0 => "failed",
-            _ => "pending",
-        });
+    for h in state.core.webhooks_summary(scope.owner()).await? {
+        let last = match (h.last_status.as_deref(), h.last_attempts) {
+            (Some("ok"), _) => Some("ok"),
+            (Some("failed"), _) => Some("failed"),
+            (Some(_), Some(a)) if a > 0 => Some("failed"),
+            (Some(_), _) => Some("pending"),
+            (None, _) => None,
+        };
         hooks.push(HookView {
             id: h.id,
             events: if h.events == "*" { "all events".into() } else { h.event_list().join(", ") },

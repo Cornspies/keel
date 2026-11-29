@@ -20,6 +20,11 @@ use crate::session::basic_auth;
 /// clients gzip), once decompressed: they're small. Pushes' packfiles are
 /// never compressed this way, and `receive.maxInputSize` limits them.
 const MAX_NEGOTIATION: u64 = 64 * 1024 * 1024;
+/// Most HTTP git subprocesses running at once.
+pub(crate) const CONCURRENT_GIT_OPS: usize = 32;
+const ADVERTISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const MAX_STDERR: usize = 256 * 1024;
 
 /// Streams a request body into git's stdin, decompressing it if `gzip`.
 /// Returns whether it was (or decompressed to) more than
@@ -193,17 +198,29 @@ pub async fn info_refs(
         Ok(r) => r,
         Err(res) => return res,
     };
+    let _permit = match state.git_ops.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("git semaphore closed: {e}");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+        }
+    };
     let protocol = git_protocol(&headers);
     let mut cmd = tokio::process::Command::from(git_command(service, &session.path, true, true, protocol));
-    let out = match cmd.output().await {
-        Ok(out) if out.status.success() => out,
-        Ok(out) => {
+    cmd.kill_on_drop(true);
+    let out = match tokio::time::timeout(ADVERTISE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        Ok(Ok(out)) => {
             tracing::error!("{} --advertise-refs failed: {}", service.name(), String::from_utf8_lossy(&out.stderr));
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!("spawning git: {e}");
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+        }
+        Err(_) => {
+            tracing::warn!("{} --advertise-refs timed out", service.name());
+            return text(StatusCode::GATEWAY_TIMEOUT, "Timed out");
         }
     };
 
@@ -256,6 +273,13 @@ async fn rpc(
         Ok(r) => r,
         Err(res) => return res,
     };
+    let permit = match state.git_ops.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("git semaphore closed: {e}");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+        }
+    };
     let pusher = user.map(|u| u.id);
     state.core.metrics().git_operation(if service.is_write() { "receive-pack" } else { "upload-pack" }, "http");
     let GitSession { path, env, before } = session;
@@ -294,20 +318,41 @@ async fn rpc(
 
     let core = state.core.clone();
     tokio::spawn(async move {
-        let mut err = String::new();
-        let _ = stderr.read_to_string(&mut err).await;
-        match child.wait().await {
-            Ok(status) if status.success() => {
+        let _permit = permit;
+        let run = async {
+            let mut err_buf = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if err_buf.len() < MAX_STDERR {
+                            let take = n.min(MAX_STDERR - err_buf.len());
+                            err_buf.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            (child.wait().await, err_buf)
+        };
+        match tokio::time::timeout(RPC_TIMEOUT, run).await {
+            Ok((Ok(status), _)) if status.success() => {
                 if service == Service::ReceivePack
                     && let Err(e) = core.after_receive(&target, pusher, before).await
                 {
                     tracing::warn!("after push: {e}");
                 }
             }
-            Ok(status) => {
+            Ok((Ok(status), err_buf)) => {
+                let err = String::from_utf8_lossy(&err_buf);
                 tracing::warn!(repo = target.repo.id, "{} exited with {status}: {}", service.name(), err.trim());
             }
-            Err(e) => tracing::error!("waiting for git: {e}"),
+            Ok((Err(e), _)) => tracing::error!("waiting for git: {e}"),
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                tracing::warn!(repo = target.repo.id, "{} timed out", service.name());
+            }
         }
     });
 

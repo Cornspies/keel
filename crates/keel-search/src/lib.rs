@@ -27,6 +27,8 @@ use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term, doc};
 
 /// Queries need at least one trigram.
 pub const MIN_QUERY_CHARS: usize = 3;
+const MAX_QUERY_TRIGRAMS: usize = 64;
+const MAX_CANDIDATE_LIMIT: usize = 1000;
 const TOKENIZER: &str = "trigram";
 /// One indexing thread with a modest buffer: indexing is incremental and
 /// rare, so memory matters more than throughput.
@@ -228,11 +230,13 @@ impl SearchIndex {
 
     /// Files in `repos` that contain every one of `grams`.
     pub fn candidates_with(&self, grams: &BTreeSet<String>, repos: &[u64], limit: usize) -> anyhow::Result<Vec<Candidate>> {
-        if grams.is_empty() || repos.is_empty() {
+        if grams.is_empty() || repos.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let limit = limit.min(MAX_CANDIDATE_LIMIT);
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = grams
             .iter()
+            .take(MAX_QUERY_TRIGRAMS)
             .map(|g| {
                 let q = TermQuery::new(Term::from_field_text(self.f.grams, g), IndexRecordOption::Basic);
                 (Occur::Must, Box::new(q) as Box<dyn Query>)

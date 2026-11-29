@@ -2,7 +2,6 @@
 //! what it returns into what `keel_core::imports` stores.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::StreamExt;
@@ -422,8 +421,11 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
 /// Downloads a release file and attaches it.
 async fn asset(core: &Core, api: &Api<'_>, release: &keel_core::Release, uploader: &keel_core::User, a: &Value) -> Result<(), String> {
     let max = core.config.lfs_max_bytes;
-    if a["size"].as_u64().is_some_and(|s| s > max) {
-        return Err("it's bigger than this server allows".into());
+    if let Some(size) = a["size"].as_u64() {
+        if size > max {
+            return Err("it's bigger than this server allows".into());
+        }
+        core.check_repo_storage(release.repo_id, size).await.map_err(message)?;
     }
     // GitHub serves private repositories' files through the API.
     let (url, binary) = match (api.service, a["url"].as_str()) {
@@ -440,7 +442,8 @@ async fn asset(core: &Core, api: &Api<'_>, release: &keel_core::Release, uploade
     }
     let dir = core.config.data_dir.join("releases");
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-    let tmp: PathBuf = dir.join(format!("upload-import-{}-{}", release.id, a["id"].as_i64().unwrap_or_default()));
+    let tmp_guard = crate::TempFile::new(dir.join(format!("upload-import-{}-{}", release.id, a["id"].as_i64().unwrap_or_default())));
+    let tmp = tmp_guard.path().to_path_buf();
     let written: Result<u64, String> = async {
         let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
         let mut size = 0u64;

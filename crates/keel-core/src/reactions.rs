@@ -59,6 +59,14 @@ pub fn reaction_kind(content: &str) -> Option<&'static str> {
     REACTIONS.iter().map(|(k, _)| *k).find(|k| *k == content)
 }
 
+fn reactions_value(rows: &[(String, i64)]) -> Value {
+    let mut v = json!({ "total_count": rows.iter().map(|(_, n)| n).sum::<i64>() });
+    for (kind, _) in REACTIONS {
+        v[kind] = json!(rows.iter().find(|(k, _)| k == kind).map_or(0, |(_, n)| *n));
+    }
+    v
+}
+
 /// Groups reactions by what they react to (`None`: the issue), each in
 /// [`REACTIONS`] order.
 pub fn group_reactions(reactions: &[Reaction], viewer: Option<i64>) -> HashMap<Option<i64>, Vec<ReactionGroup>> {
@@ -213,11 +221,34 @@ impl Core {
         .bind(comment_id)
         .fetch_all(&self.db)
         .await?;
-        let mut v = json!({ "total_count": rows.iter().map(|(_, n)| n).sum::<i64>() });
-        for (kind, _) in REACTIONS {
-            v[kind] = json!(rows.iter().find(|(k, _)| k == kind).map_or(0, |(_, n)| *n));
+        Ok(reactions_value(&rows))
+    }
+
+    /// Batched `reactions_json` for a list of comments on `issue_id`.
+    pub async fn comment_reactions_json(&self, issue_id: i64, comment_ids: &[i64]) -> Result<HashMap<i64, Value>> {
+        let mut out = HashMap::new();
+        if comment_ids.is_empty() {
+            return Ok(out);
         }
-        Ok(v)
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT comment_id, content, COUNT(*)
+             FROM reactions
+             WHERE issue_id = ?1 AND comment_id IN (SELECT value FROM json_each(?2))
+             GROUP BY comment_id, content",
+        )
+        .bind(issue_id)
+        .bind(serde_json::to_string(comment_ids).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        let mut grouped: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+        for (cid, content, count) in rows {
+            grouped.entry(cid).or_default().push((content, count));
+        }
+        for id in comment_ids {
+            let counts = grouped.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            out.insert(*id, reactions_value(counts));
+        }
+        Ok(out)
     }
 
     pub fn reaction_json(&self, r: &Reaction) -> Value {

@@ -6,7 +6,7 @@ use keel_git::{Identity, Oid, replace_line};
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, insert_comment, touch, validate_comment};
 use crate::protection::pinned_head;
-use crate::{Access, Comment, Core, Error, Issue, Repo, Result, User, invalid, now};
+use crate::{Access, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
 
 const MAX_REVIEWERS: usize = 10;
 
@@ -27,6 +27,14 @@ pub fn suggestion(body: &str) -> Option<String> {
         out.push(l);
     }
     None
+}
+
+/// SHA-256 hex digest of the comment's first suggestion block, so applying
+/// from a stale page fails if the author edited the suggestion meanwhile.
+pub fn suggestion_digest(body: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let text = suggestion(body)?;
+    Some(hex::encode(Sha256::digest(text.as_bytes())))
 }
 
 /// Where an inline comment is made.
@@ -137,8 +145,16 @@ impl Core {
     }
 
     /// Approves or requests changes, with an optional comment. Authors
-    /// can't review their own pull requests.
-    pub async fn add_review(&self, issue: &Issue, author: &User, verdict: Verdict, body: &str) -> Result<i64> {
+    /// can't review their own pull requests. When `expected_head` is given,
+    /// rejects with Conflict if new commits were pushed in the meantime.
+    pub async fn add_review(
+        &self,
+        issue: &Issue,
+        author: &User,
+        verdict: Verdict,
+        body: &str,
+        expected_head: Option<&str>,
+    ) -> Result<i64> {
         if !issue.is_pull {
             return Err(Error::NotFound);
         }
@@ -160,6 +176,11 @@ impl Core {
             },
             None => None,
         };
+        if let Some(expected) = expected_head
+            && head.as_deref() != Some(expected)
+        {
+            return conflict("New commits were pushed since you loaded this pull request.");
+        }
         let mut tx = self.write_tx().await?;
         let id = insert_comment(&mut tx, issue.id, Some(author.id), verdict.as_str(), body).await?;
         sqlx::query("UPDATE comments SET commit_id = ?2 WHERE id = ?1")
@@ -271,9 +292,20 @@ impl Core {
     /// Commits the change suggested in inline comment `comment` to the pull
     /// request's head branch, as `user` (who needs write access to the
     /// repository that branch is in). Returns the new commit.
-    pub async fn apply_suggestion(&self, issue: &Issue, comment: &Comment, user: &User) -> Result<Oid> {
+    pub async fn apply_suggestion(
+        &self,
+        issue: &Issue,
+        comment: &Comment,
+        user: &User,
+        expected_digest: Option<&str>,
+    ) -> Result<Oid> {
         if comment.kind != "inline" || comment.issue_id != issue.id {
             return Err(Error::NotFound);
+        }
+        if let Some(expected) = expected_digest
+            && suggestion_digest(&comment.body).as_deref() != Some(expected)
+        {
+            return conflict("The suggestion was edited since you loaded the page.");
         }
         let Some(replacement) = suggestion(&comment.body) else {
             return invalid("That comment doesn't suggest a change.");
@@ -337,11 +369,11 @@ impl Core {
             .await;
         let commit = match edited {
             Ok(Ok(commit)) => commit,
-            Ok(Err(msg)) => return invalid(msg),
+            Ok(Err(msg)) => return conflict(msg),
             // E.g. the file is gone, or someone pushed meanwhile.
             Err(Error::Internal(e)) => {
                 tracing::info!("applying suggestion {}: {e:#}", comment.id);
-                return invalid("The branch changed since this was suggested. Reload and try again.");
+                return conflict("The branch changed since this was suggested. Reload and try again.");
             }
             Err(e) => return Err(e),
         };
@@ -393,10 +425,10 @@ mod tests {
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 0);
 
         // Reviews.
-        assert!(core.add_review(&pull, &ada, Verdict::Approved, "").await.is_err(), "own pull request");
-        core.add_review(&pull, &bob, Verdict::ChangesRequested, "Needs tests").await.unwrap();
+        assert!(core.add_review(&pull, &ada, Verdict::Approved, "", None).await.is_err(), "own pull request");
+        core.add_review(&pull, &bob, Verdict::ChangesRequested, "Needs tests", None).await.unwrap();
         assert_eq!(core.review_states(pull.id).await.unwrap(), [("bob".into(), Verdict::ChangesRequested)]);
-        core.add_review(&pull, &bob, Verdict::Approved, "").await.unwrap();
+        core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
         assert_eq!(core.review_states(pull.id).await.unwrap(), [("bob".into(), Verdict::Approved)]);
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 1, "only reviews with text");
 
@@ -406,7 +438,7 @@ mod tests {
         core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
         core.set_review_requests(&repo, &pull, &ada, &[ada.id, bob.id, eve.id]).await.unwrap();
         assert_eq!(core.review_requests(pull.id).await.unwrap(), [(bob.id, "bob".to_owned())]);
-        core.add_review(&pull, &bob, Verdict::Approved, "").await.unwrap();
+        core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
         assert!(core.review_requests(pull.id).await.unwrap().is_empty());
         core.set_review_requests(&repo, &pull, &ada, &[bob.id]).await.unwrap();
         core.set_review_requests(&repo, &pull, &ada, &[]).await.unwrap();
@@ -422,5 +454,9 @@ mod tests {
         assert_eq!(suggestion("````suggestion\n```\n````").as_deref(), Some("```"));
         assert_eq!(suggestion("```rust\nx\n```"), None);
         assert_eq!(suggestion("```suggestion\nunclosed"), None);
+        let d1 = suggestion_digest("```suggestion\na\n```").unwrap();
+        let d2 = suggestion_digest("```suggestion\nb\n```").unwrap();
+        assert_ne!(d1, d2);
+        assert_eq!(suggestion_digest("plain text"), None);
     }
 }

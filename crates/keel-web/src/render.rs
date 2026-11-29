@@ -13,6 +13,9 @@ use two_face::theme::EmbeddedThemeName;
 /// Files larger than this are shown without highlighting: syntect is the
 /// slowest part of rendering a page and huge files are rarely read anyway.
 const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
+/// Lines longer than this (e.g. minified bundles or data dumps) fall back
+/// to plain escaped lines so syntect tokenization stays fast.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
@@ -241,7 +244,7 @@ pub fn highlight_css() -> String {
 /// Highlights `text` and returns one self-contained HTML fragment per line,
 /// so lines can be put in table rows with line numbers.
 pub fn highlight_lines(filename: &str, text: &str) -> Vec<String> {
-    if text.len() > MAX_HIGHLIGHT_BYTES {
+    if text.len() > MAX_HIGHLIGHT_BYTES || text.lines().any(|l| l.len() > MAX_HIGHLIGHT_LINE_BYTES) {
         return plain_lines(text);
     }
     let ss = &*SYNTAXES;
@@ -473,19 +476,22 @@ fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<
     sanitize(&html)
 }
 
+static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+    let mut builder = ammonia::Builder::default();
+    builder.attribute_filter(|element, attribute, value| match (element, attribute) {
+        ("img", "src") => Some(crate::images::img_src(value).into()),
+        // Its images would load directly, not through the proxy `src` uses.
+        ("img", "srcset") => None,
+        _ => Some(value.into()),
+    });
+    builder
+});
+
 /// Removes anything unsafe (scripts, event handlers, unknown tags), and
 /// sends images on other servers through the image proxy, raw `<img>` tags
 /// included.
 fn sanitize(html: &str) -> String {
-    ammonia::Builder::default()
-        .attribute_filter(|element, attribute, value| match (element, attribute) {
-            ("img", "src") => Some(crate::images::img_src(value).into()),
-            // Its images would load directly, not through the proxy `src` uses.
-            ("img", "srcset") => None,
-            _ => Some(value.into()),
-        })
-        .clean(html)
-        .to_string()
+    SANITIZER.clean(html).to_string()
 }
 
 /// Splits text into plain text and links for `#123` and `@name`.
@@ -721,6 +727,8 @@ mod tests {
         assert_eq!(highlight_lines("x.unknownext", "<a>\nb"), ["&lt;a&gt;", "b"]);
         let big = "x\n".repeat(MAX_HIGHLIGHT_BYTES);
         assert_eq!(highlight_lines("a.rs", &big).len(), MAX_HIGHLIGHT_BYTES);
+        let long_line = format!("let x = \"{}\";\n", "a".repeat(MAX_HIGHLIGHT_LINE_BYTES));
+        assert_eq!(highlight_lines("a.rs", &long_line), vec![long_line.trim_end().replace('"', "&quot;")]);
     }
 
     #[test]

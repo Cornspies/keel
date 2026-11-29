@@ -64,16 +64,17 @@ fn page_url(q: &str, topic: Option<&str>, sort: ExploreSort, archived: bool, pag
 pub async fn index(State(state): State<AppState>, Viewer(viewer): Viewer, Query(p): Query<ExploreParams>) -> AppResult {
     let sort = p.sort.as_deref().and_then(ExploreSort::parse).unwrap_or_default();
     let topic = p.topic.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
-    let page = p.page.unwrap_or(1).max(1);
+    let page = p.page.unwrap_or(1).clamp(1, 100_000);
     let archived = p.archived.is_some();
     let query = ExploreQuery { text: p.q.trim().to_owned(), topic: topic.clone(), sort, archived };
-    let (repos, total) = state.core.explore(viewer.as_ref(), &query, (page - 1) * PER_PAGE, PER_PAGE).await?;
+    let offset = page.saturating_sub(1).saturating_mul(PER_PAGE);
+    let (repos, total) = state.core.explore(viewer.as_ref(), &query, offset, PER_PAGE).await?;
     let topics = state.core.popular_topics(viewer.as_ref(), 30).await?;
     let url = |n| page_url(&query.text, topic.as_deref(), sort, archived, n);
     html(ExplorePage {
         page: Page::new(&state, viewer, "Explore"),
         newer_url: (page > 1).then(|| url(page - 1)),
-        older_url: (page * PER_PAGE < total).then(|| url(page + 1)),
+        older_url: (page.saturating_mul(PER_PAGE) < total).then(|| url(page + 1)),
         sorts: ExploreSort::ALL.iter().map(|s| (s.as_str(), s.label())).collect(),
         sort: sort.as_str(),
         archived,

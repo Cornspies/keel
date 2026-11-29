@@ -358,7 +358,15 @@ mod tests {
         assert_eq!(core.lfs_object(other.id, &oid).await.unwrap(), None);
         assert_eq!(core.lfs_usage(repo.id).await.unwrap(), (1, 7));
 
-        // Forks can read their parent's objects.
+        // Forks can read their parent's reachable objects.
+        let ptr = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 7\n");
+        let who = keel_git::Identity::new("ada", "ada@example.com");
+        core.git(repo.id, move |g| {
+            g.commit_files("main", None, &[("data.bin", Some(ptr.as_bytes()))], "add lfs", &who)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
         let fork = core.fork_repo(&repo, &bob, "engine").await.unwrap();
         assert_eq!(core.lfs_object(fork.id, &oid).await.unwrap(), Some(7));

@@ -1,7 +1,8 @@
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Holds the database, repositories and SSH host key.
     pub data_dir: PathBuf,
@@ -48,7 +49,7 @@ pub struct Config {
 /// Single sign-on with an OpenID Connect provider (Keycloak, Authentik,
 /// Google, Microsoft Entra, …), registered there as a confidential client
 /// with the redirect URI `<base URL>/login/oidc/callback`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OidcConfig {
     /// The provider's issuer URL, e.g. `https://id.example.com/realms/main`;
     /// its configuration is at `/.well-known/openid-configuration` below it.
@@ -75,6 +76,28 @@ pub struct Network {
     pub prefix: u8,
 }
 
+fn unwrap_embedded_v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V6(v6) = ip else { return None };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    let [.., a, b, c, d] = v6.octets();
+    // IPv4-compatible (`::w.x.y.z`, excluding `::` and `::1`).
+    if s[..6] == [0; 6] && !(a == 0 && b == 0 && c == 0 && d <= 1) {
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+    // NAT64 well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`).
+    if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || s[..3] == [0x0064, 0xff9b, 0x0001] {
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+    // 6to4 (`2002::/16`).
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+    }
+    None
+}
+
 impl Network {
     /// Parses `addr/prefix`, or a lone address (the whole address).
     pub fn parse(s: &str) -> Option<Self> {
@@ -88,27 +111,39 @@ impl Network {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        // IPv4 addresses inside IPv6 (`::ffff:a.b.c.d`) count as IPv4.
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
-        };
-        let bits = |a: IpAddr| -> u128 {
-            match a {
-                IpAddr::V4(v4) => u128::from(u32::from(v4)) << 96,
-                IpAddr::V6(v6) => u128::from(v6),
+        let cidr_match = |net_addr: IpAddr, prefix: u8, cand: IpAddr| -> bool {
+            if cand.is_ipv4() != net_addr.is_ipv4() {
+                return false;
             }
+            let bits = |a: IpAddr| -> u128 {
+                match a {
+                    IpAddr::V4(v4) => u128::from(u32::from(v4)) << 96,
+                    IpAddr::V6(v6) => u128::from(v6),
+                }
+            };
+            // IPv4 bits sit at the top, so prefixes count from there either way.
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(prefix)) };
+            bits(cand) & mask == bits(net_addr) & mask
         };
-        if ip.is_ipv4() != self.addr.is_ipv4() {
-            return false;
+        if cidr_match(self.addr, self.prefix, ip) {
+            return true;
         }
-        // IPv4 bits sit at the top, so prefixes count from there either way.
-        let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
-        bits(ip) & mask == bits(self.addr) & mask
+        let ip_v4 = unwrap_embedded_v4(ip).map(IpAddr::V4);
+        let net_v4 = if self.prefix >= 96 {
+            unwrap_embedded_v4(self.addr).map(|v4| (IpAddr::V4(v4), self.prefix - 96))
+        } else {
+            None
+        };
+        match (net_v4, ip_v4) {
+            (Some((na, np)), Some(c)) => cidr_match(na, np, c),
+            (Some((na, np)), None) => cidr_match(na, np, ip),
+            (None, Some(c)) => cidr_match(self.addr, self.prefix, c),
+            (None, None) => false,
+        }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MailConfig {
     /// e.g. `smtps://user:password@smtp.example.com` (TLS),
     /// `smtp://user:password@smtp.example.com:587?tls=required` (STARTTLS)
@@ -116,6 +151,51 @@ pub struct MailConfig {
     pub smtp_url: String,
     /// The From address, e.g. `keel <git@example.com>`.
     pub from: String,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("data_dir", &self.data_dir)
+            .field("base_url", &self.base_url)
+            .field("ssh", &self.ssh)
+            .field("open_registration", &self.open_registration)
+            .field("site_name", &self.site_name)
+            .field("webhook_allow_private", &self.webhook_allow_private)
+            .field("mail", &self.mail)
+            .field("lfs_max_bytes", &self.lfs_max_bytes)
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
+            .field("require_setup_code", &self.require_setup_code)
+            .field("max_push_bytes", &self.max_push_bytes)
+            .field("quota_bytes", &self.quota_bytes)
+            .field("max_repos", &self.max_repos)
+            .field("blocked_networks", &self.blocked_networks)
+            .field("secret_key_file", &self.secret_key_file)
+            .field("oidc", &self.oidc)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("name", &self.name)
+            .field("allow_signup", &self.allow_signup)
+            .field("link_by_email", &self.link_by_email)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("smtp_url", &"[REDACTED]")
+            .field("from", &self.from)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -211,5 +291,27 @@ mod tests {
         for bad in ["", "nope", "1.2.3.4/33", "::1/129", "1.2.3.4/x"] {
             assert!(Network::parse(bad).is_none(), "{bad}");
         }
+        // NAT64, 6to4, and IPv4-compatible addresses unwrap to their embedded IPv4.
+        assert!(net.contains("64:ff9b::203.0.113.7".parse().unwrap()));
+        assert!(net.contains("2002:cb00:7107::1".parse().unwrap()));
+        assert!(net.contains("::203.0.113.7".parse().unwrap()));
+        assert!(!net.contains("64:ff9b::203.0.114.7".parse().unwrap()));
+        assert!(Network::parse("64:ff9b::203.0.113.0/120").unwrap().contains("203.0.113.9".parse().unwrap()));
+        // Sensitive fields are redacted in Debug output.
+        let cfg = Config {
+            metrics_token: Some("secret-metrics".into()),
+            mail: Some(MailConfig { smtp_url: "smtps://user:pw@mail.example".into(), from: "k@e".into() }),
+            oidc: Some(OidcConfig {
+                issuer: "https://id.example".into(),
+                client_id: "cid".into(),
+                client_secret: "secret-oidc".into(),
+                name: "SSO".into(),
+                allow_signup: false,
+                link_by_email: false,
+            }),
+            ..Config::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-metrics") && !dbg.contains("user:pw") && !dbg.contains("secret-oidc"));
     }
 }

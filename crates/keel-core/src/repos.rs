@@ -69,9 +69,41 @@ pub use pins::MAX_PINS;
 pub use stars::Stargazer;
 pub use topics::{ExploreQuery, ExploreSort, MAX_TOPICS, parse_topics};
 
+#[derive(Clone, Copy, Debug, sqlx::FromRow)]
+pub struct RepoHeaderStats {
+    pub open_issues: i64,
+    pub open_pulls: i64,
+    pub open_projects: i64,
+    pub closed_projects: i64,
+    pub releases: i64,
+    pub fork_count: i64,
+    pub watchers: i64,
+    pub watching: bool,
+    pub starred: bool,
+}
+
 impl Core {
     pub fn repo_path(&self, repo: &Repo) -> PathBuf {
         self.config.repo_path(repo.id)
+    }
+
+    pub async fn repo_header_stats(&self, repo_id: i64, viewer_id: Option<i64>) -> Result<RepoHeaderStats> {
+        Ok(sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM issues WHERE repo_id = ?1 AND is_pull = 0 AND state = 'open') AS open_issues,
+                (SELECT COUNT(*) FROM issues WHERE repo_id = ?1 AND is_pull = 1 AND state = 'open') AS open_pulls,
+                (SELECT COUNT(*) FROM projects WHERE repo_id = ?1 AND closed_at IS NULL) AS open_projects,
+                (SELECT COUNT(*) FROM projects WHERE repo_id = ?1 AND closed_at IS NOT NULL) AS closed_projects,
+                (SELECT COUNT(*) FROM releases WHERE repo_id = ?1 AND draft = 0) AS releases,
+                (SELECT COUNT(*) FROM repositories WHERE forked_from = ?1) AS fork_count,
+                (SELECT COUNT(*) FROM watches WHERE repo_id = ?1) AS watchers,
+                EXISTS (SELECT 1 FROM watches WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS watching,
+                EXISTS (SELECT 1 FROM stars WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS starred",
+        )
+        .bind(repo_id)
+        .bind(viewer_id)
+        .fetch_one(&self.db)
+        .await?)
     }
 
     pub async fn create_repo(
@@ -109,6 +141,10 @@ impl Core {
     ) -> Result<Repo> {
         let name = name.trim();
         validate_repo_name(name)?;
+        let description = description.trim();
+        if description.chars().count() > 500 {
+            return invalid("Descriptions can be at most 500 characters.");
+        }
         self.check_repo_limit(owner).await?;
         let mut tx = self.write_tx().await?;
         let now = now();
@@ -118,7 +154,7 @@ impl Core {
         )
         .bind(owner.id)
         .bind(name)
-        .bind(description.trim())
+        .bind(description)
         .bind(is_private)
         .bind(now)
         .bind(fork_of.map(|r| r.id))
@@ -137,18 +173,6 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         insert_default_labels(&mut tx, id).await?;
-        // Forks can read their parent's large files.
-        if let Some(parent) = fork_of {
-            sqlx::query(
-                "INSERT INTO lfs_objects (repo_id, oid, size, created_at)
-                 SELECT ?1, oid, size, ?3 FROM lfs_objects WHERE repo_id = ?2",
-            )
-            .bind(id)
-            .bind(parent.id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
         // People watch their own repositories.
         if !owner.is_org() {
             sqlx::query("INSERT INTO watches (user_id, repo_id, created_at) VALUES (?1, ?2, ?3)")
@@ -158,16 +182,63 @@ impl Core {
                 .execute(&mut *tx)
                 .await?;
         }
-        // Create on disk inside the transaction so a failure leaves no row.
+        tx.commit().await?;
+
+        // Initialize or fork outside the SQLite write lock, cleaning up on error.
         let path = self.config.repo_path(id);
+        let path_for_git = path.clone();
         let source = fork_of.map(|r| self.repo_path(r));
-        tokio::task::spawn_blocking(move || match source {
-            Some(source) => keel_git::fork(&source, &path),
-            None => keel_git::create_bare(&path, "main"),
+        let fork_lfs: Result<Vec<String>> = tokio::task::spawn_blocking(move || match source {
+            Some(source) => {
+                keel_git::fork(&source, &path_for_git)?;
+                let g = keel_git::GitRepo::open(&path_for_git)?;
+                let revs: Vec<(Option<keel_git::Oid>, keel_git::Oid)> = g
+                    .branches()?
+                    .into_iter()
+                    .chain(g.tags()?)
+                    .map(|r| (None, r.commit.id))
+                    .collect();
+                if revs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut oids: Vec<String> = g.lfs_pointers(&revs)?.into_iter().map(|(o, _)| o).collect();
+                oids.sort();
+                oids.dedup();
+                Ok(oids)
+            }
+            None => {
+                keel_git::create_bare(&path_for_git, "main")?;
+                Ok(Vec::new())
+            }
         })
         .await
-        .map_err(anyhow::Error::from)??;
-        tx.commit().await?;
+        .map_err(anyhow::Error::from)?;
+        let finish_lfs = async {
+            let oids = fork_lfs?;
+            if let Some(parent) = fork_of
+                && !oids.is_empty()
+            {
+                let json = serde_json::to_string(&oids).map_err(anyhow::Error::from)?;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
+                     SELECT ?1, oid, size, ?3 FROM lfs_objects
+                     WHERE repo_id = ?2 AND oid IN (SELECT value FROM json_each(?4))",
+                )
+                .bind(id)
+                .bind(parent.id)
+                .bind(now)
+                .bind(json)
+                .execute(&self.db)
+                .await?;
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(e) = finish_lfs {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(id).execute(&self.db).await;
+            let _ = tokio::fs::remove_dir_all(&path).await;
+            return Err(e);
+        }
         Ok(Repo {
             id,
             owner_id: owner.id,
@@ -291,6 +362,10 @@ impl Core {
     }
 
     pub async fn update_repo(&self, repo_id: i64, description: &str, is_private: bool) -> Result<()> {
+        let description = description.trim();
+        if description.chars().count() > 500 {
+            return invalid("Descriptions can be at most 500 characters.");
+        }
         let (parent_private,): (bool,) = sqlx::query_as(
             "SELECT COALESCE((SELECT p.is_private FROM repositories r JOIN repositories p ON p.id = r.forked_from
                               WHERE r.id = ?1), 0)",
@@ -303,10 +378,14 @@ impl Core {
         }
         sqlx::query("UPDATE repositories SET description = ?2, is_private = ?3 WHERE id = ?1")
             .bind(repo_id)
-            .bind(description.trim())
+            .bind(description)
             .bind(is_private)
             .execute(&self.db)
             .await?;
+        if is_private {
+            self.revoke_pending_notification_mail(None, Some(repo_id)).await?;
+            self.unread_cache.invalidate_all();
+        }
         Ok(())
     }
 
@@ -433,10 +512,17 @@ impl Core {
         self.move_repo(repo, &owner, new_name).await
     }
 
-    /// Moves a repository to `new_owner`: the actor themselves or an
-    /// organization they belong to (callers check that the actor
-    /// administers the repository). The old name redirects to it.
+    /// Moves a repository to `new_owner`: only the repository owner, an
+    /// owner of the owning organization, or a site administrator may transfer
+    /// it, to themselves or an organization they belong to. The old name
+    /// redirects to it.
     pub async fn transfer_repo(&self, repo: &Repo, actor: &User, new_owner: &User) -> Result<Repo> {
+        let authorized = actor.is_admin
+            || repo.owner_id == actor.id
+            || matches!(self.org_role(repo.owner_id, actor.id).await?, Some(crate::OrgRole::Owner));
+        if !authorized {
+            return invalid("Only the repository's owner or an organization owner can transfer it.");
+        }
         if new_owner.id == repo.owner_id {
             return invalid(format!("{} already owns it.", new_owner.username));
         }
@@ -467,6 +553,37 @@ impl Core {
             }
             r => r?,
         };
+        if owner.id != repo.owner_id {
+            // Remove cards from the previous organization's boards, stale
+            // pins on the old owner's profile, and stored secrets so they
+            // do not transfer across ownership boundaries.
+            sqlx::query(
+                "DELETE FROM project_cards
+                 WHERE project_id IN (SELECT id FROM projects WHERE owner_id = ?1)
+                   AND issue_id IN (SELECT id FROM issues WHERE repo_id = ?2)",
+            )
+            .bind(repo.owner_id)
+            .bind(repo.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM pinned_repos WHERE owner_id = ?1 AND repo_id = ?2")
+                .bind(repo.owner_id)
+                .bind(repo.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE webhooks SET secret = '' WHERE repo_id = ?1")
+                .bind(repo.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE mirrors SET username = '', password = '' WHERE repo_id = ?1")
+                .bind(repo.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE push_mirrors SET username = '', password = '' WHERE repo_id = ?1")
+                .bind(repo.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("DELETE FROM repo_redirects WHERE owner_id = ?1 AND name = ?2")
             .bind(owner.id)
             .bind(name)
@@ -494,6 +611,9 @@ impl Core {
                 .await?;
         }
         tx.commit().await?;
+        if owner.id != repo.owner_id {
+            self.unread_cache.invalidate_all();
+        }
         self.repo_by_id(repo.id).await?.ok_or(Error::NotFound)
     }
 
@@ -505,6 +625,7 @@ impl Core {
         if done.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        self.unread_cache.invalidate_all();
         self.emit(crate::RepoEvent::Deleted { repo_id: repo.id });
         let path = self.repo_path(repo);
         tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path))
@@ -553,12 +674,26 @@ mod tests {
         let cased = core.rename_repo(&turbine, "Turbine").await.unwrap();
         assert_eq!(cased.name, "Turbine");
 
-        // Transfers: to organizations you're in, not to other people.
+        // Transfers: only the owner / org owner / site admin, to themselves or
+        // an organization they're in, not by collaborators with Admin rights.
+        core.set_collaborator(&cased, "bob", crate::Access::Admin).await.unwrap();
+        assert!(core.transfer_repo(&cased, &bob, &bob).await.is_err(), "collaborator cannot transfer");
         assert!(core.transfer_repo(&cased, &ada, &bob).await.is_err());
+
+        core.set_pins(&ada, &[cased.id]).await.unwrap();
+        core.create_webhook(crate::HookOwner::Repo(cased.id), "https://ci.example.com/h", "topsecret", &["push".into()], true)
+            .await
+            .unwrap();
+        let long_desc = "a".repeat(501);
+        assert!(core.create_repo(&ada, "toolong", &long_desc, false).await.is_err());
+        assert!(core.update_repo(cased.id, &long_desc, false).await.is_err());
+
         let moved = core.transfer_repo(&cased, &ada, &acme).await.unwrap();
         assert_eq!((moved.owner.as_str(), moved.name.as_str()), ("acme", "Turbine"));
         assert_eq!(core.repo_or_redirect("ada", "turbine").await.unwrap().unwrap().owner, "acme");
         assert_eq!(core.repo_or_redirect("ada", "engine").await.unwrap().unwrap().owner, "acme");
+        assert!(core.pinned_repos(ada.id, Some(&ada)).await.unwrap().is_empty(), "old pin removed");
+        assert_eq!(core.webhooks(crate::HookOwner::Repo(moved.id)).await.unwrap()[0].secret, "", "webhook secret cleared");
 
         // A new repository takes the old name over.
         let fresh = core.create_repo(&ada, "engine", "", false).await.unwrap();
@@ -628,5 +763,43 @@ mod tests {
         // Deleting the parent detaches its forks.
         core.delete_repo(&engine).await.unwrap();
         assert_eq!(core.repo_by_id(fork.id).await.unwrap().unwrap().forked_from, None);
+    }
+
+    #[tokio::test]
+    async fn fork_and_template_only_share_reachable_lfs() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let parent = core.create_repo(&ada, "assets", "", false).await.unwrap();
+        let used_oid = "a".repeat(64);
+        let unused_oid = "b".repeat(64);
+        let ptr = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{used_oid}\nsize 42\n");
+        let who = keel_git::Identity::new("ada", "ada@example.com");
+        core.git(parent.id, move |g| {
+            g.commit_files("main", None, &[("big.bin", Some(ptr.as_bytes()))], "init", &who)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        core.lfs_link(parent.id, &used_oid, 42).await.unwrap();
+        core.lfs_link(parent.id, &unused_oid, 99).await.unwrap();
+
+        let fork = core.fork_repo(&parent, &bob, "assets-fork").await.unwrap();
+        let fork_oids: Vec<(String,)> = sqlx::query_as("SELECT oid FROM lfs_objects WHERE repo_id = ?1")
+            .bind(fork.id)
+            .fetch_all(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(fork_oids, vec![(used_oid.clone(),)]);
+
+        core.set_template(parent.id, true).await.unwrap();
+        let parent = core.repo_by_id(parent.id).await.unwrap().unwrap();
+        let from_tpl = core.generate_repo(&parent, &bob, &bob, "assets-tpl", "", false, false).await.unwrap();
+        let tpl_oids: Vec<(String,)> = sqlx::query_as("SELECT oid FROM lfs_objects WHERE repo_id = ?1")
+            .bind(from_tpl.id)
+            .fetch_all(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(tpl_oids, vec![(used_oid,)]);
     }
 }

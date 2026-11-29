@@ -86,18 +86,26 @@ pub async fn backup(data_dir: &Path, out: &Path) -> anyhow::Result<BackupReport>
     // restore), the commit signing key (so commits keel signed stay
     // verified), the key the database's secrets are encrypted with (if it's
     // kept here rather than with --secret-key-file) and large files.
-    for name in ["ssh_host_ed25519_key", crate::signing::KEY_FILE, crate::secrets::KEY_FILE] {
-        let key = data_dir.join(name);
-        if key.is_file() {
-            std::fs::copy(&key, out.join(name))?;
-            private(&out.join(name), 0o600)?;
+    let data_dir = data_dir.to_owned();
+    let out = out.to_owned();
+    let (lfs_objects, release_files, bytes) = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize, u64)> {
+        for name in ["ssh_host_ed25519_key", crate::signing::KEY_FILE, crate::secrets::KEY_FILE] {
+            let key = data_dir.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&key) else { continue };
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                std::fs::copy(&key, out.join(name))?;
+                private(&out.join(name), 0o600)?;
+            }
         }
-    }
-    let lfs_objects = copy_files(&data_dir.join("lfs"), &out.join("lfs"))?;
-    let release_files = copy_files(&data_dir.join("releases"), &out.join("releases"))?;
-    copy_files(&data_dir.join("avatars"), &out.join("avatars"))?;
+        let lfs_objects = copy_files(&data_dir.join("lfs"), &out.join("lfs"))?;
+        let release_files = copy_files(&data_dir.join("releases"), &out.join("releases"))?;
+        copy_files(&data_dir.join("avatars"), &out.join("avatars"))?;
+        let bytes = dir_size(&out)?;
+        Ok((lfs_objects, release_files, bytes))
+    })
+    .await??;
 
-    Ok(BackupReport { repos, wikis, skipped, lfs_objects, release_files, bytes: dir_size(out)?, took: started.elapsed() })
+    Ok(BackupReport { repos, wikis, skipped, lfs_objects, release_files, bytes, took: started.elapsed() })
 }
 
 /// Restricts `path` to `mode` (Unix only).
@@ -150,8 +158,11 @@ fn dir_size(dir: &Path) -> std::io::Result<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
-        total += if meta.is_dir() { dir_size(&entry.path())? } else { meta.len() };
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        total += if kind.is_dir() { dir_size(&entry.path())? } else { entry.metadata()?.len() };
     }
     Ok(total)
 }

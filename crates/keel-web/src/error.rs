@@ -7,6 +7,7 @@ pub enum AppError {
     NotFound,
     Forbidden,
     BadRequest(String),
+    Conflict(String),
     Internal(anyhow::Error),
 }
 
@@ -15,6 +16,7 @@ impl From<keel_core::Error> for AppError {
         match e {
             keel_core::Error::NotFound => Self::NotFound,
             keel_core::Error::Invalid(msg) => Self::BadRequest(msg),
+            keel_core::Error::Conflict(msg) => Self::Conflict(msg),
             keel_core::Error::Internal(e) => Self::Internal(e),
         }
     }
@@ -56,6 +58,7 @@ impl IntoResponse for AppError {
                 "You don’t have permission to do that.",
             ),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad request", msg.as_str()),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg.as_str()),
             Self::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 (

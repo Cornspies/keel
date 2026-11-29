@@ -107,18 +107,35 @@ impl Core {
 
     /// The account an identity is linked to, recording that it was used.
     pub async fn identity_user(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "UPDATE external_identities SET last_used_at = ?3 WHERE issuer = ?1 AND subject = ?2 RETURNING user_id",
-        )
+        #[derive(sqlx::FromRow)]
+        struct IdentityAuthRow {
+            identity_last_used_at: Option<i64>,
+            #[sqlx(flatten)]
+            user: User,
+        }
+        let row: Option<IdentityAuthRow> = sqlx::query_as(concat!(
+            "SELECT e.last_used_at AS identity_last_used_at, ",
+            user_columns!(u),
+            " FROM external_identities e JOIN users u ON u.id = e.user_id
+              WHERE e.issuer = ?1 AND e.subject = ?2"
+        ))
         .bind(issuer)
         .bind(subject)
-        .bind(now())
         .fetch_optional(&self.db)
         .await?;
-        match row {
-            Some((id,)) => self.user_by_id(id).await,
-            None => Ok(None),
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let current = now();
+        if row.identity_last_used_at.is_none_or(|t| current - t >= 60) {
+            sqlx::query("UPDATE external_identities SET last_used_at = ?3 WHERE issuer = ?1 AND subject = ?2")
+                .bind(issuer)
+                .bind(subject)
+                .bind(current)
+                .execute(&self.db)
+                .await?;
         }
+        Ok(Some(row.user))
     }
 
     /// Links the provider's account to `user` (one per provider), and emails
@@ -141,7 +158,16 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.queue_mail(&user.email, &format!("[{site}] {provider} was connected to your account"), &body, None).await
+        self.queue_mail_with(
+            &user.email,
+            &format!("[{site}] {provider} was connected to your account"),
+            &body,
+            None,
+            crate::mail::PRIORITY_TRANSACTIONAL,
+            Some(user.id),
+            None,
+        )
+        .await
     }
 
     async fn insert_identity(&self, user_id: i64, claims: &Claims) -> Result<()> {

@@ -2639,6 +2639,7 @@ dependencies = [
  "hex",
  "keel-git",
  "libc",
+ "moka",
  "pgp",
  "serde",
  "serde_json",
@@ -2651,6 +2652,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2727,6 +2729,7 @@ name = "keel-ssh"
 version = "0.25.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "getrandom 0.4.3",
  "keel-core",
  "keel-git",

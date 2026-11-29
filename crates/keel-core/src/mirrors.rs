@@ -64,7 +64,7 @@ pub struct Mirror {
 /// An http(s) URL taken apart.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MirrorUrl {
-    /// The URL without credentials.
+    /// The canonical URL without credentials.
     pub url: String,
     pub host: String,
     pub port: u16,
@@ -72,52 +72,64 @@ pub(crate) struct MirrorUrl {
     pub password: Option<String>,
 }
 
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hi = b.get(i + 1).and_then(|c| char::from(*c).to_digit(16))?;
+            let lo = b.get(i + 2).and_then(|c| char::from(*c).to_digit(16))?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn origin_of(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_owned(), host, port))
+}
+
 pub(crate) fn parse_mirror_url(url: &str) -> Result<MirrorUrl> {
     let url = url.trim();
     let bad = || invalid("Enter an http:// or https:// URL, like https://example.com/team/project.git.");
-    let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http") => (s.to_ascii_lowercase(), r),
-        _ => return bad(),
+    let Some((_, rest)) = url.split_once("://") else {
+        return bad();
     };
     if url.len() > 2000 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return bad();
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let raw_host = match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
     };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, authority),
-    };
-    let decode = |s: &str| form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned());
-    let (username, password) = match userinfo {
-        Some(u) => match u.split_once(':') {
-            Some((name, pass)) => (decode(name), decode(pass)),
-            None => (decode(u), None),
-        },
-        None => (None, None),
-    };
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-        let (h, after) = v6.split_once(']').ok_or(Error::Invalid("Invalid address.".into()))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse().map_err(|_| Error::Invalid("Invalid port.".into()))?,
-            None => default_port,
-        };
-        (h.to_owned(), port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p.parse().map_err(|_| Error::Invalid("Invalid port.".into()))?),
-            None => (hostport.to_owned(), default_port),
-        }
-    };
-    if host.is_empty() {
+    if raw_host.is_empty() {
         return bad();
     }
-    let shown_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-    let port_part = if port == default_port { String::new() } else { format!(":{port}") };
-    Ok(MirrorUrl { url: format!("{scheme}://{shown_host}{port_part}{path}"), host, port, username, password })
+    if crate::webhooks::ends_in_number(raw_host) && raw_host.parse::<std::net::Ipv4Addr>().is_err() {
+        return invalid("Write IP addresses as four numbers, like 192.0.2.10.");
+    }
+    let mut parsed = url::Url::parse(url).map_err(|_| Error::Invalid("Enter an http:// or https:// URL, like https://example.com/team/project.git.".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return bad();
+    }
+    let username = (!parsed.username().is_empty()).then(|| percent_decode(parsed.username())).flatten();
+    let password = parsed.password().and_then(percent_decode);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let Some(host_str) = parsed.host_str() else { return bad() };
+    let host = host_str.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let Some(port) = parsed.port_or_known_default() else { return bad() };
+    Ok(MirrorUrl { url: parsed.into(), host, port, username, password })
 }
 
 impl Core {
@@ -201,18 +213,44 @@ impl Core {
         .await?)
     }
 
+    pub async fn mirrors_by_repo_ids(&self, repo_ids: &[i64]) -> Result<std::collections::HashMap<i64, Mirror>> {
+        if repo_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<Mirror> = sqlx::query_as(
+            "SELECT repo_id, url, username, password != '' AS has_password, interval_secs, synced_at, next_sync_at,
+                last_error
+             FROM mirrors WHERE repo_id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(serde_json::to_string(repo_ids).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows.into_iter().map(|m| (m.repo_id, m)).collect())
+    }
+
     pub async fn is_mirror(&self, repo_id: i64) -> Result<bool> {
         Ok(self.mirror(repo_id).await?.is_some())
     }
 
     /// Changes where and how often a mirror syncs. `password` `None` keeps
-    /// the stored one.
+    /// the stored one unless the URL's origin changed or downgraded.
     pub async fn update_mirror(&self, repo_id: i64, url: &str, username: &str, password: Option<&str>, interval_secs: i64) -> Result<()> {
         let parsed = parse_mirror_url(url)?;
         self.check_interval(interval_secs)?;
         self.check_mirror_host(&parsed).await?;
+        let existing: Option<(String,)> = sqlx::query_as("SELECT url FROM mirrors WHERE repo_id = ?1")
+            .bind(repo_id)
+            .fetch_optional(&self.db)
+            .await?;
+        let origin_changed = existing
+            .and_then(|(old_url,)| origin_of(&old_url))
+            .is_none_or(|old| origin_of(&parsed.url).is_none_or(|new| old != new));
         let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
-        let password = parsed.password.as_deref().or(password);
+        let effective_password = match parsed.password.as_deref().or(password) {
+            Some(p) => Some(p),
+            None if origin_changed => Some(""),
+            None => None,
+        };
         sqlx::query(
             "UPDATE mirrors SET url = ?2, username = ?3, password = COALESCE(?4, password), interval_secs = ?5,
                 next_sync_at = MIN(next_sync_at, ?6 + ?5)
@@ -221,7 +259,7 @@ impl Core {
         .bind(repo_id)
         .bind(&parsed.url)
         .bind(username)
-        .bind(password.map(|p| self.seal(Purpose::Mirror, p)).transpose()?)
+        .bind(effective_password.map(|p| self.seal(Purpose::Mirror, p)).transpose()?)
         .bind(interval_secs)
         .bind(now())
         .execute(&self.db)
@@ -251,9 +289,12 @@ impl Core {
         let now = now();
         let row: Option<(i64,)> = sqlx::query_as(
             "UPDATE mirrors SET next_sync_at = ?1 + 3600
-             WHERE repo_id = (SELECT repo_id FROM mirrors WHERE next_sync_at <= ?1
-                                AND repo_id IN (SELECT id FROM repositories WHERE archived_at IS NULL)
-                              ORDER BY next_sync_at LIMIT 1)
+             WHERE repo_id = (
+                 SELECT repo_id FROM mirrors m
+                 WHERE m.next_sync_at <= ?1
+                   AND EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)
+                 ORDER BY m.next_sync_at LIMIT 1
+             )
              RETURNING repo_id",
         )
         .bind(now)
@@ -265,7 +306,8 @@ impl Core {
     /// When the next mirror is due.
     pub async fn next_mirror_due(&self) -> Result<Option<i64>> {
         let (t,): (Option<i64>,) = sqlx::query_as(
-            "SELECT MIN(next_sync_at) FROM mirrors WHERE repo_id IN (SELECT id FROM repositories WHERE archived_at IS NULL)",
+            "SELECT MIN(next_sync_at) FROM mirrors m
+             WHERE EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)",
         )
         .fetch_one(&self.db)
         .await?;
@@ -381,14 +423,14 @@ impl Core {
         let parsed = parse_mirror_url(&remote.url)?;
         let addrs = self.check_mirror_host(&parsed).await?;
         let (user, pass) = (remote.username.clone(), remote.password.clone());
-        let (host, port, ip) = (parsed.host.clone(), parsed.port, addrs[0]);
+        let (host, port) = (parsed.host.clone(), parsed.port);
         let url = parsed.url.clone();
         let result = tokio::task::spawn_blocking(move || {
             let r = keel_git::Remote {
                 url: &url,
                 auth: (!user.is_empty() || !pass.is_empty()).then_some((user.as_str(), pass.as_str())),
                 // IP literals can't resolve to anything else.
-                pin: host.parse::<std::net::IpAddr>().is_err().then_some((host.as_str(), port, ip)),
+                pin: host.parse::<std::net::IpAddr>().is_err().then_some((host.as_str(), port, addrs.as_slice())),
             };
             f(&r)
         })
@@ -414,15 +456,17 @@ impl Core {
     pub async fn add_push_mirror(&self, repo_id: i64, url: &str, username: &str, password: &str) -> Result<i64> {
         let parsed = parse_mirror_url(url)?;
         self.check_mirror_host(&parsed).await?;
+        let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
+        let password = parsed.password.clone().unwrap_or_else(|| password.to_owned());
+        let sealed = self.seal(Purpose::PushMirror, &password)?;
+        let mut tx = self.write_tx().await?;
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM push_mirrors WHERE repo_id = ?1")
             .bind(repo_id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
         if count >= MAX_PUSH_MIRRORS {
             return invalid(format!("A repository can push to at most {MAX_PUSH_MIRRORS} mirrors."));
         }
-        let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
-        let password = parsed.password.clone().unwrap_or_else(|| password.to_owned());
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO push_mirrors (repo_id, url, username, password, next_attempt_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
@@ -430,10 +474,11 @@ impl Core {
         .bind(repo_id)
         .bind(&parsed.url)
         .bind(username)
-        .bind(self.seal(Purpose::PushMirror, &password)?)
+        .bind(sealed)
         .bind(now())
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         self.mirror_wakeup.notify_one();
         Ok(id)
     }
@@ -562,8 +607,8 @@ impl Core {
     /// When the next pull or push mirror is due.
     pub async fn next_mirror_work(&self) -> Result<Option<i64>> {
         let (t,): (Option<i64>,) = sqlx::query_as(
-            "SELECT MIN(t) FROM (SELECT MIN(next_sync_at) AS t FROM mirrors
-                                   WHERE repo_id IN (SELECT id FROM repositories WHERE archived_at IS NULL)
+            "SELECT MIN(t) FROM (SELECT MIN(next_sync_at) AS t FROM mirrors m
+                                   WHERE EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)
                                  UNION ALL SELECT MIN(next_attempt_at) FROM push_mirrors WHERE pending = 1)",
         )
         .fetch_one(&self.db)
@@ -582,6 +627,9 @@ mod tests {
         assert_eq!(u.url, "https://git.example.com/team/x.git");
         assert_eq!((u.username.as_deref(), u.password.as_deref()), (Some("bob"), Some("s@cret")));
         assert_eq!((u.host.as_str(), u.port), ("git.example.com", 443));
+        let plus = parse_mirror_url("https://bob:tok+en%2B1@git.example.com:443/team/x.git").unwrap();
+        assert_eq!(plus.url, "https://git.example.com/team/x.git");
+        assert_eq!(plus.password.as_deref(), Some("tok+en+1"));
         let u = parse_mirror_url("http://[::1]:8080/x").unwrap();
         assert_eq!((u.host.as_str(), u.port, u.url.as_str()), ("::1", 8080, "http://[::1]:8080/x"));
         assert_eq!(parse_mirror_url("HTTPS://h:443/a").unwrap().url, "https://h/a");
@@ -599,5 +647,40 @@ mod tests {
         assert!(core.create_mirror(&ada, "m", "", false, "http://10.1.2.3/x", "", "", 3600).await.is_err());
         assert!(core.create_mirror(&ada, "m", "", false, "https://192.0.2.1/x", "", "", 5).await.is_err(), "interval");
         assert!(core.repo("ada", "m").await.unwrap().is_none(), "nothing created");
+    }
+
+    #[tokio::test]
+    async fn origin_change_clears_mirror_password_and_enforces_push_mirror_limit() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let mirror = core
+            .create_mirror(&ada, "mir", "", false, "https://93.184.216.34/org/a.git", "user", "secret1", 3600)
+            .await
+            .unwrap();
+
+        // Same origin with password = None preserves credentials.
+        core.update_mirror(mirror.id, "https://93.184.216.34/org/b.git", "user", None, 3600)
+            .await
+            .unwrap();
+        assert_eq!(core.mirror_remote(mirror.id).await.unwrap().unwrap().password, "secret1");
+
+        // Downgrading https -> http with password = None clears the stored password.
+        core.update_mirror(mirror.id, "http://93.184.216.34/org/b.git", "user", None, 3600)
+            .await
+            .unwrap();
+        assert_eq!(core.mirror_remote(mirror.id).await.unwrap().unwrap().password, "");
+
+        // Enforces MAX_PUSH_MIRRORS (10) per repository.
+        let src = core.create_repo(&ada, "src", "", false).await.unwrap();
+        for i in 0..MAX_PUSH_MIRRORS {
+            core.add_push_mirror(src.id, &format!("https://93.184.216.34/p/{i}.git"), "u", "p")
+                .await
+                .unwrap();
+        }
+        assert!(
+            core.add_push_mirror(src.id, "https://93.184.216.34/p/overflow.git", "u", "p")
+                .await
+                .is_err()
+        );
     }
 }

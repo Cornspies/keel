@@ -142,6 +142,12 @@ fn git_log_path(git_dir: &Path, start: Oid, path: &str, skip: usize, limit: usiz
     git_log(git_dir, start, path, None, skip, limit)
 }
 
+const MAX_TREE_DEPTH: usize = 64;
+const GIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_LOG_STDOUT: usize = 16 * 1024 * 1024;
+const MAX_LOG_STDERR: usize = 256 * 1024;
+const MAX_WALK_RECORD_BYTES: usize = 1024 * 1024;
+
 /// `git log` from `start`, limited to `path` (if not empty) and to commits
 /// whose author's email is `author` (if given).
 fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<&str>, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
@@ -157,13 +163,12 @@ fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<&str>, skip: u
         // address rather than part of one.
         cmd.arg("--fixed-strings").arg(format!("--author=<{email}>"));
     }
-    let out = cmd
-        .arg(start.to_string())
+    cmd.arg(start.to_string())
         .arg("--")
         .args((!path.is_empty()).then_some(path))
         // Paths are literal, never pathspec magic like `:(glob)`.
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .output()?;
+        .env("GIT_LITERAL_PATHSPECS", "1");
+    let out = crate::run_bounded(&mut cmd, GIT_READ_TIMEOUT, MAX_LOG_STDOUT, MAX_LOG_STDERR)?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git log: {}",
@@ -307,8 +312,9 @@ impl GitRepo {
             }
         }
         // Only accept hex here: rev-parse syntax (`@{-1}`, `:/foo`, ...) is
-        // not something URLs should be able to trigger.
-        if (4..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // not something URLs should be able to trigger, and fewer than 7
+        // hex characters is prone to collisions.
+        if (7..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
             let obj = self.repo.revparse_single(rev).ok()?;
             return obj.peel_to_commit().ok().map(|c| c.id());
         }
@@ -321,6 +327,9 @@ impl GitRepo {
     pub fn resolve_rev_path(&self, rest: &str) -> Option<Resolved> {
         let rest = rest.trim_matches('/');
         let segments: Vec<&str> = rest.split('/').collect();
+        if segments.len() > MAX_TREE_DEPTH {
+            return None;
+        }
         (1..=segments.len()).rev().find_map(|i| {
             let rev = segments[..i].join("/");
             let commit = self.resolve_rev(&rev)?;
@@ -356,6 +365,9 @@ impl GitRepo {
         if path.is_empty() {
             return Ok(Some(root));
         }
+        if path.split('/').filter(|s| !s.is_empty()).count() > MAX_TREE_DEPTH {
+            return Ok(None);
+        }
         let Ok(entry) = root.get_path(Path::new(path)) else {
             return Ok(None);
         };
@@ -390,6 +402,9 @@ impl GitRepo {
     /// The file at `path` and its size, read from the object's header:
     /// nothing of its content is loaded. `None` if there's no file there.
     pub fn blob_info(&self, commit: Oid, path: &str) -> Result<Option<BlobInfo>> {
+        if path.split('/').filter(|s| !s.is_empty()).count() > MAX_TREE_DEPTH {
+            return Ok(None);
+        }
         let tree = self.repo.find_commit(commit)?.tree()?;
         let Ok(entry) = tree.get_path(Path::new(path)) else {
             return Ok(None);
@@ -596,21 +611,36 @@ impl GitRepo {
         if !path.is_empty() {
             cmd.arg("--").arg(path);
         }
-        let mut child = cmd.spawn()?;
-        let stdout = child.stdout.take().expect("piped");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut guard = crate::ChildGuard::new(cmd.spawn()?);
+        let stdout = guard.child_mut().expect("child").stdout.take().expect("piped");
         let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
 
         let mut walk = NameWalk {
             complete: true,
             ..NameWalk::default()
         };
+        let deadline = std::time::Instant::now() + GIT_READ_TIMEOUT;
         let mut reader = BufReader::new(stdout);
         let mut token = Vec::new();
         let mut current: Option<(CommitSummary, bool)> = None;
         let mut read_commits = 0;
         loop {
+            if std::time::Instant::now() > deadline {
+                walk.complete = false;
+                break;
+            }
             token.clear();
-            if reader.read_until(0, &mut token)? == 0 {
+            let mut limited = std::io::Read::take(&mut reader, (MAX_WALK_RECORD_BYTES + 1) as u64);
+            if limited.read_until(0, &mut token)? == 0 {
+                break;
+            }
+            if token.len() > MAX_WALK_RECORD_BYTES {
+                walk.complete = false;
                 break;
             }
             if token.last() == Some(&0) {
@@ -653,9 +683,8 @@ impl GitRepo {
                 walk.found.insert(name.to_owned(), c.clone());
             }
         }
-        // Stop git early if we have what we need.
-        let _ = child.kill();
-        let _ = child.wait();
+        // Stop git early if we have what we need (or timed out).
+        guard.kill();
         Ok(walk)
     }
 
@@ -856,6 +885,8 @@ pub(crate) mod tests {
 
         let short = &c1.to_string()[..7];
         assert_eq!(repo.resolve_rev_path(&format!("{short}/src")).unwrap().commit, c1);
+        assert!(repo.resolve_rev(&c1.to_string()[..6]).is_none(), "shorter than 7 hex chars");
+        assert!(repo.resolve_rev_path(&format!("main/{}", "a/".repeat(70))).is_none(), "deep path");
         assert!(repo.resolve_rev_path("nope/src").is_none());
         assert!(repo.resolve_rev("HEAD~0").is_none());
     }

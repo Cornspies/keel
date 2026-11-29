@@ -2,6 +2,7 @@
 //! SMTP. One background task sends due messages and records the outcome;
 //! core schedules retries.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -10,7 +11,8 @@ use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
 use lettre::message::Mailbox;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-const BATCH: i64 = 10;
+const MAIL_CONCURRENCY: usize = 4;
+const MAIL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The server's host if mail to it would go unencrypted over the network:
 /// `smtp://` without `?tls=required` (STARTTLS), to another machine.
@@ -110,32 +112,60 @@ pub fn start(core: Core) -> anyhow::Result<()> {
         tracing::info!("email is off (set --smtp-url and --mail-from to send notifications and password resets)");
         return Ok(());
     };
-    let mailer = Mailer::new(&config)?;
+    let mailer = Arc::new(Mailer::new(&config)?);
     tokio::spawn(async move {
-        match mailer.transport.test_connection().await {
-            Ok(true) => tracing::info!("email: connected to the SMTP server"),
-            Ok(false) | Err(_) => tracing::warn!("email: can't reach the SMTP server yet; mail will wait in the outbox"),
+        match tokio::time::timeout(MAIL_TIMEOUT, mailer.transport.test_connection()).await {
+            Ok(Ok(true)) => tracing::info!("email: connected to the SMTP server"),
+            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {
+                tracing::warn!("email: can't reach the SMTP server yet; mail will wait in the outbox");
+            }
         }
         let wakeup = core.mail_wakeup();
+        let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         loop {
-            match core.claim_mail(BATCH).await {
-                Ok(batch) if !batch.is_empty() => {
-                    for mail in batch {
-                        let (result, permanent) = match mailer.send(&core, &mail).await {
-                            Ok(()) => (Ok(()), false),
-                            Err((e, permanent)) => {
-                                tracing::warn!(to = mail.to_addr, "sending mail failed: {e}");
-                                (Err(e), permanent)
-                            }
-                        };
-                        if let Err(e) = core.finish_mail(&mail, result, permanent).await {
-                            tracing::warn!("recording sent mail: {e}");
+            while let Some(res) = in_flight.try_join_next() {
+                if let Err(e) = res {
+                    tracing::warn!("mail task failed: {e}");
+                }
+            }
+            if in_flight.len() < MAIL_CONCURRENCY {
+                let want = (MAIL_CONCURRENCY - in_flight.len()) as i64;
+                match core.claim_mail(want).await {
+                    Ok(batch) if !batch.is_empty() => {
+                        for mail in batch {
+                            let (core, mailer) = (core.clone(), mailer.clone());
+                            in_flight.spawn(async move {
+                                let (result, permanent) =
+                                    match tokio::time::timeout(MAIL_TIMEOUT, mailer.send(&core, &mail)).await {
+                                        Ok(Ok(())) => (Ok(()), false),
+                                        Ok(Err((e, permanent))) => {
+                                            tracing::warn!(to = mail.to_addr, "sending mail failed: {e}");
+                                            (Err(e), permanent)
+                                        }
+                                        Err(_) => {
+                                            let e = "timed out sending mail".to_owned();
+                                            tracing::warn!(to = mail.to_addr, "sending mail failed: {e}");
+                                            (Err(e), false)
+                                        }
+                                    };
+                                if let Err(e) = core.finish_mail(&mail, result, permanent).await {
+                                    tracing::warn!("recording sent mail: {e}");
+                                }
+                            });
+                        }
+                        if in_flight.len() < MAIL_CONCURRENCY {
+                            continue;
                         }
                     }
-                    continue;
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("claiming mail: {e}"),
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("claiming mail: {e}"),
+            }
+            if in_flight.len() >= MAIL_CONCURRENCY {
+                if let Some(Err(e)) = in_flight.join_next().await {
+                    tracing::warn!("mail task failed: {e}");
+                }
+                continue;
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -145,6 +175,11 @@ pub fn start(core: Core) -> anyhow::Result<()> {
                 _ => 60,
             };
             tokio::select! {
+                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Err(e) = res {
+                        tracing::warn!("mail task failed: {e}");
+                    }
+                }
                 _ = wakeup.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
             }

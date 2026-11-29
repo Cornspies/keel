@@ -494,6 +494,8 @@ struct PullPage {
     merge_style: &'static str,
     /// May turn auto-merge off.
     can_stop_auto_merge: bool,
+    /// Head commit SHA displayed to guard merge and auto-merge submits.
+    head_sha: String,
     error: Option<String>,
 }
 
@@ -537,8 +539,17 @@ async fn show_page(
     let placed = placed_threads(changes.as_ref().map_or(&[][..], |c| &c.files), &comments);
     let conv = conversation(state, repo, access, &l.issue, viewer.as_ref(), Some(&placed)).await?;
     let can_delete_branch = can_delete_branch(state, repo, &l, viewer.as_ref()).await?;
-    let protection = if l.issue.is_open() { merge_checks(state, repo, &l).await? } else { None };
-    let checks = head_checks(state, repo, &l).await?;
+    let rule = state.core.branch_rule(repo.id, &l.pull.base_ref).await?;
+    let statuses = match l.head {
+        Some(head) => state.core.statuses(repo.id, &head.to_string()).await?,
+        None => Vec::new(),
+    };
+    let protection = if l.issue.is_open() {
+        merge_checks(state, repo, &l, rule.clone(), &statuses).await?
+    } else {
+        None
+    };
+    let checks = head_checks(&l, rule.as_ref(), &statuses);
     // Archived repositories are read-only for authors too.
     let is_author = !repo.is_archived() && viewer.as_ref().is_some_and(|v| l.issue.is_author(v));
     let auto_merge = l.pull.auto_merge_by.clone().filter(|_| l.issue.is_open()).map(|by| {
@@ -572,6 +583,7 @@ async fn show_page(
         merge_blocked: protection.as_ref().is_some_and(|c| c.blocked.is_some()),
         protection,
         checks,
+        head_sha: l.head.map_or_else(String::new, |h| h.to_string()),
         pr,
         conv,
         merge,
@@ -621,17 +633,25 @@ pub(crate) async fn viewer_can_apply(state: &AppState, repo: &Repo, issue: &Issu
     can_apply_suggestions(state, repo, &l, user).await
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ApplySuggestionForm {
+    expected: String,
+}
+
 /// Commits a suggested change to the head branch.
 pub async fn apply_suggestion(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name, number, id)): Path<(String, String, i64, i64)>,
+    Form(f): Form<ApplySuggestionForm>,
 ) -> AppResult {
-    let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
+    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let comment = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
-    match state.core.apply_suggestion(&issue, &comment, &user).await {
+    match state.core.apply_suggestion(&issue, &comment, &user, Some(&f.expected)).await {
         Ok(_) => Ok(Redirect::to(&format!("{}/files", issue_url(&repo, &issue))).into_response()),
+        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
     }
@@ -639,10 +659,11 @@ pub async fn apply_suggestion(
 
 /// The statuses of the pull request's head commit, with the base branch's
 /// required checks first (including those that haven't reported).
-async fn head_checks(state: &AppState, repo: &Repo, l: &Loaded) -> AppResult<Vec<crate::statuses::CheckView>> {
-    let Some(head) = l.head else { return Ok(Vec::new()) };
-    let statuses = state.core.statuses(repo.id, &head.to_string()).await?;
-    let required: Vec<String> = match state.core.branch_rule(repo.id, &l.pull.base_ref).await? {
+fn head_checks(l: &Loaded, rule: Option<&keel_core::BranchRule>, statuses: &[keel_core::CommitStatus]) -> Vec<crate::statuses::CheckView> {
+    if l.head.is_none() {
+        return Vec::new();
+    }
+    let required: Vec<String> = match rule {
         Some(rule) if l.issue.is_open() => rule.checks().into_iter().map(str::to_owned).collect(),
         _ => Vec::new(),
     };
@@ -662,13 +683,22 @@ async fn head_checks(state: &AppState, repo: &Repo, l: &Loaded) -> AppResult<Vec
         });
     }
     out.extend(statuses.iter().filter(|s| !required.contains(&s.context)).map(|s| crate::statuses::CheckView::new(s, false)));
-    Ok(out)
+    out
 }
 
 /// The base branch's protection requirements, if a rule applies.
-async fn merge_checks(state: &AppState, repo: &Repo, l: &Loaded) -> AppResult<Option<MergeChecks>> {
+async fn merge_checks(
+    state: &AppState,
+    repo: &Repo,
+    l: &Loaded,
+    rule: Option<keel_core::BranchRule>,
+    statuses: &[keel_core::CommitStatus],
+) -> AppResult<Option<MergeChecks>> {
     let head = l.head_tip.map(|h| h.to_string());
-    let check = state.core.merge_check(repo, &l.issue, &l.pull, head.as_deref()).await?;
+    let check = state
+        .core
+        .merge_check_with(repo, &l.issue, head.as_deref(), rule, Some(statuses))
+        .await?;
     Ok(check.rule.as_ref().map(|rule| MergeChecks {
         pattern: rule.pattern.clone(),
         required: check.required(),
@@ -764,6 +794,7 @@ pub(crate) struct InlineView {
     pub delete_url: Option<String>,
     /// Applies the change the comment suggests.
     pub apply_url: Option<String>,
+    pub suggestion_digest: String,
     pub reactions: crate::issues::ReactionsView,
 }
 
@@ -859,7 +890,11 @@ pub(crate) fn inline_threads(
     let view = |c: &Comment, original: Option<&str>| {
         let mine = viewer.is_some_and(|v| c.author_id == Some(v.id));
         let editable = mine || access >= Access::Write;
-        let applicable = can_apply && c.side.as_deref() == Some("new") && keel_core::suggestion(&c.body).is_some();
+        let digest = if can_apply && c.side.as_deref() == Some("new") {
+            keel_core::suggestion_digest(&c.body)
+        } else {
+            None
+        };
         let who = crate::issues::person(&c.author, &c.original_author);
         InlineView {
             id: c.id,
@@ -872,7 +907,8 @@ pub(crate) fn inline_threads(
             edited: c.updated_at > c.created_at,
             edit_url: editable.then(|| format!("{issue_base}/comments/{}/edit", c.id)),
             delete_url: editable.then(|| format!("{issue_base}/comments/{}/delete", c.id)),
-            apply_url: applicable.then(|| format!("{pull_base}/comments/{}/apply", c.id)),
+            apply_url: digest.is_some().then(|| format!("{pull_base}/comments/{}/apply", c.id)),
+            suggestion_digest: digest.unwrap_or_default(),
             reactions: reactions.view(Some(c.id)),
         }
     };
@@ -968,6 +1004,7 @@ struct FilesTab {
     /// Signed in and not the author: may approve or request changes.
     can_review: bool,
     signed_in: bool,
+    head_sha: String,
 }
 
 #[derive(Deserialize)]
@@ -1017,6 +1054,7 @@ pub async fn files(
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "pulls", "").await?,
         can_review: viewer.as_ref().is_some_and(|v| !l.issue.is_author(v)) && l.issue.is_open() && !repo.is_archived(),
         signed_in,
+        head_sha: l.head.map_or_else(String::new, |h| h.to_string()),
         page: Page::new(&state, viewer, format!("Files changed · Pull request #{number}")),
         inline: l.head.map(|head| InlineCtx {
             post_url: format!("{}/comments", pr.url),
@@ -1138,6 +1176,8 @@ pub struct ReviewForm {
     body: String,
     /// `comment`, `approve` or `request_changes`.
     verdict: String,
+    #[serde(default)]
+    head: Option<String>,
 }
 
 pub async fn review(
@@ -1146,14 +1186,15 @@ pub async fn review(
     Path((owner, name, number)): Path<(String, String, i64)>,
     Form(f): Form<ReviewForm>,
 ) -> AppResult {
-    let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
+    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let result = match Verdict::parse(&f.verdict) {
-        Some(verdict) => state.core.add_review(&issue, &user, verdict, &f.body).await,
+        Some(verdict) => state.core.add_review(&issue, &user, verdict, &f.body, f.head.as_deref()).await,
         None => state.core.add_comment(&issue, &user, &f.body).await,
     };
     match result {
         Ok(id) => Ok(Redirect::to(&format!("{}#comment-{id}", issue_url(&repo, &issue))).into_response()),
+        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
     }
@@ -1174,6 +1215,8 @@ const MERGE_STYLES: [(&str, &str); 3] = [
 pub struct MergeForm {
     style: String,
     delete_branch: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
 }
 
 pub async fn merge(
@@ -1191,9 +1234,11 @@ pub async fn merge(
         return Err(AppError::BadRequest("This pull request is not open.".into()));
     }
     let style = keel_core::parse_style(&f.style).unwrap_or(MergeStyle::Merge);
-    match state.core.merge_pull(&repo, &issue, &user, style, f.delete_branch.is_some()).await {
+    match state.core.merge_pull(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await {
         Ok(_) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Conflict(msg)) => {
+            show_page(&state, Some(user), &repo, access, number, Some(msg)).await
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -1238,9 +1283,11 @@ pub async fn auto_merge(
     let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let style = keel_core::parse_style(&f.style).unwrap_or(MergeStyle::Merge);
-    match state.core.enable_auto_merge(&repo, &issue, &user, style, f.delete_branch.is_some()).await {
+    match state.core.enable_auto_merge(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await {
         Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Conflict(msg)) => {
+            show_page(&state, Some(user), &repo, access, number, Some(msg)).await
+        }
         Err(e) => Err(e.into()),
     }
 }

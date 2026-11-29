@@ -25,7 +25,7 @@ const FAVICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3
 /// (blame, which is costly).
 const SPECULATION_RULES: &str = r#"{"prefetch":[{"where":{"and":[
   {"href_matches":"/*"},
-  {"not":{"href_matches":["/login*","/logout*","/password/*","/email/*","/*/*/archive/*","/*/*/releases/download/*","/*/*/raw/*","/*/*/wiki/_raw/*","/_image*","/avatars/*","/*.git/*","/*/*.git/*","/api/*","/metrics*"]}},
+  {"not":{"href_matches":["/login*","/logout*","/password/*","/email/*","/admin*","/settings*","/new*","/register*","/setup*","/invites*","/notifications*","/search*","/*/*/archive/*","/*/*/releases/download/*","/*/*/raw/*","/*/*/wiki/_raw/*","/*/*/wiki/_new*","/*/*/wiki/_edit*","/*/*/blame/*","/*/*/compare/*","/*/*/edit/*","/*/*/upload/*","/*/*/delete/*","/*/*/settings*","/_image*","/avatars/*","/*.git/*","/*/*.git/*","/api/*","/metrics*"]}},
   {"not":{"selector_matches":"[rel~=nofollow], [download], [data-no-prefetch]"}}
 ]},"eagerness":"moderate"}]}"#;
 

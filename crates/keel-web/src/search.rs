@@ -80,7 +80,17 @@ pub fn start_indexer(state: AppState) {
                         .map_err(AppError::from)
                         .and_then(|r| r.map_err(AppError::Internal))
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "search indexer lagged; rescanning repositories");
+                    if let Ok(ids) = state.core.all_repo_ids().await {
+                        for id in ids {
+                            if let Err(e) = index_repo(&state, &index, id, false).await {
+                                tracing::warn!(repo = id, "rescanning failed: {e:?}");
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Err(RecvError::Closed) => return,
             };
             if let Err(e) = result {
@@ -95,9 +105,8 @@ async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, re
         return Ok(());
     };
     let indexed = if rebuild { None } else { state.core.search_indexed_commit(repo_id).await? };
-    let index = index.clone();
     let started = std::time::Instant::now();
-    let done = with_git(state, &repo, move |g| {
+    let plan = with_git(state, &repo, move |g| {
         let Some(head) = g.default_branch()?.and_then(|b| g.resolve_rev(&b)) else {
             return Ok(None);
         };
@@ -106,44 +115,66 @@ async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, re
             return Ok(None);
         }
         // Incremental if the old commit still exists, otherwise everything.
-        let (changed, mut deleted, full) = match old.and_then(|o| g.changed_files(o, head).ok()) {
+        let (changed, deleted, full) = match old.and_then(|o| g.changed_files(o, head).ok()) {
             Some(c) => (c.changed, c.deleted, false),
             None => (g.files(head)?, Vec::new(), true),
         };
-        if full {
-            index.delete_repo(repo_id as u64)?;
-        }
-        let mut skipped = Vec::new();
-        let docs = changed.into_iter().filter_map(|f| {
-            let content = (g.blob_size(f.id).ok()? <= MAX_FILE_BYTES)
-                .then(|| g.blob_by_id(f.id).ok().flatten())
-                .flatten()
-                .filter(|(_, binary)| !binary);
-            match content {
-                Some((data, _)) => Some(FileDoc {
-                    path: f.path,
-                    blob: f.id.to_string(),
-                    content: String::from_utf8_lossy(&data).into_owned(),
-                }),
-                None => {
-                    // Not searchable (any more): drop an older version.
-                    skipped.push(f.path);
-                    None
-                }
-            }
-        });
-        let added = index.update(repo_id as u64, &[], docs)?;
-        deleted.append(&mut skipped);
-        if !deleted.is_empty() {
-            index.update(repo_id as u64, &deleted, [])?;
-        }
-        Ok(Some((head, added)))
+        Ok(Some((head, changed, deleted, full)))
     })
     .await?;
-    if let Some((head, added)) = done {
-        state.core.set_search_indexed_commit(repo_id, &head.to_string()).await?;
-        tracing::info!(repo = repo_id, files = added, "indexed for search in {:?}", started.elapsed());
+    let Some((head, changed, mut deleted, full)) = plan else {
+        return Ok(());
+    };
+    if full {
+        let idx = index.clone();
+        tokio::task::spawn_blocking(move || idx.delete_repo(repo_id as u64))
+            .await
+            .map_err(AppError::from)?
+            .map_err(AppError::Internal)?;
     }
+    let mut added = 0usize;
+    let mut skipped = Vec::new();
+    for chunk in changed.chunks(256) {
+        let chunk = chunk.to_vec();
+        let (docs, mut chunk_skipped) = with_git(state, &repo, move |g| {
+            let mut docs = Vec::with_capacity(chunk.len());
+            let mut skipped = Vec::new();
+            for f in chunk {
+                let content = (g.blob_size(f.id).ok().is_some_and(|s| s <= MAX_FILE_BYTES))
+                    .then(|| g.blob_by_id(f.id).ok().flatten())
+                    .flatten()
+                    .filter(|(_, binary)| !binary);
+                match content {
+                    Some((data, _)) => docs.push(FileDoc {
+                        path: f.path,
+                        blob: f.id.to_string(),
+                        content: String::from_utf8_lossy(&data).into_owned(),
+                    }),
+                    None => skipped.push(f.path),
+                }
+            }
+            Ok((docs, skipped))
+        })
+        .await?;
+        skipped.append(&mut chunk_skipped);
+        if !docs.is_empty() {
+            let idx = index.clone();
+            added += tokio::task::spawn_blocking(move || idx.update(repo_id as u64, &[], docs))
+                .await
+                .map_err(AppError::from)?
+                .map_err(AppError::Internal)?;
+        }
+    }
+    deleted.append(&mut skipped);
+    if !deleted.is_empty() {
+        let idx = index.clone();
+        tokio::task::spawn_blocking(move || idx.update(repo_id as u64, &deleted, []))
+            .await
+            .map_err(AppError::from)?
+            .map_err(AppError::Internal)?;
+    }
+    state.core.set_search_indexed_commit(repo_id, &head.to_string()).await?;
+    tracing::info!(repo = repo_id, files = added, "indexed for search in {:?}", started.elapsed());
     Ok(())
 }
 
@@ -151,6 +182,7 @@ async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, re
 // Searching
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(crate) struct LineMatch {
     pub number: usize,
     /// Escaped, with matches in `<mark>`.
@@ -166,14 +198,28 @@ pub(crate) struct FileResult {
     pub more: usize,
 }
 
-/// Byte ranges where `needle` occurs in `line`, ignoring case where that
-/// keeps byte offsets intact (always for ASCII).
+/// Byte ranges where `needle` occurs in `line`, ignoring case where UTF-8
+/// byte positions remain exact (`regex` handles Unicode case-insensitively).
 fn find_all(line: &str, needle: &str) -> Vec<(usize, usize)> {
-    let (hay, pat) = {
-        let (h, p) = (line.to_lowercase(), needle.to_lowercase());
-        if h.len() == line.len() && p.len() == needle.len() { (h, p) } else { (line.to_owned(), needle.to_owned()) }
-    };
-    hay.match_indices(&pat).map(|(i, m)| (i, i + m.len())).collect()
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if line.is_ascii() && needle.is_ascii() {
+        let (hay, pat) = (line.to_ascii_lowercase(), needle.to_ascii_lowercase());
+        return hay.match_indices(&pat).map(|(i, m)| (i, i + m.len())).collect();
+    }
+    if let Ok(re) = regex::RegexBuilder::new(&regex::escape(needle))
+        .case_insensitive(true)
+        .size_limit(1 << 18)
+        .build()
+    {
+        return re
+            .find_iter(line)
+            .filter(|m| m.start() < m.end())
+            .map(|m| (m.start(), m.end()))
+            .collect();
+    }
+    line.match_indices(needle).map(|(i, m)| (i, i + m.len())).collect()
 }
 
 /// Escapes `line` and marks the ranges, shortening very long lines around
@@ -190,7 +236,10 @@ fn highlight(line: &str, ranges: &[(usize, usize)]) -> String {
         out.push('…');
     }
     let mut pos = start;
-    for &(a, b) in ranges.iter().filter(|(a, b)| *a >= start && *b <= end) {
+    for &(a, b) in ranges.iter() {
+        if a < pos || a >= b || b > end || !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+            continue;
+        }
         out.push_str(&escape(&line[pos..a]));
         out.push_str("<mark>");
         out.push_str(&escape(&line[a..b]));
@@ -277,32 +326,50 @@ fn scan(
     budget: &mut usize,
     out: &mut Vec<FileResult>,
 ) -> bool {
+    let mut cached: HashMap<Oid, Option<(usize, Vec<LineMatch>)>> = HashMap::new();
     for (path, blob) in files {
         if out.len() >= limit || *budget == 0 {
             return true;
         }
-        let Ok(size) = g.blob_size(blob) else { continue };
-        if size > MAX_FILE_BYTES {
-            continue;
-        }
-        let Some((data, binary)) = g.blob_by_id(blob).ok().flatten() else { continue };
-        *budget = budget.saturating_sub(size);
-        if binary {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&data);
-        let mut lines = Vec::new();
-        let mut total = 0usize;
-        for (i, line) in text.lines().enumerate() {
-            let ranges = matcher.find(line);
-            if ranges.is_empty() {
-                continue;
+        let (total, lines) = match cached.get(&blob) {
+            Some(Some((total, lines))) => (*total, lines.clone()),
+            Some(None) => (0, Vec::new()),
+            None => {
+                let Ok(size) = g.blob_size(blob) else {
+                    cached.insert(blob, None);
+                    continue;
+                };
+                if size > MAX_FILE_BYTES {
+                    cached.insert(blob, None);
+                    continue;
+                }
+                let Some((data, binary)) = g.blob_by_id(blob).ok().flatten() else {
+                    cached.insert(blob, None);
+                    continue;
+                };
+                *budget = budget.saturating_sub(size);
+                if binary {
+                    cached.insert(blob, None);
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&data);
+                let mut lines = Vec::new();
+                let mut total = 0usize;
+                for (i, line) in text.lines().enumerate() {
+                    let ranges = matcher.find(line);
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    total += 1;
+                    if lines.len() < LINES_PER_FILE {
+                        lines.push(LineMatch { number: i + 1, html: highlight(line, &ranges) });
+                    }
+                }
+                let stored = (total > 0).then(|| (total, lines.clone()));
+                cached.insert(blob, stored);
+                (total, lines)
             }
-            total += 1;
-            if lines.len() < LINES_PER_FILE {
-                lines.push(LineMatch { number: i + 1, html: highlight(line, &ranges) });
-            }
-        }
+        };
         if total == 0 && matcher.find(&path).is_empty() {
             continue; // all trigrams present, but no match
         }
@@ -350,22 +417,24 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
         .collect();
     repos.sort_by(|a, b| a.0.cmp(&b.0));
     let mut results: Vec<FileResult> = Vec::new();
+    let mut remaining_budget = MAX_SCAN_BYTES;
     for (full_name, repo, mut files) in repos {
         let wanted = (MAX_RESULTS + 1).saturating_sub(results.len());
-        if wanted == 0 {
+        if wanted == 0 || remaining_budget == 0 {
             break;
         }
         files.sort();
         let m = matcher.clone();
         let base = format!("/{full_name}");
-        let found = with_git(state, &repo, move |g: &GitRepo| {
+        let (found, left) = with_git(state, &repo, move |g: &GitRepo| {
             let rev = encode_path(&g.default_branch()?.unwrap_or_default());
             let t = Target { repo: full_name, base, rev };
-            let (mut out, mut budget) = (Vec::new(), usize::MAX);
+            let (mut out, mut budget) = (Vec::new(), remaining_budget);
             scan(g, &m, files, &t, wanted, &mut budget, &mut out);
-            Ok(out)
+            Ok((out, budget))
         })
         .await?;
+        remaining_budget = left;
         results.extend(found);
     }
     let truncated = results.len() > MAX_RESULTS;
@@ -574,8 +643,10 @@ mod tests {
         let h = highlight(&long, &find_all(&long, "needle"));
         assert!(h.starts_with('…') && h.ends_with('…') && h.contains("<mark>needle</mark>"));
         assert!(h.chars().count() < 300);
-        // Case changes that alter byte lengths fall back to exact matching.
+        // Case changes that alter byte lengths (and cancelling length changes) stay valid.
         assert_eq!(find_all("İstanbul", "stan"), [(2, 6)]);
+        assert_eq!(find_all("İabcẞ", "ABC"), [(2, 5)]);
+        assert_eq!(highlight("İabcẞ", &find_all("İabcẞ", "ABC")), "İ<mark>abc</mark>ẞ");
     }
 
     #[test]

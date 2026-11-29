@@ -70,8 +70,12 @@ fn short(id: Oid) -> String {
     id.to_string()[..10].to_owned()
 }
 
+const GIT_MERGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_MERGE_STDOUT: usize = 8 * 1024 * 1024;
+const MAX_MERGE_STDERR: usize = 256 * 1024;
+
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
+    let out = crate::run_bounded(cmd, GIT_MERGE_TIMEOUT, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git failed: {}",
@@ -129,7 +133,12 @@ impl GitRepo {
         if let Some(b) = merge_base {
             cmd.arg(format!("--merge-base={b}"));
         }
-        let out = cmd.arg(ours.to_string()).arg(theirs.to_string()).output()?;
+        let out = crate::run_bounded(
+            cmd.arg(ours.to_string()).arg(theirs.to_string()),
+            GIT_MERGE_TIMEOUT,
+            MAX_MERGE_STDOUT,
+            MAX_MERGE_STDERR,
+        )?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let mut lines = stdout.lines();
         let tree = lines.next().and_then(|l| Oid::from_str(l.trim()).ok());

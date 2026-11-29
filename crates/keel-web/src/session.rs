@@ -136,6 +136,22 @@ pub(crate) async fn confirm(state: &AppState, user: &User, headers: &HeaderMap, 
     )))
 }
 
+/// Confirms a sensitive change with [`confirm`] and, when two-factor
+/// authentication is enabled, an authenticator or recovery code.
+pub(crate) async fn confirm_strong(
+    state: &AppState,
+    user: &User,
+    headers: &HeaderMap,
+    password: &str,
+    code: &str,
+) -> keel_core::Result<()> {
+    confirm(state, user, headers, password).await?;
+    if let Some(why) = state.core.confirm_second_factor(user.id, code).await? {
+        return Err(keel_core::Error::Invalid(why.into()));
+    }
+    Ok(())
+}
+
 /// Credentials from an `Authorization: Basic` header.
 pub fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;

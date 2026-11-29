@@ -31,7 +31,7 @@ pub use merge::{Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer};
 pub use push::{RefChange, Refs, ref_changes};
-pub use signed::SignedCommit;
+pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;
 pub use store::{backup, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
 pub use transport::{Service, git_command};
@@ -54,6 +54,114 @@ pub(crate) fn standard_env(cmd: &mut std::process::Command) -> &mut std::process
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+}
+
+/// Output captured by [`run_bounded`].
+pub(crate) struct BoundedOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Kills a child process (and its process group on Unix) if dropped early.
+pub(crate) struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    pub(crate) fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub(crate) fn child_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+
+    pub(crate) fn kill(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            kill_process_group(&mut child);
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub(crate) fn read_capped_bytes(mut reader: impl std::io::Read, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max {
+                    let take = n.min(max - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Runs `cmd` with a timeout, process-group cleanup on drop/timeout, and
+/// bounded stdout/stderr buffering.
+pub(crate) fn run_bounded(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<BoundedOutput> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let mut guard = ChildGuard::new(child);
+    let deadline = std::time::Instant::now() + timeout;
+    let out_handle = std::thread::spawn(move || read_capped_bytes(stdout, max_stdout));
+    let err_handle = std::thread::spawn(move || read_capped_bytes(stderr, max_stderr));
+    let mut backoff = std::time::Duration::from_millis(1);
+    let max_sleep = std::time::Duration::from_millis(25);
+    let status = loop {
+        let Some(child) = guard.child_mut() else {
+            return Err(Error::Other("git process exited unexpectedly".into()));
+        };
+        if let Some(status) = child.try_wait()? {
+            guard.0.take();
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            guard.kill();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(Error::Other("git command timed out".into()));
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(max_sleep);
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(BoundedOutput { status, stdout, stderr })
 }
 
 /// Whether `name` can be a branch name.

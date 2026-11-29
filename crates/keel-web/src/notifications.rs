@@ -61,10 +61,10 @@ pub struct InboxQuery {
 
 pub async fn inbox(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<InboxQuery>) -> AppResult {
     let show_all = q.all.is_some();
-    let page_no = q.page.unwrap_or(1).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let mut rows = state
         .core
-        .notifications(user.id, !show_all, (page_no - 1) * PER_PAGE, PER_PAGE + 1)
+        .notifications(user.id, !show_all, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1)
         .await?;
     let has_more = rows.len() as i64 > PER_PAGE;
     rows.truncate(PER_PAGE as usize);

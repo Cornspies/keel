@@ -467,7 +467,12 @@ impl Core {
         }
         let before = if write { self.wiki_git(id, |g| g.refs_snapshot()).await.ok() } else { None };
         // No branch protection in wikis; the push size limit applies.
-        let env = if write { self.push_limits_env(&[]) } else { Vec::new() };
+        let env = if write {
+            let room = self.storage_room(target.repo.owner_id).await?;
+            self.push_limits_env_with_room(room, &[])
+        } else {
+            Vec::new()
+        };
         Ok(Some(GitSession { path: self.wiki_path(id), env, before }))
     }
 

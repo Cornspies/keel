@@ -18,6 +18,8 @@ pub(crate) const CONCURRENT_ARCHIVES: usize = 4;
 /// How long a download may make no progress before git is stopped: a
 /// client that stops reading would otherwise keep its turn for good.
 const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_ARCHIVE_DURATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const MAX_ARCHIVE_STDERR: usize = 64 * 1024;
 
 /// A name usable in a file name: `feature/x` becomes `feature-x`.
 fn file_label(rev: &str) -> String {
@@ -60,25 +62,42 @@ pub async fn download(
     let watched = progress.clone();
     tokio::spawn(async move {
         let _permit = permit; // held until git is done
-        let mut err = String::new();
+        let mut err_buf = Vec::new();
+        let read_stderr = async {
+            let mut buf = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if err_buf.len() < MAX_ARCHIVE_STDERR {
+                            let take = n.min(MAX_ARCHIVE_STDERR - err_buf.len());
+                            err_buf.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+        };
         let stalled = async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if started.elapsed() > MAX_ARCHIVE_DURATION {
+                    break "timed out";
+                }
                 let idle = started.elapsed().as_secs().saturating_sub(watched.load(std::sync::atomic::Ordering::Relaxed));
                 if idle > STALL_LIMIT.as_secs() {
-                    break;
+                    break "the download stalled";
                 }
             }
         };
         tokio::select! {
-            _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut err) => {}
-            () = stalled => {
+            () = read_stderr => {}
+            reason = stalled => {
                 let _ = child.start_kill();
-                tracing::info!(repo = repo_id, "git archive stopped: the download stalled");
+                tracing::info!(repo = repo_id, "git archive stopped: {reason}");
             }
         }
         match child.wait().await {
-            Ok(s) if !s.success() => tracing::warn!(repo = repo_id, "git archive: {}", err.trim()),
+            Ok(s) if !s.success() => tracing::warn!(repo = repo_id, "git archive: {}", String::from_utf8_lossy(&err_buf).trim()),
             Err(e) => tracing::warn!(repo = repo_id, "git archive: {e}"),
             _ => {}
         }

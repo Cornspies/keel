@@ -33,15 +33,20 @@ impl Core {
         if title.chars().count() > 100 {
             return invalid("Titles are up to 100 characters.");
         }
+        let mut tx = self.write_tx().await?;
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM deploy_keys WHERE repo_id = ?1")
             .bind(repo.id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
         if count >= MAX_DEPLOY_KEYS {
             return invalid(format!("A repository can have at most {MAX_DEPLOY_KEYS} deploy keys."));
         }
         // One key, one meaning: someone's key or this repository's.
-        if self.ssh_key_exists(&parsed.fingerprint).await? {
+        let user_key: Option<(i64,)> = sqlx::query_as("SELECT id FROM ssh_keys WHERE fingerprint = ?1")
+            .bind(&parsed.fingerprint)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if user_key.is_some() {
             return invalid("This key is in use as someone's SSH key. Make a new key for deploying.");
         }
         let result = sqlx::query_as::<_, DeployKey>(
@@ -55,13 +60,17 @@ impl Core {
         .bind(can_write)
         .bind(creator.id)
         .bind(now())
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await;
         match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 invalid("This key is already a deploy key, here or of another repository.")
             }
-            r => Ok(r?),
+            r => {
+                let row = r?;
+                tx.commit().await?;
+                Ok(row)
+            }
         }
     }
 
@@ -102,11 +111,23 @@ impl Core {
 
     /// The deploy key with this fingerprint, recording that it was used.
     pub async fn deploy_key_by_fingerprint(&self, fingerprint: &str) -> Result<Option<DeployKey>> {
-        Ok(sqlx::query_as("UPDATE deploy_keys SET last_used_at = ?2 WHERE fingerprint = ?1 RETURNING *")
+        let key: Option<DeployKey> = sqlx::query_as("SELECT * FROM deploy_keys WHERE fingerprint = ?1")
             .bind(fingerprint)
-            .bind(now())
             .fetch_optional(&self.db)
-            .await?)
+            .await?;
+        let Some(mut key) = key else {
+            return Ok(None);
+        };
+        let current = now();
+        if key.last_used_at.is_none_or(|t| current - t >= 60) {
+            sqlx::query("UPDATE deploy_keys SET last_used_at = ?2 WHERE id = ?1")
+                .bind(key.id)
+                .bind(current)
+                .execute(&self.db)
+                .await?;
+            key.last_used_at = Some(current);
+        }
+        Ok(Some(key))
     }
 }
 

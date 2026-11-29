@@ -9,19 +9,27 @@ use std::hash::Hash;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use bytes::Bytes;
 use keel_core::{Access, Core, User};
 use keel_git::{Service, git_command};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
-use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, PublicKeyOffer, Server, Session, VerifiedPublicKey};
+use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, SshId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
+/// Most simultaneous SSH connections accepted by the server.
+const MAX_SSH_CONNECTIONS: usize = 128;
+/// Most git processes spawned at once across all SSH connections.
+const MAX_SSH_GIT: usize = 32;
+/// How long an SSH connection has to authenticate before disconnection.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most sessions (channels) one connection may have open at once.
 const MAX_CHANNELS: usize = 10;
 /// Longest `GIT_PROTOCOL` value accepted (`git_command` drops invalid ones
@@ -31,7 +39,7 @@ const MAX_PROTOCOL: usize = 256;
 /// Runs the SSH server until the listener fails.
 pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
     let key = load_or_create_host_key(&core.config.ssh_host_key_path())?;
-    let config = russh::server::Config {
+    let config = Arc::new(russh::server::Config {
         server_id: SshId::Standard("SSH-2.0-keel".into()),
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
         keys: vec![key],
@@ -42,13 +50,59 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
         keepalive_interval: Some(Duration::from_secs(30)),
         nodelay: true,
         ..Default::default()
-    };
-    tracing::info!("SSH server listening on {addr}");
-    let mut server = SshServer { core };
-    server
-        .run_on_address(Arc::new(config), addr)
+    });
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .with_context(|| format!("SSH server on {addr}"))
+        .with_context(|| format!("SSH server on {addr}"))?;
+    let conn_limit = Arc::new(Semaphore::new(MAX_SSH_CONNECTIONS));
+    let git_limit = Arc::new(Semaphore::new(MAX_SSH_GIT));
+    tracing::info!("SSH server listening on {addr}");
+    loop {
+        let (stream, peer) = listener.accept().await.with_context(|| format!("accepting SSH on {addr}"))?;
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            tracing::debug!(%peer, "SSH connection limit reached");
+            drop(stream);
+            continue;
+        };
+        let (authed_tx, authed_rx) = oneshot::channel();
+        let handler = Connection {
+            core: core.clone(),
+            peer: Some(peer),
+            user: None,
+            deploy_key: None,
+            fingerprint: None,
+            protocol: HashMap::new(),
+            stdin: HashMap::new(),
+            channels: Channels::default(),
+            running: HashMap::new(),
+            git_limit: git_limit.clone(),
+            authed: Some(authed_tx),
+            revoked: Arc::new(AtomicBool::new(false)),
+        };
+        let config = config.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let session = match russh::server::run_stream(config, stream, handler).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!(%peer, "ssh session error: {e:#}");
+                    return;
+                }
+            };
+            let session_handle = session.handle();
+            let timer = tokio::spawn(async move {
+                if tokio::time::timeout(PRE_AUTH_TIMEOUT, authed_rx).await.is_err() {
+                    let _ = session_handle
+                        .disconnect(Disconnect::ByApplication, "Authentication timeout".into(), "en".into())
+                        .await;
+                }
+            });
+            if let Err(e) = session.await {
+                tracing::debug!(%peer, "ssh session error: {e:#}");
+            }
+            timer.abort();
+        });
+    }
 }
 
 fn load_or_create_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
@@ -74,32 +128,6 @@ fn load_or_create_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
     Ok(key)
 }
 
-struct SshServer {
-    core: Core,
-}
-
-impl Server for SshServer {
-    type Handler = Connection;
-
-    fn new_client(&mut self, peer: Option<SocketAddr>) -> Connection {
-        Connection {
-            core: self.core.clone(),
-            peer,
-            user: None,
-            deploy_key: None,
-            fingerprint: None,
-            protocol: HashMap::new(),
-            stdin: HashMap::new(),
-            channels: Channels::default(),
-            running: HashMap::new(),
-        }
-    }
-
-    fn handle_session_error(&mut self, error: anyhow::Error) {
-        tracing::debug!("ssh session error: {error:#}");
-    }
-}
-
 /// One SSH connection.
 struct Connection {
     core: Core,
@@ -113,11 +141,14 @@ struct Connection {
     /// `GIT_PROTOCOL` sent via `SetEnv`, per channel.
     protocol: HashMap<ChannelId, String>,
     /// Feeds client data to the running git process, per channel.
-    stdin: HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
+    stdin: HashMap<ChannelId, mpsc::Sender<Bytes>>,
     channels: Channels<ChannelId>,
     /// Dropped when the channel closes (or the connection does), which
     /// stops its git process.
     running: HashMap<ChannelId, oneshot::Sender<()>>,
+    git_limit: Arc<Semaphore>,
+    authed: Option<oneshot::Sender<()>>,
+    revoked: Arc<AtomicBool>,
 }
 
 /// Which channels a connection has open, and which of them already ran a
@@ -202,13 +233,15 @@ fn parse_lfs_command(cmd: &str) -> Option<(String, String, bool)> {
 /// since it signed in is told.
 const SIGNED_OUT: &str = "keel: this key is no longer accepted; it was removed, or its account was disabled";
 
-impl Connection {
-    /// Whether the key this connection signed in with still signs in the
-    /// same account (or is still the same deploy key), checked before every
-    /// command: a connection can stay open for days, and meanwhile the
-    /// account may have been disabled or the key removed. Also brings who
-    /// it is up to date (an administrator may not be one any more, a deploy
-    /// key may have lost pushing).
+#[derive(Clone)]
+struct ExecSession {
+    core: Core,
+    user: Option<User>,
+    deploy_key: Option<keel_core::DeployKey>,
+    fingerprint: Option<String>,
+}
+
+impl ExecSession {
     async fn still_signed_in(&mut self) -> anyhow::Result<bool> {
         let Some(fingerprint) = self.fingerprint.clone() else { return Ok(false) };
         if let Some(user) = &self.user {
@@ -224,21 +257,6 @@ impl Connection {
         Ok(false)
     }
 
-    /// Tells the client its key is no longer accepted, and ends the
-    /// connection.
-    fn sign_out(&self, channel: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        session.channel_success(channel)?;
-        let handle = session.handle();
-        tokio::spawn(async move {
-            Self::fail(&handle, channel, SIGNED_OUT).await;
-            let _ = handle.disconnect(Disconnect::ByApplication, SIGNED_OUT.into(), "en".into()).await;
-        });
-        Ok(())
-    }
-
-    /// What the signed-in key may do with `repo` (or its wiki): a person's
-    /// access, or a deploy key's, which only reaches its own repository
-    /// (not the wiki) and can't push to archived ones.
     async fn access(&self, repo: &keel_core::Repo, wiki: bool) -> anyhow::Result<Access> {
         if let Some(key) = &self.deploy_key {
             return Ok(match () {
@@ -250,7 +268,6 @@ impl Connection {
         Ok(self.core.access(repo, self.user.as_ref()).await?)
     }
 
-    /// Why a push with only read access is refused.
     fn refusal(&self, repo: &keel_core::Repo) -> &'static str {
         if self.deploy_key.is_some() && !repo.is_archived() {
             "keel: this deploy key is read-only"
@@ -259,11 +276,9 @@ impl Connection {
         }
     }
 
-    /// Answers `git-lfs-authenticate`: where the LFS server is, and a
-    /// short-lived token for it.
-    async fn lfs_authenticate(&self, channel: ChannelId, (owner, name, upload): (String, String, bool), handle: Handle) -> anyhow::Result<()> {
+    async fn lfs_authenticate(&self, channel: ChannelId, (owner, name, upload): (String, String, bool), handle: &Handle) -> anyhow::Result<()> {
         if self.user.is_none() && self.deploy_key.is_none() {
-            Self::fail(&handle, channel, "keel: authentication required").await;
+            Connection::fail(handle, channel, "keel: authentication required").await;
             return Ok(());
         }
         let repo = self.core.repo_or_redirect(&owner, &name).await?;
@@ -275,11 +290,11 @@ impl Connection {
         let repo = match repo {
             Some(r) if access >= needed => r,
             Some(r) if access == Access::Read => {
-                Self::fail(&handle, channel, self.refusal(&r)).await;
+                Connection::fail(handle, channel, self.refusal(&r)).await;
                 return Ok(());
             }
             _ => {
-                Self::fail(&handle, channel, "keel: repository not found").await;
+                Connection::fail(handle, channel, "keel: repository not found").await;
                 return Ok(());
             }
         };
@@ -294,27 +309,23 @@ impl Connection {
             "expires_in": keel_core::LFS_TOKEN_SECS,
         });
         let _ = handle.data(channel, format!("{answer}\n").into_bytes()).await;
-        finish(&handle, channel, 0).await;
+        finish(handle, channel, 0).await;
         Ok(())
     }
 
-    /// Writes a message to the client's stderr and ends the channel.
-    async fn fail(handle: &Handle, channel: ChannelId, message: &str) {
-        let _ = handle
-            .extended_data(channel, 1, format!("{message}\n").into_bytes())
-            .await;
-        finish(handle, channel, 1).await;
-    }
-
     async fn start_git(
-        &mut self,
+        &self,
         channel: ChannelId,
         request: GitRequest,
-        handle: Handle,
+        protocol: Option<&str>,
+        handle: &Handle,
+        mut stdin_rx: mpsc::Receiver<Bytes>,
+        mut stop: oneshot::Receiver<()>,
+        git_limit: Arc<Semaphore>,
     ) -> anyhow::Result<()> {
         // russh only opens sessions after signing in; this checks anyway.
         if self.user.is_none() && self.deploy_key.is_none() {
-            Self::fail(&handle, channel, "keel: authentication required").await;
+            Connection::fail(handle, channel, "keel: authentication required").await;
             return Ok(());
         }
         let target = self.core.git_target(&request.owner, &request.repo).await?;
@@ -326,19 +337,27 @@ impl Connection {
         let target = match target {
             Some(t) if access >= needed => t,
             Some(t) if access == Access::Read => {
-                Self::fail(&handle, channel, self.refusal(&t.repo)).await;
+                Connection::fail(handle, channel, self.refusal(&t.repo)).await;
                 return Ok(());
             }
             _ => {
-                Self::fail(&handle, channel, "keel: repository not found").await;
+                Connection::fail(handle, channel, "keel: repository not found").await;
                 return Ok(());
             }
         };
 
         if request.service == Service::ReceivePack && !target.wiki && self.core.is_mirror(target.repo.id).await? {
-            Self::fail(&handle, channel, "keel: this repository is a mirror; push to the repository it mirrors").await;
+            Connection::fail(handle, channel, "keel: this repository is a mirror; push to the repository it mirrors").await;
             return Ok(());
         }
+
+        let _git_permit = tokio::select! {
+            p = git_limit.acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return Ok(()),
+            },
+            _ = &mut stop => return Ok(()),
+        };
 
         let kind = if request.service.is_write() { "receive-pack" } else { "upload-pack" };
         self.core.metrics().git_operation(kind, "ssh");
@@ -346,16 +365,15 @@ impl Connection {
         let session = match self.core.git_session(&target, request.service.is_write()).await {
             Ok(Some(session)) => session,
             Ok(None) => {
-                Self::fail(&handle, channel, "keel: this wiki has no pages yet; push to it or create one on the web").await;
+                Connection::fail(handle, channel, "keel: this wiki has no pages yet; push to it or create one on the web").await;
                 return Ok(());
             }
             Err(keel_core::Error::Invalid(msg)) => {
-                Self::fail(&handle, channel, &format!("keel: {msg}")).await;
+                Connection::fail(handle, channel, &format!("keel: {msg}")).await;
                 return Ok(());
             }
             Err(e) => return Err(e.into()),
         };
-        let protocol = self.protocol.get(&channel).map(String::as_str);
         let mut cmd = tokio::process::Command::from(git_command(request.service, &session.path, false, false, protocol));
         // Branch protection, enforced by a pre-receive hook.
         cmd.envs(session.env);
@@ -367,10 +385,8 @@ impl Connection {
             anyhow::bail!("git stdio not captured");
         };
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-        self.stdin.insert(channel, tx);
         tokio::spawn(async move {
-            while let Some(chunk) = rx.recv().await {
+            while let Some(chunk) = stdin_rx.recv().await {
                 if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -378,39 +394,92 @@ impl Connection {
             // Dropping stdin sends EOF to git.
         });
 
-        let core = self.core.clone();
         let pusher = self.user.as_ref().map(|u| u.id);
         let service = request.service;
-        let (running, mut stop) = oneshot::channel();
-        self.running.insert(channel, running);
-        tokio::spawn(async move {
-            let out = pump(stdout, handle.clone(), channel, None);
-            let err = pump(stderr, handle.clone(), channel, Some(1));
-            let done = async {
-                let _ = tokio::join!(out, err);
-                child.wait().await
-            };
-            let status = tokio::select! {
-                status = done => status,
-                // Nobody to talk to any more: dropping `child` kills git.
-                _ = &mut stop => return,
-            };
-            let code = match status {
-                Ok(status) => status.code().unwrap_or(1) as u32,
-                Err(e) => {
-                    tracing::error!("waiting for git: {e}");
-                    1
-                }
-            };
-            finish(&handle, channel, code).await;
-            if code == 0
-                && service == Service::ReceivePack
-                && let Err(e) = core.after_receive(&target, pusher, before).await
-            {
-                tracing::warn!("after push: {e}");
+        let out = pump(stdout, handle.clone(), channel, None);
+        let err = pump(stderr, handle.clone(), channel, Some(1));
+        let done = async {
+            let _ = tokio::join!(out, err);
+            child.wait().await
+        };
+        let status = tokio::select! {
+            status = done => status,
+            // Nobody to talk to any more: dropping `child` kills git.
+            _ = &mut stop => return Ok(()),
+        };
+        let code = match status {
+            Ok(status) => status.code().unwrap_or(1) as u32,
+            Err(e) => {
+                tracing::error!("waiting for git: {e}");
+                1
             }
+        };
+        if code == 0
+            && service == Service::ReceivePack
+            && let Err(e) = self.core.after_receive(&target, pusher, before).await
+        {
+            tracing::warn!("after push: {e}");
+        }
+        finish(handle, channel, code).await;
+        Ok(())
+    }
+}
+
+impl Connection {
+    fn snapshot(&self) -> ExecSession {
+        ExecSession {
+            core: self.core.clone(),
+            user: self.user.clone(),
+            deploy_key: self.deploy_key.clone(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+
+    async fn still_signed_in(&mut self) -> anyhow::Result<bool> {
+        let mut snap = self.snapshot();
+        let ok = snap.still_signed_in().await?;
+        self.user = snap.user;
+        self.deploy_key = snap.deploy_key;
+        Ok(ok)
+    }
+
+    /// Tells the client its key is no longer accepted, and ends the
+    /// connection.
+    fn sign_out(&mut self, channel: ChannelId, session: &mut Session) -> anyhow::Result<()> {
+        session.channel_success(channel)?;
+        let handle = session.handle();
+        let revoked = self.revoked.clone();
+        let (running_tx, stop_rx) = oneshot::channel();
+        self.running.insert(channel, running_tx);
+        tokio::spawn(async move {
+            Self::fail_and_disconnect(&handle, channel, &revoked, stop_rx).await;
         });
         Ok(())
+    }
+
+    async fn fail_and_disconnect(
+        handle: &Handle,
+        channel: ChannelId,
+        revoked: &AtomicBool,
+        stop: oneshot::Receiver<()>,
+    ) {
+        revoked.store(true, Ordering::Release);
+        Self::fail(handle, channel, SIGNED_OUT).await;
+        // Wait briefly for the client to acknowledge channel close (e.g. OpenSSH
+        // ControlMaster flushing stderr to mux clients) before tearing down the
+        // transport with SSH_MSG_DISCONNECT.
+        let _ = tokio::time::timeout(Duration::from_millis(200), stop).await;
+        let _ = handle
+            .disconnect(Disconnect::ByApplication, SIGNED_OUT.into(), "en".into())
+            .await;
+    }
+
+    /// Writes a message to the client's stderr and ends the channel.
+    async fn fail(handle: &Handle, channel: ChannelId, message: &str) {
+        let _ = handle
+            .extended_data(channel, 1, format!("{message}\n").into_bytes())
+            .await;
+        finish(handle, channel, 1).await;
     }
 }
 
@@ -459,12 +528,18 @@ impl russh::server::Handler for Connection {
             tracing::info!(user = %user.username, peer = ?self.peer, "ssh login");
             self.user = Some(user);
             self.fingerprint = Some(fingerprint);
+            if let Some(tx) = self.authed.take() {
+                let _ = tx.send(());
+            }
             return Ok(Auth::Accept);
         }
         if let Some(key) = self.core.deploy_key_by_fingerprint(&fingerprint).await? {
             tracing::info!(repo = key.repo_id, key = key.id, peer = ?self.peer, "ssh login with a deploy key");
             self.deploy_key = Some(key);
             self.fingerprint = Some(fingerprint);
+            if let Some(tx) = self.authed.take() {
+                let _ = tx.send(());
+            }
             return Ok(Auth::Accept);
         }
         Ok(Auth::reject())
@@ -476,7 +551,9 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.channels.open(channel.id()) {
+        if self.revoked.load(Ordering::Acquire) {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        } else if self.channels.open(channel.id()) {
             reply.accept().await;
         } else {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
@@ -501,7 +578,7 @@ impl russh::server::Handler for Connection {
     }
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
-        if !self.channels.start(channel) {
+        if self.revoked.load(Ordering::Acquire) || !self.channels.start(channel) {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -530,39 +607,59 @@ impl russh::server::Handler for Connection {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         // A second command on a channel would start another git.
-        if !self.channels.start(channel) {
+        if self.revoked.load(Ordering::Acquire) || !self.channels.start(channel) {
             session.channel_failure(channel)?;
             return Ok(());
         }
-        // The key may have been removed, or its account disabled, since
-        // this connection signed in.
-        if !self.still_signed_in().await? {
-            return self.sign_out(channel, session);
-        }
-        let command = String::from_utf8_lossy(data).into_owned();
-        let handle = session.handle();
-        if let Some(lfs) = parse_lfs_command(&command) {
-            session.channel_success(channel)?;
-            return self.lfs_authenticate(channel, lfs, handle).await;
-        }
-        let Some(request) = parse_command(&command) else {
-            session.channel_success(channel)?;
-            tokio::spawn(async move {
-                Self::fail(&handle, channel, "keel: only git-upload-pack and git-receive-pack are supported").await;
-            });
-            return Ok(());
-        };
         session.channel_success(channel)?;
-        if let Err(e) = self.start_git(channel, request, handle.clone()).await {
-            tracing::error!("ssh exec: {e:#}");
-            tokio::spawn(async move { Self::fail(&handle, channel, "keel: internal error").await });
-        }
+        let handle = session.handle();
+        let command = String::from_utf8_lossy(data).into_owned();
+        let protocol = self.protocol.get(&channel).cloned();
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Bytes>(16);
+        let (running_tx, stop_rx) = oneshot::channel();
+        self.stdin.insert(channel, stdin_tx);
+        self.running.insert(channel, running_tx);
+        let mut auth = self.snapshot();
+        let git_limit = self.git_limit.clone();
+        let revoked = self.revoked.clone();
+        tokio::spawn(async move {
+            match auth.still_signed_in().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    Self::fail_and_disconnect(&handle, channel, &revoked, stop_rx).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!("ssh auth check: {e:#}");
+                    Self::fail(&handle, channel, "keel: internal error").await;
+                    return;
+                }
+            }
+            if let Some(lfs) = parse_lfs_command(&command) {
+                if let Err(e) = auth.lfs_authenticate(channel, lfs, &handle).await {
+                    tracing::error!("ssh lfs auth: {e:#}");
+                    Self::fail(&handle, channel, "keel: internal error").await;
+                }
+                return;
+            }
+            let Some(request) = parse_command(&command) else {
+                Self::fail(&handle, channel, "keel: only git-upload-pack and git-receive-pack are supported").await;
+                return;
+            };
+            if let Err(e) = auth
+                .start_git(channel, request, protocol.as_deref(), &handle, stdin_rx, stop_rx, git_limit)
+                .await
+            {
+                tracing::error!("ssh exec: {e:#}");
+                Self::fail(&handle, channel, "keel: internal error").await;
+            }
+        });
         Ok(())
     }
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], _session: &mut Session) -> Result<(), Self::Error> {
         if let Some(tx) = self.stdin.get(&channel)
-            && tx.send(data.to_vec()).await.is_err()
+            && tx.send(Bytes::copy_from_slice(data)).await.is_err()
         {
             self.stdin.remove(&channel);
         }

@@ -80,8 +80,8 @@ pub async fn stargazers(
     Query(q): Query<PageQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
-    let page_no = q.page.unwrap_or(1).max(1);
-    let mut gazers = state.core.stargazers(repo.id, (page_no - 1) * PER_PAGE, PER_PAGE + 1).await?;
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let mut gazers = state.core.stargazers(repo.id, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1).await?;
     let more = gazers.len() as i64 > PER_PAGE;
     gazers.truncate(PER_PAGE as usize);
     let url = format!("/{}/{}/stargazers", repo.owner, repo.name);

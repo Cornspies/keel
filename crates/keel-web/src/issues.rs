@@ -669,7 +669,7 @@ pub(crate) async fn list_page(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let show_open = q.state.as_deref() != Some("closed");
-    let page_no = q.page.unwrap_or(1).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         return crate::issue_search::repo_page(&state, viewer, &repo, access, text, pulls, page_no).await;
     }
@@ -708,7 +708,7 @@ pub(crate) async fn list_page(
 
     let mut issues = state
         .core
-        .issues(repo.id, pulls, Some(show_open), filter, (page_no - 1) * PER_PAGE, PER_PAGE + 1)
+        .issues(repo.id, pulls, Some(show_open), filter, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1)
         .await?;
     let has_more = issues.len() as i64 > PER_PAGE;
     issues.truncate(PER_PAGE as usize);

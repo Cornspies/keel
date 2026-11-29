@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::render::{date, relative_time};
-use crate::session::{SignedIn, confirm, set_cookie};
+use crate::session::{SignedIn, confirm_strong, set_cookie};
 use crate::{AppState, Page};
 
 pub async fn index() -> Redirect {
@@ -81,6 +81,8 @@ pub struct EmailForm {
     email: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn change_email(
@@ -90,7 +92,7 @@ pub async fn change_email(
     Form(f): Form<EmailForm>,
 ) -> AppResult {
     let changed = async {
-        confirm(&state, &user, &headers, &f.password).await?;
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
         state.core.set_email(&user, &f.email).await
     }
     .await;
@@ -113,6 +115,8 @@ pub struct PasswordForm {
     current: String,
     new: String,
     confirm: String,
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn change_password(
@@ -126,12 +130,19 @@ pub async fn change_password(
         return account_page(&state, user, None, Some(msg), None);
     }
     let changed = if user.has_password() {
-        state.core.change_password(&user, &f.current, &f.new).await
-    } else {
-        match confirm(&state, &user, &headers, "").await {
-            Ok(()) => state.core.set_first_password(&user, &f.new).await,
-            Err(e) => Err(e),
+        async {
+            if let Some(why) = state.core.confirm_second_factor(user.id, &f.code).await? {
+                return Err(keel_core::Error::Invalid(why.into()));
+            }
+            state.core.change_password(&user, &f.current, &f.new).await
         }
+        .await
+    } else {
+        async {
+            confirm_strong(&state, &user, &headers, "", &f.code).await?;
+            state.core.set_first_password(&user, &f.new).await
+        }
+        .await
     };
     match changed {
         Ok(()) => {
@@ -294,9 +305,11 @@ pub struct GpgKeyForm {
     key: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
 }
 
-// Adding keys and tokens needs the password (see `session::confirm`):
+// Adding keys and tokens needs `session::confirm_strong`:
 // they grant access that outlasts a stolen session.
 
 pub async fn add_gpg_key(
@@ -306,7 +319,7 @@ pub async fn add_gpg_key(
     Form(f): Form<GpgKeyForm>,
 ) -> AppResult {
     let added = async {
-        confirm(&state, &user, &headers, &f.password).await?;
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
         state.core.add_gpg_key(user.id, &f.key).await
     }
     .await;
@@ -335,6 +348,8 @@ pub struct KeyForm {
     key: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn add_key(
@@ -344,7 +359,7 @@ pub async fn add_key(
     Form(f): Form<KeyForm>,
 ) -> AppResult {
     let added = async {
-        confirm(&state, &user, &headers, &f.password).await?;
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
         state.core.add_ssh_key(user.id, &f.name, &f.key).await
     }
     .await;
@@ -446,6 +461,21 @@ pub struct TokenForm {
     expires: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
+}
+
+fn parse_token_expires(raw: &str) -> keel_core::Result<Option<i64>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    match s.parse::<i64>() {
+        Ok(d) if (1..=3650).contains(&d) => Ok(Some(d)),
+        _ => Err(keel_core::Error::Invalid(
+            "Token expiration must be between 1 and 3650 days, or left blank.".into(),
+        )),
+    }
 }
 
 pub async fn create_token(
@@ -454,9 +484,9 @@ pub async fn create_token(
     headers: HeaderMap,
     Form(f): Form<TokenForm>,
 ) -> AppResult {
-    let expires = f.expires.trim().parse::<i64>().ok().filter(|d| *d > 0);
     let created = async {
-        confirm(&state, &user, &headers, &f.password).await?;
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
+        let expires = parse_token_expires(&f.expires)?;
         state.core.create_token(user.id, &f.name, f.write.is_some(), f.admin.is_some(), f.keys.is_some(), expires).await
     }
     .await;

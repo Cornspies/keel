@@ -112,7 +112,8 @@ pub async fn blame(
             Some(b) => {
                 commit_count = b.commits.len();
                 let history = format!("{base}/commits/{}/{}", encode_path(&r.rev), encode_path(&r.path));
-                BlameContent::Rows(rows(&base, &history, &b, &highlighted(&state, blob, &filename)))
+                let lines = highlighted(&state, blob.id, blob.data.clone(), filename.clone()).await?;
+                BlameContent::Rows(rows(&base, &history, &b, &lines))
             }
             None => BlameContent::TooSlow,
         },

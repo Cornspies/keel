@@ -77,7 +77,7 @@ async fn authorize(state: &AppState, headers: &HeaderMap, owner: &str, name: &st
     let (user, can_write) = match (bearer, &repo) {
         (Some(token), Some(repo)) => match state.core.check_lfs_token(token.trim(), repo).await.map_err(internal)? {
             Some((user, write)) => (Some(user), write),
-            None => return Err(fail(StatusCode::UNAUTHORIZED, "This token is invalid or expired")),
+            None => return Err(fail(StatusCode::UNAUTHORIZED, "Authentication required")),
         },
         (Some(_), None) => return Err(fail(StatusCode::UNAUTHORIZED, "Authentication required")),
         (None, _) => match basic_credentials(state, headers).await {
@@ -271,12 +271,16 @@ pub async fn upload(
         Err(e) => return internal(e),
     };
     match receive(&state, &oid, body, room).await {
-        // The room is checked again as it's recorded: other uploads may have
-        // used it meanwhile.
+        // The room is checked again before storing and inside the
+        // transaction as it's recorded.
         Ok(Ok((tmp, size))) => {
-            let stored = state.core.lfs_store(repo.id, &tmp, &oid, size).await;
-            let _ = tokio::fs::remove_file(&tmp).await; // gone already if it was stored
-            match stored {
+            if let Err(e) = state.core.check_repo_storage(repo.id, size).await {
+                return match e {
+                    keel_core::Error::Invalid(msg) => fail(StatusCode::INSUFFICIENT_STORAGE, &msg),
+                    e => internal(e),
+                };
+            }
+            match state.core.lfs_store(repo.id, tmp.path(), &oid, size).await {
                 Ok(()) => {
                     state.core.metrics().lfs_transfer("upload", size);
                     StatusCode::OK.into_response()
@@ -290,18 +294,20 @@ pub async fn upload(
     }
 }
 
-/// Writes an upload to a temporary file while hashing it. Returns the file
-/// (for `lfs_store` to move into place) and its size, or the response for a
-/// bad upload. `room` is how much more the repository's owner may store, if
+/// Writes an upload to a temporary file while hashing it. Returns the guarded
+/// file (for `lfs_store` to move into place) and its size, or the response for
+/// a bad upload. `room` is how much more the repository's owner may store, if
 /// limited.
-async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> std::io::Result<Result<(std::path::PathBuf, u64), Response>> {
+async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> std::io::Result<Result<(crate::TempFile, u64), Response>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp_dir = state.core.lfs_tmp_dir();
     tokio::fs::create_dir_all(&tmp_dir).await?;
-    let tmp = tmp_dir.join(format!("{}-{}-{}", std::process::id(), crate::now(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut tmp = crate::TempFile::new(
+        tmp_dir.join(format!("{}-{}-{}", std::process::id(), crate::now(), NEXT.fetch_add(1, Ordering::Relaxed))),
+    );
     let max = state.core.config.lfs_max_bytes;
     let result: std::io::Result<Result<u64, Response>> = async {
-        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut file = tokio::fs::File::create(tmp.path()).await?;
         let mut hasher = Sha256::new();
         let mut size = 0u64;
         let mut stream = body.into_data_stream();
@@ -326,7 +332,8 @@ async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> 
     }
     .await;
     if !matches!(result, Ok(Ok(_))) {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        let _ = tokio::fs::remove_file(tmp.path()).await;
+        tmp.persist();
     }
     Ok(result?.map(|size| (tmp, size)))
 }

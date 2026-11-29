@@ -133,6 +133,7 @@ impl From<keel_core::Error> for ApiError {
         match e {
             keel_core::Error::NotFound => not_found_error(),
             keel_core::Error::Invalid(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+            keel_core::Error::Conflict(msg) => error(StatusCode::CONFLICT, msg),
             keel_core::Error::Internal(e) => AppError::Internal(e).into(),
         }
     }
@@ -144,6 +145,7 @@ impl From<AppError> for ApiError {
             AppError::NotFound => not_found_error(),
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
             AppError::BadRequest(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+            AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
             AppError::Internal(e) => {
                 tracing::error!("api: {e:#}");
                 error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
@@ -324,9 +326,11 @@ fn number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Erro
     }
 }
 
+const MAX_PAGE: i64 = 100_000;
+
 impl Paging {
     fn page(&self) -> i64 {
-        self.page.unwrap_or(1).max(1)
+        self.page.unwrap_or(1).clamp(1, MAX_PAGE)
     }
 
     fn per_page(&self) -> i64 {
@@ -334,7 +338,7 @@ impl Paging {
     }
 
     fn offset(&self) -> i64 {
-        (self.page() - 1) * self.per_page()
+        self.page().saturating_sub(1).saturating_mul(self.per_page())
     }
 }
 
@@ -353,10 +357,10 @@ fn paged(state: &AppState, uri: &axum::http::Uri, paging: &Paging, items: Vec<Va
     };
     let mut links = Vec::new();
     if more {
-        links.push(link(paging.page() + 1, "next"));
+        links.push(link(paging.page().saturating_add(1), "next"));
     }
     if paging.page() > 1 {
-        links.push(link(paging.page() - 1, "prev"));
+        links.push(link(paging.page().saturating_sub(1), "prev"));
     }
     if !links.is_empty()
         && let Ok(v) = HeaderValue::from_str(&links.join(", "))
@@ -368,10 +372,10 @@ fn paged(state: &AppState, uri: &axum::http::Uri, paging: &Paging, items: Vec<Va
 
 /// Pages a fully loaded list.
 fn page_of<T>(items: Vec<T>, paging: &Paging) -> (Vec<T>, bool) {
-    let total = items.len() as i64;
-    let start = paging.offset().min(total) as usize;
-    let end = (paging.offset() + paging.per_page()).min(total) as usize;
-    let more = (end as i64) < total;
+    let total = items.len();
+    let start = usize::try_from(paging.offset()).unwrap_or(usize::MAX).min(total);
+    let end = start.saturating_add(paging.per_page() as usize).min(total);
+    let more = end < total;
     let mut items = items;
     (items.drain(start..end).collect(), more)
 }
@@ -391,8 +395,9 @@ async fn index(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn version() -> Json<Value> {
-    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+async fn version(caller: Caller) -> ApiResult<Json<Value>> {
+    caller.user()?;
+    Ok(Json(json!({ "version": env!("CARGO_PKG_VERSION") })))
 }
 
 fn user_value(state: &AppState, u: &User) -> Value {
@@ -464,6 +469,14 @@ async fn admin_of(state: &AppState, caller: &Caller, owner: &str, name: &str) ->
     Ok(repo)
 }
 
+async fn admin_of_writable(state: &AppState, caller: &Caller, owner: &str, name: &str) -> ApiResult<Repo> {
+    let repo = admin_of(state, caller, owner, name).await?;
+    if repo.is_archived() {
+        return Err(error(StatusCode::FORBIDDEN, "This repository is archived, so it’s read-only"));
+    }
+    Ok(repo)
+}
+
 async fn deploy_keys(
     State(state): State<AppState>,
     caller: Caller,
@@ -499,8 +512,8 @@ async fn add_deploy_key(
     Path((owner, name)): Path<(String, String)>,
     Body(body): Body<NewDeployKey>,
 ) -> ApiResult {
-    let repo = admin_of(&state, &caller, &owner, &name).await?;
-    let user = caller.writer()?;
+    let repo = admin_of_writable(&state, &caller, &owner, &name).await?;
+    let user = caller.key_manager()?;
     let key = state.core.add_deploy_key(&repo, user, &body.title, &body.key, body.read_only == Some(false)).await?;
     Ok((StatusCode::CREATED, Json(deploy_key_value(&state, &repo, &key))).into_response())
 }
@@ -510,8 +523,8 @@ async fn delete_deploy_key(
     caller: Caller,
     Path((owner, name, id)): Path<(String, String, i64)>,
 ) -> ApiResult<StatusCode> {
-    let repo = admin_of(&state, &caller, &owner, &name).await?;
-    caller.writer()?;
+    let repo = admin_of_writable(&state, &caller, &owner, &name).await?;
+    caller.key_manager()?;
     state.core.delete_deploy_key(repo.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -589,22 +602,33 @@ async fn add_profile(state: &AppState, u: &User, v: &mut Value) -> ApiResult<()>
 // Repositories
 // ---------------------------------------------------------------------------
 
-async fn repo_value(state: &AppState, r: &Repo) -> ApiResult<Value> {
+async fn repo_value_with_mirror(state: &AppState, r: &Repo, mirror: Option<&keel_core::Mirror>) -> ApiResult<Value> {
     let mut v = state.core.repo_json(r);
     let default = crate::repo::with_git(state, r, |g| Ok(g.default_branch()?)).await?;
     v["default_branch"] = json!(default);
-    let mirror = state.core.mirror(r.id).await?;
-    v["mirror_url"] = json!(mirror.as_ref().map(|m| &m.url));
+    v["mirror_url"] = json!(mirror.map(|m| &m.url));
     v["mirror_synced_at"] = mirror.and_then(|m| m.synced_at).map_or(Value::Null, json_time);
     Ok(v)
 }
 
+async fn repo_value(state: &AppState, r: &Repo) -> ApiResult<Value> {
+    let mirror = state.core.mirror(r.id).await?;
+    repo_value_with_mirror(state, r, mirror.as_ref()).await
+}
+
+async fn repo_values(state: &AppState, repos: &[Repo]) -> ApiResult<Vec<Value>> {
+    let ids: Vec<i64> = repos.iter().map(|r| r.id).collect();
+    let mirrors = state.core.mirrors_by_repo_ids(&ids).await?;
+    let mut out = Vec::with_capacity(repos.len());
+    for r in repos {
+        out.push(repo_value_with_mirror(state, r, mirrors.get(&r.id)).await?);
+    }
+    Ok(out)
+}
+
 async fn repo_list(state: &AppState, repos: Vec<Repo>, paging: &Paging, uri: &axum::http::Uri) -> ApiResult {
     let (repos, more) = page_of(repos, paging);
-    let mut out = Vec::new();
-    for r in &repos {
-        out.push(repo_value(state, r).await?);
-    }
+    let out = repo_values(state, &repos).await?;
     Ok(paged(state, uri, paging, out, more))
 }
 
@@ -889,10 +913,7 @@ async fn search_repos(State(state): State<AppState>, caller: Caller, Q(q): Q<Rep
     let query = keel_core::ExploreQuery { text: words.join(" "), topic, sort, archived };
     let (repos, total) =
         state.core.explore(caller.user.as_ref(), &query, q.paging.offset(), q.paging.per_page()).await?;
-    let mut items = Vec::new();
-    for r in &repos {
-        items.push(repo_value(&state, r).await?);
-    }
+    let items = repo_values(&state, &repos).await?;
     Ok(Json(json!({ "total_count": total, "incomplete_results": false, "items": items })))
 }
 
@@ -1515,7 +1536,11 @@ async fn issue_list(state: &AppState, caller: &Caller, owner: &str, name: &str, 
     list.truncate(limit as usize);
     let mut items = Vec::new();
     for i in &list {
-        items.push(if pulls { state.core.pull_json(&r, i).await? } else { state.core.issue_json(&r, i).await? });
+        items.push(if pulls {
+            state.core.pull_json(&r, i, caller.user.as_ref()).await?
+        } else {
+            state.core.issue_json(&r, i).await?
+        });
     }
     Ok(paged(state, uri, &q.paging, items, more))
 }
@@ -1647,7 +1672,11 @@ async fn update_issue(
     }
     apply_triage(&state, &r, &i, user, access, body.triage).await?;
     let i = find_issue(&state, &r, number).await?;
-    Ok(Json(if i.is_pull { state.core.pull_json(&r, &i).await? } else { state.core.issue_json(&r, &i).await? }))
+    Ok(Json(if i.is_pull {
+        state.core.pull_json(&r, &i, caller.user.as_ref()).await?
+    } else {
+        state.core.issue_json(&r, &i).await?
+    }))
 }
 
 async fn comments(
@@ -1661,10 +1690,14 @@ async fn comments(
     let i = find_issue(&state, &r, number).await?;
     let all: Vec<_> = state.core.comments(i.id).await?.into_iter().filter(|c| c.kind == "comment").collect();
     let (list, more) = page_of(all, &paging);
+    let ids: Vec<i64> = list.iter().map(|c| c.id).collect();
+    let reactions = state.core.comment_reactions_json(i.id, &ids).await?;
     let mut items = Vec::with_capacity(list.len());
     for c in &list {
         let mut v = state.core.comment_json(&r, &i, c);
-        v["reactions"] = state.core.reactions_json(i.id, Some(c.id)).await?;
+        if let Some(rx) = reactions.get(&c.id) {
+            v["reactions"] = rx.clone();
+        }
         items.push(v);
     }
     Ok(paged(&state, &uri, &paging, items, more))
@@ -1939,7 +1972,7 @@ async fn pull(
 ) -> ApiResult<Json<Value>> {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_pull(&state, &r, number).await?;
-    let mut v = state.core.pull_json(&r, &i).await?;
+    let mut v = state.core.pull_json(&r, &i, caller.user.as_ref()).await?;
     if i.is_open()
         && let Some(p) = state.core.pull(i.id).await?
     {
@@ -1978,7 +2011,7 @@ async fn create_pull(
     let (head_repo, head) = crate::pulls::resolve_head(&related, &body.head)
         .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown head “{}”", body.head)))?;
     let i = state.core.create_pull(&r, user, &body.title, &body.body, &body.base, &head_repo, &head, body.draft).await?;
-    Ok((StatusCode::CREATED, Json(state.core.pull_json(&r, &i).await?)).into_response())
+    Ok((StatusCode::CREATED, Json(state.core.pull_json(&r, &i, Some(user)).await?)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1987,6 +2020,8 @@ pub struct NewReview {
     event: String,
     #[serde(default)]
     body: String,
+    /// Commit SHA the review was submitted against (rejected if the head moved).
+    commit_id: Option<String>,
 }
 
 async fn review(
@@ -1999,8 +2034,10 @@ async fn review(
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_pull(&state, &r, number).await?;
     let id = match body.event.to_ascii_uppercase().as_str() {
-        "APPROVE" => state.core.add_review(&i, user, Verdict::Approved, &body.body).await?,
-        "REQUEST_CHANGES" => state.core.add_review(&i, user, Verdict::ChangesRequested, &body.body).await?,
+        "APPROVE" => state.core.add_review(&i, user, Verdict::Approved, &body.body, body.commit_id.as_deref()).await?,
+        "REQUEST_CHANGES" => {
+            state.core.add_review(&i, user, Verdict::ChangesRequested, &body.body, body.commit_id.as_deref()).await?
+        }
         "COMMENT" => state.core.add_comment(&i, user, &body.body).await?,
         other => {
             return Err(error(
@@ -2027,6 +2064,8 @@ pub struct MergeRequest {
     merge_method: Option<String>,
     /// Delete the head branch afterwards (if the caller may).
     delete_branch: bool,
+    /// SHA that pull request head must match to allow merge.
+    sha: Option<String>,
 }
 
 async fn merge(
@@ -2049,7 +2088,7 @@ async fn merge(
     let Some(style) = keel_core::parse_style(method) else {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown merge_method “{method}”: use merge, squash or rebase")));
     };
-    match state.core.merge_pull(&r, &i, user, style, body.delete_branch).await {
+    match state.core.merge_pull(&r, &i, user, style, body.delete_branch, body.sha.as_deref()).await {
         Ok(sha) => Ok(Json(json!({ "sha": sha.to_string(), "merged": true, "message": "Pull request merged" }))),
         // GitHub answers 405 for pull requests that can't be merged.
         Err(keel_core::Error::Invalid(msg)) => Err(error(StatusCode::METHOD_NOT_ALLOWED, msg)),
@@ -2234,20 +2273,15 @@ async fn upload_asset(
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
     let stream = futures_util::StreamExt::map(body.into_data_stream(), |c| c.map_err(|e| e.to_string()));
     let room = state.core.storage_room(r.owner_id).await?;
-    let (tmp, size) = crate::releases::receive_upload(&state, room, Box::pin(stream))
+    let (mut tmp, size) = crate::releases::receive_upload(&state, room, Box::pin(stream))
         .await?
         .map_err(|msg| error(StatusCode::PAYLOAD_TOO_LARGE, msg))?;
-    match state.core.add_release_asset(&rel, user, &q.name, content_type, &tmp, size).await {
-        Ok(_) => {
-            let rel_json = state.core.release_json(&r, &rel).await?;
-            let asset = rel_json["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == q.name.trim()).cloned());
-            Ok((StatusCode::CREATED, Json(asset.unwrap_or(Value::Null))).into_response())
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            Err(e.into())
-        }
-    }
+    state.core.check_repo_storage(r.id, size).await?;
+    state.core.add_release_asset(&rel, user, &q.name, content_type, tmp.path(), size).await?;
+    tmp.persist();
+    let rel_json = state.core.release_json(&r, &rel).await?;
+    let asset = rel_json["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == q.name.trim()).cloned());
+    Ok((StatusCode::CREATED, Json(asset.unwrap_or(Value::Null))).into_response())
 }
 
 async fn delete_asset(
@@ -2262,4 +2296,22 @@ async fn delete_asset(
     let rel = find_release(&state, &r, access, release_id).await?;
     state.core.delete_release_asset(&rel, asset).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_never_overflows() {
+        let p = Paging { page: Some(i64::MAX), per_page: Some(i64::MAX) };
+        assert_eq!(p.page(), MAX_PAGE);
+        assert_eq!(p.per_page(), 100);
+        assert_eq!(p.offset(), (MAX_PAGE - 1) * 100);
+        let (sliced, more) = page_of(vec![1, 2, 3], &p);
+        assert!(sliced.is_empty());
+        assert!(!more);
+        let p2 = Paging { page: Some(-5), per_page: Some(0) };
+        assert_eq!((p2.page(), p2.per_page(), p2.offset()), (1, 1, 0));
+    }
 }

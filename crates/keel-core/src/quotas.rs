@@ -41,12 +41,12 @@ impl Core {
 
     /// Errors when `creator` may not create another organization. With a
     /// repository limit, organizations would otherwise multiply it.
-    pub(crate) async fn check_org_limit(&self, creator: &User) -> Result<()> {
+    pub(crate) async fn check_org_limit_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, creator: &User) -> Result<()> {
         let Some(max) = self.config.max_repos.filter(|_| !creator.is_admin) else { return Ok(()) };
         let (count,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM org_members WHERE user_id = ?1 AND role = 'owner'")
                 .bind(creator.id)
-                .fetch_one(&self.db)
+                .fetch_one(db)
                 .await?;
         if count as u64 >= max {
             return invalid(format!("You already own {max} organizations, the most this server allows."));

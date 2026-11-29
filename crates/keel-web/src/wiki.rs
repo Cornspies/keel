@@ -155,6 +155,17 @@ pub async fn show(
     show_page(&state, viewer, &repo, access, content, rev.is_some()).await
 }
 
+async fn render_cached_wiki(state: &AppState, commit: Oid, cache_key: String, text: String, base: String, raw: String) -> AppResult<String> {
+    let key = (commit, cache_key);
+    if let Some(hit) = state.wiki_html.get(&key) {
+        return Ok((*hit).clone());
+    }
+    let rendered = tokio::task::spawn_blocking(move || wiki_markdown(&text, &base, &raw)).await?;
+    let arc = std::sync::Arc::new(rendered.clone());
+    state.wiki_html.insert(key, arc);
+    Ok(rendered)
+}
+
 async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: Access, content: WikiContent, old: bool) -> AppResult {
     let b = base(repo);
     let raw = format!("{b}/_raw");
@@ -163,7 +174,8 @@ async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: 
     if !content.page.is_special() {
         for (slot, special) in around.iter_mut().zip(keel_core::WIKI_SPECIAL) {
             if let Some(c) = state.core.wiki_page(repo.id, special, rev).await? {
-                *slot = wiki_markdown(&c.text, &b, &raw);
+                let key = format!("{}:{b}", c.page.path);
+                *slot = render_cached_wiki(state, c.commit, key, c.text, b.clone(), raw.clone()).await?;
             }
         }
     }
@@ -173,11 +185,13 @@ async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: 
         Some(c) => (c.author.name.clone(), relative_time(c.author.time), datetime(c.author.time)),
         None => Default::default(),
     };
+    let page_key = format!("{}:{b}", content.page.path);
+    let html_body = render_cached_wiki(state, content.commit, page_key, content.text, b, raw).await?;
     html(PageView {
         wiki: nav(state, repo, access, &content.page.name).await?,
         repo: repo_view(state, repo, access, viewer.as_ref()).await?,
         page: Page::new(state, viewer, format!("{title} · {}/{} wiki", repo.owner, repo.name)),
-        html: wiki_markdown(&content.text, &b, &raw),
+        html: html_body,
         url: page_url(repo, &content.page.name),
         old_rev: rev.map(|r| r.to_string()[..7].to_owned()),
         title,
@@ -254,10 +268,10 @@ pub async fn history(
     Query(q): Query<HistoryQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
-    let page_no = q.page.unwrap_or(1).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let (found, mut log) = state
         .core
-        .wiki_history(repo.id, &wanted(&page), (page_no - 1) * HISTORY_PAGE, HISTORY_PAGE + 1)
+        .wiki_history(repo.id, &wanted(&page), page_no.saturating_sub(1).saturating_mul(HISTORY_PAGE), HISTORY_PAGE + 1)
         .await?
         .ok_or(AppError::NotFound)?;
     let more = log.len() > HISTORY_PAGE;

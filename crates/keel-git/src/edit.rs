@@ -178,11 +178,19 @@ impl GitRepo {
         if trees.is_empty() {
             return Ok(());
         }
-        let mut buf = git2::Buf::new();
-        pack.write_buf(&mut buf)?;
         let odb = self.repo.odb()?;
         let mut writer = odb.packwriter()?;
-        std::io::Write::write_all(&mut writer, &buf)?;
+        let mut write_err: Option<std::io::Error> = None;
+        pack.foreach(|chunk| match std::io::Write::write_all(&mut writer, chunk) {
+            Ok(()) => true,
+            Err(e) => {
+                write_err = Some(e);
+                false
+            }
+        })?;
+        if let Some(e) = write_err {
+            return Err(e.into());
+        }
         writer.commit()?;
         let sig = git2::Signature::now(who.name, who.email)?;
         for (branch, tree) in trees {

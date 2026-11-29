@@ -4,6 +4,9 @@ use git2::Oid;
 
 use crate::{GitRepo, Result};
 
+/// Largest commit signature block read for verification.
+pub const MAX_SIGNATURE_BYTES: usize = 32 * 1024;
+
 /// A signed commit's signature and what it signs.
 #[derive(Clone, Debug)]
 pub struct SignedCommit {
@@ -26,11 +29,21 @@ impl GitRepo {
                 Err(e) => return Err(e.into()),
             };
             let commit = self.repo.find_commit(id)?;
+            let committer_email = String::from_utf8_lossy(commit.committer().email_bytes()).into_owned();
+            if signature.len() > MAX_SIGNATURE_BYTES {
+                out.push(SignedCommit {
+                    id,
+                    signature: Vec::new(),
+                    payload: Vec::new(),
+                    committer_email,
+                });
+                continue;
+            }
             out.push(SignedCommit {
                 id,
                 signature: signature.to_vec(),
                 payload: payload.to_vec(),
-                committer_email: String::from_utf8_lossy(commit.committer().email_bytes()).into_owned(),
+                committer_email,
             });
         }
         Ok(out)

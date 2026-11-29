@@ -196,12 +196,12 @@ impl Core {
     }
 
     /// Enabled administrators other than `user_id`.
-    async fn other_admins(&self, user_id: i64) -> Result<i64> {
+    async fn other_admins_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, user_id: i64) -> Result<i64> {
         let (n,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM users WHERE kind = 'user' AND is_admin AND disabled_at IS NULL AND id != ?1",
         )
         .bind(user_id)
-        .fetch_one(&self.db)
+        .fetch_one(db)
         .await?;
         Ok(n)
     }
@@ -212,14 +212,22 @@ impl Core {
         if user.is_org() {
             return invalid("Organizations can't be administrators.");
         }
-        if !admin && self.other_admins(user.id).await? == 0 {
+        let mut tx = self.write_tx().await?;
+        if !admin && self.other_admins_in(&mut *tx, user.id).await? == 0 {
             return invalid("The site needs at least one administrator.");
         }
         sqlx::query("UPDATE users SET is_admin = ?2 WHERE id = ?1")
             .bind(user.id)
             .bind(admin)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        if !admin {
+            sqlx::query("UPDATE access_tokens SET site_admin = 0 WHERE user_id = ?1")
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -228,13 +236,13 @@ impl Core {
         if disabled && actor.id == user.id {
             return invalid("You can't disable your own account.");
         }
-        if disabled && self.other_admins(user.id).await? == 0 {
-            return invalid("The site needs at least one administrator.");
-        }
         if user.is_org() {
             return invalid("Organizations can't be disabled.");
         }
         let mut tx = self.write_tx().await?;
+        if disabled && self.other_admins_in(&mut *tx, user.id).await? == 0 {
+            return invalid("The site needs at least one administrator.");
+        }
         sqlx::query("UPDATE users SET disabled_at = ?2 WHERE id = ?1")
             .bind(user.id)
             .bind(disabled.then(now))
@@ -242,6 +250,12 @@ impl Core {
             .await?;
         if disabled {
             sqlx::query("DELETE FROM sessions WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM email_tokens WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM login_challenges WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1")
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -257,6 +271,7 @@ impl Core {
         if user.is_org() {
             return invalid("Delete organizations from their settings.");
         }
+        let mut tx = self.write_tx().await?;
         let (repos, sole_owner): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM repositories WHERE owner_id = ?1),
                     (SELECT COUNT(*) FROM org_members m WHERE m.user_id = ?1 AND m.role = 'owner'
@@ -264,7 +279,7 @@ impl Core {
                                        AND o.role = 'owner' AND o.user_id != ?1))",
         )
         .bind(user.id)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
         if repos > 0 {
             return invalid(format!("{} owns {repos} repositories; delete those first.", user.username));
@@ -272,10 +287,11 @@ impl Core {
         if sole_owner > 0 {
             return invalid(format!("{} is the only owner of an organization; add another owner first.", user.username));
         }
-        if self.other_admins(user.id).await? == 0 {
+        if self.other_admins_in(&mut *tx, user.id).await? == 0 {
             return invalid("The site needs at least one administrator.");
         }
-        sqlx::query("DELETE FROM users WHERE id = ?1").bind(user.id).execute(&self.db).await?;
+        sqlx::query("DELETE FROM users WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 }

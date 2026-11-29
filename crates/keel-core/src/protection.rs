@@ -276,6 +276,17 @@ impl Core {
     /// current head commit (for discarding stale reviews).
     pub async fn merge_check(&self, repo: &Repo, issue: &Issue, pull: &PullRequest, head: Option<&str>) -> Result<MergeCheck> {
         let rule = self.branch_rule(repo.id, &pull.base_ref).await?;
+        self.merge_check_with(repo, issue, head, rule, None).await
+    }
+
+    pub async fn merge_check_with(
+        &self,
+        repo: &Repo,
+        issue: &Issue,
+        head: Option<&str>,
+        rule: Option<BranchRule>,
+        preloaded_statuses: Option<&[crate::CommitStatus]>,
+    ) -> Result<MergeCheck> {
         let reviews: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
             "SELECT c.author_id, u.username, c.kind, c.commit_id FROM comments c JOIN users u ON u.id = c.author_id
              WHERE c.id IN (SELECT MAX(id) FROM comments
@@ -291,9 +302,16 @@ impl Core {
         let checks = if required.is_empty() {
             Vec::new()
         } else {
-            let statuses = match head {
-                Some(head) => self.statuses(repo.id, head).await?,
-                None => Vec::new(),
+            let fetched;
+            let statuses: &[crate::CommitStatus] = match preloaded_statuses {
+                Some(s) => s,
+                None => {
+                    fetched = match head {
+                        Some(head) => self.statuses(repo.id, head).await?,
+                        None => Vec::new(),
+                    };
+                    &fetched
+                }
             };
             required
                 .into_iter()
@@ -308,7 +326,7 @@ impl Core {
             if dismiss_stale && commit.as_deref() != head {
                 continue;
             }
-            let Some(user) = self.user_by_id(user_id).await? else { continue };
+            let Some(user) = self.user_by_id(user_id).await?.filter(|u| !u.disabled) else { continue };
             if issue.is_author(&user) || self.access(repo, Some(&user)).await? < Access::Write {
                 continue;
             }
@@ -328,21 +346,69 @@ impl Core {
         let Some(rule) = self.branch_rule(repo_id, branch).await? else { return Ok(true) };
         Ok(if delete { may_delete(&rule) } else { via_pull || !rule.require_pull })
     }
+}
 
+#[derive(Serialize, Deserialize)]
+struct HookRule {
+    pattern: String,
+    #[serde(default)]
+    require_pull: bool,
+    #[serde(default)]
+    allow_force_push: bool,
+    #[serde(default)]
+    require_signed: bool,
+}
+
+impl From<&BranchRule> for HookRule {
+    fn from(r: &BranchRule) -> Self {
+        Self {
+            pattern: r.pattern.clone(),
+            require_pull: r.require_pull,
+            allow_force_push: r.allow_force_push,
+            require_signed: r.require_signed,
+        }
+    }
+}
+
+impl From<HookRule> for BranchRule {
+    fn from(r: HookRule) -> Self {
+        Self {
+            id: 0,
+            pattern: r.pattern,
+            require_pull: r.require_pull,
+            required_approvals: 0,
+            dismiss_stale: false,
+            allow_force_push: r.allow_force_push,
+            required_checks: String::new(),
+            require_signed: r.require_signed,
+        }
+    }
+}
+
+impl Core {
     /// Settings for `git receive-pack` into `repo_id` so the hook enforces
     /// its branch rules: environment variables to set. Without rules, only
-    /// the push limits (see `push_limits_env`).
+    /// the push limits (see `push_limits_env_with_room`).
     pub async fn receive_pack_env(&self, repo_id: i64) -> Result<Vec<(String, String)>> {
+        let owner_id: Option<(i64,)> = sqlx::query_as("SELECT owner_id FROM repositories WHERE id = ?1")
+            .bind(repo_id)
+            .fetch_optional(&self.db)
+            .await?;
+        let room = match owner_id {
+            Some((oid,)) => self.storage_room(oid).await?,
+            None => None,
+        };
         let rules = self.branch_rules(repo_id).await?;
         if rules.is_empty() {
-            return Ok(self.push_limits_env(&[]));
+            return Ok(self.push_limits_env_with_room(room, &[]));
         }
         let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
+        let hook_rules: Vec<HookRule> = rules.iter().map(HookRule::from).collect();
         let mut env = vec![
-            (RULES_ENV.into(), serde_json::to_string(&rules).map_err(anyhow::Error::from)?),
+            (RULES_ENV.into(), serde_json::to_string(&hook_rules).map_err(anyhow::Error::from)?),
             (EXE_ENV.into(), exe.to_string_lossy().into_owned()),
         ];
-        env.extend(self.push_limits_env(&[]));
+        env.extend(self.push_limits_env_with_room(room, &[]));
         if rules.iter().any(|r| r.require_signed) {
             env.push((DATA_ENV.into(), self.config.data_dir.to_string_lossy().into_owned()));
             if !self.mail_enabled() {
@@ -352,12 +418,17 @@ impl Core {
         Ok(env)
     }
 
-    /// Environment for any `git receive-pack`: the push size limit, keel's
-    /// hooks instead of the repository's (whose `pre-receive` only checks
-    /// rules if they're given), and `extra` settings, as `-c key=value`
-    /// options in the environment (git 2.31+).
-    pub(crate) fn push_limits_env(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
-        let limit = self.config.max_push_bytes.to_string();
+    /// Environment for any `git receive-pack`: the push size limit (clamped to
+    /// remaining storage room), keel's hooks instead of the repository's (whose
+    /// `pre-receive` only checks rules if they're given), and `extra` settings,
+    /// as `-c key=value` options in the environment (git 2.31+).
+    pub(crate) fn push_limits_env_with_room(&self, room: Option<u64>, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        // Git treats `receive.maxInputSize = 0` as unlimited, so keep at least 1.
+        let clamped = match room {
+            Some(r) => self.config.max_push_bytes.min(r).max(1),
+            None => self.config.max_push_bytes,
+        };
+        let limit = clamped.to_string();
         let hooks = self.config.hooks_dir().to_string_lossy().into_owned();
         let config: Vec<(&str, &str)> = [("receive.maxInputSize", limit.as_str()), ("core.hooksPath", hooks.as_str())]
             .into_iter()
@@ -441,8 +512,8 @@ pub fn check_update(
 /// Returns the exit code.
 pub fn pre_receive() -> i32 {
     let rules: Vec<BranchRule> = match std::env::var(RULES_ENV) {
-        Ok(json) => match serde_json::from_str(&json) {
-            Ok(rules) => rules,
+        Ok(json) => match serde_json::from_str::<Vec<HookRule>>(&json) {
+            Ok(rules) => rules.into_iter().map(BranchRule::from).collect(),
             Err(e) => {
                 eprintln!("keel: bad branch rules: {e}");
                 return 1;
@@ -673,7 +744,7 @@ mod tests {
         assert!(!core.may_update_branch(repo.id, "main", true, true).await.unwrap());
         assert!(core.may_update_branch(repo.id, "topic", false, true).await.unwrap());
         let env = core.receive_pack_env(repo.id).await.unwrap();
-        assert!(env.iter().any(|(k, v)| k == RULES_ENV && v.contains("\"main\"")));
+        assert!(env.iter().any(|(k, v)| k == RULES_ENV && v.contains("\"main\"") && !v.contains("required_checks")));
         assert_eq!(value_of(&env, "core.hooksPath"), Some(hooks));
         let set = env.iter().filter(|(k, v)| k.starts_with("GIT_CONFIG_KEY_") && v == "core.hooksPath").count();
         assert_eq!(set, 1, "set once");
@@ -691,7 +762,7 @@ mod tests {
         let review = |user, verdict, commit: &'static str| {
             let (core, issue) = (core.clone(), issue.clone());
             async move {
-                let id = core.add_review(&issue, &user, verdict, "").await.unwrap();
+                let id = core.add_review(&issue, &user, verdict, "", None).await.unwrap();
                 sqlx::query("UPDATE comments SET commit_id = ?2 WHERE id = ?1")
                     .bind(id)
                     .bind(commit)
@@ -736,5 +807,25 @@ mod tests {
         let env = core.receive_pack_env(repo.id).await.unwrap();
         assert!(!env.iter().any(|(k, _)| k == RULES_ENV), "no rules, no hook");
         assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "receive.maxInputSize"), "but a size limit");
+
+        // Remaining storage quota clamps receive.maxInputSize (minimum 1 so 0 never disables the limit).
+        let (q_core, _qdir) = {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                data_dir: dir.path().to_path_buf(),
+                max_push_bytes: 10_000,
+                quota_bytes: Some(5_000),
+                ..Config::default()
+            };
+            (Core::open(cfg).await.unwrap(), dir)
+        };
+        let _qadmin = q_core.register("qadmin", "qadmin@example.com", "password1").await.unwrap();
+        let owner = q_core.register("owner", "owner@example.com", "password1").await.unwrap();
+        let qrepo = q_core.create_repo(&owner, "capped", "", false).await.unwrap();
+        let qenv = q_core.receive_pack_env(qrepo.id).await.unwrap();
+        assert_eq!(value_of(&qenv, "receive.maxInputSize").as_deref(), Some("5000"));
+        q_core.lfs_link(qrepo.id, &"a".repeat(64), 6_000).await.unwrap();
+        let zero_room_env = q_core.receive_pack_env(qrepo.id).await.unwrap();
+        assert_eq!(value_of(&zero_room_env, "receive.maxInputSize").as_deref(), Some("1"));
     }
 }

@@ -248,6 +248,9 @@ impl Core {
         options: ImportOptions,
     ) -> Result<Repo> {
         self.check_mirror_host(&parse_mirror_url(&source.git_url)?).await?;
+        if source.api_url != source.git_url {
+            self.check_mirror_host(&parse_mirror_url(&source.api_url)?).await?;
+        }
         self.check_storage(owner.id, 1).await?;
         let repo = self.create_repo(owner, name, description, is_private).await?;
         sqlx::query(

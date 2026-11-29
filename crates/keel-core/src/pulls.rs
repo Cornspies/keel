@@ -32,6 +32,8 @@ pub struct PullRequest {
     pub auto_merge_style: String,
     /// Delete the head branch after auto-merging.
     pub auto_merge_delete: bool,
+    /// Head commit SHA when auto-merge was enabled.
+    pub auto_merge_head: Option<String>,
 }
 
 impl PullRequest {
@@ -95,6 +97,7 @@ impl Core {
         head_ref: &str,
         draft: bool,
     ) -> Result<Issue> {
+        crate::issues::validate(title, body)?;
         if !related(repo, head_repo) || self.access(head_repo, Some(author)).await? == Access::None {
             return Err(Error::NotFound);
         }
@@ -115,6 +118,9 @@ impl Core {
         if !cross && base_ref == head_ref {
             return invalid("Choose two different branches.");
         }
+        if let Some(n) = self.open_pull_between(repo.id, base_ref, head_repo.id, head_ref).await? {
+            return invalid(format!("Pull request #{n} for these branches is already open."));
+        }
         let b = base_ref.to_owned();
         let base = self.git(repo.id, move |g| Ok(g.branch_tip(&b))).await?;
         let h = head_ref.to_owned();
@@ -122,9 +128,6 @@ impl Core {
         let (Some(base), Some(head)) = (base, head) else {
             return invalid("Both branches must exist.");
         };
-        if let Some(n) = self.open_pull_between(repo.id, base_ref, head_repo.id, head_ref).await? {
-            return invalid(format!("Pull request #{n} for these branches is already open."));
-        }
 
         // A fork's commits are fetched into the base repository, under a
         // temporary ref until the pull request has a number.
@@ -212,7 +215,7 @@ impl Core {
             "SELECT p.issue_id, p.base_ref, p.head_ref, p.head_repo_id,
                 hu.username || '/' || hr.name AS head_repo,
                 p.base_commit, p.head_commit, p.merge_commit, u.username AS merged_by, p.merged_at,
-                p.is_draft, au.username AS auto_merge_by, p.auto_merge_style, p.auto_merge_delete
+                p.is_draft, au.username AS auto_merge_by, p.auto_merge_style, p.auto_merge_delete, p.auto_merge_head
              FROM pull_requests p
              LEFT JOIN users u ON u.id = p.merged_by
              LEFT JOIN users au ON au.id = p.auto_merge_by
@@ -287,7 +290,7 @@ impl Core {
             return Ok(false);
         }
         let author = match issue.author_id {
-            Some(id) => self.user_by_id(id).await?,
+            Some(id) => self.user_by_id(id).await?.filter(|u| !u.disabled),
             None => None,
         };
         Ok(self.access(&head, author.as_ref()).await? >= Access::Read)
@@ -316,7 +319,9 @@ impl Core {
         }
         sqlx::query(
             "UPDATE pull_requests SET base_commit = COALESCE(?2, base_commit), head_commit = ?3,
-                merge_commit = ?4, merged_by = ?5, merged_at = ?6 WHERE issue_id = ?1",
+                merge_commit = ?4, merged_by = ?5, merged_at = ?6,
+                auto_merge_by = NULL, auto_merge_head = NULL
+             WHERE issue_id = ?1",
         )
         .bind(issue.id)
         .bind(base_commit.map(|c| c.to_string()))
@@ -338,9 +343,15 @@ impl Core {
     /// (merged outside keel, e.g. with `git push`).
     pub async fn sync_pulls(&self, repo_id: i64, pusher: Option<i64>) -> Result<()> {
         let open: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT i.repo_id, i.number FROM issues i JOIN pull_requests p ON p.issue_id = i.id
+            "SELECT i.repo_id, i.number FROM issues i
+             JOIN pull_requests p ON p.issue_id = i.id
              JOIN repositories r ON r.id = i.repo_id
-             WHERE i.state = 'open' AND (i.repo_id = ?1 OR p.head_repo_id = ?1) AND r.archived_at IS NULL",
+             WHERE i.state = 'open' AND i.repo_id = ?1 AND r.archived_at IS NULL
+             UNION
+             SELECT i.repo_id, i.number FROM issues i
+             JOIN pull_requests p ON p.issue_id = i.id
+             JOIN repositories r ON r.id = i.repo_id
+             WHERE i.state = 'open' AND p.head_repo_id = ?1 AND r.archived_at IS NULL",
         )
         .bind(repo_id)
         .fetch_all(&self.db)
@@ -355,9 +366,16 @@ impl Core {
             let (Some(base), Some(head)) = self.pull_tips(&issue, &pull).await? else {
                 continue;
             };
-            if pinned.is_some_and(|p| p != head) {
+            let head_str = head.to_string();
+            let head_changed = pinned.is_some_and(|p| p != head);
+            if head_changed {
                 let action = IssueAction::Synchronized;
                 self.record(Activity::Issue { issue_id: issue.id, actor: pusher, action }).await;
+            }
+            if pull.auto_merge_by.is_some()
+                && (head_changed || pull.auto_merge_head.as_deref() != Some(head_str.as_str()))
+            {
+                self.stop_auto_merge(&issue, None).await?;
             }
             // Only a push to the base repository merges; a fork resetting
             // its branch to something already merged doesn't.
@@ -366,11 +384,14 @@ impl Core {
                 continue;
             }
             let merge_base = self.git(base_repo, move |g| g.merge_base(base, head)).await?;
-            sqlx::query("UPDATE pull_requests SET base_commit = ?2 WHERE issue_id = ?1")
-                .bind(issue.id)
-                .bind(merge_base.map(|c| c.to_string()))
-                .execute(&self.db)
-                .await?;
+            let new_base = merge_base.map(|c| c.to_string());
+            if new_base != pull.base_commit {
+                sqlx::query("UPDATE pull_requests SET base_commit = ?2 WHERE issue_id = ?1")
+                    .bind(issue.id)
+                    .bind(new_base)
+                    .execute(&self.db)
+                    .await?;
+            }
         }
         // New commits may have been what auto-merge waited for (a stale
         // review dismissed, conflicts resolved).
@@ -387,8 +408,17 @@ const SQUASH_LIST: usize = 250;
 impl Core {
     /// Merges an open pull request as `user` (who needs write access), if
     /// the base branch's rules allow it, and optionally deletes the head
-    /// branch (if `user` may). Returns the merge commit.
-    pub async fn merge_pull(&self, repo: &Repo, issue: &Issue, user: &User, style: MergeStyle, delete_branch: bool) -> Result<Oid> {
+    /// branch (if `user` may). When `expected_head` is given, rejects with
+    /// Conflict if new commits were pushed meanwhile. Returns the merge commit.
+    pub async fn merge_pull(
+        &self,
+        repo: &Repo,
+        issue: &Issue,
+        user: &User,
+        style: MergeStyle,
+        delete_branch: bool,
+        expected_head: Option<&str>,
+    ) -> Result<Oid> {
         if self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only people with write access can merge.");
         }
@@ -406,6 +436,11 @@ impl Core {
             return invalid("A branch is missing.");
         };
         let head_str = head.to_string();
+        if let Some(expected) = expected_head
+            && expected != head_str
+        {
+            return crate::conflict("New commits were pushed to this pull request. Reload and try again.");
+        }
         let check = self.merge_check(repo, issue, &pull, Some(&head_str)).await?;
         if let Some(blocked) = check.blocked() {
             return invalid(format!("{} is protected: {blocked}", pull.base_ref));
@@ -452,7 +487,7 @@ impl Core {
             Ok(Err(why)) => return invalid(format!("Couldn’t rebase: {why}. Merge or squash it instead.")),
             Err(Error::Internal(e)) => {
                 tracing::info!("merge of {}/{}#{number} failed: {e:#}", repo.owner, repo.name);
-                return invalid("Merging failed: the branches changed or conflict. Reload and try again.");
+                return crate::conflict("Merging failed: the branches changed or conflict. Reload and try again.");
             }
             Err(e) => return Err(e),
         };
@@ -579,7 +614,7 @@ mod tests {
         let feature = core.git(repo.id, |g| Ok(g.branch_tip("feature"))).await.unwrap().unwrap();
 
         let issue = core.create_pull(&repo, &bob, "Add b", "", "main", &repo, "feature", false).await.unwrap();
-        let tip = core.merge_pull(&repo, &issue, &ada, MergeStyle::Rebase, true).await.unwrap();
+        let tip = core.merge_pull(&repo, &issue, &ada, MergeStyle::Rebase, true, None).await.unwrap();
         let detail = core.git(repo.id, move |g| g.commit_detail(tip)).await.unwrap();
         assert_eq!(detail.parents, [main], "linear");
         assert_eq!(detail.commit.summary, "feature");
@@ -610,10 +645,12 @@ mod tests {
         };
         let plain = core.add_inline_comment(&issue, &bob, &anchor, "Hmm").await.unwrap();
         let plain = core.comment(issue.id, plain).await.unwrap().unwrap();
-        assert!(core.apply_suggestion(&issue, &plain, &ada).await.is_err(), "no suggestion");
+        assert!(core.apply_suggestion(&issue, &plain, &ada, None).await.is_err(), "no suggestion");
         let id = core.add_inline_comment(&issue, &bob, &anchor, "```suggestion\ntwo\n```").await.unwrap();
         let c = core.comment(issue.id, id).await.unwrap().unwrap();
-        assert!(core.apply_suggestion(&issue, &c, &bob).await.is_err(), "bob can't push");
+        let digest = crate::suggestion_digest(&c.body).unwrap();
+        assert!(matches!(core.apply_suggestion(&issue, &c, &ada, Some("wrong-digest")).await, Err(Error::Conflict(_))));
+        assert!(core.apply_suggestion(&issue, &c, &bob, Some(&digest)).await.is_err(), "bob can't push");
 
         core.save_branch_rule(repo.id, &crate::BranchRule {
             id: 0,
@@ -627,12 +664,12 @@ mod tests {
         })
         .await
         .unwrap();
-        let err = core.apply_suggestion(&issue, &c, &ada).await.unwrap_err();
+        let err = core.apply_suggestion(&issue, &c, &ada, Some(&digest)).await.unwrap_err();
         assert!(err.to_string().contains("protected"), "{err}");
         let rule = core.branch_rules(repo.id).await.unwrap()[0].id;
         core.delete_branch_rule(repo.id, rule).await.unwrap();
 
-        let commit = core.apply_suggestion(&issue, &c, &ada).await.unwrap();
+        let commit = core.apply_suggestion(&issue, &c, &ada, Some(&digest)).await.unwrap();
         let (new_tip, text) = core
             .git(repo.id, move |g| Ok((g.branch_tip("feature"), g.blob(commit, "b", usize::MAX)?.unwrap().data)))
             .await
@@ -640,7 +677,7 @@ mod tests {
         assert_eq!((new_tip, text.as_slice()), (Some(commit), &b"two"[..]));
         core.sync_pulls(repo.id, None).await.unwrap(); // after_push does this in the background
         assert_eq!(core.git(repo.id, |g| Ok(g.ref_tip("refs/pull/1/head"))).await.unwrap(), Some(commit));
-        let err = core.apply_suggestion(&issue, &c, &ada).await.unwrap_err();
+        let err = core.apply_suggestion(&issue, &c, &ada, None).await.unwrap_err();
         assert!(err.to_string().contains("changed"), "{err}");
     }
 
@@ -683,11 +720,11 @@ mod tests {
         let env = core.receive_pack_env(repo.id).await.unwrap();
         assert!(env.iter().any(|(k, _)| k == "KEEL_DATA_DIR"));
         let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
-        let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false).await.unwrap_err().to_string();
+        let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap_err().to_string();
         assert!(err.contains("main requires verified commits; not verified: "), "{err}");
         assert!(err.contains("(unsigned)"), "{err}");
         assert_eq!(tip("main").await.unwrap(), edited);
-        let squashed = core.merge_pull(&repo, &issue, &ada, MergeStyle::Squash, false).await.unwrap();
+        let squashed = core.merge_pull(&repo, &issue, &ada, MergeStyle::Squash, false, None).await.unwrap();
         assert!(verification(squashed).await.unwrap().verified);
         assert_eq!(core.unverified(repo.id, "main", edited, squashed).await.unwrap(), None);
     }
@@ -721,7 +758,7 @@ mod tests {
         core.sync_pulls(secret.id, Some(ada.id)).await.unwrap();
         assert_eq!(pinned().await.unwrap(), feature);
         assert_eq!(core.pull_tips(&issue, &pull).await.unwrap().1, None);
-        let merged = core.merge_pull(&fork, &issue, &bob, keel_git::MergeStyle::Merge, false).await;
+        let merged = core.merge_pull(&fork, &issue, &bob, keel_git::MergeStyle::Merge, false, None).await;
         assert!(merged.is_err());
         assert_eq!(pinned().await.unwrap(), feature);
     }
@@ -788,7 +825,7 @@ mod tests {
         git(&["push", "-q", core.repo_path(&fork).to_str().unwrap(), "lfs"]);
         let lfs_pull = core.create_pull(&repo, &bob, "Big", "", "main", &fork, "lfs", false).await.unwrap();
         assert_eq!(core.lfs_object(repo.id, &oid).await.unwrap(), None);
-        core.merge_pull(&repo, &lfs_pull, &ada, keel_git::MergeStyle::Merge, false).await.unwrap();
+        core.merge_pull(&repo, &lfs_pull, &ada, keel_git::MergeStyle::Merge, false, None).await.unwrap();
         assert_eq!(core.lfs_object(repo.id, &oid).await.unwrap(), Some(3));
 
         // Making the fork private keeps its new commits out of the public
@@ -802,9 +839,15 @@ mod tests {
         let pinned = |n: i64| core.git(repo.id, move |g| Ok(g.ref_tip(&pull_ref(n))));
         let before = pinned(open.number).await.unwrap();
         assert!(before.is_some());
-        assert_eq!(core.pull_json(&repo, &open).await.unwrap()["head"]["repo"]["full_name"], "bob/engine");
+        assert_eq!(core.pull_json(&repo, &open, None).await.unwrap()["head"]["repo"]["full_name"], "bob/engine");
         core.update_repo(fork.id, "", true).await.unwrap();
-        assert!(core.pull_json(&repo, &open).await.unwrap()["head"]["repo"].is_null(), "private now");
+        let anon_json = core.pull_json(&repo, &open, None).await.unwrap();
+        assert!(anon_json["head"]["repo"].is_null(), "private now");
+        assert_eq!(anon_json["head"]["label"], "unknown:topic", "private fork owner hidden");
+        assert_eq!(core.pull_json(&repo, &open, Some(&bob)).await.unwrap()["head"]["repo"]["full_name"], "bob/engine");
+        let eve_json = core.pull_json(&repo, &open, Some(&eve)).await.unwrap();
+        assert!(eve_json["head"]["repo"].is_null(), "eve has no access to bob's private fork");
+        assert_eq!(eve_json["head"]["label"], "unknown:topic");
         std::fs::write(work.path().join("c"), "4").unwrap();
         git(&["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-qam", "secret"]);
         git(&["push", "-q", core.repo_path(&fork).to_str().unwrap(), "topic"]);
@@ -824,5 +867,50 @@ mod tests {
         core.delete_repo(&fork).await.unwrap();
         let pull = core.pull(issue.id).await.unwrap().unwrap();
         assert_eq!((pull.head_repo_id, pull.head_label(&issue).as_str()), (None, "unknown:topic"));
+    }
+
+    #[tokio::test]
+    async fn head_checks_and_sync_disarm_automerge() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        let work = push_branches(&core, &repo);
+        let issue = core.create_pull(&repo, &ada, "Add b", "", "main", &repo, "feature", false).await.unwrap();
+        let head1 = core.git(repo.id, |g| Ok(g.branch_tip("feature"))).await.unwrap().unwrap().to_string();
+
+        assert!(matches!(core.add_review(&issue, &bob, crate::Verdict::Approved, "", Some("stale")).await, Err(Error::Conflict(_))));
+        assert!(matches!(core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, Some("stale")).await, Err(Error::Conflict(_))));
+        assert!(matches!(core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, Some("stale")).await, Err(Error::Conflict(_))));
+
+        core.save_branch_rule(repo.id, &crate::BranchRule {
+            id: 0,
+            pattern: "main".into(),
+            require_pull: true,
+            required_approvals: 0,
+            dismiss_stale: false,
+            allow_force_push: false,
+            required_checks: "ci".into(),
+            require_signed: false,
+        })
+        .await
+        .unwrap();
+        core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, Some(&head1)).await.unwrap();
+        assert_eq!(core.pull(issue.id).await.unwrap().unwrap().auto_merge_head.as_deref(), Some(head1.as_str()));
+
+        // Pushing a new commit disarms auto-merge on sync.
+        std::fs::write(work.path().join("b"), "2").unwrap();
+        for args in [
+            vec!["checkout", "-q", "feature"],
+            vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-qam", "second"],
+            vec!["push", "-q", core.repo_path(&repo).to_str().unwrap(), "feature"],
+        ] {
+            let out = Command::new("git").args(&args).current_dir(work.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+        }
+        core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
+        let pull = core.pull(issue.id).await.unwrap().unwrap();
+        assert_eq!((pull.auto_merge_by, pull.auto_merge_head), (None, None));
     }
 }

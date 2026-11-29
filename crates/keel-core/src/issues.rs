@@ -129,7 +129,7 @@ macro_rules! comment_select {
     };
 }
 
-fn validate(title: &str, body: &str) -> Result<()> {
+pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
     if title.trim().is_empty() || title.len() > MAX_TITLE {
         return invalid(format!("Titles are 1–{MAX_TITLE} characters."));
     }
@@ -357,13 +357,22 @@ impl Core {
         if issue.state == "merged" || issue.is_open() == open {
             return Ok(());
         }
+        let next_state = if open { "open" } else { "closed" };
         let mut tx = self.write_tx().await?;
-        sqlx::query("UPDATE issues SET state = ?2, closed_at = ?3 WHERE id = ?1")
-            .bind(issue.id)
-            .bind(if open { "open" } else { "closed" })
-            .bind((!open).then(now))
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "UPDATE issues SET state = ?2, closed_at = ?3 WHERE id = ?1 AND state != 'merged' AND state != ?2",
+        )
+        .bind(issue.id)
+        .bind(next_state)
+        .bind((!open).then(now))
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(());
+        }
+        if !open && issue.is_pull {
+            crate::auto_merge::clear_auto_merge(&mut tx, issue.id).await?;
+        }
         insert_comment(&mut tx, issue.id, Some(actor.id), if open { "reopened" } else { "closed" }, "").await?;
         tx.commit().await?;
         let action = if open { IssueAction::Reopened } else { IssueAction::Closed };

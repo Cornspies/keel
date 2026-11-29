@@ -30,7 +30,8 @@ impl GitRepo {
         if let Some(since) = since {
             cmd.arg(format!("^{since}"));
         }
-        let out = cmd.arg("--").output()?;
+        cmd.arg("--");
+        let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(60), 32 * 1024 * 1024, 256 * 1024)?;
         if !out.status.success() {
             return Err(Error::Other(format!("git log: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
@@ -51,12 +52,12 @@ impl GitRepo {
     /// out), via `git ls-tree`, which reads sizes from object headers
     /// without loading the files.
     pub fn file_sizes(&self, commit: Oid) -> Result<Vec<(String, u64)>> {
-        let out = crate::command()
-            .arg("--git-dir")
+        let mut cmd = crate::command();
+        cmd.arg("--git-dir")
             .arg(self.repo.path())
             .args(["ls-tree", "-r", "-l", "-z", "--full-tree"])
-            .arg(commit.to_string())
-            .output()?;
+            .arg(commit.to_string());
+        let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(60), 32 * 1024 * 1024, 256 * 1024)?;
         if !out.status.success() {
             return Err(Error::Other(format!("git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }

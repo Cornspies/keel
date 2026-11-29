@@ -21,7 +21,7 @@
     <article class="markdown comment-body">{{ c.body_html|safe }}</article>
     {% let r = c.reactions %}{% include "issues/reactions.html" %}
     {% if let Some(u) = c.apply_url %}{% if !t.outdated %}
-    <form method="post" action="{{ u }}" class="suggestion-apply"><button class="btn btn-small btn-primary" title="Commit this change to the pull request's branch">Apply suggestion</button></form>
+    <form method="post" action="{{ u }}" class="suggestion-apply"><input type="hidden" name="expected" value="{{ c.suggestion_digest }}"><button class="btn btn-small btn-primary" title="Commit this change to the pull request's branch">Apply suggestion</button></form>
     {% endif %}{% endif %}
   </div>
   {% endfor %}

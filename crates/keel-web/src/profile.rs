@@ -22,17 +22,17 @@ const AVATAR_MAX_AGE: &str = "public, max-age=300";
 /// names without an account, like deleted ones).
 pub async fn avatar(State(state): State<AppState>, Path(name): Path<String>, headers: HeaderMap) -> AppResult<Response> {
     let user = state.core.user_by_name(&name).await?;
-    let image = match &user {
-        Some(u) => state.core.avatar_image(u).await?,
-        None => None,
-    };
-    let etag = match (&image, &user) {
-        (Some(_), Some(u)) => format!("\"{}-{}\"", u.id, u.avatar_version),
+    let etag = match &user {
+        Some(u) if u.avatar_type.is_some() => format!("\"{}-{}\"", u.id, u.avatar_version),
         _ => format!("\"generated-{}\"", name.to_lowercase()),
     };
     if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
         return Ok(StatusCode::NOT_MODIFIED.into_response());
     }
+    let image = match &user {
+        Some(u) => state.core.avatar_image(u).await?,
+        None => None,
+    };
     let (content_type, body) = match image {
         Some((t, data)) => (t, data),
         None => ("image/svg+xml".to_owned(), keel_core::identicon(&name).into_bytes()),

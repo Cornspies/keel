@@ -12,7 +12,7 @@ use crate::{Core, Result};
 /// Upper bounds (seconds) of the request duration histogram's buckets.
 const BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Histogram {
     /// Observations at most each bucket's bound (not cumulative yet).
     buckets: [u64; 11],
@@ -20,11 +20,24 @@ struct Histogram {
     sum: f64,
 }
 
+fn normalize_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 /// What happened since the server started.
 pub struct Metrics {
     started: Instant,
-    /// (method, route, status) → requests.
-    http_requests: Mutex<BTreeMap<(String, String, u16), u64>>,
+    /// route → (method, status) → requests.
+    http_requests: Mutex<BTreeMap<String, BTreeMap<(&'static str, u16), u64>>>,
     /// route → duration histogram.
     http_durations: Mutex<BTreeMap<String, Histogram>>,
     /// (service, transport) → git operations.
@@ -52,9 +65,20 @@ impl Metrics {
     /// A finished HTTP request; `route` is the matched route pattern (not
     /// the path, which would make too many series).
     pub fn http_request(&self, method: &str, route: &str, status: u16, seconds: f64) {
-        *self.http_requests.lock().expect("metrics").entry((method.to_owned(), route.to_owned(), status)).or_default() += 1;
+        let method = normalize_method(method);
+        {
+            let mut requests = self.http_requests.lock().expect("metrics");
+            let by_route = match requests.get_mut(route) {
+                Some(m) => m,
+                None => requests.entry(route.to_owned()).or_default(),
+            };
+            *by_route.entry((method, status)).or_default() += 1;
+        }
         let mut durations = self.http_durations.lock().expect("metrics");
-        let h = durations.entry(route.to_owned()).or_default();
+        let h = match durations.get_mut(route) {
+            Some(h) => h,
+            None => durations.entry(route.to_owned()).or_default(),
+        };
         if let Some(i) = BUCKETS.iter().position(|b| seconds <= *b) {
             h.buckets[i] += 1;
         }
@@ -141,21 +165,31 @@ impl Core {
         metric("keel_lfs_files", "gauge", "Stored Git LFS files.", vec![format!(" {lfs_files}")]);
         metric("keel_lfs_stored_bytes", "gauge", "Size of the stored Git LFS files.", vec![format!(" {lfs_bytes}")]);
 
-        let requests = m.http_requests.lock().expect("metrics");
-        metric(
-            "keel_http_requests_total",
-            "counter",
-            "HTTP requests, by method, route and status.",
-            requests
-                .iter()
-                .map(|((method, route, status), n)| format!("{{method=\"{}\",route=\"{}\",status=\"{status}\"}} {n}", label(method), label(route)))
-                .collect(),
-        );
-        drop(requests);
-        let durations = m.http_durations.lock().expect("metrics");
+        let request_snapshot: Vec<(String, Vec<((&'static str, u16), u64)>)> = m
+            .http_requests
+            .lock()
+            .expect("metrics")
+            .iter()
+            .map(|(route, counts)| (route.clone(), counts.iter().map(|(&k, &v)| (k, v)).collect()))
+            .collect();
+        let mut req_lines = Vec::new();
+        for (route, counts) in &request_snapshot {
+            let route = label(route);
+            for ((method, status), n) in counts {
+                req_lines.push(format!("{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {n}"));
+            }
+        }
+        metric("keel_http_requests_total", "counter", "HTTP requests, by method, route and status.", req_lines);
+        let duration_snapshot: Vec<(String, Histogram)> = m
+            .http_durations
+            .lock()
+            .expect("metrics")
+            .iter()
+            .map(|(route, h)| (route.clone(), h.clone()))
+            .collect();
         let _ = writeln!(out, "# HELP keel_http_request_duration_seconds HTTP request durations, by route.");
         let _ = writeln!(out, "# TYPE keel_http_request_duration_seconds histogram");
-        for (route, h) in durations.iter() {
+        for (route, h) in &duration_snapshot {
             let route = label(route);
             let mut cumulative = 0;
             for (bound, n) in BUCKETS.iter().zip(h.buckets) {
@@ -166,7 +200,6 @@ impl Core {
             let _ = writeln!(out, "keel_http_request_duration_seconds_sum{{route=\"{route}\"}} {}", h.sum);
             let _ = writeln!(out, "keel_http_request_duration_seconds_count{{route=\"{route}\"}} {}", h.count);
         }
-        drop(durations);
         let mut metric = |name: &str, help: &str, lines: Vec<String>| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
             for l in lines {

@@ -564,10 +564,23 @@ impl Core {
         self.card_rows(project.id, None, Some(card_id)).await?.pop().ok_or(Error::NotFound)
     }
 
+    async fn ensure_card_issue_readable(&self, card: &CardRow, user: &User) -> Result<()> {
+        let Some(issue_id) = card.issue_id else {
+            return Ok(());
+        };
+        if let Some((_, repo)) = self.issue_by_id(issue_id).await?
+            && self.access(&repo, Some(user)).await? == crate::Access::None
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     /// Moves a card to `position` (clamped) of a column.
     pub async fn move_card(&self, project: &Project, card_id: i64, column_id: i64, position: i64, user: &User) -> Result<()> {
         self.ensure_board_writable(project).await?;
         let before = self.card_row(project, card_id).await?;
+        self.ensure_card_issue_readable(&before, user).await?;
         let from = self.column_of(project, before.column_id).await?;
         self.column_of(project, column_id).await?;
         let mut tx = self.write_tx().await?;
@@ -602,6 +615,7 @@ impl Core {
     pub async fn delete_card(&self, project: &Project, card_id: i64, user: &User) -> Result<()> {
         self.ensure_board_writable(project).await?;
         let card = self.card_row(project, card_id).await?;
+        self.ensure_card_issue_readable(&card, user).await?;
         let (column, position): (i64, i64) = sqlx::query_as("SELECT column_id, position FROM project_cards WHERE id = ?1")
             .bind(card_id)
             .fetch_one(&self.db)

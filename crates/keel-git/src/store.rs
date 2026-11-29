@@ -56,18 +56,21 @@ pub fn create_bare(path: &Path, default_branch: &str) -> Result<()> {
 }
 
 /// Creates `dst` as a fork of the bare repository `src`: its branches,
-/// tags and HEAD, but not keel's pull request refs. Objects are hardlinked
-/// rather than copied, so forking is fast and costs almost no disk space
-/// even for large repositories, and the fork stays independent of `src`.
+/// tags and HEAD, but not keel's pull request refs. Uses `--no-local` so
+/// transfers run `upload-pack` and `fsckObjects` without hardlinking object
+/// files across repositories.
 pub fn fork(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() {
         return Err(Error::Other(format!("{} already exists", dst.display())));
     }
-    let out = crate::command()
-        .args(["clone", "--bare", "--local", "--quiet", "--"])
+    let mut cmd = crate::command();
+    cmd.args(["clone", "--bare", "--no-local", "--quiet", "--"])
         .arg(src)
-        .arg(dst)
-        .output()?;
+        .arg(dst);
+    let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(600), 1024 * 1024, 256 * 1024)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(dst);
+        })?;
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(dst);
         return Err(Error::Other(format!(
@@ -499,12 +502,14 @@ mod tests {
         assert_eq!(repo.commit_summary(gone).unwrap().summary, "on a branch that's deleted");
         assert_eq!(repo.commit_summary(first).unwrap().summary, "first");
 
-        // A fork shares its parent's packs: those aren't rewritten for a
-        // bitmap index (the fork has the parent's).
+        // `--no-local` gives the fork its own unshared pack without hardlinks
+        // and excludes unreachable objects such as `gone`.
         let forked = root.path().join("f.git");
         fork(&bare, &forked).unwrap();
-        assert!(Packs::of(&forked).shared && Packs::of(&forked).bitmap);
-        assert!(!repack_if_due(&forked).unwrap());
+        assert!(!Packs::of(&forked).shared);
+        assert!(GitRepo::open(&forked).unwrap().commit_summary(gone).is_err());
+        assert!(repack_if_due(&forked).unwrap());
+        assert!(Packs::of(&forked).bitmap && !repack_if_due(&forked).unwrap());
     }
 
     #[test]

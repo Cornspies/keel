@@ -118,7 +118,7 @@ impl Core {
     pub async fn latest_release(&self, repo_id: i64) -> Result<Option<Release>> {
         Ok(sqlx::query_as(concat!(
             release_select!(),
-            "WHERE r.repo_id = ?1 AND NOT r.draft AND NOT r.prerelease ORDER BY r.published_at DESC, r.id DESC LIMIT 1"
+            "WHERE r.repo_id = ?1 AND r.draft = 0 AND r.prerelease = 0 ORDER BY COALESCE(r.published_at, r.created_at) DESC, r.id DESC LIMIT 1"
         ))
         .bind(repo_id)
         .fetch_optional(&self.db)
@@ -126,7 +126,7 @@ impl Core {
     }
 
     pub async fn release_count(&self, repo_id: i64) -> Result<i64> {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM releases WHERE repo_id = ?1 AND NOT draft")
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM releases WHERE repo_id = ?1 AND draft = 0")
             .bind(repo_id)
             .fetch_one(&self.db)
             .await?;

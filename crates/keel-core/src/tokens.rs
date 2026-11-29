@@ -65,12 +65,27 @@ impl Core {
         if manage_keys && !can_write {
             return invalid("A token that manages keys also needs to allow pushing: a key it adds can push.");
         }
-        if site_admin && !self.user_by_id(user_id).await?.is_some_and(|u| u.is_admin) {
-            return invalid("Only administrators can create tokens for site administration.");
-        }
         let secret = format!("{TOKEN_PREFIX}{}", new_token()?);
         let hint = secret[secret.len() - 4..].to_owned();
         let now = now();
+        let mut tx = self.write_tx().await?;
+        let flags: Option<(bool, bool)> =
+            sqlx::query_as("SELECT is_admin, disabled_at IS NOT NULL FROM users WHERE id = ?1 AND kind = 'user'")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((is_admin, disabled)) = flags else {
+            return Err(Error::NotFound);
+        };
+        if disabled {
+            return invalid("This account is disabled.");
+        }
+        if site_admin && !is_admin {
+            return invalid("Only administrators can create tokens for site administration.");
+        }
+        if is_admin && manage_keys && !site_admin {
+            return invalid("For administrators, a token that manages keys must also have site administration scope.");
+        }
         let token = sqlx::query_as::<_, AccessToken>(
             "INSERT INTO access_tokens (user_id, name, token_hash, hint, can_write, site_admin, created_at, expires_at,
                 manage_keys)
@@ -87,8 +102,9 @@ impl Core {
         // Saturating: an expiry too far off to compute is never reached.
         .bind(expires_in_days.map(|d| now.saturating_add(d.saturating_mul(86400))))
         .bind(manage_keys)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok((token, secret))
     }
 
@@ -123,24 +139,40 @@ impl Core {
         if !looks_like_token(secret) {
             return Ok(None);
         }
-        let now = now();
-        let row: Option<(i64, bool, bool, bool)> = sqlx::query_as(
-            "UPDATE access_tokens SET last_used_at = ?2
-             WHERE token_hash = ?1 AND (expires_at IS NULL OR expires_at > ?2)
-             RETURNING user_id, can_write, site_admin, manage_keys",
-        )
+        #[derive(sqlx::FromRow)]
+        struct TokenAuthRow {
+            token_id: i64,
+            can_write: bool,
+            site_admin: bool,
+            manage_keys: bool,
+            token_last_used_at: Option<i64>,
+            #[sqlx(flatten)]
+            user: User,
+        }
+        let current = now();
+        let row: Option<TokenAuthRow> = sqlx::query_as(concat!(
+            "SELECT t.id AS token_id, t.can_write, t.site_admin, t.manage_keys, t.last_used_at AS token_last_used_at, ",
+            user_columns!(u),
+            " FROM access_tokens t JOIN users u ON u.id = t.user_id
+              WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL"
+        ))
         .bind(hash_token(secret))
-        .bind(now)
+        .bind(current)
         .fetch_optional(&self.db)
         .await?;
-        let Some((user_id, write, site_admin, manage_keys)) = row else {
+        let Some(mut row) = row else {
             return Ok(None);
         };
-        Ok(self.user_by_id(user_id).await?.filter(|u| !u.disabled).map(|mut u| {
-            u.is_admin &= site_admin;
-            // Changing keys is a change: never for a read-only token.
-            (u, TokenRights { write, manage_keys: manage_keys && write })
-        }))
+        if row.token_last_used_at.is_none_or(|t| current - t >= 60) {
+            sqlx::query("UPDATE access_tokens SET last_used_at = ?2 WHERE id = ?1")
+                .bind(row.token_id)
+                .bind(current)
+                .execute(&self.db)
+                .await?;
+        }
+        row.user.is_admin &= row.site_admin;
+        // Changing keys is a change: never for a read-only token.
+        Ok(Some((row.user, TokenRights { write: row.can_write, manage_keys: row.manage_keys && row.can_write })))
     }
 }
 
@@ -178,10 +210,11 @@ mod tests {
         core.delete_token(ada.id, token.id).await.unwrap();
         assert!(core.authenticate_token(&secret).await.unwrap().is_none());
 
-        // Changing keys takes a token made for it, which can also push.
-        assert!(core.create_token(ada.id, "keys", false, false, true, None).await.is_err(), "read-only");
-        let (keys, secret) = core.create_token(ada.id, "keys", true, false, true, None).await.unwrap();
-        assert!(keys.manage_keys && core.tokens(ada.id).await.unwrap().iter().any(|t| t.manage_keys));
+        // Changing keys takes a token made for it, which can also push; admins must grant site_admin too.
+        assert!(core.create_token(bob.id, "keys", false, false, true, None).await.is_err(), "read-only");
+        assert!(core.create_token(ada.id, "keys-noadmin", true, false, true, None).await.is_err(), "admin needs site_admin");
+        let (keys, secret) = core.create_token(bob.id, "keys", true, false, true, None).await.unwrap();
+        assert!(keys.manage_keys && core.tokens(bob.id).await.unwrap().iter().any(|t| t.manage_keys));
         assert!(core.authenticate_token(&secret).await.unwrap().unwrap().1.manage_keys);
     }
 

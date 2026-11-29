@@ -239,6 +239,7 @@ impl Core {
             Some(id) => self.user_by_id(id).await?.map(|u| u.username),
             None => None,
         };
+        let mut deliveries = Vec::new();
         for (user_id, reason) in recipients {
             let Some(user) = self.user_by_id(user_id).await?.filter(|u| !u.is_org() && !u.disabled) else {
                 continue;
@@ -246,6 +247,13 @@ impl Core {
             if self.access(&repo, Some(&user)).await? == crate::Access::None {
                 continue;
             }
+            deliveries.push((user, reason));
+        }
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.write_tx().await?;
+        for (user, reason) in &deliveries {
             sqlx::query(
                 "INSERT INTO notifications (user_id, issue_id, reason, activity, actor_id, unread, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
@@ -253,15 +261,19 @@ impl Core {
                     activity = excluded.activity, actor_id = excluded.actor_id, unread = 1,
                     updated_at = excluded.updated_at",
             )
-            .bind(user_id)
+            .bind(user.id)
             .bind(issue.id)
-            .bind(reason)
+            .bind(*reason)
             .bind(activity)
             .bind(actor)
             .bind(now)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
-            self.email_notification(&user, &repo, issue, reason, actor_name.as_deref(), activity, text)
+        }
+        tx.commit().await?;
+        for (user, reason) in &deliveries {
+            self.unread_cache.invalidate(&user.id);
+            self.email_notification(user, &repo, issue, reason, actor_name.as_deref(), activity, text)
                 .await?;
         }
         Ok(())
@@ -271,27 +283,40 @@ impl Core {
 
     /// A user's notifications, most recent first.
     pub async fn notifications(&self, user_id: i64, unread_only: bool, offset: i64, limit: i64) -> Result<Vec<Notification>> {
-        Ok(sqlx::query_as(concat!(
-            "SELECT n.id, n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
-                n.reason, n.activity, a.username AS actor, n.unread, n.updated_at
-             FROM notifications n
-             JOIN issues i ON i.id = n.issue_id
-             JOIN repositories r ON r.id = i.repo_id
-             JOIN users o ON o.id = r.owner_id
-             LEFT JOIN users a ON a.id = n.actor_id
-             WHERE n.user_id = ?1 AND (n.unread = 1 OR NOT ?2) AND ",
-            still_readable!(),
-            " ORDER BY n.updated_at DESC, n.id DESC LIMIT ?3 OFFSET ?4",
-        ))
-        .bind(user_id)
-        .bind(unread_only)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.db)
-        .await?)
+        let sql = if unread_only {
+            concat!(
+                "SELECT n.id, n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
+                    n.reason, n.activity, a.username AS actor, n.unread, n.updated_at
+                 FROM notifications n
+                 JOIN issues i ON i.id = n.issue_id
+                 JOIN repositories r ON r.id = i.repo_id
+                 JOIN users o ON o.id = r.owner_id
+                 LEFT JOIN users a ON a.id = n.actor_id
+                 WHERE n.user_id = ?1 AND n.unread = 1 AND ",
+                still_readable!(),
+                " ORDER BY n.updated_at DESC, n.id DESC LIMIT ?2 OFFSET ?3",
+            )
+        } else {
+            concat!(
+                "SELECT n.id, n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
+                    n.reason, n.activity, a.username AS actor, n.unread, n.updated_at
+                 FROM notifications n
+                 JOIN issues i ON i.id = n.issue_id
+                 JOIN repositories r ON r.id = i.repo_id
+                 JOIN users o ON o.id = r.owner_id
+                 LEFT JOIN users a ON a.id = n.actor_id
+                 WHERE n.user_id = ?1 AND ",
+                still_readable!(),
+                " ORDER BY n.updated_at DESC, n.id DESC LIMIT ?2 OFFSET ?3",
+            )
+        };
+        Ok(sqlx::query_as(sql).bind(user_id).bind(limit).bind(offset).fetch_all(&self.db).await?)
     }
 
     pub async fn unread_notifications(&self, user_id: i64) -> Result<i64> {
+        if let Some(cached) = self.unread_cache.get(&user_id) {
+            return Ok(cached);
+        }
         let (n,): (i64,) = sqlx::query_as(concat!(
             "SELECT COUNT(*) FROM notifications n
              JOIN issues i ON i.id = n.issue_id
@@ -302,6 +327,7 @@ impl Core {
         .bind(user_id)
         .fetch_one(&self.db)
         .await?;
+        self.unread_cache.insert(user_id, n);
         Ok(n)
     }
 
@@ -313,6 +339,9 @@ impl Core {
             .bind(issue_id)
             .execute(&self.db)
             .await?;
+        if done.rows_affected() > 0 {
+            self.unread_cache.invalidate(&user_id);
+        }
         Ok(done.rows_affected() > 0)
     }
 
@@ -322,6 +351,7 @@ impl Core {
             .bind(id)
             .execute(&self.db)
             .await?;
+        self.unread_cache.invalidate(&user_id);
         Ok(())
     }
 
@@ -330,6 +360,7 @@ impl Core {
             .bind(user_id)
             .execute(&self.db)
             .await?;
+        self.unread_cache.invalidate(&user_id);
         Ok(())
     }
 

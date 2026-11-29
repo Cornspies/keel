@@ -23,9 +23,15 @@ fn today() -> i64 {
     crate::now().div_euclid(DAY)
 }
 
+/// Maximum bars rendered in an activity graph (100 years of monthly buckets).
+const MAX_BUCKETS: usize = 1200;
+
 /// The (proleptic Gregorian) date of a day since the Unix epoch.
 fn date_of(day: i64) -> time::Date {
-    time::Date::from_julian_day((day + 2_440_588) as i32).unwrap_or(time::Date::MIN)
+    let min = i64::from(time::Date::MIN.to_julian_day());
+    let max = i64::from(time::Date::MAX.to_julian_day());
+    let julian = day.saturating_add(2_440_588).clamp(min, max) as i32;
+    time::Date::from_julian_day(julian).unwrap_or(time::Date::MIN)
 }
 
 /// Weeks start on Sunday; the Unix epoch was a Thursday.
@@ -53,12 +59,17 @@ struct Buckets {
 
 impl Buckets {
     fn new(from_day: i64, to_day: i64) -> Self {
-        let weeks = week_of(to_day) - week_of(from_day) + 1;
+        let (from_day, to_day) = (from_day.min(to_day), from_day.max(to_day));
+        let weeks = week_of(to_day).saturating_sub(week_of(from_day)).saturating_add(1);
         if weeks <= 104 {
-            Self { monthly: false, first: week_of(from_day), count: weeks as usize }
+            let count = usize::try_from(weeks).unwrap_or(1).clamp(1, MAX_BUCKETS);
+            Self { monthly: false, first: week_of(from_day), count }
         } else {
-            let first = month_of(from_day);
-            Self { monthly: true, first, count: (month_of(to_day) - first + 1) as usize }
+            let last_m = month_of(to_day);
+            let months = last_m.saturating_sub(month_of(from_day)).saturating_add(1);
+            let count = usize::try_from(months).unwrap_or(MAX_BUCKETS).clamp(1, MAX_BUCKETS);
+            let first = last_m.saturating_sub(count as i64 - 1);
+            Self { monthly: true, first, count }
         }
     }
 
@@ -323,6 +334,13 @@ mod tests {
         assert_eq!(monthly.describe(0), "Mar 2024");
         assert_eq!(monthly.labels().first().map(|l| l.1.as_str()), Some("2025"));
         assert_eq!(monthly.index(19_700), None, "before the first month");
+
+        // Out-of-range Julian days and enormous spans never panic or OOM.
+        let _ = short_date(i64::MIN / 2);
+        let _ = short_date(i64::MAX / 2);
+        let huge = Buckets::new(0, 100_000 * 365);
+        assert_eq!(huge.count, MAX_BUCKETS);
+        assert!(huge.counts([(0, 1)].iter().map(|(k, v)| (k, v))).len() == MAX_BUCKETS);
     }
 
     #[test]

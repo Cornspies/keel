@@ -4,9 +4,11 @@
 //! email is that person's (verified) email.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use keel_git::{Oid, SignedCommit};
+use keel_git::{MAX_SIGNATURE_BYTES, Oid, SignedCommit};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType, SubpacketData};
 use pgp::types::KeyDetails;
 
@@ -14,6 +16,8 @@ use crate::{Core, Error, Result, invalid, now};
 
 /// Largest GPG key accepted, armored.
 const MAX_GPG_KEY: usize = 64 * 1024;
+/// Issuer IDs/fingerprints accepted per GPG signature packet.
+const MAX_ISSUER_IDS: usize = 4;
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct GpgKey {
@@ -211,25 +215,42 @@ impl Verification {
 /// and the cryptography is the slow part (RSA especially). `Some` holds
 /// the key ID that made a good signature. Who owns a key, and their
 /// email, are looked up each time.
-#[derive(Default)]
-pub(crate) struct SignatureCache(std::sync::Mutex<HashMap<(Oid, String), Option<String>>>);
+pub(crate) struct SignatureCache {
+    verifications: moka::sync::Cache<(Oid, String), Option<String>>,
+    gpg_keys: moka::sync::Cache<String, Option<Arc<SignedPublicKey>>>,
+}
 
-/// Entries kept before the cache starts over.
-const SIGNATURE_CACHE_SIZE: usize = 50_000;
+/// Entries kept before Moka evicts oldest/least-used items.
+const SIGNATURE_CACHE_SIZE: u64 = 50_000;
+const GPG_KEY_CACHE_SIZE: u64 = 10_000;
+
+impl Default for SignatureCache {
+    fn default() -> Self {
+        Self {
+            verifications: moka::sync::Cache::new(SIGNATURE_CACHE_SIZE),
+            gpg_keys: moka::sync::Cache::new(GPG_KEY_CACHE_SIZE),
+        }
+    }
+}
 
 impl SignatureCache {
     fn get_or(&self, commit: Oid, key: &str, check: impl FnOnce() -> Option<String>) -> Option<String> {
         let id = (commit, key.to_owned());
-        if let Some(found) = self.0.lock().expect("not poisoned").get(&id) {
-            return found.clone();
+        if let Some(found) = self.verifications.get(&id) {
+            return found;
         }
         let result = check();
-        let mut cache = self.0.lock().expect("not poisoned");
-        if cache.len() >= SIGNATURE_CACHE_SIZE {
-            cache.clear();
-        }
-        cache.insert(id, result.clone());
+        self.verifications.insert(id, result.clone());
         result
+    }
+
+    fn parsed_gpg_key(&self, fingerprint: &str, armored: &str) -> Option<Arc<SignedPublicKey>> {
+        if let Some(cached) = self.gpg_keys.get(fingerprint) {
+            return cached;
+        }
+        let parsed = SignedPublicKey::from_string(armored).ok().map(|(k, _)| Arc::new(k));
+        self.gpg_keys.insert(fingerprint.to_owned(), parsed.clone());
+        parsed
     }
 }
 
@@ -241,15 +262,52 @@ enum Parsed {
     Malformed(&'static str),
 }
 
+fn is_strong_pgp_hash(alg: Option<HashAlgorithm>) -> bool {
+    matches!(
+        alg,
+        Some(
+            HashAlgorithm::Sha256
+                | HashAlgorithm::Sha384
+                | HashAlgorithm::Sha512
+                | HashAlgorithm::Sha224
+                | HashAlgorithm::Sha3_256
+                | HashAlgorithm::Sha3_512
+        )
+    )
+}
+
 fn parse_signature(signature: &[u8]) -> Parsed {
+    if signature.len() > MAX_SIGNATURE_BYTES {
+        return Parsed::Malformed("GPG");
+    }
     if signature.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
         let Ok(sig) = ssh_key::SshSig::from_pem(signature) else { return Parsed::Malformed("SSH") };
         let fingerprint = sig.public_key().fingerprint(ssh_key::HashAlg::Sha256).to_string();
         Parsed::Ssh { sig, fingerprint }
     } else if signature.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
         let Ok((sig, _)) = DetachedSignature::from_armor_single(signature) else { return Parsed::Malformed("GPG") };
-        let mut ids: Vec<String> = sig.signature.issuer_fingerprint().iter().map(|f| format!("{f:X}")).collect();
-        ids.extend(sig.signature.issuer_key_id().iter().map(hex::encode_upper));
+        if sig.signature.typ() != Some(SignatureType::Binary) || !is_strong_pgp_hash(sig.signature.hash_alg()) {
+            return Parsed::Malformed("GPG");
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for f in sig.signature.issuer_fingerprint() {
+            if ids.len() >= MAX_ISSUER_IDS {
+                break;
+            }
+            let s = format!("{f:X}");
+            if !ids.contains(&s) {
+                ids.push(s);
+            }
+        }
+        for id in sig.signature.issuer_key_id() {
+            if ids.len() >= MAX_ISSUER_IDS {
+                break;
+            }
+            let s = hex::encode_upper(id);
+            if !ids.contains(&s) {
+                ids.push(s);
+            }
+        }
         Parsed::Gpg { sig, ids }
     } else if signature.starts_with(b"-----BEGIN SIGNED MESSAGE-----") {
         Parsed::X509
@@ -273,7 +331,10 @@ fn check_gpg(sig: &DetachedSignature, ids: &[String], key: &SignedPublicKey, pay
 
 impl Core {
     pub async fn add_gpg_key(&self, user_id: i64, armored: &str) -> Result<GpgKey> {
-        let parsed = parse_gpg_key(armored)?;
+        let owned = armored.to_owned();
+        let parsed = tokio::task::spawn_blocking(move || parse_gpg_key(&owned))
+            .await
+            .map_err(anyhow::Error::from)??;
         let mut tx = self.write_tx().await?;
         let key = sqlx::query_as::<_, GpgKey>(
             "INSERT INTO gpg_keys (user_id, fingerprint, emails, public_key, expires_at, created_at)
@@ -339,56 +400,77 @@ impl Core {
         if signed.is_empty() {
             return Ok(HashMap::new());
         }
-        // Which keys to fetch.
-        let parsed: Vec<(SignedCommit, Parsed)> = signed
-            .into_iter()
-            .map(|s| {
-                let p = parse_signature(&s.signature);
-                (s, p)
-            })
-            .collect();
-        let mut ssh_owners: HashMap<String, String> = HashMap::new();
-        let mut gpg_keys: HashMap<String, GpgKeyRow> = HashMap::new();
+        // Parse armored/PEM signatures off the async executor threads.
+        let parsed: Vec<(SignedCommit, Parsed)> = tokio::task::spawn_blocking(move || {
+            signed
+                .into_iter()
+                .map(|s| {
+                    let p = parse_signature(&s.signature);
+                    (s, p)
+                })
+                .collect()
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+
+        let mut unique_fps: Vec<&str> = Vec::new();
+        let mut unique_ids: Vec<&str> = Vec::new();
         for (_, p) in &parsed {
             match p {
-                Parsed::Ssh { fingerprint, .. } if !ssh_owners.contains_key(fingerprint) => {
-                    let owner: Option<(String,)> = sqlx::query_as(
-                        "SELECT u.username FROM ssh_keys k JOIN users u ON u.id = k.user_id
-                         WHERE k.fingerprint = ?1 AND u.disabled_at IS NULL",
-                    )
-                    .bind(fingerprint)
-                    .fetch_optional(&self.db)
-                    .await?;
-                    if let Some((owner,)) = owner {
-                        ssh_owners.insert(fingerprint.clone(), owner);
+                Parsed::Ssh { fingerprint, .. } if fingerprint != &self.signing_key.fingerprint => {
+                    if !unique_fps.contains(&fingerprint.as_str()) {
+                        unique_fps.push(fingerprint.as_str());
                     }
                 }
                 Parsed::Gpg { ids, .. } => {
                     for id in ids {
-                        if gpg_keys.contains_key(id) {
-                            continue;
-                        }
-                        let key: Option<GpgKeyRow> = sqlx::query_as(
-                            "SELECT u.username, k.fingerprint, k.public_key, k.expires_at, k.emails
-                             FROM gpg_key_ids i JOIN gpg_keys k ON k.id = i.gpg_key_id JOIN users u ON u.id = k.user_id
-                             WHERE i.key_id = ?1 AND u.disabled_at IS NULL",
-                        )
-                        .bind(id)
-                        .fetch_optional(&self.db)
-                        .await?;
-                        if let Some(key) = key {
-                            gpg_keys.insert(id.clone(), key);
+                        if !unique_ids.contains(&id.as_str()) {
+                            unique_ids.push(id.as_str());
                         }
                     }
                 }
                 _ => {}
             }
         }
+        let mut ssh_owners: HashMap<String, String> = HashMap::new();
+        if !unique_fps.is_empty() {
+            let fps_json = serde_json::to_string(&unique_fps).map_err(anyhow::Error::from)?;
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT k.fingerprint, u.username
+                 FROM json_each(?1) j
+                 JOIN ssh_keys k ON k.fingerprint = j.value
+                 JOIN users u ON u.id = k.user_id
+                 WHERE u.disabled_at IS NULL",
+            )
+            .bind(&fps_json)
+            .fetch_all(&self.db)
+            .await?;
+            for (fp, owner) in rows {
+                ssh_owners.insert(fp, owner);
+            }
+        }
+        let mut gpg_keys: HashMap<String, GpgKeyRow> = HashMap::new();
+        if !unique_ids.is_empty() {
+            let ids_json = serde_json::to_string(&unique_ids).map_err(anyhow::Error::from)?;
+            let rows: Vec<(String, String, String, String, Option<i64>, String)> = sqlx::query_as(
+                "SELECT i.key_id, u.username, k.fingerprint, k.public_key, k.expires_at, k.emails
+                 FROM json_each(?1) j
+                 JOIN gpg_key_ids i ON i.key_id = j.value
+                 JOIN gpg_keys k ON k.id = i.gpg_key_id
+                 JOIN users u ON u.id = k.user_id
+                 WHERE u.disabled_at IS NULL",
+            )
+            .bind(&ids_json)
+            .fetch_all(&self.db)
+            .await?;
+            for (kid, owner, fp, pk, exp, emails) in rows {
+                gpg_keys.entry(kid).or_insert((owner, fp, pk, exp, emails));
+            }
+        }
         // The cryptography, off the async threads.
         let cache = self.signature_cache.clone();
         let server = (self.signing_key.fingerprint.clone(), self.config.site_name.clone());
         let checked: Vec<(Oid, String, Verification)> = tokio::task::spawn_blocking(move || {
-            // Each GPG key is parsed once, however many commits it signed.
             let mut keys = HashMap::new();
             parsed
                 .into_iter()
@@ -428,7 +510,7 @@ fn check(
     (server_key, site): &(String, String),
     ssh_owners: &HashMap<String, String>,
     gpg_keys: &HashMap<String, GpgKeyRow>,
-    parsed_keys: &mut HashMap<String, Option<SignedPublicKey>>,
+    parsed_keys: &mut HashMap<String, Option<Arc<SignedPublicKey>>>,
     cache: &SignatureCache,
 ) -> Verification {
     let unverified = |reason, kind, key: String, signer: Option<&String>| Verification {
@@ -486,15 +568,23 @@ fn check(
             };
             let key = parsed_keys
                 .entry(fingerprint.clone())
-                .or_insert_with(|| SignedPublicKey::from_string(armored).ok().map(|(k, _)| k))
-                .as_ref();
+                .or_insert_with(|| cache.parsed_gpg_key(fingerprint, armored))
+                .as_deref();
             let checked = cache.get_or(s.id, fingerprint, || key.and_then(|k| check_gpg(&sig, &ids, k, &s.payload)));
             let Some(key_id) = checked else {
                 return unverified("invalid", "GPG", shown, Some(owner));
             };
-            // A signature without a creation time (which it must have) is
-            // treated as made now.
-            let at = sig.signature.created().map_or_else(now, |t| i64::from(t.as_secs()));
+            let current = now();
+            let Some(created) = sig.signature.created() else {
+                return unverified("invalid", "GPG", key_id, Some(owner));
+            };
+            let at = i64::from(created.as_secs());
+            if let Some(exp) = sig.signature.signature_expiration_time() {
+                let secs = i64::from(exp.as_secs());
+                if secs > 0 && at.saturating_add(secs) < current {
+                    return unverified("expired_signature", "GPG", key_id, Some(owner));
+                }
+            }
             // By the key as it is now (keys stored by older versions have
             // an expiry taken from any self-signature, not the latest).
             if key.map_or(*expires_at, primary_expiry).is_some_and(|expires| at > expires) {

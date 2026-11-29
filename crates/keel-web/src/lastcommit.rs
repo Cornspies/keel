@@ -34,9 +34,10 @@ pub type LastCommits = Arc<HashMap<String, CommitSummary>>;
 /// waiting (`Err` if it failed; why is in the log).
 pub type Job = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<Option<LastCommits>, ()>>>;
 
-/// Directories that may wait for their walk at once. Past that, pages
-/// don't start more (the browser's request still does).
+/// Directories that may wait for their walk at once.
 const MAX_JOBS: usize = 256;
+/// Hard ceiling even for background browser requests so unbounded paths cannot OOM.
+const HARD_MAX_JOBS: usize = 1024;
 
 /// Returns the last commit of every entry of `path` at `commit`, or `None`
 /// if it couldn't be computed within `budget` commits of history.
@@ -69,8 +70,8 @@ pub async fn last_commits_for(
 }
 
 /// The walk without budget for `key` (a commit and a directory): the one
-/// under way, or a new one, unless `limited` and [`MAX_JOBS`] are waiting.
-/// It runs as a task of its own, so it finishes even if whoever asked
+/// under way, or a new one, unless `limited` and [`MAX_JOBS`] (or [`HARD_MAX_JOBS`])
+/// are waiting. It runs as a task of its own, so it finishes even if whoever asked
 /// first goes away.
 fn job(state: &AppState, repo: &Repo, key: (Oid, String), limited: bool) -> Option<Job> {
     use futures_util::FutureExt;
@@ -78,7 +79,7 @@ fn job(state: &AppState, repo: &Repo, key: (Oid, String), limited: bool) -> Opti
     if let Some(job) = jobs.get(&key) {
         return Some(job.clone());
     }
-    if limited && jobs.len() >= MAX_JOBS {
+    if (limited && jobs.len() >= MAX_JOBS) || jobs.len() >= HARD_MAX_JOBS {
         return None;
     }
     let (st, repo, k) = (state.clone(), repo.clone(), key.clone());
@@ -109,6 +110,9 @@ async fn compute(state: &AppState, repo: &Repo, commit: Oid, path: &str, budget:
 
     let dir = path.to_owned();
     let (found, computed) = with_git(state, repo, move |g| {
+        if !dir.is_empty() && !g.is_dir(commit, &dir)? {
+            return Ok((None, false));
+        }
         if let Some(stored) = stored
             && let Some(found) = summaries(g, &stored)
         {

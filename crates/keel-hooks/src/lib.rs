@@ -89,32 +89,54 @@ pub fn client(outbound: &Outbound) -> reqwest::Client {
 }
 
 /// Starts the delivery worker (needs a Tokio runtime).
+/// Starts the worker (needs a Tokio runtime).
 pub fn start(core: Core) {
     let outbound = Arc::new(core.config.outbound());
     let client = client(&outbound);
     tokio::spawn(async move {
         let wakeup = core.hook_wakeup();
+        let max_in_flight = BATCH as usize;
+        let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         loop {
-            match core.claim_deliveries(BATCH).await {
-                Ok(batch) if !batch.is_empty() => {
-                    let sends = batch.into_iter().map(|(delivery, hook)| {
-                        let (core, client, outbound) = (core.clone(), client.clone(), outbound.clone());
-                        async move {
-                            let attempt = deliver(&client, &delivery, &hook, &outbound).await;
-                            if !attempt.succeeded() {
-                                tracing::info!(hook = hook.id, delivery = delivery.id, "webhook delivery failed: {}",
-                                    attempt.error.clone().unwrap_or_else(|| format!("HTTP {}", attempt.status.unwrap_or(0))));
-                            }
-                            if let Err(e) = core.finish_delivery(&delivery, &attempt).await {
-                                tracing::warn!("recording webhook delivery: {e}");
-                            }
-                        }
-                    });
-                    futures_util::future::join_all(sends).await;
-                    continue;
+            while let Some(res) = in_flight.try_join_next() {
+                if let Err(e) = res {
+                    tracing::warn!("webhook task failed: {e}");
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("claiming webhook deliveries: {e}"),
+            }
+            if in_flight.len() < max_in_flight {
+                let want = (max_in_flight - in_flight.len()) as i64;
+                match core.claim_deliveries(want).await {
+                    Ok(batch) if !batch.is_empty() => {
+                        for (delivery, hook) in batch {
+                            let (core, client, outbound) = (core.clone(), client.clone(), outbound.clone());
+                            in_flight.spawn(async move {
+                                let attempt = deliver(&client, &delivery, &hook, &outbound).await;
+                                if !attempt.succeeded() {
+                                    tracing::info!(
+                                        hook = hook.id,
+                                        delivery = delivery.id,
+                                        "webhook delivery failed: {}",
+                                        attempt.error.clone().unwrap_or_else(|| format!("HTTP {}", attempt.status.unwrap_or(0)))
+                                    );
+                                }
+                                if let Err(e) = core.finish_delivery(&delivery, &attempt).await {
+                                    tracing::warn!("recording webhook delivery: {e}");
+                                }
+                            });
+                        }
+                        if in_flight.len() < max_in_flight {
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("claiming webhook deliveries: {e}"),
+                }
+            }
+            if in_flight.len() >= max_in_flight {
+                if let Some(Err(e)) = in_flight.join_next().await {
+                    tracing::warn!("webhook task failed: {e}");
+                }
+                continue;
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -124,6 +146,11 @@ pub fn start(core: Core) {
                 _ => 60,
             };
             tokio::select! {
+                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Err(e) = res {
+                        tracing::warn!("webhook task failed: {e}");
+                    }
+                }
                 _ = wakeup.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
             }
@@ -189,7 +216,10 @@ pub async fn deliver(client: &reqwest::Client, d: &Delivery, hook: &Webhook, out
     let mut body = Vec::new();
     while body.len() < MAX_RESPONSE {
         match response.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(MAX_RESPONSE - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
             _ => break,
         }
     }

@@ -87,7 +87,7 @@ impl Core {
     /// (to unarchive it, say) go by this.
     pub async fn granted_access(&self, repo: &Repo, viewer: Option<&User>) -> Result<Access> {
         let public = if repo.is_private { Access::None } else { Access::Read };
-        let Some(user) = viewer else {
+        let Some(user) = viewer.filter(|u| !u.disabled) else {
             return Ok(public);
         };
         if user.is_admin || user.id == repo.owner_id {
@@ -149,15 +149,24 @@ impl Core {
         .bind(now())
         .execute(&self.db)
         .await?;
+        self.unread_cache.invalidate(&user.id);
         Ok(())
     }
 
     pub async fn remove_collaborator(&self, repo_id: i64, user_id: i64) -> Result<()> {
+        let mut tx = self.write_tx().await?;
         sqlx::query("DELETE FROM collaborators WHERE repo_id = ?1 AND user_id = ?2")
             .bind(repo_id)
             .bind(user_id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1 AND repo_id = ?2")
+            .bind(user_id)
+            .bind(repo_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.unread_cache.invalidate(&user_id);
         Ok(())
     }
 
@@ -167,8 +176,8 @@ impl Core {
     pub async fn create_org(&self, creator: &User, name: &str) -> Result<User> {
         let name = name.trim();
         validate_username(name)?;
-        self.check_org_limit(creator).await?;
         let mut tx = self.write_tx().await?;
+        self.check_org_limit_in(&mut *tx, creator).await?;
         let inserted = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO users (username, kind, created_at) VALUES (?1, 'org', ?2) RETURNING id",
         )
@@ -240,7 +249,8 @@ impl Core {
         let Some(user) = self.user_by_name(username.trim()).await?.filter(|u| !u.is_org()) else {
             return invalid(format!("There is no user named “{}”.", username.trim()));
         };
-        if role == OrgRole::Member && self.is_last_owner(org.id, user.id).await? {
+        let mut tx = self.write_tx().await?;
+        if role == OrgRole::Member && self.is_last_owner_in(&mut *tx, org.id, user.id).await? {
             return invalid("An organization needs at least one owner.");
         }
         sqlx::query(
@@ -251,31 +261,45 @@ impl Core {
         .bind(user.id)
         .bind(role.as_str())
         .bind(now())
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        self.unread_cache.invalidate(&user.id);
         Ok(())
     }
 
     pub async fn remove_org_member(&self, org: &User, user_id: i64) -> Result<()> {
-        if self.is_last_owner(org.id, user_id).await? {
+        let mut tx = self.write_tx().await?;
+        if self.is_last_owner_in(&mut *tx, org.id, user_id).await? {
             return invalid("An organization needs at least one owner.");
         }
         sqlx::query("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2")
             .bind(org.id)
             .bind(user_id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM mail_outbox
+             WHERE status = 'pending' AND priority = 0 AND user_id = ?1
+               AND repo_id IN (SELECT id FROM repositories WHERE owner_id = ?2)",
+        )
+        .bind(user_id)
+        .bind(org.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.unread_cache.invalidate(&user_id);
         Ok(())
     }
 
-    async fn is_last_owner(&self, org_id: i64, user_id: i64) -> Result<bool> {
+    async fn is_last_owner_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, org_id: i64, user_id: i64) -> Result<bool> {
         let (owners, is_owner): (i64, bool) = sqlx::query_as(
             "SELECT COUNT(*), COALESCE(MAX(user_id = ?2), 0) FROM org_members
              WHERE org_id = ?1 AND role = 'owner'",
         )
         .bind(org_id)
         .bind(user_id)
-        .fetch_one(&self.db)
+        .fetch_one(db)
         .await?;
         Ok(is_owner && owners == 1)
     }
@@ -285,17 +309,19 @@ impl Core {
         if !org.is_org() {
             return Err(Error::NotFound);
         }
+        let mut tx = self.write_tx().await?;
         let (repos,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories WHERE owner_id = ?1")
             .bind(org.id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
         if repos > 0 {
             return invalid("Delete or move the organization’s repositories first.");
         }
         sqlx::query("DELETE FROM users WHERE id = ?1 AND kind = 'org'")
             .bind(org.id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 

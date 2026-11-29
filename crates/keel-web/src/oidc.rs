@@ -193,6 +193,8 @@ pub async fn start(State(state): State<AppState>, Viewer(viewer): Viewer, Query(
 pub struct LinkForm {
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
 }
 
 /// `POST /settings/security/sso`: connects the provider to this account.
@@ -201,7 +203,7 @@ pub struct LinkForm {
 /// in as them, past a password change.
 pub async fn link(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<LinkForm>) -> AppResult {
     provider(&state)?;
-    if let Some(refused) = crate::twofactor::confirmed(&state, &user, &headers, &f.password).await? {
+    if let Some(refused) = crate::twofactor::confirmed_strong(&state, &user, &headers, &f.password, &f.code).await? {
         return Ok(refused);
     }
     let id = user.id;
@@ -285,7 +287,7 @@ pub async fn callback(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("oidc: {e}");
-            return Ok(fail(viewer, format!("{} didn't confirm the sign-in: {e}", provider.config.name)));
+            return Ok(fail(viewer, format!("{} didn't confirm the sign-in. Try again, or contact your site administrator.", provider.config.name)));
         }
     };
     if let Some(user_id) = flow.link {
@@ -389,7 +391,11 @@ fn id_token_claims(token: &str, issuer: &str, client_id: &str, nonce: &str, now:
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     };
-    if !audiences.contains(&client_id) || (audiences.len() > 1 && c["azp"].as_str() != Some(client_id)) {
+    let azp_bad = match c.get("azp").filter(|v| !v.is_null()) {
+        Some(v) => v.as_str() != Some(client_id),
+        None => audiences.len() > 1,
+    };
+    if !audiences.contains(&client_id) || azp_bad {
         return Err("the ID token is for another client".into());
     }
     if c["exp"].as_i64().is_none_or(|exp| exp + SKEW_SECS < now) {
@@ -417,8 +423,11 @@ fn merge_profile(claims: &mut Claims, c: &Value) {
 }
 
 /// `POST /settings/security/sso/{n}/delete`: disconnects the provider.
-pub async fn unlink(State(state): State<AppState>, SignedIn(user): SignedIn) -> AppResult {
+pub async fn unlink(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<LinkForm>) -> AppResult {
     let provider = provider(&state)?;
+    if let Some(refused) = crate::twofactor::confirmed_strong(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     match state.core.unlink_identity(&user, &provider.config.issuer).await {
         Ok(()) => Ok(Redirect::to("/settings/security?saved=sso-off").into_response()),
         Err(keel_core::Error::Invalid(msg)) => Ok(failed(&state, Some(user), msg)),
@@ -452,6 +461,9 @@ mod tests {
         assert!(with("aud", "someone-else".into()).is_err());
         assert!(with("aud", serde_json::json!(["keel", "other"])).is_err(), "several audiences need azp");
         assert!(with("aud", serde_json::json!(["keel"])).is_ok());
+        assert!(with("azp", "other".into()).is_err(), "azp must match even for a single audience");
+        assert!(with("azp", Value::Null).is_ok());
+        assert!(with("azp", "keel".into()).is_ok());
         assert!(with("exp", 800.into()).is_err());
         assert!(with("exp", 850.into()).is_ok(), "within the allowed skew");
         assert!(with("nonce", "n2".into()).is_err());

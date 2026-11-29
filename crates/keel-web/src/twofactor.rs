@@ -173,7 +173,18 @@ pub async fn security(State(state): State<AppState>, SignedIn(user): SignedIn) -
     security_page(&state, user, Vec::new(), None).await
 }
 
-pub async fn setup(State(state): State<AppState>, SignedIn(user): SignedIn) -> AppResult {
+#[derive(Deserialize)]
+pub struct SetupForm {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+pub async fn setup(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<SetupForm>) -> AppResult {
+    if let Some(refused) = confirmed_strong(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     if !user.totp_enabled {
         match state.core.begin_totp_setup(&user).await {
             // Invalid: it was turned on in the meantime.
@@ -186,10 +197,17 @@ pub async fn setup(State(state): State<AppState>, SignedIn(user): SignedIn) -> A
 
 #[derive(Deserialize)]
 pub struct EnableForm {
+    #[serde(default)]
+    password: String,
     code: String,
 }
 
-pub async fn enable(State(state): State<AppState>, SignedIn(user): SignedIn, Form(f): Form<EnableForm>) -> AppResult {
+pub async fn enable(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<EnableForm>) -> AppResult {
+    // `f.code` is the new TOTP code being enrolled, so pass `""` here; if 2FA
+    // were somehow already active, this rejects before reaching `enable_totp`.
+    if let Some(refused) = confirmed_strong(&state, &user, &headers, &f.password, "").await? {
+        return Ok(refused);
+    }
     match state.core.enable_totp(&user, &f.code).await {
         Ok(codes) => security_page(&state, user, codes, None).await,
         Err(keel_core::Error::Invalid(msg)) => security_page(&state, user, Vec::new(), Some(msg)).await,
@@ -209,19 +227,19 @@ pub struct SecondFactorForm {
 
 /// [`confirmed`], and a code from the authenticator app or a recovery code.
 async fn confirmed_both(state: &AppState, user: &User, headers: &HeaderMap, f: &SecondFactorForm) -> AppResult<Option<axum::response::Response>> {
-    if let Some(refused) = confirmed(state, user, headers, &f.password).await? {
-        return Ok(Some(refused));
-    }
-    match state.core.confirm_second_factor(user.id, &f.code).await? {
-        None => Ok(None),
-        Some(why) => Ok(Some(security_page(state, user.clone(), Vec::new(), Some(why.into())).await?)),
-    }
+    confirmed_strong(state, user, headers, &f.password, &f.code).await
 }
 
-/// Confirms a sensitive change (see `session::confirm`); `Some` is the
-/// page saying why not.
-pub(crate) async fn confirmed(state: &AppState, user: &User, headers: &HeaderMap, password: &str) -> AppResult<Option<axum::response::Response>> {
-    match crate::session::confirm(state, user, headers, password).await {
+/// Confirms a sensitive security-page change using [`session::confirm_strong`],
+/// returning `Some(security_page_with_error)` when confirmation fails.
+pub(crate) async fn confirmed_strong(
+    state: &AppState,
+    user: &User,
+    headers: &HeaderMap,
+    password: &str,
+    code: &str,
+) -> AppResult<Option<axum::response::Response>> {
+    match crate::session::confirm_strong(state, user, headers, password, code).await {
         Ok(()) => Ok(None),
         Err(keel_core::Error::Invalid(msg)) => Ok(Some(security_page(state, user.clone(), Vec::new(), Some(msg)).await?)),
         Err(e) => Err(e.into()),

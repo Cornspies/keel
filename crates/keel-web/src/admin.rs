@@ -4,13 +4,14 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{AdminUser, Repo, SiteSettings, SiteStats, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::render::{datetime, relative_time};
-use crate::session::SignedIn;
+use crate::session::{SignedIn, confirm_strong};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 50;
@@ -88,12 +89,26 @@ pub struct SettingsForm {
     registration_closed: Option<String>,
     #[serde(default)]
     banner: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
 }
 
-pub async fn save_settings(State(state): State<AppState>, SignedIn(user): SignedIn, Form(f): Form<SettingsForm>) -> AppResult {
+pub async fn save_settings(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    headers: HeaderMap,
+    Form(f): Form<SettingsForm>,
+) -> AppResult {
     require_admin(&user)?;
     let settings = SiteSettings { registration_closed: f.registration_closed.is_some(), banner: f.banner };
-    match state.core.save_site_settings(&settings).await {
+    let saved = async {
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
+        state.core.save_site_settings(&settings).await
+    }
+    .await;
+    match saved {
         Ok(()) => Ok(Redirect::to("/admin?saved=1").into_response()),
         Err(keel_core::Error::Invalid(msg)) => overview_page(&state, user, settings, Some(msg), None).await,
         Err(e) => Err(e.into()),
@@ -158,7 +173,9 @@ async fn users_page_with(
     new_username: String,
     new_email: String,
 ) -> AppResult {
-    let (users, more) = state.core.admin_users(&q, (page_no - 1) * PER_PAGE, PER_PAGE).await?;
+    let page_no = page_no.clamp(1, 100_000);
+    let offset = page_no.saturating_sub(1).saturating_mul(PER_PAGE);
+    let (users, more) = state.core.admin_users(&q, offset, PER_PAGE).await?;
     let rows = users
         .into_iter()
         .map(|AdminUser { user: u, repos, last_seen }| UserRow {
@@ -193,7 +210,7 @@ async fn users_page_with(
 pub async fn users(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<ListQuery>) -> AppResult {
     require_admin(&user)?;
     let notice = q.invited.map(|name| format!("Invited {name}: they got an email with a link to choose their password, which works for a week."));
-    users_page_with(&state, user, q.q, q.page.unwrap_or(1).max(1), None, notice, String::new(), String::new()).await
+    users_page_with(&state, user, q.q, q.page.unwrap_or(1).clamp(1, 100_000), None, notice, String::new(), String::new()).await
 }
 
 #[derive(Deserialize)]
@@ -201,11 +218,25 @@ pub struct NewUserForm {
     username: String,
     email: String,
     password: String,
+    #[serde(default)]
+    confirm_password: String,
+    #[serde(default)]
+    code: String,
 }
 
-pub async fn create_user(State(state): State<AppState>, SignedIn(user): SignedIn, Form(f): Form<NewUserForm>) -> AppResult {
+pub async fn create_user(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    headers: HeaderMap,
+    Form(f): Form<NewUserForm>,
+) -> AppResult {
     require_admin(&user)?;
-    match state.core.admin_create_user(f.username.trim(), &f.email, &f.password).await {
+    let created = async {
+        confirm_strong(&state, &user, &headers, &f.confirm_password, &f.code).await?;
+        state.core.admin_create_user(f.username.trim(), &f.email, &f.password).await
+    }
+    .await;
+    match created {
         Ok(created) => {
             state.core.send_verification(&created).await?;
             Ok(Redirect::to("/admin/users").into_response())
@@ -221,11 +252,25 @@ pub async fn create_user(State(state): State<AppState>, SignedIn(user): SignedIn
 pub struct InviteForm {
     username: String,
     email: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
 }
 
-pub async fn invite_user(State(state): State<AppState>, SignedIn(user): SignedIn, Form(f): Form<InviteForm>) -> AppResult {
+pub async fn invite_user(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    headers: HeaderMap,
+    Form(f): Form<InviteForm>,
+) -> AppResult {
     require_admin(&user)?;
-    match state.core.invite_user(&user, f.username.trim(), &f.email).await {
+    let invited = async {
+        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
+        state.core.invite_user(&user, f.username.trim(), &f.email).await
+    }
+    .await;
+    match invited {
         Ok(invited) => Ok(Redirect::to(&format!("/admin/users?invited={}", invited.username)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
             users_page(&state, user, String::new(), 1, Some(msg), f.username, f.email).await
@@ -238,6 +283,18 @@ pub async fn invite_user(State(state): State<AppState>, SignedIn(user): SignedIn
 pub struct ToggleForm {
     /// `on` or `off`.
     to: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmForm {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
 }
 
 async fn target(state: &AppState, id: i64) -> AppResult<User> {
@@ -256,13 +313,30 @@ async fn act(state: &AppState, user: User, result: keel_core::Result<()>) -> App
     }
 }
 
+async fn confirm_user_action(
+    state: &AppState,
+    user: &User,
+    headers: &HeaderMap,
+    password: &str,
+    code: &str,
+) -> AppResult<Option<axum::response::Response>> {
+    match confirm_strong(state, user, headers, password, code).await {
+        Ok(()) => Ok(None),
+        Err(e) => Ok(Some(act(state, user.clone(), Err(e)).await?)),
+    }
+}
+
 pub async fn set_admin(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<ToggleForm>,
 ) -> AppResult {
     require_admin(&user)?;
+    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     let t = target(&state, id).await?;
     let result = state.core.set_site_admin(&t, f.to == "on").await;
     act(&state, user, result).await
@@ -271,25 +345,57 @@ pub async fn set_admin(
 pub async fn set_disabled(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Form(f): Form<ToggleForm>,
 ) -> AppResult {
     require_admin(&user)?;
+    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     let t = target(&state, id).await?;
     let result = state.core.set_disabled(&user, &t, f.to == "on").await;
     act(&state, user, result).await
 }
 
 /// For people who lost their authenticator and recovery codes.
-pub async fn disable_two_factor(State(state): State<AppState>, SignedIn(user): SignedIn, Path(id): Path<i64>) -> AppResult {
+pub async fn disable_two_factor(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<ConfirmForm>,
+) -> AppResult {
     require_admin(&user)?;
+    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     let t = target(&state, id).await?;
+    if t.id == user.id {
+        return act(
+            &state,
+            user,
+            Err(keel_core::Error::Invalid(
+                "Use your security settings to turn off your own two-factor authentication.".into(),
+            )),
+        )
+        .await;
+    }
     let result = state.core.disable_totp(t.id).await;
     act(&state, user, result).await
 }
 
-pub async fn delete_user(State(state): State<AppState>, SignedIn(user): SignedIn, Path(id): Path<i64>) -> AppResult {
+pub async fn delete_user(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<ConfirmForm>,
+) -> AppResult {
     require_admin(&user)?;
+    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
+        return Ok(refused);
+    }
     let t = target(&state, id).await?;
     let result = state.core.delete_user(&user, &t).await;
     act(&state, user, result).await
@@ -312,8 +418,9 @@ struct ReposPage {
 
 pub async fn repos(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<ListQuery>) -> AppResult {
     require_admin(&user)?;
-    let page_no = q.page.unwrap_or(1).max(1);
-    let (repos, more) = state.core.admin_repos(&q.q, (page_no - 1) * PER_PAGE, PER_PAGE).await?;
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let offset = page_no.saturating_sub(1).saturating_mul(PER_PAGE);
+    let (repos, more) = state.core.admin_repos(&q.q, offset, PER_PAGE).await?;
     html(ReposPage {
         page: Page::new(&state, Some(user), "Repositories · Site administration"),
         nav: "repos",

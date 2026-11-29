@@ -74,11 +74,40 @@ fn mac(url: &str) -> String {
     full.trim_start_matches("sha256=")[..32].to_owned()
 }
 
+fn image_redirects(outbound: &keel_core::Outbound, max: usize) -> reqwest::redirect::Policy {
+    let checks = outbound.clone();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let downgrade = attempt.url().scheme() == "http" && attempt.previous().iter().any(|u| u.scheme() == "https");
+        if attempt.previous().len() >= max {
+            attempt.error("too many redirects")
+        } else if downgrade {
+            attempt.error("redirected from https to plain http")
+        } else if is_own(attempt.url(), OWN.get()) {
+            attempt.error("redirect to own host is disallowed")
+        } else if let Err(e) = keel_hooks::check_url(attempt.url(), &checks) {
+            attempt.error(e)
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+fn sanitize_cache_control(val: Option<&HeaderValue>) -> HeaderValue {
+    val.filter(|v| {
+        v.to_str().is_ok_and(|s| {
+            let low = s.to_ascii_lowercase();
+            !low.contains("private") && !low.contains("no-store")
+        })
+    })
+    .cloned()
+    .unwrap_or(HeaderValue::from_static("public, max-age=3600"))
+}
+
 /// The HTTP client for images: guarded like webhooks, following a few
 /// checked redirects (image hosts and badge services use them).
 pub(crate) fn client(outbound: &keel_core::Outbound) -> reqwest::Client {
     keel_hooks::safe_client_builder(outbound)
-        .redirect(keel_hooks::checked_redirects(outbound, 3))
+        .redirect(image_redirects(outbound, 3))
         .timeout(Duration::from_secs(15))
         .build()
         .expect("valid HTTP client configuration")
@@ -164,12 +193,7 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
     if !IMAGE_TYPES.contains(&content_type.as_str()) || res.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
         return not_found();
     }
-    let cache = res
-        .headers()
-        .get(header::CACHE_CONTROL)
-        .filter(|v| v.to_str().is_ok_and(|s| !s.contains("private")))
-        .cloned()
-        .unwrap_or(HeaderValue::from_static("public, max-age=3600"));
+    let cache = sanitize_cache_control(res.headers().get(header::CACHE_CONTROL));
     // Streamed, and cut off at the limit even if the length wasn't given.
     let mut seen = 0u64;
     let body = res.bytes_stream().map(move |chunk| {
@@ -222,5 +246,13 @@ mod tests {
         for other in ["http://git.example.com/x.png", "https://git.example.com:8443/x.png", "https://git.example.com.evil.example/x.png"] {
             assert!(rewrite_src(other, own).starts_with("/_image?url="), "{other}");
         }
+    }
+
+    #[test]
+    fn normalizes_cache_control() {
+        assert_eq!(sanitize_cache_control(Some(&HeaderValue::from_static("PRIVATE, max-age=60"))), "public, max-age=3600");
+        assert_eq!(sanitize_cache_control(Some(&HeaderValue::from_static("no-store, max-age=0"))), "public, max-age=3600");
+        assert_eq!(sanitize_cache_control(Some(&HeaderValue::from_static("public, max-age=600"))), "public, max-age=600");
+        assert_eq!(sanitize_cache_control(None), "public, max-age=3600");
     }
 }

@@ -504,14 +504,34 @@ struct Received {
 /// more than the limit, or than the `room` the repository's `owner` has
 /// left), the rest is still received, so the browser gets its answer, but
 /// nothing of the upload is kept.
+const MAX_UPLOAD_FILES: usize = 100;
+const MAX_FORM_FIELDS: usize = 128;
+const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
+
+/// Reads the uploaded files (`files`) and the commit fields. If they exceed
+/// the limits (one file is too big, all together are, or no storage space is
+/// left), the rest is still received, so the browser gets its answer, but
+/// nothing of the upload is kept.
 async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>) -> AppResult<Received> {
     let mut received = Received { fields: CommitFields::default(), files: Vec::new(), problem: None };
     let mut total = 0;
+    let mut field_count = 0usize;
+    let mut file_count = 0usize;
     let bad = |e: axum::extract::multipart::MultipartError| AppError::BadRequest(format!("The upload failed: {e}"));
     while let Some(mut field) = form.next_field().await.map_err(bad)? {
+        field_count += 1;
+        if field_count > MAX_FORM_FIELDS {
+            return Err(AppError::BadRequest("Too many form fields.".into()));
+        }
         let field_name = field.name().unwrap_or_default().to_owned();
         if field_name == "files" {
             let file = field.file_name().unwrap_or_default().to_owned();
+            if !file.is_empty() {
+                file_count += 1;
+                if file_count > MAX_UPLOAD_FILES && received.problem.is_none() {
+                    received.problem = Some(format!("Upload at most {MAX_UPLOAD_FILES} files at a time."));
+                }
+            }
             let mut data = Vec::new();
             let mut size = 0;
             while let Some(chunk) = field.chunk().await.map_err(bad)? {
@@ -539,7 +559,14 @@ async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>
             }
             continue;
         }
-        let value = field.text().await.map_err(bad)?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            if raw.len() + chunk.len() > MAX_TEXT_FIELD_BYTES {
+                return Err(AppError::BadRequest("Form field is too large.".into()));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let value = String::from_utf8(raw).map_err(|_| AppError::BadRequest("Form field isn't valid UTF-8.".into()))?;
         let fields = &mut received.fields;
         match field_name.as_str() {
             "summary" => fields.summary = value,

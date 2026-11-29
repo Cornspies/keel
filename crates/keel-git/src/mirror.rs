@@ -3,23 +3,43 @@
 //! host pinned to an address the caller checked, and limits on time and
 //! size.
 
+use std::io::Read;
 use std::net::IpAddr;
-use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 
 use crate::{Error, Result};
 
+const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+
 /// How to reach the remote.
 pub struct Remote<'a> {
     pub url: &'a str,
     /// Username and password (or token), sent as HTTP Basic auth.
     pub auth: Option<(&'a str, &'a str)>,
-    /// Connect to `host:port` at this address rather than resolving it
+    /// Connect to `host:port` at these addresses rather than resolving it
     /// again (which could give a different, internal address).
-    pub pin: Option<(&'a str, u16, IpAddr)>,
+    pub pin: Option<(&'a str, u16, &'a [IpAddr])>,
+}
+
+fn format_curlopt_resolve(host: &str, port: u16, ips: &[IpAddr]) -> Option<String> {
+    if ips.is_empty() {
+        return None;
+    }
+    let addrs: Vec<String> = ips
+        .iter()
+        .map(|ip| match ip {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        })
+        .collect();
+    Some(format!("{host}:{port}:{}", addrs.join(",")))
 }
 
 fn git(path: &Path, remote: &Remote<'_>) -> Command {
@@ -34,12 +54,10 @@ fn git(path: &Path, remote: &Remote<'_>) -> Command {
         // can watch (rather than as loose objects).
         ("fetch.unpackLimit", "1".into()),
     ];
-    if let Some((host, port, ip)) = remote.pin {
-        let addr = match ip {
-            IpAddr::V6(v6) => format!("[{v6}]"),
-            IpAddr::V4(v4) => v4.to_string(),
-        };
-        config.push(("http.curloptResolve", format!("{host}:{port}:{addr}")));
+    if let Some((host, port, ips)) = remote.pin
+        && let Some(resolve) = format_curlopt_resolve(host, port, ips)
+    {
+        config.push(("http.curloptResolve", resolve));
     }
     if let Some((user, pass)) = remote.auth {
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
@@ -76,36 +94,122 @@ fn incoming_bytes(path: &Path) -> u64 {
 /// Runs `cmd`, killing it after `limit`, or, with `watch` (a repository and
 /// a number of bytes), once the packs it's receiving there grow past that
 /// size. Returns stdout.
+fn read_capped_string(mut reader: impl Read, max: usize) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max {
+                    let take = n.min(max - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn kill_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            kill_group(&mut child);
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn cleanup_tmp_packs(path: &Path) {
+    if let Ok(entries) = std::fs::read_dir(path.join("objects/pack")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(path.join("objects")) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("incoming-")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn objects_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack: Vec<PathBuf> = vec![path.join("objects")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
 fn run(mut cmd: Command, limit: Duration, watch: Option<(&Path, u64)>) -> Result<String> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn()?;
     let deadline = Instant::now() + limit;
     // Read output on threads so a chatty git can't block on a full pipe.
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
-    let out = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-        s
-    });
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let mut guard = ChildGuard(Some(child));
+    let out = std::thread::spawn(move || read_capped_string(stdout, MAX_STDOUT_BYTES));
+    let err = std::thread::spawn(move || read_capped_string(stderr, MAX_STDERR_BYTES));
     let status = loop {
+        let child = guard.0.as_mut().expect("child still running");
         if let Some(status) = child.try_wait()? {
+            guard.0.take();
             break status;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.kill();
+            if let Some((path, _)) = watch {
+                cleanup_tmp_packs(path);
+            }
+            let _ = out.join();
+            let _ = err.join();
             return Err(Error::Other(format!("timed out after {} minutes", limit.as_secs() / 60)));
         }
         if let Some((path, max)) = watch
             && incoming_bytes(path) > max
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.kill();
+            cleanup_tmp_packs(path);
+            let _ = out.join();
+            let _ = err.join();
             return Err(Error::Other(format!("it's larger than the {} MiB of storage left", max >> 20)));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -139,12 +243,19 @@ pub fn import_fetch(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes
 }
 
 fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Option<u64>, refspecs: &[&str]) -> Result<()> {
+    let before = max_bytes.map(|_| objects_bytes(path));
     let mut fetch = git(path, remote);
     fetch
         .args(["fetch", "--prune", "--quiet", "--no-write-fetch-head", "--no-auto-gc", "--"])
         .arg(remote.url)
         .args(refspecs);
     run(fetch, limit, max_bytes.map(|max| (path, max)))?;
+    if let (Some(max), Some(before)) = (max_bytes, before) {
+        let grown = objects_bytes(path).saturating_sub(before);
+        if grown > max {
+            return Err(Error::Other(format!("it's larger than the {} MiB of storage left", max >> 20)));
+        }
+    }
 
     let mut head = git(path, remote);
     head.args(["ls-remote", "--symref", "--"]).arg(remote.url).arg("HEAD");
@@ -317,5 +428,15 @@ mod tests {
             let remote = Remote { url: &url, auth: None, pin: None };
             assert!(mirror_fetch(&path, &remote, Duration::from_secs(10), None).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn format_curlopt_resolve_formats_multiple_ips() {
+        let ips: Vec<IpAddr> = vec!["198.51.100.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        assert_eq!(
+            format_curlopt_resolve("git.example.com", 443, &ips).as_deref(),
+            Some("git.example.com:443:198.51.100.1,[2001:db8::1]")
+        );
+        assert_eq!(format_curlopt_resolve("git.example.com", 443, &[]), None);
     }
 }

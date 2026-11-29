@@ -44,6 +44,7 @@
       {% if !can_merge %}<span class="muted">Only people with write access can merge.</span>{% endif %}</div>
     {% if can_merge %}
     <form method="post" action="{{ pr.url }}/merge" class="form form-inline merge-form">
+      <input type="hidden" name="head" value="{{ head_sha }}">
       <select name="style" aria-label="Merge method">
         {% for (value, label) in MERGE_STYLES %}<option value="{{ value }}"{% if value == merge_style %} selected{% endif %}>{{ label }}</option>{% endfor %}
       </select>

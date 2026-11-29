@@ -19,25 +19,57 @@ fn new_setup_code() -> Result<String> {
 /// while.
 const MAX_LOGIN_FAILURES: usize = 10;
 const LOGIN_WINDOW_SECS: i64 = 15 * 60;
+const MAX_LOGIN_INPUT: usize = 254;
+pub(crate) const MAX_PASSWORD_INPUT: usize = 1024;
 
-/// Times of recent wrong passwords, by lowercased account name. In memory:
-/// a restart forgets them, which is fine for slowing down guessing.
-#[derive(Default)]
-pub(crate) struct LoginFailures(std::collections::HashMap<String, Vec<i64>>);
+fn login_failure_key(raw: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(raw.as_bytes()).into()
+}
+
+/// Times of recent wrong passwords, keyed by SHA-256 of the lowercased
+/// account name in a bounded TTL cache.
+pub(crate) struct LoginFailures(moka::sync::Cache<[u8; 32], Vec<i64>>);
+
+impl Default for LoginFailures {
+    fn default() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(std::time::Duration::from_secs(LOGIN_WINDOW_SECS as u64))
+                .build(),
+        )
+    }
+}
 
 impl LoginFailures {
-    /// Seconds until `key` may try again, if it's locked out.
-    fn locked(&mut self, key: &str, now: i64) -> Option<i64> {
-        let times = self.0.get_mut(key)?;
+    /// Checks whether `key` is locked out; if not, atomically reserves a slot
+    /// for the in-flight attempt so concurrent bursts cannot slip past the cap.
+    fn reserve_or_locked(&self, key: &[u8; 32], now: i64) -> Option<i64> {
+        let mut times = self.0.get(key).unwrap_or_default();
         times.retain(|&t| t > now - LOGIN_WINDOW_SECS);
-        (times.len() >= MAX_LOGIN_FAILURES).then(|| times[0] + LOGIN_WINDOW_SECS - now)
+        if times.len() >= MAX_LOGIN_FAILURES {
+            self.0.insert(*key, times.clone());
+            return Some(times[0] + LOGIN_WINDOW_SECS - now);
+        }
+        times.push(now);
+        self.0.insert(*key, times);
+        None
     }
 
-    fn failed(&mut self, key: &str, now: i64) {
-        if self.0.len() > 100_000 {
-            self.0.retain(|_, times| times.last().is_some_and(|&t| t > now - LOGIN_WINDOW_SECS));
+    fn clear(&self, key: &[u8; 32]) {
+        self.0.invalidate(key);
+    }
+
+    #[cfg(test)]
+    fn age_by(&self, secs: i64) {
+        let entries: Vec<([u8; 32], Vec<i64>)> = self.0.iter().map(|(k, v)| (*k, v)).collect();
+        for (k, mut times) in entries {
+            for t in &mut times {
+                *t -= secs;
+            }
+            self.0.insert(k, times);
         }
-        self.0.entry(key.to_owned()).or_default().push(now);
     }
 }
 
@@ -171,6 +203,9 @@ impl Core {
         if password.chars().count() < 8 {
             return invalid("Passwords must be at least 8 characters long.");
         }
+        if password.len() > MAX_PASSWORD_INPUT {
+            return invalid("Passwords must be at most 1024 bytes long.");
+        }
 
         let hash = hash_password(password.to_owned()).await?;
         let mut tx = self.write_tx().await?;
@@ -211,23 +246,31 @@ impl Core {
 
     /// Checks a username (or email) and password.
     pub async fn authenticate(&self, login: &str, password: &str) -> Result<Option<User>> {
+        let trimmed = login.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_LOGIN_INPUT {
+            return Ok(None);
+        }
         let user = sqlx::query_as::<_, User>(concat!(
             "SELECT ",
             user_columns!(),
             " FROM users WHERE kind = 'user' AND disabled_at IS NULL AND (username = ?1 OR email = ?1)"
         ))
-        .bind(login.trim())
+        .bind(trimmed)
         .fetch_optional(&self.db)
         .await?;
         // Counted by account, whichever name or email is used to sign in.
-        let key = user.as_ref().map_or_else(|| login.trim(), |u| &u.username).to_lowercase();
-        let wait = self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).locked(&key, now());
+        let key = login_failure_key(&user.as_ref().map_or(trimmed, |u| u.username.as_str()).to_lowercase());
+        // Reserve the slot before running Argon2id so concurrent bursts cannot bypass MAX_LOGIN_FAILURES.
+        let wait = self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).reserve_or_locked(&key, now());
         if let Some(wait) = wait {
             let minutes = (wait + 59) / 60;
             return invalid(format!(
                 "Too many failed attempts; try again in {minutes} minute{}.",
                 if minutes == 1 { "" } else { "s" }
             ));
+        }
+        if password.len() > MAX_PASSWORD_INPUT {
+            return Ok(None);
         }
         // Verify against a dummy hash for unknown users so response times
         // don't reveal which accounts exist.
@@ -244,11 +287,8 @@ impl Core {
             },
         };
         let ok = verify_password(password.to_owned(), hash).await? && user.as_ref().is_some_and(User::has_password);
-        let mut failures = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
         if ok && user.is_some() {
-            failures.0.remove(&key);
-        } else {
-            failures.failed(&key, now());
+            self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).clear(&key);
         }
         Ok(user.filter(|_| ok))
     }
@@ -285,6 +325,9 @@ impl Core {
     pub(crate) async fn set_password(&self, user_id: i64, new: &str) -> Result<()> {
         if new.chars().count() < 8 {
             return invalid("Passwords must be at least 8 characters long.");
+        }
+        if new.len() > MAX_PASSWORD_INPUT {
+            return invalid("Passwords must be at most 1024 bytes long.");
         }
         let hash = hash_password(new.to_owned()).await?;
         let mut tx = self.write_tx().await?;
@@ -498,9 +541,21 @@ mod tests {
         }
         assert!(core.authenticate("NOBODY", "x").await.is_err());
         // Until the failures are old enough.
-        for times in core.login_failures.lock().unwrap().0.values_mut() {
-            times.iter_mut().for_each(|t| *t -= super::LOGIN_WINDOW_SECS);
-        }
+        core.login_failures.lock().unwrap().age_by(super::LOGIN_WINDOW_SECS);
         assert!(core.authenticate("ada", "correct horse").await.unwrap().is_some());
+
+        // Concurrent wrong attempts cannot bypass the lockout window.
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..15 {
+            let c = core.clone();
+            set.spawn(async move { c.authenticate("bob", "wrong").await });
+        }
+        let mut errs = 0usize;
+        while let Some(res) = set.join_next().await {
+            if res.unwrap().is_err() {
+                errs += 1;
+            }
+        }
+        assert_eq!(errs, 5, "only 10 attempts admitted before lockout");
     }
 }

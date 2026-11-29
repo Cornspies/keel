@@ -79,6 +79,74 @@ pub fn clean_path(path: &str) -> Result<String> {
     Ok(path.to_owned())
 }
 
+/// Validates `.gitmodules` contents against unsafe values (`url` starting with
+/// `-` or `ext::`/`fd::`/`file://`, `update = !...`, path traversal / `.git`
+/// components) so commits created via libgit2 cannot smuggle malicious
+/// submodule configs past `receive.fsckObjects`.
+fn validate_gitmodules(content: &[u8]) -> Result<()> {
+    if content.len() > 1024 * 1024 || content.contains(&0) {
+        return invalid("“.gitmodules” is too large or contains invalid bytes.");
+    }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return invalid("“.gitmodules” must be UTF-8 text.");
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') || line.contains('\\') || line.chars().any(char::is_control) {
+                return invalid("“.gitmodules” contains an invalid section header.");
+            }
+            if line.len() >= 13 && line[..12].eq_ignore_ascii_case("[submodule \"") && line.ends_with("\"]") {
+                let inner = &line[12..line.len() - 2];
+                if inner.is_empty() || inner.starts_with('-') || inner.split('/').any(|p| p == ".." || is_dot_git(p)) {
+                    return invalid("“.gitmodules” contains an unsafe submodule name.");
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim().trim_matches('"').trim();
+        if val.chars().any(char::is_control) {
+            return invalid("“.gitmodules” contains control characters.");
+        }
+        match key.as_str() {
+            "url" => {
+                let lower = val.to_ascii_lowercase();
+                if val.is_empty()
+                    || val.starts_with('-')
+                    || val.contains('\\')
+                    || lower.starts_with("ext::")
+                    || lower.starts_with("fd::")
+                    || lower.starts_with("file://")
+                {
+                    return invalid("“.gitmodules” contains an unsafe submodule URL.");
+                }
+            }
+            "path" => {
+                if val.is_empty()
+                    || val.starts_with('/')
+                    || val.contains('\\')
+                    || val.split('/').any(|p| p.is_empty() || p == "." || p == ".." || is_dot_git(p))
+                {
+                    return invalid("“.gitmodules” contains an unsafe submodule path.");
+                }
+            }
+            "update" => {
+                let lower = val.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "checkout" | "rebase" | "merge" | "none") {
+                    return invalid("“.gitmodules” contains an unsupported submodule update mode.");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Why the changes can't be committed on top of `tip`, if they can't.
 fn conflict(g: &GitRepo, base: Option<Oid>, tip: Option<Oid>, files: &[FileWrite]) -> keel_git::Result<Option<String>> {
     let blob_id = |commit: Option<Oid>, path: &str| -> keel_git::Result<Option<Oid>> {
@@ -134,6 +202,11 @@ impl Core {
             if let Some(from) = &f.from {
                 let from = clean_path(from)?;
                 f.from = (from != f.path).then_some(from);
+            }
+            if f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(".gitmodules"))
+                && let Some(content) = &f.content
+            {
+                validate_gitmodules(content)?;
             }
         }
         let message = edit.message.trim().replace("\r\n", "\n");
@@ -224,6 +297,15 @@ mod tests {
         }
         for fine in [".gitignore", ".github/workflows/ci.yml", ".gitmodules", "git~10", ".git-blame-ignore-revs", "x.git/y", "git~1x"] {
             assert_eq!(clean_path(fine).unwrap(), fine);
+        }
+        assert!(validate_gitmodules(b"[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = https://example.com/sub.git\n\tupdate = checkout\n").is_ok());
+        for bad in [
+            b"[submodule \"sub\"]\n\turl = -uext::id\n".as_slice(),
+            b"[submodule \"sub\"]\n\turl = ext::sh -c id\n".as_slice(),
+            b"[submodule \"sub\"]\n\tpath = ../../.git/modules/x\n".as_slice(),
+            b"[submodule \"sub\"]\n\tupdate = !sh -c id\n".as_slice(),
+        ] {
+            assert!(validate_gitmodules(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
     }
 

@@ -16,6 +16,7 @@
 {% endif %}{% endif %}
 {% if signed_in && conv.state == "open" %}
 <form method="post" action="{{ pr.url }}/review" class="box review-box form" id="review">
+  <input type="hidden" name="head" value="{{ head_sha }}">
   <div class="box-head">Finish your review</div>
   <div class="review-body">
     <label class="sr-only" for="review-body">Review comment</label>

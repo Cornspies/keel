@@ -9,6 +9,11 @@ macro_rules! user_columns {
          email_verified_at IS NOT NULL AS email_verified, email_notifications, disabled_at IS NOT NULL AS disabled,
          totp_secret IS NOT NULL AS totp_enabled, avatar_type, avatar_version, theme"
     };
+    (u) => {
+        "u.id, u.username, COALESCE(u.email, '') AS email, u.password_hash, u.is_admin, u.kind, u.created_at,
+         u.email_verified_at IS NOT NULL AS email_verified, u.email_notifications, u.disabled_at IS NOT NULL AS disabled,
+         u.totp_secret IS NOT NULL AS totp_enabled, u.avatar_type, u.avatar_version, u.theme"
+    };
 }
 
 mod activity;
@@ -89,8 +94,11 @@ pub use system::StorageUsage;
 pub use profiles::{MAX_BIO, Profile, day_of};
 pub use releases::{Release, ReleaseAction, ReleaseAsset};
 pub use pulls::{PullRequest, private_into_public, pull_ref, related};
-pub use repos::{ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, Stargazer, StateFilter, parse_topics};
-pub use reviews::{InlineAnchor, Verdict, suggestion};
+pub use repos::{
+    ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, RepoHeaderStats,
+    Stargazer, StateFilter, parse_topics,
+};
+pub use reviews::{InlineAnchor, Verdict, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};
 pub use signatures::{GpgKey, Verification, parse_gpg_key};
 pub use ssh_keys::{SshKey, parse_public_key};
@@ -107,7 +115,7 @@ pub use imports::{
 pub use issue_templates::{IssueTemplate, IssueTemplates, parse_issue_template};
 pub use reactions::{REACTIONS, Reaction, ReactionGroup, group_reactions, reaction_kind};
 pub use wiki::{GitSession, GitTarget, SPECIAL as WIKI_SPECIAL, WikiAction, WikiContent, WikiEdit, WikiPage, page_name, page_title};
-pub use webhooks::{Attempt, Delivery, HookOwner, Outbound, WEBHOOK_EVENTS, Webhook, is_private_ip, sign};
+pub use webhooks::{Attempt, Delivery, HookOwner, Outbound, WEBHOOK_EVENTS, Webhook, WebhookSummary, is_private_ip, sign};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -116,6 +124,9 @@ pub enum Error {
     /// Invalid user input; the message is shown to the user.
     #[error("{0}")]
     Invalid(String),
+    /// State changed since the caller read it (HTTP 409 Conflict).
+    #[error("{0}")]
+    Conflict(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -136,6 +147,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(msg.into()))
+}
+
+pub(crate) fn conflict<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::Conflict(msg.into()))
 }
 
 pub(crate) fn now() -> i64 {
@@ -168,10 +183,12 @@ pub struct Core {
     mirror_wakeup: Arc<tokio::sync::Notify>,
     /// Signalled when an import is queued.
     import_wakeup: Arc<tokio::sync::Notify>,
-    /// Held while merging pull requests automatically, one at a time.
-    auto_merge_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Coordinates automatic merges per repository without blocking unrelated ones.
+    auto_merge: Arc<auto_merge::AutoMergeCoordinator>,
     /// Commit counts for graphs, by repository id.
-    activity_cache: Arc<std::sync::Mutex<std::collections::HashMap<i64, Arc<insights::RepoActivity>>>>,
+    activity_cache: moka::sync::Cache<i64, Arc<insights::RepoActivity>>,
+    /// Cached unread notification counts per user id.
+    unread_cache: moka::sync::Cache<i64, i64>,
     /// See [`signatures::SignatureCache`].
     signature_cache: Arc<signatures::SignatureCache>,
     /// Instance settings from the admin page, read on every page view.
@@ -191,6 +208,8 @@ pub struct Core {
     /// recorded, and exclusively while `prune_lfs` removes unrecorded files,
     /// so pruning can't remove a file that's moved in but not recorded yet.
     lfs_gc: Arc<tokio::sync::RwLock<()>>,
+    /// Short-lived cooldowns for manual webhook ping and redeliver actions.
+    webhook_throttle: moka::sync::Cache<(u8, i64), ()>,
     /// Held while a repository is repacked: one at a time, as each uses
     /// every core and plenty of disk.
     repack_lock: Arc<tokio::sync::Mutex<()>>,
@@ -199,14 +218,24 @@ pub struct Core {
 /// Makes a data directory from before 0.15 (or one someone loosened)
 /// private again: the directory `0700`, the database files `0600`. SQLite
 /// gives its `-wal` and `-shm` files the database's permissions.
-fn tighten_permissions(data_dir: &std::path::Path) {
+fn tighten_permissions(config: &Config) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let data_dir = &config.data_dir;
         let db = data_dir.join("keel.db");
         let wal = data_dir.join("keel.db-wal");
         let shm = data_dir.join("keel.db-shm");
-        for (path, mode) in [(data_dir, 0o700), (db.as_path(), 0o600), (wal.as_path(), 0o600), (shm.as_path(), 0o600)] {
+        let secret_key = config.secret_key_path();
+        let ssh_key = config.ssh_host_key_path();
+        for (path, mode) in [
+            (data_dir.as_path(), 0o700),
+            (db.as_path(), 0o600),
+            (wal.as_path(), 0o600),
+            (shm.as_path(), 0o600),
+            (secret_key.as_path(), 0o600),
+            (ssh_key.as_path(), 0o600),
+        ] {
             let Ok(meta) = std::fs::metadata(path) else { continue };
             if meta.permissions().mode() & 0o077 != 0 {
                 match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
@@ -239,13 +268,16 @@ impl Core {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("cache_size", "-32000")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "268435456");
         let db = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(16)
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&db).await?;
-        tighten_permissions(&config.data_dir);
+        tighten_permissions(&config);
         let signing_key = signing::SigningKey::load(&config.data_dir.join(signing::KEY_FILE), true)?;
         // A missing key must not be replaced while secrets need the old one.
         let key_path = config.secret_key_path();
@@ -305,8 +337,12 @@ impl Core {
             mail_wakeup: Arc::default(),
             mirror_wakeup: Arc::default(),
             import_wakeup: Arc::default(),
-            auto_merge_lock: Arc::default(),
-            activity_cache: Arc::default(),
+            auto_merge: Arc::default(),
+            activity_cache: moka::sync::Cache::new(64),
+            unread_cache: moka::sync::Cache::builder()
+                .max_capacity(50_000)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
             signature_cache: Arc::default(),
             settings: Arc::default(),
             token_secret,
@@ -316,6 +352,10 @@ impl Core {
             setup_code: Arc::default(),
             secrets: Arc::new(secret_box),
             lfs_gc: Arc::default(),
+            webhook_throttle: moka::sync::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(5))
+                .build(),
             repack_lock: Arc::default(),
         }
     }
@@ -350,6 +390,39 @@ impl Core {
     pub(crate) fn emit(&self, event: RepoEvent) {
         // No subscribers is fine.
         let _ = self.events.send(event);
+    }
+
+    /// Periodically prunes expired data and runs `PRAGMA optimize`.
+    pub fn start_maintenance(&self) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            interval.tick().await; // initial run already happened in Core::open
+            loop {
+                interval.tick().await;
+                if let Err(e) = core.delete_expired_sessions().await {
+                    tracing::warn!("pruning expired sessions: {e}");
+                }
+                if let Err(e) = core.prune_notifications(180).await {
+                    tracing::warn!("pruning notifications: {e}");
+                }
+                if let Err(e) = core.prune_mail().await {
+                    tracing::warn!("pruning mail: {e}");
+                }
+                if let Err(e) = core.prune_lfs().await {
+                    tracing::warn!("pruning LFS objects: {e}");
+                }
+                if let Err(e) = core.prune_release_assets().await {
+                    tracing::warn!("pruning release files: {e}");
+                }
+                if let Err(e) = core.prune_events().await {
+                    tracing::warn!("pruning events: {e}");
+                }
+                if let Err(e) = sqlx::query("PRAGMA optimize").execute(&core.db).await {
+                    tracing::warn!("PRAGMA optimize: {e}");
+                }
+            }
+        });
     }
 
     #[cfg(test)]
@@ -418,5 +491,235 @@ mod tests {
         assert!(core.config.data_dir.is_absolute());
         assert_eq!(core.config.data_dir, std::fs::canonicalize(dir.path()).unwrap());
         assert!(core.config.hooks_dir().is_absolute());
+    }
+
+    #[tokio::test]
+    async fn migration_0030_indexes_are_used_in_query_plans() {
+        let (core, _dir) = Core::for_tests().await;
+
+        async fn plan(db: &sqlx::SqlitePool, sql: &'static str) -> Vec<String> {
+            let rows: Vec<(i32, i32, i32, String)> = sqlx::query_as(sql).fetch_all(db).await.unwrap();
+            rows.into_iter().map(|(_, _, _, detail)| detail).collect()
+        }
+
+        async fn assert_uses_index(db: &sqlx::SqlitePool, label: &str, sql: &'static str, expected_index: &str, forbid_temp_btree: bool) {
+            let details = plan(db, sql).await;
+            let joined = details.join("\n");
+            assert!(
+                joined.contains(expected_index),
+                "{label}: expected index `{expected_index}` in query plan, got:\n{joined}"
+            );
+            assert!(
+                !details.iter().any(|d| d.starts_with("SCAN ") && !d.contains("USING INDEX") && !d.contains("USING COVERING INDEX")),
+                "{label}: unexpected unindexed full table scan in query plan:\n{joined}"
+            );
+            if forbid_temp_btree {
+                assert!(
+                    !joined.contains("TEMP B-TREE"),
+                    "{label}: unexpected TEMP B-TREE sort in query plan:\n{joined}"
+                );
+            }
+        }
+
+        assert_uses_index(
+            &core.db,
+            "notifications_inbox_id",
+            "EXPLAIN QUERY PLAN SELECT id FROM notifications WHERE user_id = 1 AND unread = 1 ORDER BY updated_at DESC, id DESC LIMIT 50",
+            "notifications_inbox_id",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "notifications_user_updated",
+            "EXPLAIN QUERY PLAN SELECT id FROM notifications WHERE user_id = 1 ORDER BY updated_at DESC, id DESC LIMIT 50",
+            "notifications_user_updated",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "notifications_read_prune",
+            "EXPLAIN QUERY PLAN DELETE FROM notifications WHERE unread = 0 AND updated_at < 100",
+            "notifications_read_prune",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "issue_subscriptions_issue",
+            "EXPLAIN QUERY PLAN SELECT user_id FROM issue_subscriptions WHERE issue_id = 1 AND subscribed = 1",
+            "issue_subscriptions_issue",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "events_created",
+            "EXPLAIN QUERY PLAN DELETE FROM events WHERE created_at < 100",
+            "events_created",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "issues_global_state",
+            "EXPLAIN QUERY PLAN SELECT id FROM issues WHERE state = 'open' AND is_pull = 0 ORDER BY created_at DESC LIMIT 20",
+            "issues_global_state",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "comments_author",
+            "EXPLAIN QUERY PLAN SELECT 1 FROM comments WHERE author_id = 1 AND issue_id = 2",
+            "comments_author",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "repos_public_stars",
+            "EXPLAIN QUERY PLAN SELECT id FROM repositories WHERE is_private = 0 ORDER BY star_count DESC, updated_at DESC LIMIT 20",
+            "repos_public_stars",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "repos_public_created",
+            "EXPLAIN QUERY PLAN SELECT id FROM repositories WHERE is_private = 0 ORDER BY created_at DESC LIMIT 20",
+            "repos_public_created",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "imports_queued",
+            "EXPLAIN QUERY PLAN SELECT repo_id FROM imports WHERE status = 'queued' ORDER BY created_at LIMIT 1",
+            "imports_queued",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "sessions_expires",
+            "EXPLAIN QUERY PLAN DELETE FROM sessions WHERE expires_at <= 100",
+            "sessions_expires",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "email_tokens_expires",
+            "EXPLAIN QUERY PLAN DELETE FROM email_tokens WHERE expires_at < 100",
+            "email_tokens_expires",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "mail_outbox_priority",
+            "EXPLAIN QUERY PLAN SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= 100 ORDER BY priority DESC, next_attempt_at ASC, id ASC LIMIT 20",
+            "mail_outbox_priority",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "mail_outbox_prune",
+            "EXPLAIN QUERY PLAN DELETE FROM mail_outbox WHERE status != 'pending' AND created_at < 100",
+            "mail_outbox_prune",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "mail_outbox_user",
+            "EXPLAIN QUERY PLAN SELECT id FROM mail_outbox WHERE user_id = 1",
+            "mail_outbox_user",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "mail_outbox_revoke",
+            "EXPLAIN QUERY PLAN DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = 1",
+            "USING INDEX",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "last_commit_cache_lookup",
+            "EXPLAIN QUERY PLAN SELECT commit_id, entries FROM last_commit_cache WHERE repo_id = 1 AND path = '' ORDER BY id DESC LIMIT 10",
+            "last_commit_cache_lookup",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "releases_latest",
+            "EXPLAIN QUERY PLAN SELECT id FROM releases WHERE repo_id = 1 AND draft = 0 AND prerelease = 0 ORDER BY COALESCE(published_at, created_at) DESC, id DESC LIMIT 1",
+            "releases_latest",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "webhook_deliveries_due",
+            "EXPLAIN QUERY PLAN SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= 100 ORDER BY next_attempt_at LIMIT 20",
+            "webhook_deliveries_due",
+            true,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "commit_statuses_recent",
+            "EXPLAIN QUERY PLAN SELECT context FROM commit_statuses WHERE repo_id = 1 AND updated_at > 100",
+            "commit_statuses_recent",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "lfs_objects_oid",
+            "EXPLAIN QUERY PLAN SELECT repo_id FROM lfs_objects WHERE oid = 'abc'",
+            "lfs_objects_oid",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "notifications_issue",
+            "EXPLAIN QUERY PLAN SELECT id FROM notifications WHERE issue_id = 1",
+            "notifications_issue",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "reactions_user",
+            "EXPLAIN QUERY PLAN SELECT id FROM reactions WHERE user_id = 1",
+            "reactions_user",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "pinned_repos_repo",
+            "EXPLAIN QUERY PLAN SELECT owner_id FROM pinned_repos WHERE repo_id = 1",
+            "pinned_repos_repo",
+            false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "lfs_locks_owner",
+            "EXPLAIN QUERY PLAN SELECT id FROM lfs_locks WHERE owner_id = 1",
+            "lfs_locks_owner",
+            false,
+        )
+        .await;
     }
 }

@@ -335,13 +335,16 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             }
         });
     }
+    core.start_maintenance();
     keel_hooks::start(core.clone());
     keel_mail::start(core.clone()).context("setting up email")?;
     keel_mirror::start(core.clone());
+    let db = core.db.clone();
     let app = keel_web::router(keel_web::AppState::new(core.clone()));
     let listener = tokio::net::TcpListener::bind(args.http_addr)
         .await
         .with_context(|| format!("binding {}", args.http_addr))?;
+    let listener = LimitedListener::new(listener, 1024);
     tracing::info!(
         "web UI listening on {} (public URL {})",
         args.http_addr,
@@ -357,7 +360,79 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             r = keel_ssh::serve(core, args.ssh_addr) => r?,
         }
     }
+    db.close().await;
     Ok(())
+}
+
+struct TrackedStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl tokio::io::AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+struct LimitedListener {
+    inner: tokio::net::TcpListener,
+    limit: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl LimitedListener {
+    fn new(inner: tokio::net::TcpListener, max_connections: usize) -> Self {
+        Self { inner, limit: std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections)) }
+    }
+}
+
+impl axum::serve::Listener for LimitedListener {
+    type Io = TrackedStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let permit = self.limit.clone().acquire_owned().await.expect("connection semaphore open");
+        let (inner, addr) = <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        (TrackedStream { inner, _permit: permit }, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
 }
 
 async fn shutdown_signal() {

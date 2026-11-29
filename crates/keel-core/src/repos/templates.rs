@@ -90,16 +90,29 @@ impl Core {
     async fn fill_from_template(&self, template: &Repo, repo: &Repo, actor: &User, all_branches: bool) -> Result<()> {
         let (from, to) = (self.repo_path(template), self.repo_path(repo));
         let (name, email, signer) = (actor.username.clone(), actor.email.clone(), self.signer());
-        tokio::task::spawn_blocking(move || {
+        let lfs_oids: Vec<String> = tokio::task::spawn_blocking(move || {
             let template = GitRepo::open(&from)?;
-            let Some(head) = template.default_branch()? else { return Ok(()) };
+            let Some(head) = template.default_branch()? else { return Ok(Vec::new()) };
             let branches = if all_branches {
                 template.branches()?.into_iter().map(|b| b.name).collect()
             } else {
                 vec![head.clone()]
             };
             let who = Identity::new(&name, &email).signed_by(&*signer);
-            GitRepo::open(&to)?.start_from_template(&template, &branches, &head, "Initial commit", &who)
+            let dest = GitRepo::open(&to)?;
+            dest.start_from_template(&template, &branches, &head, "Initial commit", &who)?;
+            let revs: Vec<(Option<keel_git::Oid>, keel_git::Oid)> = branches
+                .iter()
+                .filter_map(|b| dest.branch_tip(b))
+                .map(|id| (None, id))
+                .collect();
+            if revs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut oids: Vec<String> = dest.lfs_pointers(&revs)?.into_iter().map(|(o, _)| o).collect();
+            oids.sort();
+            oids.dedup();
+            Ok::<_, crate::Error>(oids)
         })
         .await
         .map_err(anyhow::Error::from)??;
@@ -128,16 +141,21 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         }
-        // Large files in the copied files.
-        sqlx::query(
-            "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
-             SELECT ?1, oid, size, ?3 FROM lfs_objects WHERE repo_id = ?2",
-        )
-        .bind(repo.id)
-        .bind(template.id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        // Only large files referenced by the copied files.
+        if !lfs_oids.is_empty() {
+            let json = serde_json::to_string(&lfs_oids).map_err(anyhow::Error::from)?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
+                 SELECT ?1, oid, size, ?3 FROM lfs_objects
+                 WHERE repo_id = ?2 AND oid IN (SELECT value FROM json_each(?4))",
+            )
+            .bind(repo.id)
+            .bind(template.id)
+            .bind(now)
+            .bind(json)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         // Index and warm caches like after a push.
         self.after_push(repo.id, Some(actor.id), None).await

@@ -78,6 +78,30 @@ pub(crate) fn now() -> i64 {
         .unwrap_or_default()
 }
 
+pub(crate) struct TempFile(Option<std::path::PathBuf>);
+
+impl TempFile {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.as_deref().expect("temp file active")
+    }
+
+    pub(crate) fn persist(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
 
@@ -91,6 +115,8 @@ pub struct Inner {
     last_commits: Cache<(Oid, String), Arc<HashMap<String, CommitSummary>>>,
     highlighted: Cache<(Oid, String), Arc<Vec<String>>>,
     markdown: Cache<(Oid, String), Arc<String>>,
+    /// Rendered wiki markdown (page, sidebar, footer), keyed by commit + path + base URL.
+    wiki_html: Cache<(Oid, String), Arc<String>>,
     /// Branch and tag names in the order they're listed, by a hash of what
     /// the refs point at (see `repo::ref_names`).
     ref_names: Cache<[u8; 32], Arc<keel_git::RefNames>>,
@@ -124,6 +150,8 @@ pub struct Inner {
     storage: tokio::sync::Mutex<Option<(keel_core::StorageUsage, std::time::Instant)>>,
     /// Limits how many archives are built at once.
     archives: Arc<tokio::sync::Semaphore>,
+    /// Limits how many HTTP git operations run at once.
+    git_ops: Arc<tokio::sync::Semaphore>,
     /// Limits how many uploads of files into a repository are held in
     /// memory at once (see `edit::upload`).
     upload_slots: tokio::sync::Semaphore,
@@ -172,6 +200,10 @@ impl AppState {
                 .max_capacity(mib(32))
                 .weigher(|_, v: &Arc<String>| v.len().min(u32::MAX as usize) as u32)
                 .build(),
+            wiki_html: Cache::builder()
+                .max_capacity(mib(16))
+                .weigher(|_, v: &Arc<String>| v.len().min(u32::MAX as usize) as u32)
+                .build(),
             ref_names: Cache::builder()
                 .max_capacity(mib(16))
                 .weigher(|_, v: &Arc<keel_git::RefNames>| {
@@ -196,6 +228,7 @@ impl AppState {
             started: std::time::Instant::now(),
             storage: tokio::sync::Mutex::new(None),
             archives: Arc::new(tokio::sync::Semaphore::new(archive::CONCURRENT_ARCHIVES)),
+            git_ops: Arc::new(tokio::sync::Semaphore::new(githttp::CONCURRENT_GIT_OPS)),
             upload_slots: tokio::sync::Semaphore::new(edit::CONCURRENT_UPLOADS),
         }))
     }
@@ -230,6 +263,8 @@ pub(crate) struct Page {
     /// Whether the viewer has a password to confirm changes with (not
     /// accounts made with single sign-on, until they set one).
     pub has_password: bool,
+    /// Whether the viewer has two-factor authentication enabled.
+    pub totp_enabled: bool,
 }
 
 impl Page {
@@ -239,6 +274,7 @@ impl Page {
             theme: theme::current(viewer.as_ref()),
             sso_name: state.core.config.oidc.as_ref().map(|o| o.name.clone()),
             has_password: viewer.as_ref().is_none_or(User::has_password),
+            totp_enabled: viewer.as_ref().is_some_and(|u| u.totp_enabled),
             mail_enabled: state.core.mail_enabled(),
             banner: state.core.site_settings().banner,
             title: title.into(),
@@ -486,7 +522,9 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(no_sniffing));
 
     // The API authenticates with tokens only, so needs no CSRF check.
-    let api = api::routes().layer(compression());
+    let api = api::routes()
+        .layer(middleware::from_fn_with_state(state.clone(), api_headers))
+        .layer(compression());
 
     web.merge(git)
         .merge(api)
@@ -501,6 +539,19 @@ pub fn router(state: AppState) -> Router {
 async fn no_sniffing(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    res
+}
+
+async fn api_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert(HeaderValue::from_static("nosniff"));
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
+    if state.core.config.base_url.starts_with("https://") {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static("max-age=31536000"));
+    }
     res
 }
 
@@ -610,13 +661,19 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
     if !safe && !same_origin(&req, &state.core.config.base_url) {
         return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
     }
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().map(str::to_owned);
-    let session = session::token_from(&state, req.headers()).map(str::to_owned);
+    let (path, query, session) = if safe && req.uri().path().matches('/').count() >= 2 {
+        (
+            Some(req.uri().path().to_owned()),
+            req.uri().query().map(str::to_owned),
+            session::token_from(&state, req.headers()).map(str::to_owned),
+        )
+    } else {
+        (None, None, None)
+    };
     let theme = theme::from_cookie(req.headers());
     let mut res = theme::with_cookie(theme, next.run(req)).await;
     // Pages of renamed or transferred repositories move along.
-    if safe
+    if let Some(path) = path
         && res.status() == StatusCode::NOT_FOUND
         && let Some(to) = moved(&state, &path, query.as_deref(), session.as_deref()).await
     {
@@ -636,10 +693,18 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
     for (name, value) in defaults {
         headers.entry(name).or_insert(HeaderValue::from_static(value));
     }
+    if state.core.config.base_url.starts_with("https://") {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static("max-age=31536000"));
+    }
     // Pages say which links may be loaded ahead of a click (`assets`).
     let is_html = headers.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
-    if is_html && let Ok(rules) = HeaderValue::from_str(&format!("\"{}\"", state.assets.rules_url)) {
-        headers.insert("speculation-rules", rules);
+    if is_html {
+        headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
+        if let Ok(rules) = HeaderValue::from_str(&format!("\"{}\"", state.assets.rules_url)) {
+            headers.insert("speculation-rules", rules);
+        }
     }
     res
 }
