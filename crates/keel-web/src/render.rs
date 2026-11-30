@@ -469,6 +469,12 @@ fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<
             title,
             id,
         }),
+        // Footnotes get ids with the prefix `SANITIZER` gives every id, and
+        // their references link to those.
+        Event::FootnoteReference(name) => Event::FootnoteReference(format!("{ID_PREFIX}fn-{name}").into()),
+        Event::Start(Tag::FootnoteDefinition(name)) => {
+            Event::Start(Tag::FootnoteDefinition(format!("{ID_PREFIX}fn-{name}").into()))
+        }
         e => e,
     });
     let mut html = String::new();
@@ -476,8 +482,23 @@ fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<
     sanitize(&html)
 }
 
+/// Prefixed to ids in rendered Markdown, so that they can't take the
+/// page's own (as on GitHub).
+const ID_PREFIX: &str = "user-content-";
+
 static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
     let mut builder = ammonia::Builder::default();
+    builder
+        // Task lists: whatever an `<input>` was, it's left a disabled checkbox.
+        .add_tags(["input"])
+        .add_tag_attributes("input", ["checked"])
+        .set_tag_attribute_value("input", "type", "checkbox")
+        .set_tag_attribute_value("input", "disabled", "")
+        // Footnotes: their classes, and the ids their references link to.
+        .add_allowed_classes("sup", ["footnote-reference", "footnote-definition-label"])
+        .add_allowed_classes("div", ["footnote-definition"])
+        .add_tag_attributes("div", ["id"])
+        .id_prefix(Some(ID_PREFIX));
     builder.attribute_filter(|element, attribute, value| match (element, attribute) {
         ("img", "src") => Some(crate::images::img_src(value).into()),
         // Its images would load directly, not through the proxy `src` uses.
@@ -763,6 +784,25 @@ mod tests {
         assert!(html.contains(r#"src="/_image?url=https%3A%2F%2Ftracker.example%2Fpixel.gif&amp;sig="#), "{html}");
         assert!(html.contains(r#"src="/a/r/raw/main/logo.png""#));
         assert!(!html.contains("srcset") && !html.contains("\"https://") && !html.contains("\"//"), "{html}");
+    }
+
+    #[test]
+    fn task_lists_and_footnotes() {
+        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
+        let html = markdown("- [x] done\n- [ ] open\n\nText[^1].\n\n[^1]: Note.\n\n<input type=\"text\" name=\"q\">\n", &base);
+        // Every `<input>` is a disabled checkbox (attributes in no set order).
+        assert_eq!(html.matches("<input ").count(), 3, "{html}");
+        assert_eq!(html.matches(r#"type="checkbox""#).count(), 3, "{html}");
+        assert_eq!(html.matches(r#"disabled="""#).count(), 3, "{html}");
+        assert_eq!(html.matches(r#"checked="""#).count(), 1, "{html}");
+        assert!(!html.contains("name=") && !html.contains(r#""text""#), "{html}");
+        assert!(html.contains(r##"<a href="#user-content-fn-1""##), "{html}");
+        assert!(
+            html.contains(r#"<div class="footnote-definition" id="user-content-fn-1"><sup class="footnote-definition-label">1</sup>"#),
+            "{html}"
+        );
+        // Markdown can't take the page's own ids.
+        assert!(markdown("<div id=\"readme\">x</div>", &base).contains(r#"id="user-content-readme""#));
     }
 
     #[test]

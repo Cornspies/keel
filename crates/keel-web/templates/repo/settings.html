@@ -142,7 +142,7 @@
     {% if !transfer_targets.is_empty() %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/transfer" class="form">
       <label>New owner <select name="new_owner">{% for t in transfer_targets %}<option>{{ t }}</option>{% endfor %}</select></label>
-      <label>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm <input name="confirm" autocomplete="off" required></label>
+      <label><span>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm</span> <input name="confirm" autocomplete="off" required></label>
       <button class="btn btn-danger">Transfer this repository</button>
     </form>
     {% endif %}
@@ -152,7 +152,7 @@
     <p>Permanently deletes <strong>{{ repo.owner }}/{{ repo.name }}</strong> and all history.</p>
     {% if let Some(e) = errors.delete %}<p class="flash flash-error">{{ e }}</p>{% endif %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/delete" class="form">
-      <label>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm <input name="confirm" autocomplete="off" required></label>
+      <label><span>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm</span> <input name="confirm" autocomplete="off" required></label>
       <button class="btn btn-danger">Delete this repository</button>
     </form>
   </div>

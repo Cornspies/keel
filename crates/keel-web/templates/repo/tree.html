@@ -11,7 +11,7 @@
   <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches"><span class="side-icon side-icon-branch" aria-hidden="true"></span><strong>{{ refs.branches.len() }}</strong> {% if refs.branches.len() == 1 %}Branch{% else %}Branches{% endif %}</a>
   <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches#tags"><span class="side-icon side-icon-tag" aria-hidden="true"></span><strong>{{ refs.tags.len() }}</strong> {% if refs.tags.len() == 1 %}Tag{% else %}Tags{% endif %}</a>
   {% else %}{% include "repo/crumbs.html" %}{% endif %}
-  <div class="spacer"></div>
+  <div class="row-end">
   {% if let Some(new_url) = new_file_url %}
   <details class="dropdown dropdown-right">
     <summary class="btn">Add file</summary>
@@ -22,13 +22,15 @@
   </details>
   {% endif %}
   {% include "repo/clone.html" %}
+  </div>
 </div>
 <div class="box">
   {% include "repo/latest.html" %}
   <table class="files"{% if let Some(u) = last_commits_url %} data-last-commits="{{ u }}"{% endif %}>
     <tbody>
     {% if !path.is_empty() %}
-      <tr><td class="icon"></td><td colspan="3"><a href="{% if crumbs.len() > 1 %}{{ crumbs[crumbs.len() - 2].url }}{% else %}/{{ repo.owner }}/{{ repo.name }}/tree/{{ rev_url }}{% endif %}">..</a></td></tr>
+      {# The same four cells as the rows below: with table-layout: fixed, the first row sets the column widths. #}
+      <tr><td class="icon"></td><td class="name"><a href="{% if crumbs.len() > 1 %}{{ crumbs[crumbs.len() - 2].url }}{% else %}/{{ repo.owner }}/{{ repo.name }}/tree/{{ rev_url }}{% endif %}">..</a></td><td class="msg"></td><td class="when"></td></tr>
     {% endif %}
     {% for e in entries %}
       <tr data-name="{{ e.name }}">

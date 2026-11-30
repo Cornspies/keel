@@ -6,9 +6,9 @@
 <h2>Email</h2>
 {% if let Some(e) = email_error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 <form method="post" action="/settings/account/email" class="form">
-  <label>Email address <input name="email" type="email" value="{{ email }}" autocomplete="email" required></label>
+  <label>Email address <input name="email" type="email" value="{{ email }}" autocomplete="email" required>
+    <span class="hint">Password resets go to the new address.</span></label>
   {% include "settings/confirm.html" %}
-  <p class="hint">Password resets go to the new address.</p>
   <button class="btn">Update email</button>
 </form>
 {% if mail_enabled %}

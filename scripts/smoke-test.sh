@@ -949,7 +949,7 @@ if command -v git-lfs >/dev/null; then
     BIN_SUM=$(sha256sum "$L/data.bin" | cut -d' ' -f1)
     git -C "$L" add -A && git -C "$L" commit -qm "Add data.bin"
     check "git lfs push" bash -c "git -C '$L' push -q origin HEAD:refs/heads/lfs 2>&1 | grep -v -i 'uploading' | grep -qi 'error' && exit 1 || exit 0"
-    check "the pointer is in the repository" contains "$(curl -s "$B/ada/engine/blob/lfs/data.bin")" "Stored with Git LFS"
+    check "the pointer is in the repository" contains "$(curl -s "$B/ada/engine/blob/lfs/data.bin")" 'blob-note">Git LFS ('
     check "raw serves the file" is "$(curl -s "$B/ada/engine/raw/lfs/data.bin" | sha256sum | cut -d' ' -f1)" "$BIN_SUM"
     check "settings count it" contains "$(curl -s -b "$T/ada" "$B/ada/engine/settings")" ">2 files, "
     GIT_LFS_SKIP_SMUDGE=1 git clone -q -b lfs "http://ada:$RW@127.0.0.1:$HTTP_PORT/ada/engine.git" "$T/lfs-clone"
@@ -1235,8 +1235,8 @@ check "the pattern is back" is "$(curl -s -o /dev/null -w '%{content_type}' "$B/
 EID=$(curl -s "$API/repos/ada/engine" | field '["id"]')
 SID=$(curl -s -b "$T/ada" "$B/settings/profile" | grep -o 'value="[0-9]*"> secret' | grep -o '[0-9]*')
 check "pin repositories" is "$(post "$T/ada" /settings/profile/pins "repo=$SID" "repo=$EID")" 303
-check "the profile shows them" contains "$(curl -s -b "$T/ada" "$B/ada")" 'pinned-card"><a class="repo-link" href="/ada/secret"'
-check "private ones only to those who can see them" bash -c "curl -s -b '$T/eve2' '$B/ada' | grep -q 'pinned-card\"><a class=\"repo-link\" href=\"/ada/engine\"' && ! curl -s -b '$T/eve2' '$B/ada' | grep -q 'href=\"/ada/secret\"'"
+check "the profile shows them" contains "$(curl -s -b "$T/ada" "$B/ada")" 'pinned-card"><div><a class="repo-link" href="/ada/secret"'
+check "private ones only to those who can see them" bash -c "curl -s -b '$T/eve2' '$B/ada' | grep -q 'pinned-card\"><div><a class=\"repo-link\" href=\"/ada/engine\"' && ! curl -s -b '$T/eve2' '$B/ada' | grep -q 'href=\"/ada/secret\"'"
 check "at most six" contains "$(curl -s -b "$T/ada" -H "$O" -d "repo=1&repo=2&repo=3&repo=4&repo=5&repo=6&repo=7" "$B/settings/profile/pins")" "At most 6"
 check "organizations have pictures too" is "$(status -b "$T/ada" "$B/org/acme/settings/profile")" 200
 

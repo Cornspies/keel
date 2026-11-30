@@ -1,6 +1,6 @@
 <p class="diff-summary">
   Showing <strong>{{ files.len() }} changed {% if files.len() == 1 %}file{% else %}files{% endif %}</strong>
-  with <span class="additions">{{ additions }} additions</span> and <span class="deletions">{{ deletions }} deletions</span>.
+  with <span class="additions">{{ additions }} addition{% if additions != 1 %}s{% endif %}</span> and <span class="deletions">{{ deletions }} deletion{% if deletions != 1 %}s{% endif %}</span>.
   {% if truncated %}<span class="muted">Some files were left out because the change is very large.</span>{% endif %}
 </p>
 
@@ -9,9 +9,10 @@
   <div class="box-head file-head">
     <span class="diff-status diff-{{ f.status_class }}">{{ f.status }}</span>
     <span class="mono">{% if let Some(old) = f.old_path %}{{ old }} → {% endif %}{{ f.path }}</span>
-    <span class="spacer"></span>
+    <span class="row-end">
     <span class="small"><span class="additions">+{{ f.additions }}</span> <span class="deletions">−{{ f.deletions }}</span></span>
     {% if let Some(u) = f.view_url %}<a class="btn btn-small" href="{{ u }}">View file</a>{% endif %}
+    </span>
   </div>
   {% if f.binary %}
   <p class="blob-note">Binary file changed.</p>

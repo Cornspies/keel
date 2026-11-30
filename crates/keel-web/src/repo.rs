@@ -842,7 +842,12 @@ pub async fn blob(
     let text = matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
     let mode = if is_markdown && !plain && text { "preview" } else { "code" };
     let mut bar = crate::file_view::FileBar::new(&base, &rev_url, &r.path, mode, is_markdown && text, text);
-    bar.meta = if line_count > 0 { format!("{line_count} lines · {shown_size}") } else { shown_size.clone() };
+    // Only text has lines to count; an image (an SVG too) or a binary file has none.
+    bar.meta = match line_count {
+        n if n == 0 || !text => shown_size.clone(),
+        1 => format!("1 line · {shown_size}"),
+        n => format!("{n} lines · {shown_size}"),
+    };
     bar.edit_url = editable.then(|| format!("{base}/edit/{rev_url}/{path_url}"));
     bar.delete_url = changeable.then(|| format!("{base}/delete/{rev_url}/{path_url}"));
     bar.locked_by = locked_by;

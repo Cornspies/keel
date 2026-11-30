@@ -1,7 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
 {% include "repo/header.html" %}
-<div class="narrow-left wide">
 {% include "pulls/header.html" %}
 {% if commits.is_empty() %}
 <p class="empty">No commits.</p>
@@ -18,5 +17,4 @@
   {% endfor %}
 </ul>
 {% endif %}
-</div>
 {% endblock %}

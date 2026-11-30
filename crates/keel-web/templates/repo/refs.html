@@ -16,7 +16,7 @@
       <a class="mono" href="{{ b.url }}"><strong>{{ b.name }}</strong></a>{% if b.is_default %} <span class="badge">default</span>{% endif %}{% if b.protected %} <span class="badge badge-protected" title="A branch protection rule applies">protected</span>{% endif %}
       <div class="muted small"><a class="muted" href="{{ b.commit.url }}">{{ b.commit.summary }}</a> · {% let c = b.commit %}{% include "repo/author.html" %} · <time title="{{ b.commit.when_full }}">{{ b.commit.when }}</time></div>
     </div>
-    {{ b.commit.status|safe }}<a class="btn btn-small mono" href="{{ b.commit.url }}">{{ b.commit.short }}</a>
+    <span class="commit-side">{{ b.commit.status|safe }}<a class="btn btn-small mono" href="{{ b.commit.url }}">{{ b.commit.short }}</a></span>
   </li>
   {% endfor %}
 </ul>

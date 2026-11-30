@@ -30,7 +30,7 @@
     <span class="muted small label-desc">{{ l.description }}</span>
     <a class="muted small nowrap" href="{{ l.url }}">{{ open }} open</a>
     {% if can_edit %}
-    <details class="dropdown label-edit">
+    <details class="dropdown dropdown-right label-edit">
       <summary class="btn btn-small">Edit</summary>
       <div class="dropdown-menu dropdown-wide">
         <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/labels/{{ l.id }}" class="form">

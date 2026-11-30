@@ -24,8 +24,8 @@
   <h3>Add a webhook</h3>
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="{{ base_url }}" class="form">
-    <label>Payload URL <input name="url" value="{{ url }}" placeholder="https://ci.example.com/hooks/keel" required></label>
-    {% if !allow_private %}<p class="hint">Private/loopback addresses are blocked.</p>{% endif %}
+    <label>Payload URL <input name="url" value="{{ url }}" placeholder="https://ci.example.com/hooks/keel" required>
+      {% if !allow_private %}<span class="hint">Private/loopback addresses are blocked.</span>{% endif %}</label>
     <label>Secret <span class="hint">(optional) Signs deliveries with HMAC-SHA256.</span> <input name="secret" autocomplete="off"></label>
     {% include "repo/hook_events.html" %}
     <label class="check"><input type="checkbox" name="active" checked> Active</label>

@@ -161,7 +161,7 @@ async fn form_page(
         None => ("New milestone".to_owned(), base),
     };
     html(FormPage {
-        repo: RepoView::new(state, repo, Access::Write, Some(&user), "milestones", "").await?,
+        repo: RepoView::new(state, repo, state.core.access(repo, Some(&user)).await?, Some(&user), "milestones", "").await?,
         page: Page::new(state, Some(user), format!("{heading} · {}/{}", repo.owner, repo.name)),
         heading,
         action,

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% macro rule_fields(r) %}
-    <label>Branch name or pattern <input name="pattern" value="{{ r.pattern }}" placeholder="main or release/*" required class="mono"></label>
-    <p class="hint"><span class="mono">*</span> matches within one path segment. Exact name wins over longest pattern.</p>
+    <label>Branch name or pattern <input name="pattern" value="{{ r.pattern }}" placeholder="main or release/*" required class="mono">
+      <span class="hint"><span class="mono">*</span> matches within one path segment. Exact name wins over longest pattern.</span></label>
     <label class="check"><input type="checkbox" name="require_pull"{% if r.require_pull %} checked{% endif %}> Require a pull request <span class="hint">Blocks direct pushes.</span></label>
     <label class="inline-number">Required approvals <input type="number" name="required_approvals" min="0" max="10" value="{{ r.required_approvals }}"> <span class="hint">from writers other than the author (change requests also block merging).</span></label>
     <label>Required checks <span class="hint">Comma-separated status contexts on HEAD.{% if !contexts.is_empty() %} Recent: <span class="mono">{{ contexts }}</span>.{% endif %}</span>

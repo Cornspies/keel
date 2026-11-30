@@ -7,7 +7,7 @@
       {% if repo.is_template %}<span class="badge">Template</span>{% endif %}
       {% if repo.archived.is_some() %}<span class="badge badge-archived">Archived</span>{% endif %}
     </h1>
-    <div class="spacer"></div>
+    <div class="row-end">
     {% if repo.is_template %}<a class="btn btn-small btn-primary use-template" href="/new?template={{ repo.owner }}/{{ repo.name }}">Use this template</a>{% endif %}
     <div class="fork-button">
       {% match repo.watching %}
@@ -40,6 +40,7 @@
     <div class="fork-button">
       <a class="btn btn-small" href="/{{ repo.owner }}/{{ repo.name }}/fork">Fork</a>
       <a class="btn btn-small count-button" href="/{{ repo.owner }}/{{ repo.name }}/forks" title="Forks" aria-label="Forks: {{ repo.fork_count }}">{{ repo.fork_count }}</a>
+    </div>
     </div>
   </div>
   {% if let Some(p) = repo.parent %}<p class="muted small forked-from">forked from <a href="/{{ p }}">{{ p }}</a></p>{% endif %}

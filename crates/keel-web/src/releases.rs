@@ -263,7 +263,7 @@ async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&R
         None => format!("New release · {}/{}", repo.owner, repo.name),
     };
     html(FormPage {
-        repo: RepoView::new(state, repo, Access::Write, Some(&user), "releases", "").await?,
+        repo: RepoView::new(state, repo, state.core.access(repo, Some(&user)).await?, Some(&user), "releases", "").await?,
         page: Page::new(state, Some(user), title),
         is_draft: release.is_some_and(|r| r.draft),
         release: view,

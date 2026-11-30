@@ -147,6 +147,15 @@ document.addEventListener("submit", async (event) => {
 // for the screen.
 for (const box of document.querySelectorAll(".calendar-scroll")) box.scrollLeft = box.scrollWidth;
 
+// Tab bars scroll sideways where they're too wide for the screen. Where the
+// current tab is cut off, scroll the bar (not the page, which may have jumped
+// to a #comment) to show it in the middle.
+for (const tab of document.querySelectorAll(".tabs a.active")) {
+  const bar = tab.parentElement;
+  const past = tab.getBoundingClientRect().right - bar.getBoundingClientRect().right;
+  if (past > 0) bar.scrollLeft += past + (bar.clientWidth - tab.offsetWidth) / 2;
+}
+
 document.addEventListener("focusin", (event) => {
   if (event.target.matches(".copy-field input")) event.target.select();
 });
@@ -328,3 +337,47 @@ if (board) {
       .catch(() => location.reload());
   });
 }
+
+// Menus open where they can be seen: lifted out of a box that would cut them
+// off (a project board, which scrolls sideways), and nudged back inside the
+// screen when they would stick out of it (a button near an edge, or a toolbar
+// or sidebar that wrapped on a narrow screen).
+function clippedBy(details, menu) {
+  const r = menu.getBoundingClientRect();
+  for (let box = details.parentElement; box && box !== document.body; box = box.parentElement) {
+    const style = getComputedStyle(box);
+    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const b = box.getBoundingClientRect();
+    if (r.left < b.left || r.right > b.right || r.top < b.top || r.bottom > b.bottom) return true;
+  }
+  return false;
+}
+
+document.addEventListener("toggle", (event) => {
+  const details = event.target;
+  const menu = details instanceof HTMLDetailsElement && details.matches(".dropdown") && details.querySelector(":scope > .dropdown-menu");
+  if (!menu) return;
+  menu.classList.remove("menu-lifted");
+  for (const p of ["top", "left", "translate"]) menu.style.removeProperty(p);
+  if (!details.open) return;
+  if (clippedBy(details, menu)) {
+    const button = details.querySelector(":scope > summary").getBoundingClientRect();
+    let { top, left, height } = menu.getBoundingClientRect();
+    if (top + height > innerHeight - 8 && button.top - height - 4 > 8) top = button.top - height - 4;
+    menu.classList.add("menu-lifted");
+    menu.style.top = `${top}px`;
+    menu.style.left = `${left}px`;
+  }
+  const { left, right } = menu.getBoundingClientRect();
+  const width = document.documentElement.clientWidth;
+  const shift = left < 8 ? 8 - left : right > width - 8 ? width - 8 - right : 0;
+  if (shift) menu.style.translate = `${shift}px`;
+}, true);
+
+// A lifted menu would stay put while what's under it scrolls: close it
+// (scrolling the menu's own list is fine).
+addEventListener("scroll", (event) => {
+  for (const menu of document.querySelectorAll(".menu-lifted")) {
+    if (!(event.target instanceof Node && menu.contains(event.target))) menu.parentElement.open = false;
+  }
+}, { capture: true, passive: true });

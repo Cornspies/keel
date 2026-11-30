@@ -8,7 +8,7 @@
     <a href="{{ open_url }}"{% if show_open %} class="active"{% endif %}><span class="state-dot state-open" aria-hidden="true"></span>{{ open_count }} Open</a>
     <a href="{{ closed_url }}"{% if !show_open %} class="active"{% endif %}><span class="state-dot state-closed" aria-hidden="true"></span>{{ closed_count }} Closed</a>
   </nav>
-  <div class="spacer"></div>
+  <div class="row-end">
   <details class="dropdown dropdown-right">
     <summary class="btn btn-small">Label</summary>
     <div class="dropdown-menu">
@@ -40,6 +40,7 @@
   {% else %}
   <a class="btn" href="/login?next=/{{ repo.owner }}/{{ repo.name }}/issues/new">Sign in to open an issue</a>
   {% endif %}
+  </div>
 </div>
 {% if let Some((note, clear)) = filter_note %}<p class="filter-note">Showing {% if pulls %}pull requests{% else %}issues{% endif %} {{ note }}. <a href="{{ clear }}">Clear filters</a></p>{% endif %}
 {% if rows.is_empty() %}
