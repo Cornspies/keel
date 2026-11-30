@@ -451,7 +451,7 @@ checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
 dependencies = [
  "blowfish 0.10.0",
  "pbkdf2",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -640,9 +640,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "6.4.0"
+version = "6.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
+checksum = "50986a054f56ca3e15382f3c09abee2bf494c00311b238daae118a06bc1c15f1"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -1573,7 +1573,7 @@ dependencies = [
  "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "keel"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "keel-core"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -2638,7 +2638,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx",
  "ssh-key",
  "tempfile",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "keel-git"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "keel-hooks"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "keel-mail"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "anyhow",
  "keel-core",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "keel-mirror"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -2699,7 +2699,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "tokio",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "keel-search"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "anyhow",
  "regex-syntax",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "keel-ssh"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "keel-web"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -2763,7 +2763,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "syntect",
  "time",
  "tokio",
@@ -3348,7 +3348,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3374,7 +3374,7 @@ dependencies = [
  "fiat-crypto 0.3.0",
  "primefield",
  "primeorder 0.14.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3402,7 +3402,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3418,7 +3418,7 @@ dependencies = [
  "futures",
  "log",
  "rand 0.10.4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "windows",
@@ -3668,7 +3668,7 @@ dependencies = [
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "spki 0.8.1",
 ]
 
@@ -4208,7 +4208,7 @@ dependencies = [
  "pkcs1 0.8.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
@@ -4270,7 +4270,7 @@ dependencies = [
  "scrypt",
  "sec1 0.8.1",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sha3 0.12.0",
  "signature 3.0.0",
  "spki 0.8.1",
@@ -4467,7 +4467,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4679,9 +4679,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -4921,7 +4921,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror",
  "tokio",
@@ -4958,7 +4958,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "sqlx-sqlite",
  "syn 2.0.119",
@@ -4987,7 +4987,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sqlx-core",
  "thiserror",
  "tracing",
@@ -5019,7 +5019,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -5104,7 +5104,7 @@ dependencies = [
  "rsa 0.10.0",
  "sec1 0.8.1",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "ssh-cipher",
  "ssh-encoding",
