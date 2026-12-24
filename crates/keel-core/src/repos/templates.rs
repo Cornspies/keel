@@ -188,7 +188,7 @@ impl Core {
         }
         tx.commit().await?;
         // Index and warm caches like after a push.
-        self.after_push(repo.id, Some(actor.id), None).await
+        self.after_push(repo.id, Some(actor.id), Vec::new()).await
     }
 
     /// The template `repo` was generated from, if `viewer` can see it.

@@ -170,8 +170,10 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Command::Hook { name } if name == "pre-receive" => std::process::exit(keel_core::pre_receive()),
-        Command::Hook { name } => bail!("unknown hook {name}"),
+        Command::Hook { name } => match keel_core::run_hook(&name) {
+            Some(code) => std::process::exit(code),
+            None => bail!("unknown hook {name}"),
+        },
     }
 }
 
@@ -311,6 +313,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         max_repos: args.max_repos,
         blocked_networks: args.block_outbound,
         secret_key_file: args.secret_key_file,
+        program: Some(keel_core::own_program().context("finding keel's own program")?),
         oidc: match (args.oidc_issuer, args.oidc_client_id, args.oidc_client_secret) {
             (Some(issuer), Some(client_id), Some(client_secret)) => {
                 let issuer = issuer.trim_end_matches('/').to_owned();
@@ -358,10 +361,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         });
     }
     {
-        // Packs and refs of repositories from before they were kept in
-        // shape after pushes, and of those nobody pushes to.
+        // What git left behind when it was cut off, which can be in the way
+        // of pushes. Then packs and refs of repositories from before they
+        // were kept in shape after pushes, and of those nobody pushes to.
         let core = core.clone();
         tokio::spawn(async move {
+            if let Err(e) = core.clean_repos().await {
+                tracing::warn!("cleaning up repositories failed: {e}");
+            }
             if let Err(e) = core.tidy_repos().await {
                 tracing::warn!("tidying repositories failed: {e}");
             }

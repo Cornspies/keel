@@ -1469,6 +1469,10 @@ git -C "$LW" reset -q --hard HEAD~1 && git -C "$LW" commit -S -q --allow-empty -
 check "verified ones go through" git -C "$LW" push -q "$LIN" signed
 check "edits in the browser are signed by keel" is "$(post "$T/ada" /ada/linear/new/signed path=keel.txt text=keel)" 303
 check "and verified" contains "$(curl -s "$B/ada/linear/commits/signed")" 'title="Made on keel and signed with its key SHA256:'
+check "releases need them too" is "$(post "$T/ada" /ada/linear/settings/branches "pattern=release/*" required_approvals=0 require_signed=on)" 303
+check "so none starts from others in the browser" contains "$(curl -s -b "$T/ada" -H "$O" -d path=notes.txt -d text=x -d target=branch -d new_branch=release/1 "$B/ada/linear/new/undo")" "release/1 requires verified commits"
+check "it isn't there" is "$(git ls-remote "$LIN" 'refs/heads/release/*' | wc -l)" 0
+check "but from where they were checked" is "$(post "$T/ada" /ada/linear/new/signed path=notes.txt text=x target=branch new_branch=release/1)" 303
 check "the public key is published" contains "$(curl -s "$B/signing-key.pub")" "ssh-ed25519 "
 printf '* namespaces="git" %s\n' "$(curl -s "$B/signing-key.pub")" >"$T/allowed_signers"
 git -C "$LW" pull -q "$LIN" signed
@@ -1617,6 +1621,7 @@ check "they still unpack" contains "$(curl -s -H 'Accept-Encoding: br, gzip' "$B
 check "the switcher lists every tag" contains "$(curl -s "$B/ada/bulk")" 'href="/ada/bulk/tree/v0.40"'
 check "a tag of a file doesn't lose the push" feed_has 'created tag <a href="/ada/bulk/releases/tag/keyfile">keyfile</a>'
 check "nor its branch" feed_has 'created branch <a href="/ada/bulk/tree/main">main</a>'
+check "one entry says how many there were" feed_has 'pushed 42 branches and tags to <a href="/ada/bulk">ada/bulk</a>'
 BULK=$T/data/repos/$(sqlite3 "$T/data/keel.db" "SELECT id FROM repositories WHERE name = 'bulk'").git
 tidied() { for _ in $(seq 1 100); do ls "$BULK"/objects/pack/*.bitmap >/dev/null 2>&1 && [ -f "$BULK/packed-refs" ] && return 0; sleep 0.1; done; ls -R "$BULK/objects/pack" "$BULK/refs"; return 1; }
 check "the pack gets a bitmap index, the refs one file" tidied
@@ -1626,6 +1631,115 @@ check "it still clones" git clone -q "$B/ada/bulk.git" "$T/bulk-clone"
 check "with everything" is "$(git -C "$T/bulk-clone" rev-parse HEAD) $(git -C "$T/bulk-clone" tag | wc -l)" "$(git -C "$BW" rev-parse HEAD) 41"
 check "and takes pushes" bash -c "cd '$BW' && echo more >more.txt && git add -A && git commit -qm More && git push -q 'http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/bulk.git' main"
 check "which pages show" contains "$(curl -s "$B/ada/bulk")" 'more.txt'
+
+echo "== what pushes may do, and what comes of them"
+# Pushes as git's client wouldn't: `raw_push <user> <mode>` makes the
+# updates it reads ("<old> <new> <ref>" a line) in ada/race, of objects that
+# are there already, and prints the answer. In mode `park <file>`, it sends
+# the start, and the rest once there's <file>; `leave <file>` then hangs up.
+cat >"$T/raw_push.py" <<'PY'
+import base64, os, socket, sys, time
+port, user, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+updates = [line.split(" ", 2) for line in sys.stdin.read().splitlines()]
+commands, pack = b"", b""
+for i, (old, new, ref) in enumerate(updates):
+    line = f"{old} {new} {ref}" + ("\0report-status side-band-64k" if i == 0 else "")
+    commands += f"{len(line) + 4:04x}{line}".encode()
+if any(new != "0" * 40 for _, new, _ in updates):
+    pack = b"PACK\0\0\0\2\0\0\0\0" + bytes.fromhex("029d08823bd8a8eab510ad6ac75c823cfd3ed31e")
+who = base64.b64encode(f"{user}:password-{user}".encode()).decode()
+length = len(commands) + 4 + len(pack)
+s = socket.create_connection(("127.0.0.1", port))
+s.sendall(f"POST /ada/race.git/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic {who}\r\n"
+          f"Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n".encode())
+s.sendall(commands)
+if mode != "now":
+    open(sys.argv[4] + ".parked", "w").close()
+    while not os.path.exists(sys.argv[4]): time.sleep(0.02)
+s.sendall(b"0000" + pack)
+if mode == "leave":
+    s.close()
+else:
+    while data := s.recv(65536): sys.stdout.buffer.write(data)
+PY
+raw_push() { python3 "$T/raw_push.py" "$HTTP_PORT" "$@" 2>&1 | tr -d '\0'; }
+parked() { for _ in $(seq 1 100); do [ -e "$1.parked" ] && break; sleep 0.05; done; sleep 0.5; } # parked <file>: git has the start
+NONE=0000000000000000000000000000000000000000
+RACE="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/race.git"
+RACEW=$T/race
+check "create a repository" is "$(post "$T/ada" /new name=race)" 303
+check "with another writer" is "$(post "$T/ada" /ada/race/collaborators username=tia role=write)" 303
+git init -q -b main "$RACEW" && git -C "$RACEW" commit -q --allow-empty -m one && git -C "$RACEW" push -q "$RACE" main main:release/1/hotfix main:topic
+ONE=$(git -C "$RACEW" rev-parse HEAD)
+git -C "$RACEW" commit -q --allow-empty -m two && git -C "$RACEW" push -q "$RACE" main
+TWO=$(git -C "$RACEW" rev-parse HEAD)
+at() { git ls-remote "$B/ada/race.git" "$1" | cut -f1; } # at <ref>
+did() { # did <user> <what>: whether the feed says so, in a moment
+    for _ in $(seq 1 100); do
+        sqlite3 "$T/data/keel.db" "SELECT u.username || ' ' || e.kind || ' ' || COALESCE(e.ref_name, e.data) FROM events e JOIN users u ON u.id = e.actor_id
+            JOIN repositories r ON r.id = e.repo_id WHERE r.name = 'race'" >"$T/did"
+        grep -qxF "$1 $2" "$T/did" && return 0
+        sleep 0.1
+    done
+    cat "$T/did"
+    return 1
+}
+check "protect branches in folders" is "$(post "$T/ada" /ada/race/settings/branches "pattern=release/**" require_pull=on required_approvals=0)" 303
+check "pushes to them are refused" contains "$(git -C "$RACEW" push "$RACE" main:release/1/hotfix 2>&1)" "must be made through a pull request"
+check "so is deleting them" contains "$(git -C "$RACEW" push "$RACE" :release/1/hotfix 2>&1)" "can't be deleted"
+check "also saying they aren't there" contains "$(raw_push tia now <<<"$NONE $NONE refs/heads/release/1/hotfix")" "changed since you last fetched"
+check "or are something else" contains "$(raw_push tia now <<<"$(tr 0 1 <<<"$NONE") $NONE refs/heads/release/1/hotfix")" "changed since you last fetched"
+check "they're still there" is "$(at refs/heads/release/1/hotfix)" "$ONE"
+check "too many at once are refused" contains "$(for i in $(seq 0 10000); do echo "$NONE $ONE refs/tags/t$i"; done | raw_push tia now)" "at most 10000 branches and tags"
+check "all of them" is "$(at 'refs/tags/*')" ""
+
+# Tia's push starts; ada's comes and goes; hers arrives.
+raw_push tia park "$T/go1" <<<"$NONE $TWO refs/heads/tias" >"$T/parked1" & PARKED=$!
+parked "$T/go1"
+check "pushing during another's push" git -C "$RACEW" push -q "$RACE" main:adas
+touch "$T/go1"; wait $PARKED
+check "both go through" contains "$(cat "$T/parked1")" "ok refs/heads/tias"
+check "the feed says tia made hers" did tia "create_ref refs/heads/tias"
+check "and ada her own" did ada "create_ref refs/heads/adas"
+check "and neither the other's" is "$(grep -c 'refs/heads/tias\|refs/heads/adas' "$T/did")" 2
+
+# A push that starts while it's allowed, and arrives when it no longer is.
+raw_push tia park "$T/go2" <<<"$ONE $TWO refs/heads/topic" >"$T/parked2" & PARKED=$!
+parked "$T/go2"
+check "protect a branch during a push to it" is "$(post "$T/ada" /ada/race/settings/branches pattern=topic require_pull=on required_approvals=0)" 303
+touch "$T/go2"; wait $PARKED
+check "the push is refused" contains "$(cat "$T/parked2")" "must be made through a pull request"
+raw_push tia park "$T/go3" <<<"$NONE $TWO refs/heads/late" >"$T/parked3" & PARKED=$!
+parked "$T/go3"
+check "take tia off during another" is "$(post "$T/ada" "/ada/race/collaborators/$TIA/remove" x=1)" 303
+touch "$T/go3"; wait $PARKED
+check "it's refused" contains "$(cat "$T/parked3")" "you can't push to this repository any more"
+check "neither did anything" is "$(at refs/heads/topic) $(at refs/heads/late)" "$ONE "
+
+# A client that hangs up before it's answered.
+raw_push ada leave "$T/go4" <<<"$NONE $TWO refs/heads/unanswered" & PARKED=$!
+parked "$T/go4"
+touch "$T/go4"; wait $PARKED
+check "a push counts though its client is gone" did ada "create_ref refs/heads/unanswered"
+check "it's there" is "$(at refs/heads/unanswered)" "$TWO"
+
+# As on a file system mounted with noexec, git can't run the hooks.
+chmod 644 "$T/data/hooks/pre-receive"
+check "without its hooks, git gets no pushes to check" contains "$(git -C "$RACEW" push "$RACE" main:unchecked 2>&1)" "403"
+check "but the others" git -C "$BW" push -q "http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/bulk.git" main:unchecked
+chmod 755 "$T/data/hooks/pre-receive"
+check "with them, they work again" git -C "$RACEW" push -q "$RACE" main:checked
+check "the administrator sees no problem" bash -c "! curl -s -b '$T/ada' '$B/admin' | grep -q \"can't run keel's hooks\""
+
+# A lock that git left when it was killed, and part of a push.
+RACE_DIR=$T/data/repos/$(sqlite3 "$T/data/keel.db" "SELECT id FROM repositories WHERE name = 'race'").git
+touch -d '2 hours ago' "$RACE_DIR/refs/heads/checked.lock"
+check "a lock left behind is in the way" bash -c "! git -C '$RACEW' push -q '$RACE' :checked"
+check "of that branch only" git -C "$RACEW" push -q "$RACE" main:other
+gone() { for _ in $(seq 1 100); do [ ! -e "$1" ] && return 0; sleep 0.1; done; ls -l "$1"; return 1; }
+check "a push has it removed" gone "$RACE_DIR/refs/heads/checked.lock"
+check "then the branch can go" git -C "$RACEW" push -q "$RACE" :checked
+check "no notes on pushes are left" is "$(ls "$T/data/repos/tmp" 2>/dev/null | wc -l)" 0
 
 if [ $FAILED -ne 0 ]; then
     echo "--- server log"

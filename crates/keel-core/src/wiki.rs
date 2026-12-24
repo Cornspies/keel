@@ -10,10 +10,11 @@
 
 use std::path::PathBuf;
 
-use keel_git::{CommitSummary, GitRepo, Identity, Oid, RefChange, Refs};
+use keel_git::{CommitSummary, GitRepo, Identity, Oid, RefChange};
 use serde_json::{Value, json};
 
 use crate::events::EventTarget;
+use crate::pushes::{Pusher, Receiving};
 use crate::{Core, Error, Repo, Result, User, invalid};
 
 /// Branch for new wikis (pushes may use another, e.g. GitHub's `master`).
@@ -155,10 +156,10 @@ pub struct GitTarget {
 /// How to run git for a [`GitTarget`].
 pub struct GitSession {
     pub path: PathBuf,
-    /// Environment for `receive-pack`: push limits and branch protection.
+    /// Environment for `receive-pack`: push limits and keel's hooks.
     pub env: Vec<(String, String)>,
-    /// Refs before a push, to tell what it changed.
-    pub before: Option<Refs>,
+    /// A push, for [`Core::after_receive`] once git has ended.
+    pub push: Option<Receiving>,
 }
 
 impl Core {
@@ -444,54 +445,41 @@ impl Core {
         Ok(self.repo_or_redirect(owner, base).await?.map(|repo| GitTarget { repo, wiki: true }))
     }
 
-    /// Prepares running git for `target`, after the caller checked access.
-    /// `None` when reading a wiki that doesn't exist yet; pushing creates it.
-    pub async fn git_session(&self, target: &GitTarget, write: bool) -> Result<Option<GitSession>> {
-        let id = target.repo.id;
-        if write {
-            self.check_storage(target.repo.owner_id, 1).await?;
-        }
-        if !target.wiki {
-            let (env, before) = if write {
-                (self.receive_pack_env(id).await?, self.ref_snapshot(id).await.ok())
-            } else {
-                (Vec::new(), None)
-            };
-            return Ok(Some(GitSession { path: self.repo_path(&target.repo), env, before }));
-        }
-        if !self.has_wiki(id) {
-            if !write {
-                return Ok(None);
-            }
-            self.ensure_wiki(id).await?;
-        }
-        let before = if write { self.wiki_git(id, |g| g.refs_snapshot()).await.ok() } else { None };
-        // No branch protection in wikis; the push size limit applies.
-        let env = if write {
-            let room = self.storage_room(target.repo.owner_id).await?;
-            self.push_limits_env_with_room(room, &[])
-        } else {
-            Vec::new()
-        };
-        Ok(Some(GitSession { path: self.wiki_path(id), env, before }))
+    /// Where `target` is.
+    pub(crate) fn target_path(&self, target: &GitTarget) -> PathBuf {
+        if target.wiki { self.wiki_path(target.repo.id) } else { self.repo_path(&target.repo) }
     }
 
-    /// After a successful push to `target` by `pusher`.
-    pub async fn after_receive(&self, target: &GitTarget, pusher: Option<i64>, before: Option<Refs>) -> Result<()> {
-        if !target.wiki {
-            return self.after_push(target.repo.id, pusher, before).await;
+    /// Prepares running git for `target`, after the caller checked access:
+    /// to receive a push from `pusher`, or to read. `None` when reading a
+    /// wiki that doesn't exist yet; pushing creates it.
+    pub async fn git_session(&self, target: &GitTarget, pusher: Option<&Pusher>) -> Result<Option<GitSession>> {
+        let path = self.target_path(target);
+        let Some(pusher) = pusher else {
+            let there = !target.wiki || self.has_wiki(target.repo.id);
+            return Ok(there.then(|| GitSession { path, env: Vec::new(), push: None }));
+        };
+        self.check_storage(target.repo.owner_id, 1).await?;
+        if target.wiki && !self.has_wiki(target.repo.id) {
+            self.ensure_wiki(target.repo.id).await?;
         }
-        let id = target.repo.id;
-        let changes = self
-            .wiki_git(id, move |g| {
-                let Some((branch, tip)) = wiki_tip(g)? else { return Ok(Vec::new()) };
-                let after = g.refs_snapshot()?;
-                let before = before.unwrap_or_default();
-                let change = keel_git::ref_changes(&before, &after).into_iter().find(|c| c.name == format!("refs/heads/{branch}"));
-                page_changes(g, change, tip)
+        let (env, push) = self.receive_push(target, pusher).await?;
+        Ok(Some(GitSession { path, env, push: Some(push) }))
+    }
+
+    /// Handles what a push to the wiki of `repo` changed.
+    pub(crate) async fn after_wiki_push(&self, repo: &Repo, pusher: Option<i64>, changes: Vec<RefChange>) -> Result<()> {
+        let pages = self
+            .wiki_git(repo.id, move |g| {
+                let Some((branch, _)) = wiki_tip(g)? else { return Ok(Vec::new()) };
+                let name = format!("refs/heads/{branch}");
+                match changes.into_iter().find(|c| c.name == name) {
+                    Some(RefChange { old, new: Some(new), .. }) => page_changes(g, old, new),
+                    _ => Ok(Vec::new()),
+                }
             })
             .await?;
-        self.after_wiki_change(&target.repo, pusher, changes).await;
+        self.after_wiki_change(repo, pusher, pages).await;
         Ok(())
     }
 }
@@ -502,11 +490,10 @@ fn wiki_tip(g: &GitRepo) -> keel_git::Result<Option<(String, Oid)>> {
     Ok(g.branch_tip(&branch).map(|tip| (branch, tip)))
 }
 
-/// Pages a push to the wiki's branch changed.
-fn page_changes(g: &GitRepo, change: Option<RefChange>, tip: Oid) -> keel_git::Result<Vec<WikiChange>> {
-    let Some(change) = change else { return Ok(Vec::new()) };
+/// Pages a push that moved the wiki's branch from `old` to `tip` changed.
+fn page_changes(g: &GitRepo, old: Option<Oid>, tip: Oid) -> keel_git::Result<Vec<WikiChange>> {
     let mut out = Vec::new();
-    match change.old {
+    match old {
         None => {
             for f in g.files(tip)? {
                 if let Some(name) = name_of(&f.path) {
@@ -624,9 +611,9 @@ mod tests {
         let w = core.git_target("ada", "engine.wiki.git").await.unwrap().unwrap();
         assert!(w.wiki && w.repo.id == repo.id);
         assert!(core.git_target("ada", ".wiki").await.unwrap().is_none());
-        assert!(core.git_session(&w, false).await.unwrap().is_none(), "no wiki yet");
-        let session = core.git_session(&w, true).await.unwrap().unwrap();
+        assert!(core.git_session(&w, None).await.unwrap().is_none(), "no wiki yet");
+        let session = core.git_session(&w, Some(&Pusher::Password(ada.id))).await.unwrap().unwrap();
         assert_eq!(session.path, core.wiki_path(repo.id));
-        assert!(core.git_session(&w, false).await.unwrap().is_some());
+        assert!(core.git_session(&w, None).await.unwrap().is_some());
     }
 }

@@ -1,37 +1,26 @@
 //! Branch protection: rules for branches matching a pattern, enforced when
-//! merging pull requests (required approvals) and on pushes (by a
-//! `pre-receive` hook, see [`pre_receive`]).
-
-use std::io::BufRead;
-use std::path::Path;
+//! merging pull requests (required approvals) and on pushes (see
+//! `pushes.rs`).
 
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
-use keel_git::Oid;
+use keel_git::{GitRepo, Oid};
 
 use crate::reviews::Verdict;
-use crate::{Access, Config, Core, Issue, MailConfig, PullRequest, Repo, Result, Verification, invalid, now, pull_ref};
+use crate::{Access, Core, Issue, PullRequest, Repo, Result, Verification, invalid, now, pull_ref};
 
 const MAX_RULES: usize = 50;
 
-/// Environment variables the hook gets from the server.
-const RULES_ENV: &str = "KEEL_PROTECTION";
-const EXE_ENV: &str = "KEEL_EXE";
-/// For rules requiring verified commits: the data directory, whose
-/// database the hook reads keys from.
-const DATA_ENV: &str = "KEEL_DATA_DIR";
-/// Set when the server sends no mail, so unverified emails count (see
-/// `commit_authors`).
-const TRUST_EMAILS_ENV: &str = "KEEL_TRUST_EMAILS";
 /// Most commits one push may bring to a branch requiring verified ones.
-const MAX_VERIFY: usize = 10_000;
+pub(crate) const MAX_VERIFY: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct BranchRule {
     pub id: i64,
-    /// A branch name, or a glob: `*` matches anything but `/`.
+    /// A branch name, or a glob: `*` matches anything but `/`, `**`
+    /// anything.
     pub pattern: String,
     /// Changes must go through pull requests; pushing to the branch is
     /// refused (creating it isn't).
@@ -77,11 +66,14 @@ fn normalize_checks(s: &str) -> Result<String> {
     Ok(checks.join(","))
 }
 
-/// `*` matches any run of characters other than `/`. As it never matches
-/// `/`, the pattern and the name match segment by segment.
+/// `*` matches any run of characters other than `/`, and `**` any run at
+/// all. Without `**`, the pattern and the name match segment by segment.
 fn glob_match(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == name;
+    }
+    if pattern.contains("**") {
+        return deep_match(pattern, name);
     }
     let (mut patterns, mut names) = (pattern.split('/'), name.split('/'));
     loop {
@@ -120,14 +112,56 @@ fn segment_match(pattern: &str, name: &str) -> bool {
     p[i..].iter().all(|&c| c == '*')
 }
 
+/// Matches a pattern with `**` by following every way to match it at once,
+/// which takes `pattern.len() * name.len()` steps, whatever they are.
+fn deep_match(pattern: &str, name: &str) -> bool {
+    enum Part {
+        Char(char),
+        Star,
+        Stars,
+    }
+    let mut parts = Vec::new();
+    for c in pattern.chars() {
+        match (c, parts.last()) {
+            ('*', Some(Part::Star | Part::Stars)) => {
+                parts.pop();
+                parts.push(Part::Stars);
+            }
+            ('*', _) => parts.push(Part::Star),
+            (c, _) => parts.push(Part::Char(c)),
+        }
+    }
+    // Whether the first `i` parts match what was read of the name. Stars
+    // may match nothing.
+    let mut ways = vec![false; parts.len() + 1];
+    ways[0] = true;
+    let skip_stars = |ways: &mut [bool]| {
+        for (i, part) in parts.iter().enumerate() {
+            ways[i + 1] |= ways[i] && !matches!(part, Part::Char(_));
+        }
+    };
+    skip_stars(&mut ways);
+    for c in name.chars() {
+        let mut next = vec![false; parts.len() + 1];
+        for (i, part) in parts.iter().enumerate().filter(|(i, _)| ways[*i]) {
+            match part {
+                Part::Char(p) => next[i + 1] |= *p == c,
+                Part::Star => next[i] |= c != '/',
+                Part::Stars => next[i] = true,
+            }
+        }
+        skip_stars(&mut next);
+        ways = next;
+    }
+    ways[parts.len()]
+}
+
 /// The rule for `branch`: an exact match, otherwise the longest matching
-/// pattern.
+/// pattern, where `**` is as long as `*`, but comes after it.
 pub fn rule_for<'a>(rules: &'a [BranchRule], branch: &str) -> Option<&'a BranchRule> {
     rules.iter().find(|r| r.pattern == branch).or_else(|| {
-        rules
-            .iter()
-            .filter(|r| r.matches(branch))
-            .max_by_key(|r| r.pattern.len())
+        let length = |r: &BranchRule| (r.pattern.replace("**", "*").len(), !r.pattern.contains("**"));
+        rules.iter().filter(|r| r.matches(branch)).max_by_key(|r| length(r))
     })
 }
 
@@ -348,130 +382,54 @@ impl Core {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct HookRule {
-    pattern: String,
-    #[serde(default)]
-    require_pull: bool,
-    #[serde(default)]
-    allow_force_push: bool,
-    #[serde(default)]
-    require_signed: bool,
-}
-
-impl From<&BranchRule> for HookRule {
-    fn from(r: &BranchRule) -> Self {
-        Self {
-            pattern: r.pattern.clone(),
-            require_pull: r.require_pull,
-            allow_force_push: r.allow_force_push,
-            require_signed: r.require_signed,
-        }
-    }
-}
-
-impl From<HookRule> for BranchRule {
-    fn from(r: HookRule) -> Self {
-        Self {
-            id: 0,
-            pattern: r.pattern,
-            require_pull: r.require_pull,
-            required_approvals: 0,
-            dismiss_stale: false,
-            allow_force_push: r.allow_force_push,
-            required_checks: String::new(),
-            require_signed: r.require_signed,
-        }
-    }
-}
-
 impl Core {
-    /// Settings for `git receive-pack` into `repo_id` so the hook enforces
-    /// its branch rules: environment variables to set. Without rules, only
-    /// the push limits (see `push_limits_env_with_room`).
-    pub async fn receive_pack_env(&self, repo_id: i64) -> Result<Vec<(String, String)>> {
-        let owner_id: Option<(i64,)> = sqlx::query_as("SELECT owner_id FROM repositories WHERE id = ?1")
-            .bind(repo_id)
-            .fetch_optional(&self.db)
-            .await?;
-        let room = match owner_id {
-            Some((oid,)) => self.storage_room(oid).await?,
-            None => None,
-        };
-        let rules = self.branch_rules(repo_id).await?;
-        if rules.is_empty() {
-            return Ok(self.push_limits_env_with_room(room, &[]));
-        }
-        let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
-        let hook_rules: Vec<HookRule> = rules.iter().map(HookRule::from).collect();
-        let mut env = vec![
-            (RULES_ENV.into(), serde_json::to_string(&hook_rules).map_err(anyhow::Error::from)?),
-            (EXE_ENV.into(), exe.to_string_lossy().into_owned()),
-        ];
-        env.extend(self.push_limits_env_with_room(room, &[]));
-        if rules.iter().any(|r| r.require_signed) {
-            env.push((DATA_ENV.into(), self.config.data_dir.to_string_lossy().into_owned()));
-            if !self.mail_enabled() {
-                env.push((TRUST_EMAILS_ENV.into(), "1".into()));
-            }
-        }
-        Ok(env)
-    }
-
-    /// Environment for any `git receive-pack`: the push size limit (clamped to
-    /// remaining storage room), keel's hooks instead of the repository's (whose
-    /// `pre-receive` only checks rules if they're given), and `extra` settings,
-    /// as `-c key=value` options in the environment (git 2.31+).
-    pub(crate) fn push_limits_env_with_room(&self, room: Option<u64>, extra: &[(&str, &str)]) -> Vec<(String, String)> {
-        // Git treats `receive.maxInputSize = 0` as unlimited, so keep at least 1.
-        let clamped = match room {
-            Some(r) => self.config.max_push_bytes.min(r).max(1),
-            None => self.config.max_push_bytes,
-        };
-        let limit = clamped.to_string();
-        let hooks = self.config.hooks_dir().to_string_lossy().into_owned();
-        let config: Vec<(&str, &str)> = [("receive.maxInputSize", limit.as_str()), ("core.hooksPath", hooks.as_str())]
-            .into_iter()
-            .chain(extra.iter().copied())
-            .collect();
-        let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), config.len().to_string())];
-        for (i, (key, value)) in config.iter().enumerate() {
-            env.push((format!("GIT_CONFIG_KEY_{i}"), (*key).to_owned()));
-            env.push((format!("GIT_CONFIG_VALUE_{i}"), (*value).to_owned()));
-        }
-        env
-    }
-
     /// Why `branch` (requiring verified commits) can't get the commits
     /// from `base` to `head`, if it can't: the first ones that aren't
     /// verified.
     pub(crate) async fn unverified(&self, repo_id: i64, branch: &str, base: Oid, head: Oid) -> Result<Option<String>> {
-        let ids = self.git(repo_id, move |g| g.commit_ids_between(base, head, MAX_VERIFY + 1)).await?;
-        let signed = self.git(repo_id, {
-            let ids = ids.clone();
-            move |g| g.signed_commits(&ids)
-        })
-        .await?;
+        self.unverified_commits(repo_id, branch, head, move |_| Ok(vec![base])).await
+    }
+
+    /// Why `branch` can't be made at `head`, if a rule in `rules` asks for
+    /// verified commits there and some aren't. Those on other branches that
+    /// need them were checked when they got there.
+    pub(crate) async fn unverified_branch(&self, repo_id: i64, branch: &str, head: Oid) -> Result<Option<String>> {
+        let rules = self.branch_rules(repo_id).await?;
+        if !rule_for(&rules, branch).is_some_and(|r| r.require_signed) {
+            return Ok(None);
+        }
+        self.unverified_commits(repo_id, branch, head, move |g| verified_tips(g, &rules)).await
+    }
+
+    async fn unverified_commits(
+        &self,
+        repo_id: i64,
+        branch: &str,
+        head: Oid,
+        checked: impl FnOnce(&GitRepo) -> keel_git::Result<Vec<Oid>> + Send + 'static,
+    ) -> Result<Option<String>> {
+        let (ids, signed) = self
+            .git(repo_id, move |g| {
+                let ids = g.commit_ids(&[head], &checked(g)?, MAX_VERIFY + 1)?;
+                let signed = g.signed_commits(&ids)?;
+                Ok((ids, signed))
+            })
+            .await?;
         let found = self.verify_signed(signed).await?;
-        Ok(unverified_message(branch, &ids, &found))
+        Ok(unverified_message(&format!("{branch} requires"), &ids, &found))
     }
 }
 
-/// Writes the `pre-receive` hook that `receive_pack_env` points git at. It
-/// runs this binary's `hook pre-receive` command, see [`pre_receive`].
-pub(crate) fn install_hooks(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let script = format!("#!/bin/sh\n# Written by keel; enforces branch protection.\n[ -n \"${EXE_ENV}\" ] || exit 0\nexec \"${EXE_ENV}\" hook pre-receive\n");
-    let path = dir.join("pre-receive");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
-        std::fs::write(&path, script)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+/// The tips of the branches in `repo` that only have verified commits,
+/// by `rules`.
+pub(crate) fn verified_tips(repo: &GitRepo, rules: &[BranchRule]) -> keel_git::Result<Vec<Oid>> {
+    let refs = repo.refs_snapshot()?;
+    let branches = refs.iter().filter_map(|(name, tip)| Some((name.strip_prefix("refs/heads/")?, *tip)));
+    let mut tips: Vec<Oid> =
+        branches.filter(|(name, _)| rule_for(rules, name).is_some_and(|r| r.require_signed)).map(|(_, tip)| tip).collect();
+    tips.sort();
+    tips.dedup();
+    Ok(tips)
 }
 
 /// Whether branches under `rule` may be deleted. Not when they need pull
@@ -482,20 +440,21 @@ fn may_delete(rule: &BranchRule) -> bool {
 }
 
 /// Why one ref update breaks `rules`, if it does. `fast_forward` tells
-/// whether `old` is an ancestor of `new`.
-pub fn check_update(
+/// whether `old` is an ancestor of `new`. Without `new` it's a deletion,
+/// whatever `old` says: that's for the client to claim.
+pub(crate) fn check_update(
     rules: &[BranchRule],
     refname: &str,
-    old: Option<&str>,
-    new: Option<&str>,
+    old: Option<Oid>,
+    new: Option<Oid>,
     fast_forward: impl FnOnce() -> bool,
 ) -> Option<String> {
     let branch = refname.strip_prefix("refs/heads/")?;
     let rule = rule_for(rules, branch)?;
     match (old, new) {
-        (None, _) => None,
-        (Some(_), None) if !may_delete(rule) => Some(format!("{branch} is protected and can't be deleted.")),
-        (Some(_), None) => None,
+        (_, None) if !may_delete(rule) => Some(format!("{branch} is protected and can't be deleted.")),
+        // Creating a branch is fine.
+        (_, None) | (None, Some(_)) => None,
         (Some(_), Some(_)) if rule.require_pull => {
             Some(format!("{branch} is protected: changes must be made through a pull request."))
         }
@@ -506,111 +465,11 @@ pub fn check_update(
     }
 }
 
-/// The `pre-receive` hook: reads `<old> <new> <ref>` lines on stdin and
-/// refuses the push if one breaks the rules in the environment. Runs inside
-/// `git receive-pack`, so `git` sees the pushed (quarantined) objects.
-/// Returns the exit code.
-pub fn pre_receive() -> i32 {
-    let rules: Vec<BranchRule> = match std::env::var(RULES_ENV) {
-        Ok(json) => match serde_json::from_str::<Vec<HookRule>>(&json) {
-            Ok(rules) => rules.into_iter().map(BranchRule::from).collect(),
-            Err(e) => {
-                eprintln!("keel: bad branch rules: {e}");
-                return 1;
-            }
-        },
-        Err(_) => return 0,
-    };
-    let zero = |id: &str| id.bytes().all(|b| b == b'0');
-    let mut refused = false;
-    // Branches requiring verified commits that get new ones: name, old
-    // and new tip.
-    let mut to_verify: Vec<(String, Option<String>, String)> = Vec::new();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { return 1 };
-        let mut parts = line.split(' ');
-        let (Some(old), Some(new), Some(name)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let (old, new) = ((!zero(old)).then_some(old), (!zero(new)).then_some(new));
-        let ff = || {
-            let (Some(old), Some(new)) = (old, new) else { return false };
-            // Without replace refs: one could give `new` a fake parent
-            // `old` and make any rewrite pass as a fast-forward.
-            keel_git::command()
-                .args(["merge-base", "--is-ancestor", old, new])
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        if let Some(why) = check_update(&rules, name, old, new, ff) {
-            eprintln!("keel: {why}");
-            refused = true;
-        }
-        if let (Some(branch), Some(new)) = (name.strip_prefix("refs/heads/"), new)
-            && rule_for(&rules, branch).is_some_and(|r| r.require_signed)
-        {
-            to_verify.push((branch.to_owned(), old.map(str::to_owned), new.to_owned()));
-        }
-    }
-    if !refused && !to_verify.is_empty() {
-        match verify_pushed(&rules, &to_verify) {
-            Ok(problems) => {
-                for why in &problems {
-                    eprintln!("keel: {why}");
-                }
-                refused = !problems.is_empty();
-            }
-            Err(e) => {
-                eprintln!("keel: couldn't check the commits' signatures: {e}");
-                refused = true;
-            }
-        }
-    }
-    i32::from(refused)
-}
-
-/// For the hook: why the pushed commits can't go to branches requiring
-/// verified ones. A branch gets the commits from its old tip to the new
-/// one; a new branch, those that aren't on any other branch requiring
-/// verified commits yet.
-fn verify_pushed(rules: &[BranchRule], updates: &[(String, Option<String>, String)]) -> anyhow::Result<Vec<String>> {
-    let git = |args: &[&str]| -> anyhow::Result<String> {
-        let out = keel_git::command().args(args).output()?;
-        anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let tips = git(&["for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads/"])?;
-    let mut per_branch = Vec::new();
-    for (branch, old, new) in updates {
-        let mut args = vec!["rev-list".to_owned(), format!("--max-count={}", MAX_VERIFY + 1), new.clone()];
-        match old {
-            Some(old) => args.push(format!("^{old}")),
-            None => {
-                let others = tips.lines().filter_map(|l| l.split_once(' ')).filter(|(_, b)| {
-                    b != branch && rule_for(rules, b).is_some_and(|r| r.require_signed)
-                });
-                args.extend(others.map(|(tip, _)| format!("^{tip}")));
-            }
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let ids = git(&args)?.lines().map(Oid::from_str).collect::<Result<Vec<_>, _>>()?;
-        per_branch.push((branch, ids));
-    }
-    // The commits are still in quarantine: only git's environment finds them.
-    let repo = keel_git::GitRepo::open_from_env()?;
-    let all: Vec<Oid> = per_branch.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
-    let signed = repo.signed_commits(&all)?;
-    let data_dir = std::env::var_os(DATA_ENV).ok_or_else(|| anyhow::anyhow!("{DATA_ENV} isn't set"))?;
-    // Only whether mail is configured matters here.
-    let mail = std::env::var_os(TRUST_EMAILS_ENV).is_none().then(|| MailConfig { smtp_url: String::new(), from: String::new() });
-    let config = Config { data_dir: data_dir.into(), mail, ..Config::default() };
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let found = runtime.block_on(async { Core::open_read_only(config).await?.verify_signed(signed).await.map_err(anyhow::Error::from) })?;
-    Ok(per_branch.into_iter().filter_map(|(branch, ids)| unverified_message(branch, &ids, &found)).collect())
-}
-
-/// Why `branch` can't get the commits `ids`, if some aren't verified.
-fn unverified_message(branch: &str, ids: &[Oid], found: &HashMap<Oid, Verification>) -> Option<String> {
+/// Why a branch can't get the commits `ids`, if some aren't verified.
+/// `requires` begins the sentence, like "main requires".
+pub(crate) fn unverified_message(requires: &str, ids: &[Oid], found: &HashMap<Oid, Verification>) -> Option<String> {
     if ids.len() > MAX_VERIFY {
-        return Some(format!("{branch} requires verified commits, and that's more than {MAX_VERIFY} new ones to check."));
+        return Some(format!("{requires} verified commits, and that's more than {MAX_VERIFY} new ones to check."));
     }
     let bad: Vec<String> = ids
         .iter()
@@ -625,7 +484,7 @@ fn unverified_message(branch: &str, ids: &[Oid], found: &HashMap<Oid, Verificati
     }
     let more = if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() };
     Some(format!(
-        "{branch} requires verified commits; not verified: {}{more}.",
+        "{requires} verified commits; not verified: {}{more}.",
         bad.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
     ))
 }
@@ -673,10 +532,18 @@ mod tests {
         assert!(glob_match("a*b*c", "aXbYbZc"));
         assert!(!glob_match("a*b*c", "aXbYbZ"));
         assert!(glob_match("**", ""));
+        // `**` crosses slashes, `*` next to it doesn't.
+        assert!(glob_match("**", "a") && glob_match("**", "a/b/c"));
+        assert!(glob_match("release/**", "release/1") && glob_match("release/**", "release/1/hotfix"));
+        assert!(!glob_match("release/**", "releases/1") && !glob_match("release/**", "release"));
+        assert!(glob_match("**/fix", "a/b/fix") && !glob_match("**/fix", "a/b/fixes"));
+        assert!(glob_match("**-v*", "a/b-v2") && !glob_match("**-v*", "a/b-v2/c"));
+        assert!(glob_match("***", "a/b") && glob_match("a**b*c**", "aX/YbZcW/V"));
         assert!(!glob_match("*/*", "a"));
         let started = std::time::Instant::now();
         assert!(!glob_match(&("a*".repeat(50) + "b"), &"a".repeat(200)));
         assert!(!glob_match(&"*a".repeat(100), &"a".repeat(99)));
+        assert!(!glob_match(&("**a*".repeat(40) + "b"), &"a/".repeat(200)));
         assert!(started.elapsed() < std::time::Duration::from_millis(500), "{:?}", started.elapsed());
 
         let rules = [rule("*", false, true), rule("release/*", true, false), rule("main", true, false)];
@@ -684,8 +551,13 @@ mod tests {
         assert_eq!(rule_for(&rules, "topic").unwrap().pattern, "*");
         assert_eq!(rule_for(&rules, "release/2").unwrap().pattern, "release/*");
         assert!(rule_for(&rules, "user/topic").is_none());
+        let rules = [rule("**", true, false), rule("*", false, true), rule("release/**", true, true), rule("*/*", false, false)];
+        assert_eq!(rule_for(&rules, "topic").unwrap().pattern, "*");
+        assert_eq!(rule_for(&rules, "release/2").unwrap().pattern, "release/**");
+        assert_eq!(rule_for(&rules, "user/topic").unwrap().pattern, "*/*");
+        assert_eq!(rule_for(&rules, "a/b/c").unwrap().pattern, "**");
 
-        assert!(validate_pattern("release/*").is_ok());
+        assert!(validate_pattern("release/*").is_ok() && validate_pattern("**").is_ok());
         for bad in ["", "refs/heads/main", "a b", "a..b", "/x", "x/"] {
             assert!(validate_pattern(bad).is_err(), "{bad}");
         }
@@ -693,8 +565,7 @@ mod tests {
 
     #[test]
     fn updates() {
-        let a = Some("1111");
-        let b = Some("2222");
+        let (a, b) = (Oid::from_str(&"1".repeat(40)).ok(), Oid::from_str(&"2".repeat(40)).ok());
         let rules = [
             rule("main", true, false),
             rule("dev", false, false),
@@ -714,6 +585,9 @@ mod tests {
         assert!(check("refs/heads/reviewed", a, None, false).unwrap().contains("deleted"));
         assert!(check("refs/heads/reviewed", None, b, false).is_none(), "creating still is");
         assert!(check("refs/tags/main", a, None, false).is_none(), "tags aren't branches");
+        // Deleting is deleting, also if the client says there's nothing.
+        assert!(check("refs/heads/main", None, None, false).unwrap().contains("deleted"));
+        assert!(check("refs/heads/reviewed", None, None, false).unwrap().contains("deleted"));
     }
 
     #[tokio::test]
@@ -724,16 +598,6 @@ mod tests {
         let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
         core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
-        // Without rules too, git runs keel's hooks, never the repository's.
-        let hooks = core.config.hooks_dir().to_string_lossy().into_owned();
-        let env = core.receive_pack_env(repo.id).await.unwrap();
-        let value_of = |env: &[(String, String)], key: &str| {
-            let n = env.iter().find(|(_, v)| v == key).and_then(|(k, _)| k.strip_prefix("GIT_CONFIG_KEY_")).map(str::to_owned);
-            n.and_then(|n| env.iter().find(|(k, _)| *k == format!("GIT_CONFIG_VALUE_{n}")).map(|(_, v)| v.clone()))
-        };
-        assert_eq!(value_of(&env, "core.hooksPath"), Some(hooks.clone()));
-        assert!(!env.iter().any(|(k, _)| k == RULES_ENV));
-
         let mut r = BranchRule { id: 0, required_approvals: 1, dismiss_stale: true, ..rule("main", true, false) };
         core.save_branch_rule(repo.id, &r).await.unwrap();
         assert!(core.save_branch_rule(repo.id, &r).await.is_err(), "duplicate");
@@ -743,11 +607,6 @@ mod tests {
         assert!(core.may_update_branch(repo.id, "main", true, false).await.unwrap());
         assert!(!core.may_update_branch(repo.id, "main", true, true).await.unwrap());
         assert!(core.may_update_branch(repo.id, "topic", false, true).await.unwrap());
-        let env = core.receive_pack_env(repo.id).await.unwrap();
-        assert!(env.iter().any(|(k, v)| k == RULES_ENV && v.contains("\"main\"") && !v.contains("required_checks")));
-        assert_eq!(value_of(&env, "core.hooksPath"), Some(hooks));
-        let set = env.iter().filter(|(k, v)| k.starts_with("GIT_CONFIG_KEY_") && v == "core.hooksPath").count();
-        assert_eq!(set, 1, "set once");
 
         // A pull request (flagged directly; see reviews.rs).
         let issue = core.create_issue(repo.id, &ada, "Change", "").await.unwrap();
@@ -804,28 +663,6 @@ mod tests {
         assert!(core.merge_check(&repo, &issue, &pull, Some(&"d".repeat(40))).await.unwrap().blocked().is_some(), "per commit");
 
         core.delete_branch_rule(repo.id, r.id).await.unwrap();
-        let env = core.receive_pack_env(repo.id).await.unwrap();
-        assert!(!env.iter().any(|(k, _)| k == RULES_ENV), "no rules, no hook");
-        assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "receive.maxInputSize"), "but a size limit");
-
-        // Remaining storage quota clamps receive.maxInputSize (minimum 1 so 0 never disables the limit).
-        let (q_core, _qdir) = {
-            let dir = tempfile::tempdir().unwrap();
-            let cfg = Config {
-                data_dir: dir.path().to_path_buf(),
-                max_push_bytes: 10_000,
-                quota_bytes: Some(5_000),
-                ..Config::default()
-            };
-            (Core::open(cfg).await.unwrap(), dir)
-        };
-        let _qadmin = q_core.register("qadmin", "qadmin@example.com", "password1").await.unwrap();
-        let owner = q_core.register("owner", "owner@example.com", "password1").await.unwrap();
-        let qrepo = q_core.create_repo(&owner, "capped", "", false).await.unwrap();
-        let qenv = q_core.receive_pack_env(qrepo.id).await.unwrap();
-        assert_eq!(value_of(&qenv, "receive.maxInputSize").as_deref(), Some("5000"));
-        q_core.lfs_link(qrepo.id, &"a".repeat(64), 6_000).await.unwrap();
-        let zero_room_env = q_core.receive_pack_env(qrepo.id).await.unwrap();
-        assert_eq!(value_of(&zero_room_env, "receive.maxInputSize").as_deref(), Some("1"));
+        assert!(core.may_update_branch(repo.id, "main", false, true).await.unwrap());
     }
 }

@@ -8,7 +8,7 @@ use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -108,32 +108,6 @@ fn read_capped_string(mut reader: impl Read, max: usize) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn kill_group(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn kill(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            kill_group(&mut child);
-        }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
 fn too_large(max: u64) -> Error {
     Error::Other(format!("it's larger than the {} MiB of storage left", max >> 20))
 }
@@ -156,13 +130,11 @@ fn run(mut cmd: Command, limit: Duration, watch: Option<(&Path, u64)>) -> Result
     // Read output on threads so a chatty git can't block on a full pipe.
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
-    let mut guard = ChildGuard(Some(child));
+    let mut guard = crate::ChildGuard::new(child);
     let out = std::thread::spawn(move || read_capped_string(stdout, MAX_STDOUT_BYTES));
     let err = std::thread::spawn(move || read_capped_string(stderr, MAX_STDERR_BYTES));
     let status = loop {
-        let child = guard.0.as_mut().expect("child still running");
-        if let Some(status) = child.try_wait()? {
-            guard.0.take();
+        if let Some(status) = guard.ended()? {
             break status;
         }
         if Instant::now() > deadline {

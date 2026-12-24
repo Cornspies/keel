@@ -358,13 +358,10 @@ impl Core {
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);
         self.with_remote(remote, move |r| keel_git::import_fetch(&path, r, FETCH_LIMIT, room)).await?;
-        let after = self.ref_snapshot(repo_id).await?;
-        let changes: Vec<_> = keel_git::ref_changes(&before, &after)
-            .into_iter()
-            .filter_map(|c| Some((c.old, c.new?)))
-            .collect();
-        let wanted = self.git(repo_id, move |g| g.lfs_pointers(&changes)).await?;
-        self.after_push(repo_id, None, Some(before)).await?;
+        let changes = keel_git::ref_changes(&before, &self.ref_snapshot(repo_id).await?);
+        let new: Vec<_> = changes.iter().filter_map(|c| Some((c.old, c.new?))).collect();
+        let wanted = self.git(repo_id, move |g| g.lfs_pointers(&new)).await?;
+        self.after_push(repo_id, None, changes).await?;
         Ok(wanted)
     }
 

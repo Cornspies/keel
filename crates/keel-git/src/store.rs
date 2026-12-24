@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use crate::{Error, GitRepo, Result};
 
@@ -68,7 +69,7 @@ pub fn fork(src: &Path, dst: &Path) -> Result<()> {
     cmd.args(["clone", "--bare", "--no-local", "--quiet", "--"])
         .arg(src)
         .arg(dst);
-    let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(600), 1024 * 1024, 256 * 1024)
+    let out = crate::run_bounded(&mut cmd, Duration::from_secs(600), 1024 * 1024, 256 * 1024)
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(dst);
         })?;
@@ -158,8 +159,11 @@ const MAX_LOOSE_OBJECTS: usize = 2000;
 /// - packs refs once many are loose,
 /// - updates the commit-graph incrementally (fast `git log`/last-commit).
 ///
+/// Lock files in the way of that (see [`remove_stale_locks`]) go first.
+///
 /// Packing objects takes longer and can wait: see [`repack_if_due`].
 pub fn run_maintenance(path: &Path) -> Result<()> {
+    remove_stale_locks(path);
     fix_unborn_head(path)?;
     apply_config(path)?;
     pack_refs_if_due(path)?;
@@ -176,6 +180,115 @@ pub fn pack_refs_if_due(path: &Path) -> Result<()> {
         git(path, &["pack-refs", "--all"])?;
     }
     Ok(())
+}
+
+/// Lock files older than this were left behind: git holds one while it
+/// moves refs or writes a file, for minutes at most.
+const STALE_LOCK: Duration = Duration::from_secs(3600);
+
+/// Removes the lock files that git left in the repository at `path` when it
+/// was killed (by a crash, or because memory ran out), and returns how many
+/// there were. While they exist, what they lock can't change: a branch gets
+/// no pushes or merges, a pull request no new commits, or the whole
+/// repository no new refs.
+fn remove_stale_locks(path: &Path) -> usize {
+    // One after the other: two at once could both find an old lock, and
+    // the slower one remove a new one that took its place.
+    static REMOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = REMOVING.lock().unwrap_or_else(|e| e.into_inner());
+    // `HEAD.lock`, `config.lock`, `packed-refs.lock` (and its new contents)
+    // are at the top. git allows no ref names that end in `.lock`.
+    let is_lock = |name: &str| name.ends_with(".lock") || name == "packed-refs.new";
+    let mut removed = 0;
+    let mut dirs = vec![(path.to_owned(), false)];
+    dirs.extend(["refs", "objects/info", "objects/pack"].map(|d| (path.join(d), d != "objects/pack")));
+    while let Some((dir, deep)) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if deep {
+                    dirs.push((entry.path(), true));
+                }
+            } else if is_lock(&entry.file_name().to_string_lossy())
+                && unchanged_for(&entry.path()).is_some_and(|age| age > STALE_LOCK)
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// How long ago the file at `path` last changed; for a folder, anything in
+/// it. Links aren't followed. `None` if that can't be told.
+fn unchanged_for(path: &Path) -> Option<Duration> {
+    let mut newest = std::time::UNIX_EPOCH;
+    let mut paths = vec![path.to_owned()];
+    while let Some(path) = paths.pop() {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        newest = newest.max(meta.modified().ok()?);
+        if meta.is_dir() {
+            paths.extend(std::fs::read_dir(&path).ok()?.flatten().map(|e| e.path()));
+        }
+    }
+    newest.elapsed().ok()
+}
+
+/// What git was receiving or writing is left behind if nothing was added
+/// to it for this long: the connection a push comes over is closed after
+/// minutes without anything arriving.
+const STALE_OBJECTS: Duration = Duration::from_secs(24 * 3600);
+
+/// Removes what work that was cut off left in the objects folder of the
+/// repository at `path`: what a push had sent before git was killed, packs
+/// repacking hadn't finished, and the scratch repositories of keel's own
+/// checks (see `edit.rs`). It's of no use to anyone but takes space, which
+/// counts towards the owner's storage. git removes such files when it
+/// collects garbage, which it never does here. Returns how many there were.
+fn remove_leftovers(path: &Path) -> usize {
+    let mut removed = 0;
+    let objects = path.join("objects");
+    let pack = objects.join("pack");
+    for dir in [&objects, &pack] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let limit = if name.starts_with(crate::edit::SCRATCH_PREFIX) {
+                crate::edit::STALE_SCRATCH
+            } else if name.starts_with("tmp_") || (dir == &pack && (name.starts_with(".tmp-") || is_push_keep(&entry.path()))) {
+                STALE_OBJECTS
+            } else {
+                continue;
+            };
+            if unchanged_for(&entry.path()).is_some_and(|age| age > limit) {
+                let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                };
+                removed += usize::from(gone.is_ok());
+            }
+        }
+    }
+    removed
+}
+
+/// Removes what git left in the repository at `path` when it was cut off,
+/// for repositories that nothing changes, or can change: lock files in the
+/// way of it, and files that only take space. Returns how many there were.
+pub fn clean_up(path: &Path) -> usize {
+    remove_stale_locks(path) + remove_leftovers(path)
+}
+
+/// Whether `path` is the note that git keeps next to the pack of a push
+/// until its refs have moved (`pack-….keep`: "receive-pack 4711 on host"),
+/// so that nothing repacks it meanwhile. Not one an administrator made.
+fn is_push_keep(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "keep")
+        && std::fs::read(path).is_ok_and(|text| text.starts_with(b"receive-pack ") || text.starts_with(b"fetch-pack "))
 }
 
 /// Regular files under `dir`, counted up to `limit`.
@@ -279,9 +392,8 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 /// Objects nothing refers to any more go into a pack of their own (a
 /// "cruft pack") and are deleted two weeks after they were last written,
 /// as `git gc` does: what a push or an edit that's still under way just
-/// wrote is never taken away from it. Scratch repositories that checks of
-/// files keel was about to commit left behind are removed each time (see
-/// [`remove_stale_scratch`](crate::edit::remove_stale_scratch)).
+/// wrote is never taken away from it. What interrupted pushes, repacking
+/// and checks left behind is removed each time.
 ///
 /// Takes seconds for most repositories and minutes for very large ones;
 /// reading and pushing carry on meanwhile. Does nothing if the repository
@@ -299,7 +411,7 @@ pub fn repack_if_due(path: &Path) -> Result<bool> {
         }
     }
     let _done = Done(key.clone());
-    crate::edit::remove_stale_scratch(path);
+    remove_leftovers(path);
 
     let now = Packs::of(path);
     let unindexed = now.packs > 0 && !now.bitmap && !now.shared && !no_bitmap;
@@ -516,27 +628,95 @@ mod tests {
         assert!(Packs::of(&forked).bitmap && !repack_if_due(&forked).unwrap());
     }
 
+    /// Makes the file or folder at `path` (all of it) `age` seconds old.
+    fn age(path: &Path, age: u64) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                self::age(&entry.unwrap().path(), age);
+            }
+        }
+        let then = std::time::SystemTime::now() - Duration::from_secs(age);
+        std::fs::File::open(path).unwrap().set_modified(then).unwrap();
+    }
+
     #[test]
-    fn removing_what_checks_left_behind() {
+    fn removing_what_was_left_behind() {
         let root = tempfile::tempdir().unwrap();
         let bare = root.path().join("r.git");
         create_bare(&bare, "main").unwrap();
-        // The scratch repository of a check keel stopped during two hours
-        // ago, one of a check under way, and git's of a push under way.
         let objects = bare.join("objects");
-        for (name, age) in [("tmp_keel-fsck-AbC123", 7200), ("tmp_keel-fsck-XyZ789", 60), ("tmp_objdir-incoming-QrS456", 7200)] {
-            git2::Repository::init_bare(objects.join(name)).unwrap();
-            let made = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
-            std::fs::File::open(objects.join(name)).unwrap().set_modified(made).unwrap();
+        const HOUR: u64 = 3600;
+        // Scratch repositories of a check keel stopped during and of one
+        // under way, and git's of pushes: cut off two days ago, and one
+        // that started then but is still sending.
+        for (name, hours) in [
+            ("tmp_keel-fsck-AbC123", 2),
+            ("tmp_keel-fsck-XyZ789", 0),
+            ("tmp_objdir-incoming-QrS456", 48),
+            ("tmp_objdir-incoming-TuV123", 48),
+            ("tmp_objdir-incoming-WxY456", 2),
+        ] {
+            std::fs::create_dir_all(objects.join(name).join("pack")).unwrap();
+            std::fs::write(objects.join(name).join("pack/tmp_pack_1"), "PACK").unwrap();
+            age(&objects.join(name), hours * HOUR);
+        }
+        std::fs::write(objects.join("tmp_objdir-incoming-TuV123/pack/tmp_pack_1"), "PACK, and more").unwrap();
+        // Packs and notes about them: old, new, and an administrator's.
+        for (name, text, hours) in [
+            (".tmp-77-pack-1.pack", "", 48),
+            ("tmp_idx_2", "", 48),
+            ("tmp_pack_3", "", 2),
+            ("pack-4.keep", "receive-pack 4711 on host\n", 48),
+            ("pack-5.keep", "receive-pack 4712 on host\n", 2),
+            ("pack-6.keep", "keep this one, please\n", 48),
+        ] {
+            std::fs::write(objects.join("pack").join(name), text).unwrap();
+            age(&objects.join("pack").join(name), hours * HOUR);
         }
         assert!(!repack_if_due(&bare).unwrap(), "nothing to pack");
-        let mut left: Vec<String> = std::fs::read_dir(&objects)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.starts_with("tmp_"))
-            .collect();
-        left.sort();
-        assert_eq!(left, ["tmp_keel-fsck-XyZ789", "tmp_objdir-incoming-QrS456"]);
+        let left = |dir: &Path| {
+            let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = names.filter(|n| n != "info" && n != "pack").collect();
+            names.sort();
+            names
+        };
+        assert_eq!(left(&objects), ["tmp_keel-fsck-XyZ789", "tmp_objdir-incoming-TuV123", "tmp_objdir-incoming-WxY456"]);
+        assert_eq!(left(&objects.join("pack")), ["pack-5.keep", "pack-6.keep", "tmp_pack_3"]);
+    }
+
+    #[test]
+    fn removing_stale_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        let s = Scratch::new();
+        s.write("x", "1");
+        let first = s.commit("first");
+        let push = |refs: &str| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(s.dir.path()).args(["push", "-q", bare.to_str().unwrap(), refs]);
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success()
+        };
+        assert!(push("main:main") && push("main:topic/a"));
+        s.write("x", "2");
+        let second = s.commit("second");
+        // What git leaves when it's killed while it moves refs and writes
+        // the commit-graph, two hours ago; and one lock that's in use.
+        let old = ["refs/heads/main.lock", "packed-refs.lock", "packed-refs.new", "config.lock", "objects/info/commit-graphs/commit-graph-chain.lock"];
+        std::fs::create_dir_all(bare.join("objects/info/commit-graphs")).unwrap();
+        for name in old {
+            std::fs::write(bare.join(name), "").unwrap();
+            age(&bare.join(name), 7200);
+        }
+        std::fs::write(bare.join("refs/heads/topic/a.lock"), "").unwrap();
+        assert!(!push("main:main"), "locked");
+        run_maintenance(&bare).unwrap();
+        assert!(old.iter().all(|name| !bare.join(name).exists()));
+        assert!(push("main:main"));
+        assert_eq!(GitRepo::open(&bare).unwrap().branch_tip("main"), Some(second));
+        assert!(!push("main:topic/a"), "a lock that may be in use stays");
+        assert_eq!(GitRepo::open(&bare).unwrap().branch_tip("topic/a"), Some(first));
+        assert_eq!(remove_stale_locks(&bare), 0);
     }
 
     #[test]

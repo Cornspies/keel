@@ -45,7 +45,9 @@ impl Service {
 /// - `advertise`: only print the ref advertisement (HTTP `info/refs`).
 /// - `protocol`: the client's `GIT_PROTOCOL` value, enabling protocol v2.
 ///
-/// stdin/stdout/stderr are all piped.
+/// stdin/stdout/stderr are all piped. It leads a process group of its own,
+/// so that [`stop_group`](crate::stop_group) also reaches what it starts:
+/// most of the work of a clone is done by a `git pack-objects`.
 pub fn git_command(
     service: Service,
     path: &Path,
@@ -71,6 +73,8 @@ pub fn git_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // Unlike `crate::command`, the service account's global config applies:
     // settings such as `safe.directory` (for a data directory owned by
     // another user) are only read from there.

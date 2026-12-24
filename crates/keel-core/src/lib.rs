@@ -28,6 +28,7 @@ mod deploy_keys;
 #[macro_use]
 mod events;
 mod file_edits;
+mod git_process;
 mod identities;
 mod imports;
 mod insights;
@@ -46,6 +47,7 @@ mod profiles;
 mod projects;
 mod protection;
 mod pulls;
+mod pushes;
 mod quotas;
 mod reactions;
 mod secrets;
@@ -88,7 +90,9 @@ pub use notifications::{Notification, Subscription, mentions};
 pub use milestones::{Milestone, parse_due_date};
 pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror};
 pub use permissions::{Access, OrgRole};
-pub use protection::{BranchRule, MergeCheck, check_update, pre_receive, rule_for};
+pub use protection::{BranchRule, MergeCheck, rule_for};
+pub use pushes::{Pusher, Receiving, TokenId, own_program, run_hook};
+pub use git_process::{GitPipes, GitProcess};
 pub use events::Event;
 pub use system::StorageUsage;
 pub use profiles::{MAX_BIO, Profile, day_of};
@@ -215,6 +219,8 @@ pub struct Core {
     repack_lock: Arc<tokio::sync::Mutex<()>>,
     /// See [`repos::Creating`].
     creating: Arc<repos::Creating>,
+    /// See [`Core::hooks_problem`].
+    hooks_problem: Option<Arc<str>>,
 }
 
 /// Makes a data directory from before 0.15 (or one someone loosened)
@@ -275,7 +281,14 @@ impl Core {
         // resolves a relative `core.hooksPath` from the repository it runs
         // in, finds no hook there and silently skips branch protection.
         config.data_dir = std::fs::canonicalize(&config.data_dir)?;
-        protection::install_hooks(&config.hooks_dir())?;
+        pushes::install_hooks(&config.hooks_dir())?;
+        let hooks_problem = config.program.as_deref().and_then(|program| pushes::try_hooks(&config.hooks_dir(), program));
+        if let Some(problem) = &hooks_problem {
+            tracing::error!(
+                "git can't run keel's hooks, so repositories with branch rules take no pushes: {problem} \
+                 (is the data directory on a file system mounted with noexec?)"
+            );
+        }
         let options = SqliteConnectOptions::new()
             .filename(config.db_path())
             .create_if_missing(true)
@@ -313,7 +326,8 @@ impl Core {
         // The secret that signs LFS tokens (and more) is derived with the
         // key too, which isn't in the database.
         let token_secret = Arc::new(secret_box.bind(&Self::load_token_secret(&db).await?));
-        let core = Self::assemble(db, config, token_secret, signing_key, secret_box);
+        let mut core = Self::assemble(db, config, token_secret, signing_key, secret_box);
+        core.hooks_problem = hooks_problem.map(Into::into);
         let encrypted = core.encrypt_plain_secrets().await?;
         if encrypted > 0 {
             tracing::info!("encrypted {encrypted} secrets stored by an earlier version");
@@ -330,7 +344,7 @@ impl Core {
     }
 
     /// Opens an existing data directory read-only, without migrations or
-    /// cleaning up: for the `pre-receive` hook, which runs in its own
+    /// cleaning up: for the hook that checks a push, which runs in its own
     /// process while the server does.
     pub(crate) async fn open_read_only(config: Config) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -378,6 +392,7 @@ impl Core {
                 .build(),
             repack_lock: Arc::default(),
             creating: Arc::default(),
+            hooks_problem: None,
         }
     }
 
@@ -438,6 +453,9 @@ impl Core {
                 }
                 if let Err(e) = core.prune_events().await {
                     tracing::warn!("pruning events: {e}");
+                }
+                if let Err(e) = core.clean_repos().await {
+                    tracing::warn!("cleaning up repositories: {e}");
                 }
                 if let Err(e) = sqlx::query("PRAGMA optimize").execute(&core.db).await {
                     tracing::warn!("PRAGMA optimize: {e}");

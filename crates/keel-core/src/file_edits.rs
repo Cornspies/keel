@@ -2,7 +2,7 @@
 //! deleting them, committed as the person doing it, to the branch or to a
 //! new branch for a pull request. Branch protection applies as for pushes.
 
-use keel_git::{FileChange, GitRepo, Identity, Oid};
+use keel_git::{FileChange, GitRepo, Identity, Oid, RefChange};
 
 use crate::{Access, Core, Error, Repo, Result, User, invalid};
 
@@ -145,12 +145,23 @@ impl Core {
         let new_branch = edit.new_branch.take().filter(|name| name.trim() != edit.branch);
         edit.new_branch = new_branch;
         let to_new_branch = edit.new_branch.is_some();
+        // Where a new branch starts: at commits that may be on it.
+        let mut start = None;
         let target = match edit.new_branch.as_deref().map(str::trim) {
             Some(name) => {
                 if !keel_git::valid_branch_name(name) {
                     return invalid(format!("“{name}” isn't a valid branch name."));
                 }
-                name.to_owned()
+                let name = name.to_owned();
+                // As for a push of a new branch.
+                let from = edit.branch.clone();
+                start = self.git(repo.id, move |g| Ok(g.branch_tip(&from))).await?;
+                if let Some(start) = start
+                    && let Some(why) = self.unverified_branch(repo.id, &name, start).await?
+                {
+                    return invalid(format!("Can't create {name} here: {why}"));
+                }
+                name
             }
             None => {
                 if !self.may_update_branch(repo.id, &edit.branch, false, false).await? {
@@ -162,7 +173,6 @@ impl Core {
                 edit.branch.clone()
             }
         };
-        let before = self.ref_snapshot(repo.id).await?;
         let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
         let to = target.clone();
         let committed = self
@@ -173,6 +183,9 @@ impl Core {
                 }
                 if to_new_branch && g.branch_tip(&to).is_some() {
                     return Ok(Err(format!("A branch named {to} already exists.")));
+                }
+                if to_new_branch && tip != start {
+                    return Ok(Err(format!("The branch {} changed just now; try again.", edit.branch)));
                 }
                 if let Some(why) = conflict(g, edit.base, tip, &edit.files)? {
                     return Ok(Err(why));
@@ -188,7 +201,7 @@ impl Core {
                 let who = Identity::new(&name, &email).signed_by(&*signer);
                 let old = if to_new_branch { None } else { tip };
                 match g.commit_changes(&to, tip, old, &changes, &message, &who) {
-                    Ok(commit) => Ok(Ok(commit)),
+                    Ok(commit) => Ok(Ok((old, commit))),
                     // E.g. a `.gitmodules` git would refuse in a push.
                     Err(keel_git::Error::Other(msg) | keel_git::Error::Refused(msg)) => Ok(Err(format!("Can't commit: {msg}."))),
                     // E.g. a push moved the branch meanwhile.
@@ -199,8 +212,8 @@ impl Core {
                 }
             })
             .await?;
-        let commit = committed.or_else(invalid)?;
-        self.after_push(repo.id, Some(user.id), Some(before)).await?;
+        let (old, commit) = committed.or_else(invalid)?;
+        self.after_push(repo.id, Some(user.id), vec![RefChange::branch(&target, old, Some(commit))]).await?;
         Ok((target, commit))
     }
 }

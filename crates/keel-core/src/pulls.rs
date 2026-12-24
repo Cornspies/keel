@@ -1,6 +1,6 @@
 //! Pull requests: issues that propose merging one branch into another.
 
-use keel_git::{GitRepo, Identity, MergeStyle, Oid};
+use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange};
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{insert_comment, insert_issue};
@@ -469,7 +469,6 @@ impl Core {
         };
         let base_ref = pull.base_ref.clone();
         let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
-        let before = self.ref_snapshot(repo.id).await?;
         let merged = self
             .git(repo.id, move |g| {
                 let merge_base = g.merge_base(base, head)?;
@@ -503,21 +502,23 @@ impl Core {
             self.share_lfs_objects(head_repo, repo.id, merge_base, head).await?;
         }
 
+        let mut changes = vec![RefChange::branch(&pull.base_ref, Some(base), Some(commit))];
         if delete_branch
             && let Some(head_repo) = self.repo_by_id(pull.head_repo_id.unwrap_or(-1)).await?
             && self.access(&head_repo, Some(user)).await? >= Access::Write
             && self.may_update_branch(head_repo.id, &pull.head_ref, true, true).await?
         {
-            let head_before = self.ref_snapshot(head_repo.id).await?;
-            let branch = format!("refs/heads/{}", pull.head_ref);
+            let deletion = RefChange::branch(&pull.head_ref, Some(head), None);
+            let branch = deletion.name.clone();
             // Only if nobody pushed to it meanwhile.
             let deleted = self.git(head_repo.id, move |g| Ok(g.update_ref(&branch, None, Some(head)).is_ok())).await?;
-            if deleted && head_repo.id != repo.id {
-                self.after_push(head_repo.id, Some(user.id), Some(head_before)).await?;
+            if deleted && head_repo.id == repo.id {
+                changes.push(deletion);
+            } else if deleted {
+                self.after_push(head_repo.id, Some(user.id), vec![deletion]).await?;
             }
         }
-        // After any branch deletion here, so the push event includes it.
-        self.after_push(repo.id, Some(user.id), Some(before)).await?;
+        self.after_push(repo.id, Some(user.id), changes).await?;
         Ok(commit)
     }
 }
@@ -775,8 +776,6 @@ mod tests {
         })
         .await
         .unwrap();
-        let env = core.receive_pack_env(repo.id).await.unwrap();
-        assert!(env.iter().any(|(k, _)| k == "KEEL_DATA_DIR"));
         let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
         let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap_err().to_string();
         assert!(err.contains("main requires verified commits; not verified: "), "{err}");

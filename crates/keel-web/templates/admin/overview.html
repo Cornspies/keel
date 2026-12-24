@@ -2,6 +2,7 @@
 {% block admin %}
 <h1>Overview</h1>
 {% if let Some(n) = notice %}<p class="flash">{{ n }}</p>{% endif %}
+{% if let Some(p) = hooks_problem %}<p class="flash flash-error">Git can't run keel's hooks, so repositories with branch rules take no pushes. Is the data directory on a file system mounted with <span class="mono">noexec</span>? <span class="mono">{{ p }}</span></p>{% endif %}
 <div class="stat-grid">
   <a class="stat" href="/admin/users"><strong>{{ stats.users }}</strong> accounts<span class="muted small">{{ stats.admins }} admin{% if stats.admins != 1 %}s{% endif %}{% if stats.disabled > 0 %} · {{ stats.disabled }} disabled{% endif %}</span></a>
   <div class="stat"><strong>{{ stats.orgs }}</strong> organization{% if stats.orgs != 1 %}s{% endif %}</div>

@@ -533,7 +533,7 @@ impl Core {
         self.enqueue_for(&hooks, event, action, payload).await
     }
 
-    async fn enqueue_for(&self, hooks: &[Webhook], event: &str, action: &str, payload: &serde_json::Value) -> Result<()> {
+    pub(crate) async fn enqueue_for(&self, hooks: &[Webhook], event: &str, action: &str, payload: &serde_json::Value) -> Result<()> {
         let hooks: Vec<_> = hooks.iter().filter(|h| h.active && h.wants(event)).collect();
         if hooks.is_empty() {
             return Ok(());

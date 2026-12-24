@@ -314,7 +314,7 @@ impl Core {
         drop(staging);
         if fork_of.is_some() {
             // Index, warm caches and write the commit-graph like after a push.
-            self.after_push(id, None, None).await?;
+            self.after_push(id, None, Vec::new()).await?;
         }
         Ok(Repo {
             id,
@@ -475,17 +475,17 @@ impl Core {
         Ok(())
     }
 
-    /// The repository's branches and tags, to pass to
-    /// [`after_push`](Self::after_push) once they changed.
+    /// The repository's branches and tags, to compare them later.
     pub async fn ref_snapshot(&self, repo_id: i64) -> Result<keel_git::Refs> {
         self.git(repo_id, |g| g.refs_snapshot()).await
     }
 
-    /// Records that refs changed (a push by `pusher`, or a merge), then in
-    /// the background: runs repository maintenance, updates pull requests,
-    /// sends `push` webhooks for what changed since `before` (if given) and
-    /// notifies subscribers.
-    pub async fn after_push(&self, repo_id: i64, pusher: Option<i64>, before: Option<keel_git::Refs>) -> Result<()> {
+    /// Handles that a push by `pusher`, or keel itself (a merge, say, or a
+    /// mirror's sync), made `changes`: records it, then in the background
+    /// runs repository maintenance, updates pull requests, sends `push`
+    /// webhooks and notifies subscribers. Without `changes` (branches and
+    /// tags), all but the webhooks and the activity feed.
+    pub async fn after_push(&self, repo_id: i64, pusher: Option<i64>, changes: Vec<keel_git::RefChange>) -> Result<()> {
         sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1")
             .bind(repo_id)
             .bind(now())
@@ -503,14 +503,8 @@ impl Core {
             if let Err(e) = core.measure_repo(repo_id).await {
                 tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
             }
-            if let Some(before) = before {
-                match core.ref_snapshot(repo_id).await {
-                    Ok(after) => {
-                        let changes = keel_git::ref_changes(&before, &after);
-                        core.record(crate::Activity::Push { repo_id, pusher, before, changes }).await;
-                    }
-                    Err(e) => tracing::warn!(repo = repo_id, "reading refs failed: {e}"),
-                }
+            if !changes.is_empty() {
+                core.record(crate::Activity::Push { repo_id, pusher, changes }).await;
             }
             if let Err(e) = core.sync_pulls(repo_id, pusher).await {
                 tracing::warn!(repo = repo_id, "updating pull requests failed: {e}");
@@ -540,6 +534,21 @@ impl Core {
         if let Err(e) = self.measure_repo(repo_id).await {
             tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
         }
+    }
+
+    /// Removes what git left in repositories when it was cut off (see
+    /// [`keel_git::clean_up`]).
+    pub async fn clean_repos(&self) -> Result<()> {
+        for id in self.all_repo_ids().await? {
+            let paths = [self.config.repo_path(id), self.wiki_path(id)];
+            let clean = move || paths.iter().map(|path| keel_git::clean_up(path)).sum::<usize>();
+            let removed = tokio::task::spawn_blocking(clean).await.map_err(anyhow::Error::from)?;
+            if removed > 0 {
+                tracing::info!(repo = id, "removed {removed} files that git had left behind");
+                self.measure_repo(id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Brings every repository's packs and refs into shape (see
@@ -860,13 +869,18 @@ impl Drop for Reservation {
 
 /// A directory of its own under `repos/tmp` (on the same file system as
 /// the repositories, so they can be moved out of it) where a repository is
-/// made. Removed, with whatever a failed attempt left, when dropped; what a
-/// crash leaves there is removed when keel next starts.
-struct Staging(PathBuf);
+/// made, or where git's hooks leave notes about a push. Removed with
+/// whatever is in it when dropped; what a crash leaves there is removed when
+/// keel next starts.
+pub(crate) struct Staging(PathBuf);
 
 impl Staging {
-    fn new(config: &crate::Config) -> std::io::Result<Self> {
+    pub(crate) fn new(config: &crate::Config) -> std::io::Result<Self> {
         Ok(Self(tmp_dir(config)?))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 

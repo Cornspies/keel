@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use keel_git::RefChange;
+
 use crate::activity::Activity;
 use crate::{Core, Error, Repo, Result, User, invalid, now};
 
@@ -215,13 +217,13 @@ impl Core {
         })
         .await?;
         if tip.is_none() {
-            let before = self.ref_snapshot(repo.id).await?;
             let commit = self.git(repo.id, move |g| Ok(g.resolve_rev(&target))).await?;
             let Some(commit) = commit else {
                 return invalid(format!("{} no longer exists; edit the release to choose where to tag.", release.target));
             };
+            let created = RefChange { name: name.clone(), old: None, new: Some(commit) };
             self.git(repo.id, move |g| g.update_ref(&name, Some(commit), None)).await?;
-            self.after_push(repo.id, Some(actor.id), Some(before)).await?;
+            self.after_push(repo.id, Some(actor.id), vec![created]).await?;
         }
         sqlx::query("UPDATE releases SET draft = 0, target = '', published_at = ?2 WHERE id = ?1")
             .bind(release.id)

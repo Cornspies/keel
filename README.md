@@ -38,7 +38,7 @@ git push http://localhost:3000/<you>/<repo>.git main     # HTTP: password or acc
 git push ssh://git@localhost:2222/<you>/<repo>.git main  # SSH: add public key in Settings
 ```
 
-State lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (plus `repos/tmp` cleaned on start), `lfs/`, SSH host key, server commit-signing key, `secret.key`, and `search/` (Tantivy index, rebuilt if deleted).
+State lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (plus `repos/tmp` cleaned on start), `lfs/`, SSH host key, server commit-signing key, `secret.key`, `search/` (Tantivy index, rebuilt if deleted), and `hooks/` (written on start). git runs the hooks to check pushes, so the file system must not be mounted `noexec`; if git can't run them, keel logs an error, says so in `/admin`, and refuses pushes to repositories with branch rules.
 
 Database secrets (TOTP, webhooks, mirrors, imports) are encrypted with AES-256-GCM using `secret.key`, which also derives signing keys for LFS/OIDC/image-proxy tokens. Keep a backup of `secret.key` (move it outside `data/` via `--secret-key-file` to separate it from DB backups); without it, keel refuses to start on encrypted databases.
 
@@ -212,7 +212,7 @@ scripts/
 ```
 
 - **Rendering & caching**: askama SSR templates (no JS build step; small progressive JS for UX), brotli compression (quality 4 dynamic, max quality static), object-ID-keyed Moka caches, bounded syntax highlighting (256 KiB, max 4 KiB/line), display (2 MiB), diffs (300 files / 10k lines), and web uploads (25 MiB/file, 100 MiB total).
-- **Git & maintenance**: smart HTTP/SSH stream directly to `git upload-pack`/`receive-pack` with constant memory. Background maintenance packs `>32` loose refs, builds bitmaps, packs `>2000` loose objects / `>16` packs, prunes unreferenced objects after 2 weeks, and updates commit-graph Bloom filters.
+- **Git & maintenance**: smart HTTP/SSH stream directly to `git upload-pack`/`receive-pack` with constant memory. A fetch stops when its client leaves; a push that was sent completely takes effect and is recorded either way. Pushes of more than 20 branches and tags are summarized in the activity feed, and webhooks get at most 100 `push` events per push. Background maintenance packs `>32` loose refs, builds bitmaps, packs `>2000` loose objects / `>16` packs, prunes unreferenced objects after 2 weeks, updates commit-graph Bloom filters, and removes stale lock files and other leftovers of interrupted git processes (also on start and every 6 h).
 - **Reads & search**: libgit2 for trees/blobs/diffs; Bloom-filtered `git log` for path history, last-commit cache (updated incrementally after pushes, persisted in SQLite), and deep history. Default branches are trigram-indexed in Tantivy; non-default branches diff against the index.
 - **Pull requests & mirrors**: `refs/pull/<n>/head` snapshots (read via alternates beforehand); `git merge-tree --write-tree` + CAS `git update-ref` merges/rebases without working trees. Pull mirrors fetch into quarantine before atomic swap; push mirrors retry with backoff and transfer LFS objects.
 - **Server signing**: browser edits, suggestions, wiki edits, merges, squashes, and rebases are signed by `data/signing_ed25519_key` (`GET /signing-key.pub`):
@@ -244,7 +244,8 @@ git -c gpg.ssh.allowedSignersFile=~/.ssh/allowed_signers verify-commit HEAD
 - **Mail links**: single-use SHA-256 tokens placed in URL fragment (`#token=`) to stay out of HTTP logs; generic forgot-password response avoids account enumeration.
 - **Storage & encryption**: DB secrets AES-256-GCM encrypted with `secret.key`; `data/` enforced `0700` and `keel.db*` `0600` at startup. Private repos return `404` (web/API) or `401` (git) to unauthorized users and withhold commits/forks/redirects.
 - **Content & proxy isolation**: strict CSP; raw/LFS files served sandboxed with `X-Content-Type-Options: nosniff`; external Markdown images proxied via HMAC-signed `/_image` (max 10 MiB).
-- **SSRF & hooks**: webhooks (HMAC-SHA256 signed), mirrors, and imports block private/reserved/blocked CIDRs after DNS resolution (`http.curloptResolve` pinned for git), forbid redirects/proxies, and sanitize `.git*` paths and `.gitmodules`/`.gitattributes` via git validation. Repository hooks never run; branch protection runs in `keel hook pre-receive` with `replace` refs disabled.
+- **SSRF & hooks**: webhooks (HMAC-SHA256 signed), mirrors, and imports block private/reserved/blocked CIDRs after DNS resolution (`http.curloptResolve` pinned for git), forbid redirects/proxies, and sanitize `.git*` paths and `.gitmodules`/`.gitattributes` via git validation. Repository hooks never run.
+- **Pushes**: `keel hook pre-receive` checks each push at the moment it takes effect, against the database as it is then: the pusher's access and credentials, branch rules (`*` within a path segment, `**` across them), verified commits, and at most 10,000 branches and tags per push. `replace` refs are disabled.
 - **Connection & process bounds**:
   - HTTP: max 1024 connections (256 waiting, header/body/stall timeouts), max 32 git processes (64 MiB gzip cap, `fsckObjects` on fetch/receive, `--max-push-size`), max 4 concurrent archives, max 1/2 CPUs for search & blame (20 s blame timeout).
   - SSH: max 512 connections (128/addr, 64/account), 30 s pre-auth timeout, 10 min idle timeout, max 32 git ops (8/acct, 16/addr), `git-upload-pack` / `git-receive-pack` / `git-lfs-authenticate` only, per-command & 60 s account re-check.

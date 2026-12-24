@@ -44,6 +44,10 @@ pub struct Config {
     pub secret_key_file: Option<PathBuf>,
     /// Signing in with an OpenID Connect provider, if configured.
     pub oidc: Option<OidcConfig>,
+    /// keel's own program (see [`own_program`](crate::own_program)), which
+    /// git runs as a hook for every push. Without it, nothing can check
+    /// pushes, so repositories with branch rules take none.
+    pub program: Option<PathBuf>,
 }
 
 /// Single sign-on with an OpenID Connect provider (Keycloak, Authentik,
@@ -172,6 +176,7 @@ impl fmt::Debug for Config {
             .field("blocked_networks", &self.blocked_networks)
             .field("secret_key_file", &self.secret_key_file)
             .field("oidc", &self.oidc)
+            .field("program", &self.program)
             .finish()
     }
 }
@@ -225,6 +230,7 @@ impl Default for Config {
             blocked_networks: Vec::new(),
             secret_key_file: None,
             oidc: None,
+            program: None,
         }
     }
 }
@@ -234,7 +240,7 @@ impl Config {
         self.data_dir.join("keel.db")
     }
 
-    /// Git hooks keel runs (see `protection.rs`).
+    /// Git hooks keel runs (see `pushes.rs`).
     pub fn hooks_dir(&self) -> PathBuf {
         self.data_dir.join("hooks")
     }

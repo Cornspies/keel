@@ -278,8 +278,9 @@ mod tests {
         assert_eq!(core.storage_room(bob.id).await.unwrap(), Some(0));
         // Pushes are refused once the account is full.
         let target = core.git_target("bob", "engine").await.unwrap().unwrap();
-        assert!(matches!(core.git_session(&target, true).await, Err(Error::Invalid(_))));
-        assert!(core.git_session(&target, false).await.unwrap().is_some(), "reading still works");
+        let pusher = crate::Pusher::Password(bob.id);
+        assert!(matches!(core.git_session(&target, Some(&pusher)).await, Err(Error::Invalid(_))));
+        assert!(core.git_session(&target, None).await.unwrap().is_some(), "reading still works");
         // Administrators have no limit.
         assert_eq!(core.storage_room(ada.id).await.unwrap(), None);
     }

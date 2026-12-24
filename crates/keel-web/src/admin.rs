@@ -57,6 +57,7 @@ struct OverviewPage {
     mail_enabled: bool,
     ssh_enabled: bool,
     data_dir: String,
+    hooks_problem: Option<String>,
     error: Option<String>,
     notice: Option<String>,
 }
@@ -71,6 +72,7 @@ async fn overview_page(state: &AppState, user: User, settings: SiteSettings, err
         mail_enabled: state.core.mail_enabled(),
         ssh_enabled: config.ssh.is_some(),
         data_dir: config.data_dir.display().to_string(),
+        hooks_problem: state.core.hooks_problem().map(str::to_owned),
         page: Page::new(state, Some(user), "Site administration"),
         nav: "overview",
         error,

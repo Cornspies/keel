@@ -168,23 +168,7 @@ impl Core {
 
     /// Finds the owner of a key by fingerprint and records that it was used.
     pub async fn user_by_ssh_fingerprint(&self, fingerprint: &str) -> Result<Option<User>> {
-        #[derive(sqlx::FromRow)]
-        struct SshAuthRow {
-            key_id: i64,
-            key_last_used_at: Option<i64>,
-            #[sqlx(flatten)]
-            user: User,
-        }
-        let row: Option<SshAuthRow> = sqlx::query_as(concat!(
-            "SELECT k.id AS key_id, k.last_used_at AS key_last_used_at, ",
-            user_columns!(u),
-            " FROM ssh_keys k JOIN users u ON u.id = k.user_id
-              WHERE k.fingerprint = ?1 AND u.disabled_at IS NULL"
-        ))
-        .bind(fingerprint)
-        .fetch_optional(&self.db)
-        .await?;
-        let Some(row) = row else {
+        let Some(row) = self.ssh_key_row(fingerprint).await? else {
             return Ok(None);
         };
         let current = now();
@@ -197,6 +181,33 @@ impl Core {
         }
         Ok(Some(row.user))
     }
+
+    /// Like [`user_by_ssh_fingerprint`](Self::user_by_ssh_fingerprint),
+    /// without recording that the key is used.
+    pub(crate) async fn ssh_key_owner(&self, fingerprint: &str) -> Result<Option<User>> {
+        Ok(self.ssh_key_row(fingerprint).await?.map(|row| row.user))
+    }
+
+    async fn ssh_key_row(&self, fingerprint: &str) -> Result<Option<SshAuthRow>> {
+        Ok(sqlx::query_as(concat!(
+            "SELECT k.id AS key_id, k.last_used_at AS key_last_used_at, ",
+            user_columns!(u),
+            " FROM ssh_keys k JOIN users u ON u.id = k.user_id
+              WHERE k.fingerprint = ?1 AND u.disabled_at IS NULL"
+        ))
+        .bind(fingerprint)
+        .fetch_optional(&self.db)
+        .await?)
+    }
+}
+
+/// A key that signs in, with its owner.
+#[derive(sqlx::FromRow)]
+struct SshAuthRow {
+    key_id: i64,
+    key_last_used_at: Option<i64>,
+    #[sqlx(flatten)]
+    user: User,
 }
 
 #[cfg(test)]

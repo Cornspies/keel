@@ -15,8 +15,9 @@ pub struct Event {
     pub owner: String,
     pub repo: String,
     pub actor: Option<String>,
-    /// `push`, `create_ref`, `delete_ref`, `issue`, `comment`, `release`,
-    /// `repo_created` or `fork`.
+    /// `push`, `create_ref`, `delete_ref`, `refs` (a push of more of them
+    /// than have an entry each), `issue`, `comment`, `release`, `wiki`,
+    /// `star`, `repo_created` or `fork`.
     pub kind: String,
     pub ref_name: Option<String>,
     pub issue_number: Option<i64>,

@@ -346,16 +346,13 @@ impl Core {
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);
         self.with_remote(&remote, move |r| keel_git::mirror_fetch(&path, r, FETCH_LIMIT, room)).await?;
-        let after = self.ref_snapshot(repo_id).await?;
-        let changes: Vec<_> = keel_git::ref_changes(&before, &after)
-            .into_iter()
-            .filter_map(|c| Some((c.old, c.new?)))
-            .collect();
+        let changes = keel_git::ref_changes(&before, &self.ref_snapshot(repo_id).await?);
         let mut wanted = self.lfs_pending(repo_id).await?;
         if !changes.is_empty() {
             // The refs moved: handle the push even if the LFS scan fails.
-            let pointers = self.git(repo_id, move |g| g.lfs_pointers(&changes)).await;
-            self.after_push(repo_id, None, Some(before)).await?;
+            let new: Vec<_> = changes.iter().filter_map(|c| Some((c.old, c.new?))).collect();
+            let pointers = self.git(repo_id, move |g| g.lfs_pointers(&new)).await;
+            self.after_push(repo_id, None, changes).await?;
             wanted.extend(pointers?);
         }
         wanted.sort();

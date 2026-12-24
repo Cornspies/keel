@@ -30,10 +30,10 @@ pub use files::{FileChanges, FileRef, cat_blob_command};
 pub use merge::{Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer, remove_leftover_fetch};
-pub use push::{RefChange, Refs, ref_changes};
+pub use push::{Pushed, RefChange, Refs, ref_changes};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;
-pub use store::{backup, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
+pub use store::{backup, clean_up, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
 pub use transport::{Service, git_command};
 
 pub use git2::Oid;
@@ -63,7 +63,42 @@ pub(crate) struct BoundedOutput {
     pub(crate) stderr: Vec<u8>,
 }
 
-/// Kills a child process (and its process group on Unix) if dropped early.
+/// How long git gets to clean up after itself once it's asked to stop.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Asks the process group that process `leader` leads to stop: it and
+/// everything it started. git then removes its lock files first, which
+/// would otherwise keep what they lock (a branch, say) from ever changing
+/// again. Follow it with [`kill_group`] after [`STOP_GRACE`].
+pub fn stop_group(leader: u32) {
+    #[cfg(unix)]
+    signal_group(leader, libc::SIGTERM);
+    #[cfg(not(unix))]
+    let _ = leader;
+}
+
+/// Kills the process group that process `leader` leads, for what's left of
+/// it. Only before `leader` was waited for, or right after: its id can be
+/// another process's later.
+pub fn kill_group(leader: u32) {
+    #[cfg(unix)]
+    signal_group(leader, libc::SIGKILL);
+    #[cfg(not(unix))]
+    let _ = leader;
+}
+
+#[cfg(unix)]
+fn signal_group(leader: u32, signal: libc::c_int) {
+    // 0 and 1 would be keel's own group and every process there is.
+    if let Ok(group) = libc::pid_t::try_from(leader)
+        && group > 1
+    {
+        // SAFETY: takes two numbers and accesses no memory.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+
+/// Stops a child process (and its process group on Unix) if dropped early.
 pub(crate) struct ChildGuard(Option<std::process::Child>);
 
 impl ChildGuard {
@@ -77,8 +112,21 @@ impl ChildGuard {
 
     pub(crate) fn kill(&mut self) {
         if let Some(mut child) = self.0.take() {
-            kill_process_group(&mut child);
+            stop_child(&mut child);
         }
+    }
+
+    /// The status of the child, if it ended by itself (the guard then has
+    /// nothing left to stop).
+    pub(crate) fn ended(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = match self.0.as_mut() {
+            Some(child) => child.try_wait()?,
+            None => None,
+        };
+        if status.is_some() {
+            self.0.take();
+        }
+        Ok(status)
     }
 }
 
@@ -88,14 +136,16 @@ impl Drop for ChildGuard {
     }
 }
 
-fn kill_process_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status();
+fn stop_child(child: &mut std::process::Child) {
+    let leader = child.id();
+    stop_group(leader);
+    let deadline = std::time::Instant::now() + STOP_GRACE;
+    let mut pause = std::time::Duration::from_micros(100);
+    while cfg!(unix) && matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(10));
     }
+    kill_group(leader);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -143,11 +193,7 @@ pub(crate) fn run_bounded(
     let mut backoff = std::time::Duration::from_millis(1);
     let max_sleep = std::time::Duration::from_millis(25);
     let status = loop {
-        let Some(child) = guard.child_mut() else {
-            return Err(Error::Other("git process exited unexpectedly".into()));
-        };
-        if let Some(status) = child.try_wait()? {
-            guard.0.take();
+        if let Some(status) = guard.ended()? {
             break status;
         }
         if std::time::Instant::now() > deadline {

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use keel_core::{Access, Core, User};
+use keel_core::{Access, Core, GitPipes, GitProcess, Pusher, User};
 use keel_git::{Service, git_command};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
@@ -1012,7 +1012,13 @@ impl ExecSession {
         let kind = if service.is_write() { "receive-pack" } else { "upload-pack" };
         self.core.metrics().git_operation(kind, "ssh");
 
-        let session = match self.core.git_session(&target, service.is_write()).await {
+        let pusher = match (&self.user, &self.fingerprint, &self.deploy_key) {
+            _ if !service.is_write() => None,
+            (Some(user), Some(fingerprint), _) => Some(Pusher::SshKey(user.id, fingerprint.clone())),
+            (None, _, Some(key)) => Some(Pusher::DeployKey(key.id)),
+            _ => anyhow::bail!("a push from nobody"),
+        };
+        let session = match self.core.git_session(&target, pusher.as_ref()).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 drop(slot);
@@ -1026,21 +1032,16 @@ impl ExecSession {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut cmd = tokio::process::Command::from(git_command(service, &session.path, false, false, protocol));
+        let mut cmd = git_command(service, &session.path, false, false, protocol);
         if service == Service::UploadPack {
             // git stops by itself when idle too, but only in protocols v0
             // and v1 (v2 ignores `--timeout`), hence the watchdog below.
             cmd.arg(format!("--timeout={}", slot.idle.as_secs().max(1)));
         }
-        // Branch protection, enforced by a pre-receive hook.
+        // For pushes: their limits, and the hooks that check them.
         cmd.envs(session.env);
-        let before = session.before;
-        let mut child = cmd.kill_on_drop(true).spawn().context("spawning git")?;
-        let (Some(mut stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            anyhow::bail!("git stdio not captured");
-        };
+        let push = session.push;
+        let (mut git, GitPipes { mut stdin, stdout, stderr }) = GitProcess::start(cmd).context("starting git")?;
 
         let activity = Activity::new();
         let input = activity.clone();
@@ -1062,50 +1063,55 @@ impl ExecSession {
             // Dropping stdin sends EOF to git.
         });
 
-        let pusher = self.user.as_ref().map(|u| u.id);
-        let out = pump(stdout, handle.clone(), channel, None, &activity);
-        let err = pump(stderr, handle.clone(), channel, Some(1), &activity);
-        let done = async {
-            let _ = tokio::join!(out, err);
-            child.wait().await
-        };
         // A push is quiet while the client runs its pre-push hook, and while
         // it compresses what it sends.
         let first = if service == Service::ReceivePack { slot.pre_push } else { slot.idle };
-        // (Once the channel closes, this is dropped, and with it `child`,
-        // which kills git.)
-        let status = tokio::select! {
-            status = done => status,
-            // Nothing went either way for too long (git's `--timeout`
-            // doesn't cover pushes, nor fetches in protocol v2): stop git,
-            // freeing its slot for someone else.
-            () = activity.idle_for(slot.idle, first) => {
-                drop(child);
-                drop(slot);
-                Connection::fail(handle, channel, GIT_IDLE).await;
-                return Ok(());
+        let (core, handle) = (self.core.clone(), handle.clone());
+        let is_push = push.is_some();
+        let run = async move {
+            let done = async {
+                tokio::join!(
+                    pump(stdout, &handle, channel, None, &activity, is_push),
+                    pump(stderr, &handle, channel, Some(1), &activity, is_push),
+                );
+                git.ended().await
+            };
+            let ended = tokio::select! {
+                status = done => Some(status),
+                // Nothing went either way for too long (git's `--timeout`
+                // doesn't cover pushes, nor fetches in protocol v2): stop
+                // git, freeing its slot for someone else.
+                () = activity.idle_for(slot.idle, first) => None,
+            };
+            if ended.is_none() {
+                git.stop().await;
             }
-        };
-        let code = match status {
-            Ok(status) => status.code().unwrap_or(1) as u32,
-            Err(e) => {
-                tracing::error!("waiting for git: {e}");
-                1
+            // However git ended: it may have made the updates by then.
+            if let Some(push) = push
+                && let Err(e) = core.after_receive(&target, push).await
+            {
+                tracing::warn!(repo = target.repo.id, "after push: {e}");
             }
-        };
-        if code == 0 && service == Service::ReceivePack {
-            // Recorded whatever the client does meanwhile (closing the
-            // channel would drop this, but not the task).
-            let core = self.core.clone();
-            let recorded = tokio::spawn(async move {
-                if let Err(e) = core.after_receive(&target, pusher, before).await {
-                    tracing::warn!("after push: {e}");
+            drop(slot);
+            let code = match ended {
+                Some(Ok(status)) => status.code().unwrap_or(1) as u32,
+                Some(Err(e)) => {
+                    tracing::error!("waiting for git: {e}");
+                    1
                 }
-            });
-            let _ = recorded.await;
+                None => return Connection::fail(&handle, channel, GIT_IDLE).await,
+            };
+            finish(&handle, channel, code).await;
+        };
+        // Once the channel closes, this is dropped, and a fetch with it,
+        // which stops git. A push may have taken effect by then, so git can
+        // finish: if the push isn't all there, it gives up at the end of its
+        // input.
+        if is_push {
+            let _ = tokio::spawn(run).await;
+        } else {
+            run.await;
         }
-        drop(slot);
-        finish(handle, channel, code).await;
         Ok(())
     }
 }
@@ -1183,20 +1189,26 @@ impl Connection {
 }
 
 /// Copies a git output stream to the SSH channel (stdout, or stderr when
-/// `ext` is `Some(1)`), noting in `activity` what went through.
-async fn pump(mut from: impl AsyncRead + Unpin, handle: Handle, channel: ChannelId, ext: Option<u32>, activity: &Activity) {
+/// `ext` is `Some(1)`), noting in `activity` what went through. If the
+/// client is gone, it reads the rest of a push's all the same: git would die
+/// writing it, maybe in the middle of its work.
+async fn pump(mut from: impl AsyncRead + Unpin, handle: &Handle, channel: ChannelId, ext: Option<u32>, activity: &Activity, push: bool) {
     let mut buf = vec![0u8; 32 * 1024];
+    let mut gone = false;
     loop {
         let n = match from.read(&mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let chunk = buf[..n].to_vec();
-        let sent = match ext {
-            Some(code) => handle.extended_data(channel, code, chunk).await,
-            None => handle.data(channel, chunk).await,
-        };
-        if sent.is_err() {
+        if !gone {
+            let chunk = buf[..n].to_vec();
+            let sent = match ext {
+                Some(code) => handle.extended_data(channel, code, chunk).await,
+                None => handle.data(channel, chunk).await,
+            };
+            gone = sent.is_err();
+        }
+        if gone && !push {
             return;
         }
         activity.touch();
@@ -2051,6 +2063,34 @@ mod tests {
         let stopped = timeout(PATIENCE, outcome(&mut stalled)).await.expect("stopped");
         assert!(sent.elapsed() < Duration::from_secs(2), "{:?}", sent.elapsed());
         assert!(stopped.stderr.contains("nothing was sent or received"), "{}", stopped.stderr);
+    }
+
+    /// A push takes effect, and is recorded, though its client left as soon
+    /// as it had sent it: closing its channel, or the whole connection.
+    #[tokio::test]
+    async fn pushes_count_though_the_client_has_left() {
+        let keel = keel(Limits { git: 1, ..RELAXED }).await;
+        let (ada, key) = account(&keel.core, "ada").await;
+        let engine = keel.core.create_repo(&ada, "engine", "", false).await.unwrap();
+        for (i, branch) in ["one", "two"].into_iter().enumerate() {
+            let (commands, pack, _) = push_request(branch);
+            let ssh = sign_in(keel.addr, &key).await;
+            let mut push = exec(&ssh, "git-receive-pack 'ada/engine.git'").await;
+            timeout(PATIENCE, git_started(&mut push)).await.expect("the slot is free, and git runs");
+            push.data(&[commands, pack].concat()[..]).await.unwrap();
+            if i == 0 {
+                push.close().await.unwrap();
+            } else {
+                ssh.disconnect(Disconnect::ByApplication, "", "en").await.unwrap();
+            }
+            let recorded = async {
+                while keel.core.user_events(ada.id, None, None, 9).await.unwrap().len() <= i {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(PATIENCE, recorded).await.expect("recorded");
+            assert!(keel_git::GitRepo::open(&keel.core.repo_path(&engine)).unwrap().branch_tip(branch).is_some());
+        }
     }
 
     /// Git commands that keep going (here protocol v2 requests, which git's

@@ -68,6 +68,10 @@ pub(crate) fn view(e: &Event) -> EventView {
             let what = if is_tag { "tag" } else { "branch" };
             ("delete", format!("{who} deleted {what} {} in {repo_link}", escape(short)))
         }
+        "refs" => {
+            let refs = d["refs"].as_i64().unwrap_or(0);
+            ("push", format!("{who} pushed {refs} branches and tags to {repo_link}"))
+        }
         "issue" => {
             let action = d["action"].as_str().unwrap_or("updated");
             let kind = match action {
@@ -163,6 +167,8 @@ mod tests {
         let push = view(&event("push", r#"{"count": 5, "commits": [{"sha": "abcdef123456", "summary": "Fix"}]}"#));
         assert!(push.html.contains("pushed 5 commits to <a href=\"/ada/engine/tree/main\">main</a>"));
         assert_eq!((push.commits[0].0.as_str(), push.more_commits), ("abcdef1", 4));
+        let many = view(&event("refs", r#"{"refs": 250}"#));
+        assert!(many.html.ends_with("pushed 250 branches and tags to <a href=\"/ada/engine\">ada/engine</a>"), "{}", many.html);
         let merged = view(&event("issue", r#"{"action": "merged"}"#));
         assert!(merged.html.contains("merged pull request <a href=\"/ada/engine/pull/3\">#3 Crash &lt;now&gt;</a>"), "{}", merged.html);
         assert!(view(&event("release", "{}")).html.contains(">v1.0</a>"));

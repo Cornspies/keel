@@ -3,8 +3,9 @@
 //! with request and response bodies streamed straight through.
 
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::Poll;
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, BodyDataStream};
@@ -13,11 +14,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use keel_core::{Access, GitSession, GitTarget, User, looks_like_token};
+use keel_core::{Access, GitPipes, GitProcess, GitSession, GitTarget, Pusher, TokenId, User, looks_like_token};
 use keel_git::{Service, git_command};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::process::ChildStdout;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::AppState;
@@ -384,11 +386,14 @@ struct Progress {
     rate: u32,
     request: Mutex<Pace>,
     answer: Mutex<Pace>,
+    /// Told when nobody waits for the answer to a fetch any more (see
+    /// [`Answer`]).
+    left: Notify,
 }
 
 impl Progress {
     fn new(rate: u32) -> Self {
-        Self { rate, request: Mutex::default(), answer: Mutex::default() }
+        Self { rate, request: Mutex::default(), answer: Mutex::default(), left: Notify::new() }
     }
 
     fn lock(pace: &Mutex<Pace>) -> MutexGuard<'_, Pace> {
@@ -551,6 +556,44 @@ enum Input {
     Stopped,
 }
 
+/// What git answers, as it comes. If nobody waits for it any more before
+/// it's all there (the client left, or got another answer), git is stopped
+/// if it's a fetch, as it would go on with packing the objects for it. But
+/// a push may have taken effect, with git about to say so: it can finish,
+/// and what it says is read to the end, or git would die trying to.
+struct Answer {
+    /// `None` once it's all there.
+    stdout: Option<ReaderStream<ChildStdout>>,
+    push: bool,
+    progress: Arc<Progress>,
+}
+
+impl Stream for Answer {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(stdout) = &mut self.stdout else { return Poll::Ready(None) };
+        let next = ready!(stdout.poll_next_unpin(cx));
+        if !matches!(next, Some(Ok(_))) {
+            self.stdout = None;
+        }
+        Poll::Ready(next)
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let Some(mut stdout) = self.stdout.take() else { return };
+        // What it was waiting for the client with no longer counts.
+        *Progress::lock(&self.progress.answer) = Pace::default();
+        if !self.push {
+            self.progress.left.notify_one();
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { while let Some(Ok(_)) = stdout.next().await {} });
+        }
+    }
+}
+
 /// `chunks` as the client takes them, keeping `progress` up to date. Hyper
 /// asks for the next chunk once it has room for it, so each one handed on
 /// waits for the client until then, and over a while they go as fast as
@@ -623,6 +666,13 @@ pub(crate) enum CredentialError {
     Internal(keel_core::Error),
 }
 
+/// The access token among HTTP Basic credentials: it can be in either
+/// field, as some tools put it in the username.
+fn token_among(headers: &HeaderMap) -> Option<String> {
+    let (login, secret) = basic_auth(headers)?;
+    [secret, login].into_iter().find(|s| looks_like_token(s))
+}
+
 /// The user of HTTP Basic credentials (`None` without any), and whether
 /// they may write: a password, or a personal access token (recognised by
 /// its prefix, in either field, as some tools put it in the username),
@@ -662,11 +712,9 @@ async fn admit(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, s
 }
 
 /// Waits for a turn to run git for a request [`admit`] let in, then checks
-/// again that it may run `service`, and prepares running it. The decision
-/// git runs with is made once it's the request's turn, as a lot can happen
-/// while it waits: access taken away, the account disabled, branch rules
-/// added, other pushes (the snapshot that tells what a push changed must be
-/// from just before it).
+/// again that it may run `service`, and prepares running it: a lot can
+/// happen while it waits, such as access taken away or the account
+/// disabled. (For a push, keel looks again when it takes effect.)
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn authorize(
     state: &AppState,
@@ -675,7 +723,7 @@ async fn authorize(
     name: &str,
     service: Service,
     user: Option<User>,
-) -> Result<(GitTarget, GitSession, Option<User>, Turn), Response> {
+) -> Result<(GitTarget, GitSession, Turn), Response> {
     let turn = state.git_ops.turn(user.as_ref().map(|u| u.id)).await.map_err(busy)?;
     let (user, can_write) = match user {
         Some(user) => {
@@ -685,10 +733,17 @@ async fn authorize(
         None => (None, false),
     };
     let target = decide(state, user.as_ref(), can_write, owner, name, service).await?;
-    match state.core.git_session(&target, service.is_write()).await {
+    let pusher = match user {
+        Some(user) if service.is_write() => Some(match token_among(headers) {
+            Some(token) => Pusher::Token(user.id, TokenId::of(&token)),
+            None => Pusher::Password(user.id),
+        }),
+        _ => None,
+    };
+    match state.core.git_session(&target, pusher.as_ref()).await {
         Err(keel_core::Error::Invalid(msg)) => Err(text(StatusCode::FORBIDDEN, &msg)),
         Err(e) => Err(internal(e)),
-        Ok(Some(session)) => Ok((target, session, user, turn)),
+        Ok(Some(session)) => Ok((target, session, turn)),
         Ok(None) => Err(text(StatusCode::NOT_FOUND, "This wiki has no pages yet; push to it or create one on the web")),
     }
 }
@@ -699,7 +754,7 @@ async fn authorize(
 /// aren't checked again; that's slow by design.
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn still_signed_in(state: &AppState, headers: &HeaderMap, user: &User) -> Result<(User, bool), Response> {
-    let token = basic_auth(headers).and_then(|(login, secret)| [secret, login].into_iter().find(|s| looks_like_token(s)));
+    let token = token_among(headers);
     let found = match &token {
         Some(token) => state.core.authenticate_token(token).await.map(|found| found.map(|(u, rights)| (u, rights.write))),
         None => state.core.user_by_id(user.id).await.map(|u| u.filter(|u| !u.disabled).map(|u| (u, true))),
@@ -780,7 +835,7 @@ pub async fn info_refs(
         Ok(user) => authorize(&state, &headers, &owner, &name, service, user).await,
         Err(res) => Err(res),
     };
-    let (_, session, _, _turn) = match allowed {
+    let (_, session, _turn) = match allowed {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -866,34 +921,24 @@ async fn rpc(
         }
         return text(StatusCode::BAD_REQUEST, "The request didn't arrive");
     }
-    let (target, session, user, turn) = match authorize(&state, &headers, &owner, &name, service, user).await {
+    let (target, session, turn) = match authorize(&state, &headers, &owner, &name, service, user).await {
         Ok(r) => r,
         Err(res) => return res,
     };
-    let pusher = user.map(|u| u.id);
     state.core.metrics().git_operation(if service.is_write() { "receive-pack" } else { "upload-pack" }, "http");
-    let GitSession { path, env, before } = session;
-    let mut cmd = tokio::process::Command::from(git_command(
-        service,
-        &path,
-        true,
-        false,
-        git_protocol(&headers),
-    ));
-    // Branch protection, enforced by a pre-receive hook.
+    let GitSession { path, env, push } = session;
+    let mut cmd = git_command(service, &path, true, false, git_protocol(&headers));
+    // For pushes: their limits, and the hooks that check them.
     cmd.envs(env);
-    let mut child = match cmd.kill_on_drop(true).spawn() {
-        Ok(c) => c,
+    let (mut git, GitPipes { mut stdin, stdout, mut stderr }) = match GitProcess::start(cmd) {
+        Ok(started) => started,
         Err(e) => {
-            tracing::error!("spawning git: {e}");
+            tracing::error!("starting git: {e}");
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
         }
     };
-    let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
-    };
+    let stdout = Some(ReaderStream::with_capacity(stdout, crate::repo::STREAM_CHUNK));
+    let mut answer = Answer { stdout, push: push.is_some(), progress: progress.clone() };
 
     let gzip = headers
         .get(header::CONTENT_ENCODING)
@@ -930,7 +975,7 @@ async fn rpc(
                     }
                 }
             }
-            (child.wait().await, err_buf)
+            (git.ended().await, err_buf)
         };
         // A client that falls behind sending gets git to the end of its input
         // (see `Arriving`); one that stops reading would leave git waiting to
@@ -938,7 +983,10 @@ async fn rpc(
         let stopped = async {
             let started = Instant::now();
             loop {
-                tokio::time::sleep(limits.idle / 30).await;
+                tokio::select! {
+                    () = tokio::time::sleep(limits.idle / 30) => {}
+                    () = watched.left.notified() => break "nobody waits for its answer any more",
+                }
                 if watched.unread_for() > limits.unread {
                     break "the client stopped reading";
                 }
@@ -955,13 +1003,7 @@ async fn rpc(
             why = stopped => Err(why),
         };
         match ended {
-            Ok((Ok(status), _)) if status.success() => {
-                if service == Service::ReceivePack
-                    && let Err(e) = core.after_receive(&target, pusher, before).await
-                {
-                    tracing::warn!("after push: {e}");
-                }
-            }
+            Ok((Ok(status), _)) if status.success() => {}
             Ok((Ok(status), err_buf)) => {
                 let err = String::from_utf8_lossy(&err_buf);
                 tracing::warn!(repo = target.repo.id, "{} exited with {status}: {}", service.name(), err.trim());
@@ -970,27 +1012,32 @@ async fn rpc(
             Err(why) => {
                 // If it's still coming, the rest of the request goes unread.
                 stop_writing.abort();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                git.stop().await;
                 tracing::info!(repo = target.repo.id, "{} stopped: {why}", service.name());
             }
         }
+        // However git ended: it may have made the updates by then.
+        if let Some(push) = push
+            && let Err(e) = core.after_receive(&target, push).await
+        {
+            tracing::warn!(repo = target.repo.id, "after push: {e}");
+        }
+        drop(turn);
     });
 
     // Answer once git does, or refuses an oversized request (git stops
     // without output when its input is cut off), or the client stops
     // sending it, or git is stopped first.
     let sent = |r: Result<Input, tokio::task::JoinError>| r.unwrap_or_else(|e| if e.is_cancelled() { Input::Stopped } else { Input::Sent });
-    let mut stdout = ReaderStream::with_capacity(stdout, crate::repo::STREAM_CHUNK);
     let mut input = None;
     let first = tokio::select! {
         biased;
         r = &mut writer => {
             let r = sent(r);
             input = Some(r);
-            if r == Input::Sent { stdout.next().await } else { None }
+            if r == Input::Sent { answer.next().await } else { None }
         }
-        chunk = stdout.next() => chunk,
+        chunk = answer.next() => chunk,
     };
     if first.is_none() && input.is_none() {
         input = Some(sent(writer.await));
@@ -1006,7 +1053,7 @@ async fn rpc(
             (header::CONTENT_TYPE, format!("application/x-{}-result", service.name())),
             (header::CACHE_CONTROL, "no-cache".to_owned()),
         ],
-        Body::from_stream(delivered(futures_util::stream::iter(first).chain(stdout), progress)),
+        Body::from_stream(delivered(futures_util::stream::iter(first).chain(answer), progress)),
     )
         .into_response()
 }
@@ -1019,6 +1066,7 @@ fn late() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keel_git::GitRepo;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -1368,10 +1416,15 @@ mod tests {
     /// password of each being `password-<name>`, and ada's public
     /// repository `engine`; git turns as in `ops`.
     async fn server(ops: GitOps, others: &[&str]) -> (AppState, keel_core::Repo, TestDir) {
+        server_with(ops, others, None).await
+    }
+
+    /// The same, with `program` as keel's own (see [`keel_core::Config`]).
+    async fn server_with(ops: GitOps, others: &[&str], program: Option<std::path::PathBuf>) -> (AppState, keel_core::Repo, TestDir) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = TestDir(std::env::temp_dir().join(format!("keel-web-githttp-{}-{n}", std::process::id())));
-        let config = keel_core::Config { data_dir: dir.0.clone(), ..keel_core::Config::default() };
+        let config = keel_core::Config { data_dir: dir.0.clone(), program, ..keel_core::Config::default() };
         let core = keel_core::Core::open(config).await.unwrap();
         let mut state = AppState::build(core);
         Arc::get_mut(&mut state.0).expect("not shared yet").git_ops = ops;
@@ -1650,39 +1703,55 @@ mod tests {
         assert_eq!(statuses, [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED, StatusCode::OK]);
     }
 
+    /// Waits until `done`, for a while.
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let started = Instant::now();
+        while !done().await {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            tokio::time::sleep(ms(10)).await;
+        }
+    }
+
     #[tokio::test]
-    async fn pushes_start_from_how_things_are_with_the_turn() {
-        let limits = Limits { all: 1, anonymous: 1, per_account: 1, wait: Duration::from_secs(5), ..Limits::default() };
-        let (state, repo, _dir) = server(GitOps::with_limits(limits), &[]).await;
-        let held = state.git_ops.turn(None).await.unwrap();
-        let waiting = state.clone();
-        let push = tokio::spawn(async move {
-            let (headers, service) = (signed_in_as("ada"), Service::ReceivePack);
-            let Ok(user) = admit(&waiting, &headers, "ada", "engine.git", service).await else { panic!("refused") };
-            let allowed = authorize(&waiting, &headers, "ada", "engine.git", service, user).await;
-            allowed.map(|(_, session, ..)| session)
-        });
-        tokio::time::sleep(ms(300)).await;
-        assert!(!push.is_finished());
-        // Meanwhile someone else pushes (a commit of the empty tree), and
-        // main gets protected.
+    async fn pushes_count_though_the_client_has_left() {
+        // In place of keel, the hooks run a script that takes its time.
+        // (Another process writes it: see the tests of `pushes`.)
+        let programs = TestDir(std::env::temp_dir().join(format!("keel-web-githttp-hook-{}", std::process::id())));
+        std::fs::create_dir_all(&programs.0).unwrap();
+        let program = programs.0.join("keel");
+        let script = "#!/bin/sh\n[ -n \"$KEEL_PUSH\" ] || exit 0\n\
+                      case $2 in\npre-receive) cat >\"$KEEL_PUSH/asked\"; >\"${0%/*}/asked\"; sleep 1 ;;\n\
+                      post-receive) cat >\"$KEEL_PUSH/made\" ;;\nesac\n";
+        git(&programs.0, &["-c", "alias.x=!f() { cat >keel && chmod +x keel; }; f", "x"], script.as_bytes());
+        let (state, repo, _dir) = server_with(GitOps::new(), &[], Some(program)).await;
         let path = state.core.repo_path(&repo);
-        let commit = git(&path, &["commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "Other"], b"");
-        git(&path, &["update-ref", "refs/heads/other", &commit], b"");
-        let rule = keel_core::BranchRule {
-            id: 0,
-            pattern: "main".into(),
-            require_pull: true,
-            required_approvals: 0,
-            dismiss_stale: false,
-            allow_force_push: false,
-            required_checks: String::new(),
-            require_signed: false,
-        };
-        state.core.save_branch_rule(repo.id, &rule).await.unwrap();
-        drop(held);
-        let Ok(session) = push.await.unwrap() else { panic!("refused") };
-        assert!(session.before.unwrap().contains_key("refs/heads/other"), "the refs before the push");
-        assert!(session.env.iter().any(|(k, _)| k == "KEEL_PROTECTION"), "the branch rules");
+        let commit = git(&path, &["commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "Empty"], b"");
+        let update = format!("{} {commit} refs/heads/topic\0report-status", "0".repeat(40));
+        // Pushes it, with a pack of no objects.
+        let mut request = format!("{}0000PACK\0\0\0\x02\0\0\0\0", pkt_line(&update)).into_bytes();
+        request.extend(hex::decode("029d08823bd8a8eab510ad6ac75c823cfd3ed31e").unwrap());
+        let push = rpc(state.clone(), "ada".into(), "engine.git".into(), signed_in_as("ada"), Body::from(request), Service::ReceivePack);
+        let push = tokio::spawn(push);
+        until("the hook runs", async || programs.0.join("asked").exists()).await;
+        // The client leaves before git has answered: the request is dropped.
+        push.abort();
+        assert!(push.await.unwrap_err().is_cancelled());
+        assert!(GitRepo::open(&path).unwrap().branch_tip("topic").is_none(), "it hasn't taken effect");
+        // It takes effect all the same, and is handled as any other.
+        let ada = state.core.user_by_name("ada").await.unwrap().unwrap();
+        until("the push is recorded", async || !state.core.user_events(ada.id, None, None, 9).await.unwrap().is_empty()).await;
+        assert!(GitRepo::open(&path).unwrap().branch_tip("topic").is_some());
+        assert_eq!(state.git_ops.0.lock().running, 0);
+    }
+
+    #[tokio::test]
+    async fn fetches_stop_once_the_client_has_left() {
+        let (state, repo, _dir) = server(GitOps::new(), &[]).await;
+        let request = big_commit(&state, &repo, 4 << 20);
+        let res = fetch(&state, HeaderMap::new(), Body::from(request)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(state.git_ops.0.lock().running, 1);
+        drop(res);
+        until("git is stopped", async || state.git_ops.0.lock().running == 0).await;
     }
 }

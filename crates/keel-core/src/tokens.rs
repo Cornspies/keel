@@ -139,28 +139,8 @@ impl Core {
         if !looks_like_token(secret) {
             return Ok(None);
         }
-        #[derive(sqlx::FromRow)]
-        struct TokenAuthRow {
-            token_id: i64,
-            can_write: bool,
-            site_admin: bool,
-            manage_keys: bool,
-            token_last_used_at: Option<i64>,
-            #[sqlx(flatten)]
-            user: User,
-        }
         let current = now();
-        let row: Option<TokenAuthRow> = sqlx::query_as(concat!(
-            "SELECT t.id AS token_id, t.can_write, t.site_admin, t.manage_keys, t.last_used_at AS token_last_used_at, ",
-            user_columns!(u),
-            " FROM access_tokens t JOIN users u ON u.id = t.user_id
-              WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL"
-        ))
-        .bind(hash_token(secret))
-        .bind(current)
-        .fetch_optional(&self.db)
-        .await?;
-        let Some(mut row) = row else {
+        let Some(row) = self.token_row(&hash_token(secret), current).await? else {
             return Ok(None);
         };
         if row.token_last_used_at.is_none_or(|t| current - t >= 60) {
@@ -170,9 +150,48 @@ impl Core {
                 .execute(&self.db)
                 .await?;
         }
-        row.user.is_admin &= row.site_admin;
+        Ok(Some(row.grants()))
+    }
+
+    /// Like [`authenticate_token`](Self::authenticate_token), for a token
+    /// that already signed in, and without recording that it's used.
+    pub(crate) async fn token_owner(&self, token: &crate::TokenId) -> Result<Option<(User, TokenRights)>> {
+        Ok(self.token_row(&token.0, now()).await?.map(TokenAuthRow::grants))
+    }
+
+    async fn token_row(&self, hash: &[u8], current: i64) -> Result<Option<TokenAuthRow>> {
+        let row: Option<TokenAuthRow> = sqlx::query_as(concat!(
+            "SELECT t.id AS token_id, t.can_write, t.site_admin, t.manage_keys, t.last_used_at AS token_last_used_at, ",
+            user_columns!(u),
+            " FROM access_tokens t JOIN users u ON u.id = t.user_id
+              WHERE t.token_hash = ?1 AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL"
+        ))
+        .bind(hash)
+        .bind(current)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row)
+    }
+}
+
+/// A token that may be used, with its owner.
+#[derive(sqlx::FromRow)]
+struct TokenAuthRow {
+    token_id: i64,
+    can_write: bool,
+    site_admin: bool,
+    manage_keys: bool,
+    token_last_used_at: Option<i64>,
+    #[sqlx(flatten)]
+    user: User,
+}
+
+impl TokenAuthRow {
+    /// Who the token acts as, and what it may do.
+    fn grants(mut self) -> (User, TokenRights) {
+        self.user.is_admin &= self.site_admin;
         // Changing keys is a change: never for a read-only token.
-        Ok(Some((row.user, TokenRights { write: row.can_write, manage_keys: row.manage_keys && row.can_write })))
+        (self.user, TokenRights { write: self.can_write, manage_keys: self.manage_keys && self.can_write })
     }
 }
 

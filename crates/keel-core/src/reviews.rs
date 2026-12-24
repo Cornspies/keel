@@ -1,7 +1,7 @@
 //! Code review on pull requests: comments on lines of the diff (with reply
 //! threads), suggested changes, review requests and review verdicts.
 
-use keel_git::{Identity, Oid, replace_line};
+use keel_git::{Identity, Oid, RefChange, replace_line};
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, insert_comment, touch, validate_comment};
@@ -342,7 +342,6 @@ impl Core {
         let message = format!("Apply suggestion from code review\n\nSuggested by @{suggester} in #{}.", issue.number);
         let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
         let branch = pull.head_ref.clone();
-        let before = self.ref_snapshot(head_repo.id).await?;
         let edited = self
             .git(head_repo.id, move |g| {
                 let Some(tip) = g.branch_tip(&branch) else {
@@ -361,7 +360,7 @@ impl Core {
                     }
                 });
                 match result {
-                    Ok(commit) => Ok(Ok(commit)),
+                    Ok(commit) => Ok(Ok((tip, commit))),
                     Err(_) if outdated => Ok(conflict("The file changed since this was suggested.")),
                     // E.g. a `.gitmodules` git would refuse in a push.
                     Err(keel_git::Error::Refused(why)) => Ok(invalid(format!("Can't apply this suggestion: {why}."))),
@@ -371,7 +370,7 @@ impl Core {
                 }
             })
             .await;
-        let commit = match edited {
+        let (old, commit) = match edited {
             Ok(result) => result?,
             // E.g. the file is gone, or someone pushed meanwhile.
             Err(Error::Internal(e)) => {
@@ -380,7 +379,8 @@ impl Core {
             }
             Err(e) => return Err(e),
         };
-        self.after_push(head_repo.id, Some(user.id), Some(before)).await?;
+        let change = RefChange::branch(&pull.head_ref, Some(old), Some(commit));
+        self.after_push(head_repo.id, Some(user.id), vec![change]).await?;
         Ok(commit)
     }
 }

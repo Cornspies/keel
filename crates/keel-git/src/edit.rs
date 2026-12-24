@@ -43,10 +43,10 @@ const MAX_EDITED_BYTES: usize = 16 * 1024 * 1024;
 /// How long git may take to check a file keel is about to commit.
 const FSCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// What the scratch repositories of such checks are called.
-const SCRATCH_PREFIX: &str = "tmp_keel-fsck-";
+pub(crate) const SCRATCH_PREFIX: &str = "tmp_keel-fsck-";
 /// Scratch repositories older than this were left behind: a check takes
 /// [`FSCK_TIMEOUT`] at most, and seconds to copy in what it checks.
-const STALE_SCRATCH: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const STALE_SCRATCH: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Most of what git says about a refused file that's passed on (it quotes
 /// the values it refuses, which can be long).
 const MAX_REFUSAL: usize = 500;
@@ -92,8 +92,8 @@ fn as_checked_out(content: &[u8]) -> Option<Vec<u8>> {
 /// The scratch repository goes in the objects folder of `git_dir`, the
 /// repository the file is for, as git keeps a push's objects there while
 /// it checks them: keel can write there (it may not elsewhere). One that
-/// keel stopping mid-check leaves behind is removed by
-/// [`remove_stale_scratch`].
+/// keel stopping mid-check leaves behind is removed later, see
+/// [`repack_if_due`](crate::repack_if_due).
 fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<()> {
     let names: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
     if !names.iter().any(|n| fsck_may_check(n)) {
@@ -149,30 +149,6 @@ fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<(
         why.push('…');
     }
     Err(Error::Refused(format!("git refuses {} ({why})", String::from_utf8_lossy(path))))
-}
-
-/// Removes the scratch repositories [`fsck_file`] left behind in the
-/// repository at `git_dir` when keel stopped during a check. They hold a
-/// copy of what was checked and count towards the owner's storage. git
-/// would remove them as it removes other `tmp_*` leftovers when it
-/// collects garbage, but it never does that here.
-pub(crate) fn remove_stale_scratch(git_dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(git_dir.join("objects")) else { return };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(SCRATCH_PREFIX) {
-            continue;
-        }
-        // Not following links; one still in use is minutes old at most.
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_dir)
-            .and_then(|m| m.modified().ok()?.elapsed().ok())
-            .is_some_and(|age| age > STALE_SCRATCH);
-        if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 impl GitRepo {

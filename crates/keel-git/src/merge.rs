@@ -98,12 +98,16 @@ impl GitRepo {
         Ok(ancestor == of || self.repo.graph_descendant_of(of, ancestor)?)
     }
 
-    /// The ids of up to `limit` commits reachable from `head` but not from
-    /// `base`, newest first.
-    pub fn commit_ids_between(&self, base: Oid, head: Oid, limit: usize) -> Result<Vec<Oid>> {
+    /// The ids of up to `limit` commits reachable from one of `heads` but
+    /// from none of `without`, newest first.
+    pub fn commit_ids(&self, heads: &[Oid], without: &[Oid], limit: usize) -> Result<Vec<Oid>> {
         let mut walk = self.repo.revwalk()?;
-        walk.push(head)?;
-        walk.hide(base)?;
+        for head in heads {
+            walk.push(*head)?;
+        }
+        for base in without {
+            walk.hide(*base)?;
+        }
         Ok(walk.take(limit).collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -307,6 +311,12 @@ impl GitRepo {
     /// The commit any ref points at, e.g. `refs/pull/1/head`.
     pub fn ref_tip(&self, name: &str) -> Option<Oid> {
         self.repo.find_reference(name).ok()?.peel_to_commit().ok().map(|c| c.id())
+    }
+
+    /// What the ref with this full name points at itself: for an annotated
+    /// tag, the tag rather than its commit.
+    pub fn ref_target(&self, name: &str) -> Option<Oid> {
+        self.repo.find_reference(name).ok()?.target()
     }
 }
 

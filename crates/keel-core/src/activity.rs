@@ -18,11 +18,17 @@ const PUSH_COMMITS: usize = 20;
 /// for all the refs of one push together.
 const PUSH_COUNT_TO: usize = 10_000;
 const PUSH_COUNT_BUDGET: usize = 10 * PUSH_COUNT_TO;
+/// The activity feed gets an entry for each ref of a push, up to this many.
+/// Of a push of more, a few, and one that says how many it was.
+const PUSH_EVENTS: usize = 20;
+const PUSH_EVENTS_OF_MORE: usize = 10;
+/// Webhooks get a delivery for each ref of a push, up to this many.
+const PUSH_DELIVERIES: usize = 100;
 
 #[derive(Clone, Debug)]
 pub enum Activity {
-    /// Refs changed. `before` is what they were.
-    Push { repo_id: i64, pusher: Option<i64>, before: Refs, changes: Vec<RefChange> },
+    /// Branches and tags changed.
+    Push { repo_id: i64, pusher: Option<i64>, changes: Vec<RefChange> },
     Issue { issue_id: i64, actor: Option<i64>, action: IssueAction },
     /// A comment, inline comment or review was added.
     Comment { issue_id: i64, comment_id: i64 },
@@ -73,7 +79,7 @@ impl Core {
 
     async fn try_record(&self, activity: Activity) -> Result<()> {
         match activity {
-            Activity::Push { repo_id, pusher, before, changes } => self.record_push(repo_id, pusher, before, changes).await,
+            Activity::Push { repo_id, pusher, changes } => self.record_push(repo_id, pusher, changes).await,
             Activity::Issue { issue_id, actor, action } => self.record_issue(issue_id, actor, action).await,
             Activity::Comment { issue_id, comment_id } => self.record_comment(issue_id, comment_id).await,
             Activity::Status { repo_id, status, actor } => self.record_status(repo_id, status, actor).await,
@@ -260,13 +266,23 @@ impl Core {
         self.enqueue_webhooks(repo.id, "release", name, &payload).await
     }
 
-    async fn record_push(&self, repo_id: i64, pusher: Option<i64>, before: Refs, changes: Vec<RefChange>) -> Result<()> {
+    async fn record_push(&self, repo_id: i64, pusher: Option<i64>, mut changes: Vec<RefChange>) -> Result<()> {
         let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
-        let wanted = self.hooks_for_repo(repo_id).await?.iter().any(|h| h.active && h.wants("push"));
+        let hooks = self.hooks_for_repo(repo_id).await?;
+        let count = changes.len();
+        let deliveries = if hooks.iter().any(|h| h.active && h.wants("push")) { count.min(PUSH_DELIVERIES) } else { 0 };
         // Pushes by people go in the activity feed (not mirror syncs).
-        let feed = pusher.is_some();
-        if !(wanted || feed) || changes.is_empty() {
+        let entries = match pusher {
+            Some(_) if count > PUSH_EVENTS => PUSH_EVENTS_OF_MORE,
+            Some(_) => count,
+            None => 0,
+        };
+        let told = entries.max(deliveries);
+        if told == 0 {
             return Ok(());
+        }
+        if (1..count).contains(&deliveries) {
+            tracing::warn!(repo = repo_id, "a push changed {count} branches and tags; webhooks are told about {deliveries} of them");
         }
         let sender = self.sender_json(pusher).await?;
         let pusher_name = sender["login"].clone();
@@ -275,26 +291,26 @@ impl Core {
         // Commits are counted up to 10,000 per ref; a push of many refs
         // (a mirror's first, with a thousand tags) shares what ten may
         // count, rather than walking history a thousand times.
-        let count_to = (PUSH_COUNT_BUDGET / changes.len()).clamp(PUSH_COMMITS, PUSH_COUNT_TO);
+        let count_to = (PUSH_COUNT_BUDGET / told).clamp(PUSH_COMMITS, PUSH_COUNT_TO);
         let details = tokio::task::spawn_blocking(move || -> keel_git::Result<Vec<_>> {
             let git = GitRepo::open(&path)?;
-            changes
-                .into_iter()
-                .map(|c| {
-                    let (commits, total, forced) = git.pushed_commits(&c, &before, PUSH_COMMITS, count_to)?;
-                    let head = match c.new {
-                        Some(new) => git.commit_detail(new).ok(),
-                        None => None,
-                    };
-                    Ok((c, commits, total, forced, head))
-                })
-                .collect()
+            // The ones that matter most first: the default branch, then the
+            // other branches, then tags.
+            let default = git.head_branch().map(|b| format!("refs/heads/{b}"));
+            changes.sort_by_key(|c| (Some(&c.name) != default.as_ref(), !c.name.starts_with("refs/heads/")));
+            // Only what a new ref brought depends on the others.
+            let created = changes[..told].iter().any(|c| c.old.is_none());
+            let before = if created { git.refs_before(&changes)? } else { Refs::new() };
+            changes.truncate(told);
+            let pushed = git.pushed_commits(&changes, &before, PUSH_COMMITS, count_to)?;
+            let head = |c: &RefChange| git.commit_detail(c.new?).ok();
+            Ok(changes.into_iter().zip(pushed).map(|(c, pushed)| (head(&c), c, pushed)).collect())
         })
         .await
         .map_err(anyhow::Error::from)??;
 
-        if feed {
-            for (change, commits, total, _, _) in &details {
+        if entries > 0 {
+            for (_, change, pushed) in &details[..entries] {
                 let kind = match (change.old, change.new) {
                     (_, None) => "delete_ref",
                     (None, _) => "create_ref",
@@ -308,18 +324,19 @@ impl Core {
                     continue;
                 }
                 // The newest few commits.
-                let shown: Vec<Value> = commits
+                let shown: Vec<Value> = pushed
+                    .commits
                     .iter()
                     .rev()
                     .take(3)
                     .map(|c| json!({ "sha": c.commit.id.to_string(), "summary": c.commit.summary }))
                     .collect();
                 let target = EventTarget { ref_name: Some(change.name.clone()), ..EventTarget::default() };
-                self.add_event(repo_id, pusher, kind, target, json!({ "count": total, "commits": shown })).await?;
+                self.add_event(repo_id, pusher, kind, target, json!({ "count": pushed.total, "commits": shown })).await?;
             }
-        }
-        if !wanted {
-            return Ok(());
+            if entries < count {
+                self.add_event(repo_id, pusher, "refs", EventTarget::default(), json!({ "refs": count })).await?;
+            }
         }
 
         let zero = Oid::ZERO_SHA1.to_string();
@@ -338,7 +355,7 @@ impl Core {
                 "committer": { "name": c.committer.name, "email": c.committer.email },
             })
         };
-        for (change, commits, total, forced, head) in details {
+        for (head, change, pushed) in details.into_iter().take(deliveries) {
             let short = change
                 .name
                 .strip_prefix("refs/heads/")
@@ -350,16 +367,16 @@ impl Core {
                 "after": change.new.map_or(zero.clone(), |o| o.to_string()),
                 "created": change.old.is_none(),
                 "deleted": change.new.is_none(),
-                "forced": forced,
+                "forced": pushed.forced,
                 "compare": format!("{repo_url}/commits/{short}"),
-                "commits": commits.iter().map(commit_json).collect::<Vec<_>>(),
-                "total_commits": total,
+                "commits": pushed.commits.iter().map(commit_json).collect::<Vec<_>>(),
+                "total_commits": pushed.total,
                 "head_commit": head.as_ref().map(commit_json),
                 "pusher": { "name": pusher_name },
                 "repository": self.repo_json(&repo),
                 "sender": sender,
             });
-            self.enqueue_webhooks(repo_id, "push", "", &payload).await?;
+            self.enqueue_for(&hooks, "push", "", &payload).await?;
         }
         Ok(())
     }
@@ -663,7 +680,7 @@ mod tests {
         git(&["push", "-q", core.repo_path(&repo).to_str().unwrap(), "main"]);
         let after = core.ref_snapshot(repo.id).await.unwrap();
         let changes = keel_git::ref_changes(&before, &after);
-        core.record(Activity::Push { repo_id: repo.id, pusher: Some(ada.id), before, changes }).await;
+        core.record(Activity::Push { repo_id: repo.id, pusher: Some(ada.id), changes }).await;
 
         let got = payloads(&core.deliveries(hook.id, 50).await.unwrap());
         let events: Vec<(&str, &str)> = got.iter().map(|(e, a, _)| (e.as_str(), a.as_str())).collect();
@@ -695,5 +712,45 @@ mod tests {
         core.update_webhook(&hook, &hook.url, None, &["issues".into()], false).await.unwrap();
         core.create_issue(repo.id, &bob, "Another", "").await.unwrap();
         assert_eq!(core.deliveries(hook.id, 50).await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn pushes_of_many_refs() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let readme = crate::FileWrite { path: "README.md".into(), content: Some(b"# Engine".to_vec()), from: None, new: true };
+        let edit = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "First".into(), files: vec![readme] };
+        let (_, first) = core.commit_file_edit(&repo, &ada, edit).await.unwrap();
+        let events = async || core.user_events(ada.id, None, None, 1000).await.unwrap();
+        while events().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let hook = core.create_webhook(crate::HookOwner::Repo(repo.id), "https://ci.example.com/x", "", &["push".into()], true).await.unwrap();
+        let push = async |names: Vec<String>| {
+            for name in &names {
+                std::fs::write(core.repo_path(&repo).join(name), format!("{first}\n")).unwrap();
+            }
+            let changes = names.into_iter().map(|name| RefChange { name, old: None, new: Some(first) }).collect();
+            core.record(Activity::Push { repo_id: repo.id, pusher: Some(ada.id), changes }).await;
+        };
+        let sent = async || {
+            let refs = payloads(&core.deliveries(hook.id, 1000).await.unwrap());
+            refs.into_iter().filter(|(event, ..)| event == "push").map(|(_, _, p)| p["ref"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+
+        // Each of a few has its entry and its delivery, branches first.
+        push((0..PUSH_EVENTS - 1).map(|i| format!("refs/tags/v{i:02}")).chain(["refs/heads/topic".into()]).collect()).await;
+        let few = events().await;
+        assert_eq!((few.len(), few[0].kind.as_str()), (1 + PUSH_EVENTS, "create_ref"));
+        assert_eq!(few[PUSH_EVENTS - 1].ref_name.as_deref(), Some("refs/heads/topic"));
+        assert_eq!(sent().await.len(), PUSH_EVENTS);
+
+        // Of many, some do, and the feed says how many it was.
+        push((0..250).map(|i| format!("refs/tags/w{i}")).collect()).await;
+        let many = events().await;
+        assert_eq!(many.len(), few.len() + PUSH_EVENTS_OF_MORE + 1);
+        assert_eq!((many[0].kind.as_str(), &many[0].ref_name, many[0].details()["refs"].as_i64()), ("refs", &None, Some(250)));
+        assert_eq!(sent().await.len(), PUSH_EVENTS + PUSH_DELIVERIES);
     }
 }
