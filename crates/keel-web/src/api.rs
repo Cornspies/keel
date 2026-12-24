@@ -148,7 +148,7 @@ impl From<AppError> for ApiError {
         match e {
             AppError::NotFound => not_found_error(),
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
-            AppError::BadRequest(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+            AppError::BadRequest(msg) | AppError::TooLarge(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
             AppError::Busy => error(StatusCode::SERVICE_UNAVAILABLE, "The server is busy, try again in a few seconds"),
             AppError::Internal(e) => {
@@ -353,6 +353,11 @@ impl Paging {
 
 /// A list response. `more`: there's a next page, linked in `Link`.
 fn paged(state: &AppState, uri: &axum::http::Uri, paging: &Paging, items: Vec<Value>, more: bool) -> Response {
+    linked(state, uri, paging.page(), items, more)
+}
+
+/// [`paged`], for the page with the number `page`.
+fn linked(state: &AppState, uri: &axum::http::Uri, page: i64, items: Vec<Value>, more: bool) -> Response {
     let mut res = match crate::send::json(&items) {
         Ok(res) => res,
         Err(e) => return ApiError::from(e).into_response(),
@@ -369,10 +374,10 @@ fn paged(state: &AppState, uri: &axum::http::Uri, paging: &Paging, items: Vec<Va
     };
     let mut links = Vec::new();
     if more {
-        links.push(link(paging.page().saturating_add(1), "next"));
+        links.push(link(page.saturating_add(1), "next"));
     }
-    if paging.page() > 1 {
-        links.push(link(paging.page().saturating_sub(1), "prev"));
+    if page > 1 {
+        links.push(link(page.saturating_sub(1), "prev"));
     }
     if !links.is_empty()
         && let Ok(v) = HeaderValue::from_str(&links.join(", "))
@@ -1000,6 +1005,19 @@ fn repo_url(state: &AppState, r: &Repo) -> String {
     format!("{}/{}/{}", state.core.config.base_url, r.owner, r.name)
 }
 
+/// The page of a repository's branches (or with `tags`, its tags) that
+/// `paging` asks for, and whether there are more.
+async fn refs_page(state: &AppState, r: &Repo, tags: bool, paging: &Paging) -> Result<(Vec<keel_git::RefInfo>, bool), AppError> {
+    let (st, skip, take) = (state.clone(), paging.offset() as usize, paging.per_page() as usize);
+    crate::repo::with_git(state, r, move |g| {
+        let names = crate::repo::ref_names(&st, g)?;
+        let names = if tags { &names.tags } else { &names.branches };
+        let page: Vec<String> = names.iter().skip(skip).take(take).cloned().collect();
+        Ok((g.refs_called(&page, tags), skip.saturating_add(take) < names.len()))
+    })
+    .await
+}
+
 async fn branches(
     State(state): State<AppState>,
     caller: Caller,
@@ -1009,9 +1027,8 @@ async fn branches(
 ) -> ApiResult {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let rules = state.core.branch_rules(r.id).await?;
-    let list = crate::repo::with_git(&state, &r, |g| Ok(g.branches()?)).await?;
+    let (list, more) = refs_page(&state, &r, false, &paging).await?;
     let url = repo_url(&state, &r);
-    let (list, more) = page_of(list, &paging);
     let items = list.iter().map(|b| ref_value(&url, &b.name, &b.commit.id.to_string(), Some(&rules))).collect();
     Ok(paged(&state, &uri, &paging, items, more))
 }
@@ -1036,9 +1053,8 @@ async fn tags(
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
-    let list = crate::repo::with_git(&state, &r, |g| Ok(g.tags()?)).await?;
+    let (list, more) = refs_page(&state, &r, true, &paging).await?;
     let url = repo_url(&state, &r);
-    let (list, more) = page_of(list, &paging);
     let items = list.iter().map(|t| ref_value(&url, &t.name, &t.commit.id.to_string(), None)).collect();
     Ok(paged(&state, &uri, &paging, items, more))
 }
@@ -1082,24 +1098,19 @@ async fn commits(
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let (skip, limit) = (q.paging.offset() as usize, q.paging.per_page() as usize);
     let (rev, path) = (q.sha.clone(), q.path.trim_matches('/').to_owned());
-    let list = crate::repo::with_git(&state, &r, move |g| {
+    let start = crate::repo::with_git(&state, &r, move |g| {
         let rev = match rev {
-            Some(rev) => rev,
-            None => match g.default_branch()? {
-                Some(b) => b,
-                None => return Ok(None),
-            },
+            Some(rev) => Some(rev),
+            None => g.default_branch()?,
         };
-        let Some(start) = g.resolve_rev(&rev) else { return Ok(None) };
-        let found = g.log(start, &path, skip, limit + 1)?;
-        Ok(Some(found.iter().map(|c| g.commit_detail(c.id)).collect::<keel_git::Result<Vec<_>>>()?))
+        Ok(rev.and_then(|rev| g.resolve_rev(&rev)))
     })
-    .await?;
-    let Some(mut list) = list else {
-        return Err(not_found_error());
-    };
-    let more = list.len() > limit;
-    list.truncate(limit);
+    .await?
+    .ok_or_else(not_found_error)?;
+    let mut found = crate::repo::history(&state, &r, (start, path, None), skip, limit + 1).await?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let list = crate::repo::with_git(&state, &r, move |g| Ok(found.iter().map(|c| g.commit_detail(c.id)).collect::<keel_git::Result<Vec<_>>>()?)).await?;
     let url = repo_url(&state, &r);
     let signed = state.core.verify_commits(r.id, list.iter().map(|c| c.commit.id).collect()).await?;
     Ok(paged(&state, &uri, &q.paging, list.iter().map(|c| commit_value(&url, c, &signed)).collect(), more))
@@ -1204,15 +1215,24 @@ async fn combined_status(
 pub struct ContentsQuery {
     #[serde(rename = "ref")]
     rev: Option<String>,
+    #[serde(default, deserialize_with = "number")]
+    page: Option<i64>,
+    #[serde(default, deserialize_with = "number")]
+    per_page: Option<i64>,
 }
+
+/// How many entries of a directory there are on a page, unless fewer are
+/// asked for.
+const ENTRIES_PER_PAGE: i64 = 1_000;
 
 async fn contents_root(
     state: State<AppState>,
     caller: Caller,
     Path((owner, name)): Path<(String, String)>,
     q: Q<ContentsQuery>,
-) -> ApiResult<Json<Value>> {
-    contents(state, caller, Path((owner, name, String::new())), q).await
+    uri: OriginalUri,
+) -> ApiResult {
+    contents(state, caller, Path((owner, name, String::new())), q, uri).await
 }
 
 /// A file (with its content, base64-encoded) or a directory listing.
@@ -1221,7 +1241,11 @@ async fn contents(
     caller: Caller,
     Path((owner, name, path)): Path<(String, String, String)>,
     Q(q): Q<ContentsQuery>,
-) -> ApiResult<Json<Value>> {
+    OriginalUri(uri): OriginalUri,
+) -> ApiResult {
+    let page = q.page.unwrap_or(1).clamp(1, MAX_PAGE);
+    let per_page = q.per_page.unwrap_or(ENTRIES_PER_PAGE).clamp(1, ENTRIES_PER_PAGE);
+    let (skip, take) = (((page - 1) * per_page) as usize, per_page as usize);
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let path = path.trim_matches('/').to_owned();
     let p = path.clone();
@@ -1234,7 +1258,8 @@ async fn contents(
             },
         };
         let Some(commit) = g.resolve_rev(&rev) else { return Ok(None) };
-        if let Some(entries) = g.tree(commit, &p)? {
+        if let Some((entries, total)) = g.list(commit, &p, skip, take)? {
+            let more = skip + entries.len() < total && !entries.is_empty();
             let list = entries
                 .into_iter()
                 .map(|e| {
@@ -1245,7 +1270,7 @@ async fn contents(
                     (e, size)
                 })
                 .collect::<Vec<_>>();
-            return Ok(Some(Err(list)));
+            return Ok(Some(Err((list, more))));
         }
         // A file too large for the API isn't read to say so.
         Ok(match g.blob_info(commit, &p)? {
@@ -1271,10 +1296,11 @@ async fn contents(
                 "size": blob.data.len(),
                 "encoding": "base64",
                 "content": base64::engine::general_purpose::STANDARD.encode(&blob.data),
-            })))
+            }))
+            .into_response())
         }
-        Err(entries) => Ok(Json(Value::Array(
-            entries
+        Err((entries, more)) => {
+            let items = entries
                 .into_iter()
                 .map(|(e, size)| {
                     let kind = match e.kind {
@@ -1285,8 +1311,9 @@ async fn contents(
                     };
                     json!({ "type": kind, "name": e.name, "path": join(&e.name), "sha": e.id.to_string(), "size": size })
                 })
-                .collect(),
-        ))),
+                .collect();
+            Ok(linked(&state, &uri, page, items, more))
+        }
     }
 }
 

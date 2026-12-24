@@ -197,6 +197,7 @@ type RawRefs = std::collections::BTreeMap<Vec<u8>, git2::Oid>;
 /// they point at.
 fn matching_refs(path: &Path, patterns: &[&str]) -> Result<RawRefs> {
     let repo = crate::read::open_bare(path)?;
+    let _room = crate::refs::room_for_refs(path);
     let mut refs = RawRefs::new();
     for pattern in patterns {
         for r in repo.references_glob(pattern)? {
@@ -337,8 +338,9 @@ impl crate::GitRepo {
         for (old, new) in changes {
             let Ok(new) = self.repo.find_object(*new, None)?.peel_to_commit() else { continue };
             let known_old = old.and_then(|o| self.repo.find_object(o, None).ok()?.peel_to_commit().ok());
-            let blobs: Vec<git2::Oid> = match known_old {
-                Some(o) => self.changed_files(o.id(), new.id())?.changed.into_iter().map(|f| f.id).collect(),
+            let changed = known_old.map(|old| self.changed_blobs(old.tree_id(), new.tree_id())).transpose()?.flatten();
+            let blobs = match changed {
+                Some(changed) => changed.into_iter().collect(),
                 None => self.new_blobs(new.tree_id(), &mut seen_trees)?,
             };
             self.read_pointers(blobs, &mut seen_blobs, &mut out)?;
@@ -425,8 +427,6 @@ impl crate::GitRepo {
             if !seen.insert(id) {
                 continue;
             }
-            // `changed_files` lists added submodules too, by their
-            // commit, which usually isn't here.
             match odb.read_header(id) {
                 Ok((size, git2::ObjectType::Blob)) if size <= 1024 => {}
                 Ok(_) => continue,
@@ -450,7 +450,7 @@ impl crate::GitRepo {
             if !seen.insert(id) {
                 continue;
             }
-            for entry in self.repo.find_tree(id)?.iter() {
+            for entry in self.folder(id)?.iter() {
                 match entry.kind() {
                     Some(git2::ObjectType::Tree) => stack.push(entry.id()),
                     Some(git2::ObjectType::Blob) => blobs.push(entry.id()),

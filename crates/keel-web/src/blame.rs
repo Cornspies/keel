@@ -95,7 +95,7 @@ pub async fn blame(
         // A file too large to blame isn't read either.
         let file = g.blob_info(r.commit, &r.path)?.ok_or(AppError::NotFound)?;
         let blob = if file.size <= MAX_DISPLAY_BYTES { Some(g.read_blob(file.id)?) } else { None };
-        let refs = RefNames::load(&st, g, &link_base, "tree")?;
+        let refs = RefNames::load(&st, g, &link_base, "tree", &r.rev)?;
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
         Ok(Ok((r, blob, refs, g.default_branch()?.unwrap_or_default(), tree)))
     })

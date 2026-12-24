@@ -149,6 +149,8 @@ fn main() -> anyhow::Result<()> {
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=warn")),
                 )
                 .init();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            give_back_freed_memory();
             tokio::runtime::Runtime::new()?.block_on(serve(*args))
         }
         Command::Backup { data_dir, out } => {
@@ -217,6 +219,22 @@ fn check_git() -> anyhow::Result<()> {
 fn git_version(output: &str) -> Option<(u32, u32)> {
     let mut parts = output.strip_prefix("git version ")?.split(['.', ' ']);
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Has large blocks of memory go back to the system once they're freed.
+/// glibc keeps ever larger ones, up to 32 MiB each, for the threads that
+/// used them: hundreds of megabytes, after a few dozen people looked at a
+/// very large folder at once. Above 1 MiB it asks the system for each block
+/// instead. By itself that makes ordinary pages a little slower, as it also
+/// gives back every smaller piece at the end of its memory right away; so
+/// that waits until there's 4 MiB of it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back_freed_memory() {
+    // SAFETY: only sets two numbers, before there are other threads.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 4 << 20);
+    }
 }
 
 /// About how many files and sockets keel can have open at its limits: 1024

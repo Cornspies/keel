@@ -98,6 +98,8 @@ pub(crate) fn view(e: &Event) -> EventView {
         }
         "wiki" => {
             let pages = d["pages"].as_array().map(Vec::as_slice).unwrap_or_default();
+            // (Older entries have all of them, and no count.)
+            let count = d["count"].as_u64().unwrap_or(pages.len() as u64);
             let html = match pages {
                 [p] => {
                     let name = p["name"].as_str().unwrap_or_default();
@@ -109,7 +111,7 @@ pub(crate) fn view(e: &Event) -> EventView {
                     let action = p["action"].as_str().unwrap_or("edited");
                     format!("{who} {} wiki page {page} in {repo_link}", escape(action))
                 }
-                _ => format!("{who} updated {} {} in {repo_link}", pages.len(), link(&format!("{base}/wiki"), "wiki pages")),
+                _ => format!("{who} updated {count} {} in {repo_link}", link(&format!("{base}/wiki"), "wiki pages")),
             };
             ("wiki", html)
         }
@@ -178,5 +180,7 @@ mod tests {
         let wiki = view(&event("wiki", r#"{"pages": [{"name": "A", "action": "edited"}, {"name": "B", "action": "deleted"}]}"#));
         assert!(view(&event("star", "{}")).html.contains("starred <a href=\"/ada/engine\">ada/engine</a>"));
         assert!(wiki.html.contains("updated 2 <a href=\"/ada/engine/wiki\">wiki pages</a>"), "{}", wiki.html);
+        let wiki = view(&event("wiki", r#"{"count": 40, "pages": [{"name": "A", "action": "edited"}, {"name": "B", "action": "edited"}]}"#));
+        assert!(wiki.html.contains("updated 40 <a"), "{}", wiki.html);
     }
 }

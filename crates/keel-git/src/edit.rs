@@ -1,8 +1,14 @@
 //! Committing small edits without a working tree, e.g. applying a
 //! suggested change from code review.
 
+use std::path::Path;
+use std::time::Duration;
+
 use git2::Oid;
 
+use crate::incoming::copy_objects;
+use crate::read::EntryKind;
+use crate::trees::{Item, Limits, Room, WHOLE_COMMIT};
 use crate::{Error, GitRepo, Identity, Result};
 
 /// Replaces line `line` (1-based) of `text` with `replacement` (which may
@@ -41,12 +47,12 @@ pub fn replace_line(text: &str, line: usize, replacement: &str) -> Option<String
 const MAX_EDITED_BYTES: usize = 16 * 1024 * 1024;
 
 /// How long git may take to check a file keel is about to commit.
-const FSCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const FSCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// What the scratch repositories of such checks are called.
 pub(crate) const SCRATCH_PREFIX: &str = "tmp_keel-fsck-";
 /// Scratch repositories older than this were left behind: a check takes
 /// [`FSCK_TIMEOUT`] at most, and seconds to copy in what it checks.
-pub(crate) const STALE_SCRATCH: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const STALE_SCRATCH: Duration = Duration::from_secs(3600);
 /// Most of what git says about a refused file that's passed on (it quotes
 /// the values it refuses, which can be long).
 const MAX_REFUSAL: usize = 500;
@@ -94,7 +100,7 @@ fn as_checked_out(content: &[u8]) -> Option<Vec<u8>> {
 /// it checks them: keel can write there (it may not elsewhere). One that
 /// keel stopping mid-check leaves behind is removed later, see
 /// [`repack_if_due`](crate::repack_if_due).
-fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<()> {
+fn fsck_file(git_dir: &Path, path: &[u8], content: &[u8]) -> Result<()> {
     let names: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
     if !names.iter().any(|n| fsck_may_check(n)) {
         return Ok(());
@@ -151,6 +157,10 @@ fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<(
     Err(Error::Refused(format!("git refuses {} ({why})", String::from_utf8_lossy(path))))
 }
 
+/// How much is compared to find the files a merge makes: a few times more
+/// than there is in the largest projects.
+const MERGED: Limits = Limits { read: 512 << 20, ..WHOLE_COMMIT };
+
 impl GitRepo {
     /// Fails with [`Error::Refused`] if git would refuse a file in `tree`
     /// that differs from the one at the same path in each of `sides`
@@ -158,23 +168,29 @@ impl GitRepo {
     /// `.gitmodules` git refuses of two it doesn't. A file that's the same
     /// as on a side came with that side, so a repository holding bad files
     /// from before is still mergeable.
-    pub(crate) fn fsck_new_files(&self, tree: &git2::Tree<'_>, sides: &[Oid]) -> Result<()> {
-        let mut new: Option<Vec<(Vec<u8>, Oid, git2::FileMode)>> = None;
+    pub(crate) fn fsck_new_files(&self, tree: Oid, sides: &[Oid]) -> Result<()> {
+        if sides.contains(&tree) {
+            return Ok(());
+        }
+        // Names as bytes: git takes `.gitmodules` followed by malformed
+        // UTF-8 for `.gitmodules`, but not what a lossy conversion makes of
+        // it.
+        let may_check = |folder: &[u8], name: &[u8]| fsck_may_check(name) || folder.split(|&b| b == b'/').any(fsck_may_check);
+        // Only another mode makes no difference, unless it's a link now.
+        let same = |a: Item, b: Item| a.id == b.id && (a.kind() == EntryKind::Symlink) == (b.kind() == EntryKind::Symlink);
+        let mut new: Option<Vec<(Vec<u8>, Item)>> = None;
         for side in sides {
-            let side = self.repo.find_tree(*side)?;
-            let diff = self.repo.diff_tree_to_tree(Some(&side), Some(tree), None)?;
-            let changed: Vec<_> = diff
-                .deltas()
-                .filter(|d| d.status() != git2::Delta::Deleted && d.old_file().id() != d.new_file().id())
-                .filter_map(|d| {
-                    let f = d.new_file();
-                    // As bytes: git takes `.gitmodules` followed by
-                    // malformed UTF-8 for `.gitmodules`, but not what a
-                    // lossy conversion makes of it.
-                    let path = f.path_bytes()?;
-                    path.split(|&b| b == b'/').any(fsck_may_check).then(|| (path.to_vec(), f.id(), f.mode()))
-                })
-                .collect();
+            let mut changed = Vec::new();
+            let compared = self.compare(Some(*side), Some(tree), MERGED, may_check, |d| {
+                if let Some(item) = d.new
+                    && !d.old.is_some_and(|old| same(old, item))
+                {
+                    changed.push((d.path.to_vec(), item));
+                }
+            })?;
+            if !compared.complete {
+                return Err(Error::Refused("the merge changes more files than keel can check".into()));
+            }
             new = Some(match new {
                 None => changed,
                 Some(before) => before.into_iter().filter(|e| changed.iter().any(|c| c.0 == e.0)).collect(),
@@ -182,7 +198,7 @@ impl GitRepo {
         }
         let mut folders: Vec<&[u8]> = Vec::new();
         let new = new.unwrap_or_default();
-        for (path, id, mode) in &new {
+        for (path, item) in &new {
             let (folder, leaf) = match path.iter().rposition(|&b| b == b'/') {
                 Some(slash) => (&path[..slash], &path[slash + 1..]),
                 None => (&path[..0], &path[..]),
@@ -196,7 +212,7 @@ impl GitRepo {
                 continue;
             }
             // Submodules have no content here.
-            let blob = (*mode != git2::FileMode::Commit).then(|| self.repo.find_blob(*id)).transpose()?;
+            let blob = item.is_file().then(|| self.repo.find_blob(item.id)).transpose()?;
             fsck_file(self.repo.path(), path, blob.as_ref().map_or(&[][..], |b| b.content()))?;
         }
         Ok(())
@@ -219,33 +235,50 @@ impl GitRepo {
         edit: impl FnOnce(&[u8], Oid) -> Result<Vec<u8>>,
     ) -> Result<Oid> {
         let parent = self.repo.find_commit(tip)?;
-        let tree = parent.tree()?;
-        let entry = tree.get_path(std::path::Path::new(path))?;
-        if entry.kind() != Some(git2::ObjectType::Blob) {
-            return Err(Error::Other(format!("{path} is not a file")));
-        }
-        let mode = match entry.filemode() {
-            0o100755 => git2::FileMode::BlobExecutable,
-            0o100644 => git2::FileMode::Blob,
+        let file = self.item_at(parent.tree_id(), path)?.filter(|item| item.is_file());
+        let Some(file) = file else { return Err(Error::Other(format!("{path} is not a file"))) };
+        let mode = match file.kind() {
+            EntryKind::Executable => git2::FileMode::BlobExecutable,
+            EntryKind::File => git2::FileMode::Blob,
             _ => return Err(Error::Other(format!("{path} is not a regular file"))),
         };
         // Edited in memory: not something for a file that large.
-        if self.blob_size(entry.id())? > MAX_EDITED_BYTES {
+        if self.blob_size(file.id)? > MAX_EDITED_BYTES {
             return Err(Error::Other(format!("{path} is too large to change here")));
         }
-        let blob = self.repo.find_blob(entry.id())?;
-        let content = edit(blob.content(), entry.id())?;
+        let blob = self.repo.find_blob(file.id)?;
+        let content = edit(blob.content(), file.id)?;
         fsck_file(self.repo.path(), path.as_bytes(), &content)?;
-        let new_blob = self.repo.blob(&content)?;
-        let new_tree = git2::build::TreeUpdateBuilder::new()
-            .upsert(path, new_blob, mode)?
-            .create_updated(&self.repo, &tree)?;
-        let new_tree = self.repo.find_tree(new_tree)?;
+        let mut update = git2::build::TreeUpdateBuilder::new();
+        update.upsert(path, self.repo.blob(&content)?, mode)?;
+        let new_tree = self.updated(Some(parent.tree_id()), update, [path])?;
         let sig = git2::Signature::now(who.name, who.email)?;
-        let commit = self.create_commit(&sig, &sig, message, &new_tree, &[&parent], who)?;
+        let commit = self.create_commit(&sig, &sig, message, new_tree, &[&parent], who)?;
         // Compare-and-swap, so a concurrent push isn't overwritten.
         self.update_ref(&format!("refs/heads/{branch}"), Some(commit), Some(tip))?;
         Ok(commit)
+    }
+
+    /// The folder `root` (or an empty one) with an `update` of the files at
+    /// `paths`.
+    fn updated<'a>(
+        &self,
+        root: Option<Oid>,
+        mut update: git2::build::TreeUpdateBuilder,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Oid> {
+        let Some(root) = root else {
+            let empty = self.repo.find_tree(self.repo.treebuilder(None)?.write()?)?;
+            return Ok(update.create_updated(&self.repo, &empty)?);
+        };
+        // While a folder changes, libgit2 has a list of its entries, and of
+        // those of the folders it's in.
+        let mut size = 0;
+        for path in paths {
+            size = self.way(root, path)?.1.max(size);
+        }
+        let _room = Room::for_bytes(4 * size);
+        Ok(update.create_updated(&self.repo, &self.repo.find_tree(root)?)?)
     }
 }
 
@@ -296,77 +329,65 @@ impl GitRepo {
             }
         }
         let parent = parent.map(|t| self.repo.find_commit(t)).transpose()?;
-        let base = match &parent {
-            Some(p) => p.tree()?,
-            None => self.repo.find_tree(self.repo.treebuilder(None)?.write()?)?,
-        };
-        let mode = |path: Option<&str>| {
-            let entry = path.and_then(|p| base.get_path(std::path::Path::new(p)).ok());
-            match entry.map(|e| e.filemode()) {
-                Some(m) if m == i32::from(git2::FileMode::BlobExecutable) => git2::FileMode::BlobExecutable,
-                _ => git2::FileMode::Blob,
-            }
-        };
+        let base = parent.as_ref().map(git2::Commit::tree_id);
         let mut update = git2::build::TreeUpdateBuilder::new();
         for c in changes {
-            match c.content {
-                Some(data) => update.upsert(c.path, self.repo.blob(data)?, mode(c.mode_of))?,
-                None => update.remove(c.path)?,
+            let Some(data) = c.content else {
+                update.remove(c.path)?;
+                continue;
             };
+            let before = match (base, c.mode_of) {
+                (Some(base), Some(path)) => self.item_at(base, path)?,
+                _ => None,
+            };
+            let mode = match before.map(Item::kind) {
+                Some(EntryKind::Executable) => git2::FileMode::BlobExecutable,
+                _ => git2::FileMode::Blob,
+            };
+            update.upsert(c.path, self.repo.blob(data)?, mode)?;
         }
-        let tree = self.repo.find_tree(update.create_updated(&self.repo, &base)?)?;
+        let tree = self.updated(base, update, changes.iter().map(|c| c.path))?;
         // A file can't also be a directory: libgit2 would quietly keep both
         // entries, or replace one with the other.
         for c in changes.iter().filter(|c| c.content.is_some()) {
-            let ok = matches!(tree.get_path(std::path::Path::new(c.path)), Ok(e) if e.kind() == Some(git2::ObjectType::Blob));
-            if !ok {
+            if !self.item_at(tree, c.path)?.is_some_and(Item::is_file) {
                 return Err(Error::Other(format!("{} can't be both a file and a folder", c.path)));
             }
         }
         let sig = git2::Signature::now(who.name, who.email)?;
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-        let commit = self.create_commit(&sig, &sig, message, &tree, &parents, who)?;
+        let commit = self.create_commit(&sig, &sig, message, tree, &parents, who)?;
         // Compare-and-swap; the zero id means "must not exist yet".
         self.update_ref(&format!("refs/heads/{branch}"), Some(commit), Some(old_tip.unwrap_or(Oid::ZERO_SHA1)))?;
         Ok(commit)
     }
 }
 
+/// How long copying a template's files may take.
+const TEMPLATE_TIMEOUT: Duration = Duration::from_secs(600);
+
 impl GitRepo {
     /// Starts this empty repository from `template`'s files: for each of
     /// its `branches`, a branch here with a single commit holding the same
     /// files, without the template's history. HEAD points at `head`.
     pub fn start_from_template(&self, template: &GitRepo, branches: &[String], head: &str, message: &str, who: &Identity<'_>) -> Result<()> {
-        let src = &template.repo;
         let mut trees = Vec::new();
-        let mut pack = src.packbuilder()?;
         for branch in branches {
-            let tree = src.find_reference(&format!("refs/heads/{branch}"))?.peel_to_commit()?.tree_id();
-            // Recursively, skipping submodules.
-            pack.insert_tree(tree)?;
-            trees.push((branch, tree));
+            let tip = template.repo.find_reference(&format!("refs/heads/{branch}"))?.peel_to_commit()?;
+            trees.push((branch, tip.tree_id()));
         }
         if trees.is_empty() {
             return Ok(());
         }
-        let odb = self.repo.odb()?;
-        let mut writer = odb.packwriter()?;
-        let mut write_err: Option<std::io::Error> = None;
-        pack.foreach(|chunk| match std::io::Write::write_all(&mut writer, chunk) {
-            Ok(()) => true,
-            Err(e) => {
-                write_err = Some(e);
-                false
-            }
-        })?;
-        if let Some(e) = write_err {
-            return Err(e.into());
-        }
-        writer.commit()?;
+        // Every folder and file once, however often it's there.
+        let mut ids: Vec<Oid> = trees.iter().map(|(_, tree)| *tree).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        copy_objects(template.repo.path(), self.repo.path(), &ids, &[], None, TEMPLATE_TIMEOUT)?;
+        self.repo.odb()?.refresh()?;
         let sig = git2::Signature::now(who.name, who.email)?;
         for (branch, tree) in trees {
-            let tree = self.repo.find_tree(tree)?;
-            let commit = self.create_commit(&sig, &sig, message, &tree, &[], who)?;
+            let commit = self.create_commit(&sig, &sig, message, tree, &[], who)?;
             self.update_ref(&format!("refs/heads/{branch}"), Some(commit), Some(Oid::ZERO_SHA1))?;
         }
         self.repo.set_head(&format!("refs/heads/{head}"))?;

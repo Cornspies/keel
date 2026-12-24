@@ -9,7 +9,7 @@ use keel_git::Oid;
 
 use crate::render::{datetime, relative_time};
 use crate::repo::{RepoView, encode_path};
-use crate::{AppResult, AppState};
+use crate::{AppError, AppResult, AppState};
 
 /// Contributors listed by name; the rest are counted.
 const CONTRIBUTORS_SHOWN: usize = 8;
@@ -133,32 +133,72 @@ pub(crate) fn license_name(text: &str) -> Option<&'static str> {
     let t: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let has = |s: &str| t.contains(s);
     Some(match () {
+        // These name the license they turn into later, or add a limit to:
+        // it isn't what they are.
+        _ if has("Business Source License") || has("Functional Source License") || has("Commons Clause") => return None,
         _ if has("GNU AFFERO GENERAL PUBLIC LICENSE") => "AGPL-3.0",
         _ if has("GNU LESSER GENERAL PUBLIC LICENSE") => {
             if has("Version 2.1") { "LGPL-2.1" } else { "LGPL-3.0" }
         }
-        _ if has("GNU GENERAL PUBLIC LICENSE") => {
-            if has("Version 3") { "GPL-3.0" } else { "GPL-2.0" }
-        }
+        _ if has("GNU GENERAL PUBLIC LICENSE") => match () {
+            _ if has("Version 3") => "GPL-3.0",
+            _ if has("Version 2") => "GPL-2.0",
+            _ => return None,
+        },
         _ if has("Apache License") && has("Version 2.0") => "Apache-2.0",
         _ if has("Mozilla Public License Version 2.0") || has("Mozilla Public License, version 2.0") => "MPL-2.0",
-        _ if has("Permission is hereby granted, free of charge") => "MIT",
-        _ if has("Permission to use, copy, modify, and/or distribute this software for any purpose") => "ISC",
-        _ if has("Redistribution and use in source and binary forms") => {
-            if has("Neither the name") || has("names of its contributors") { "BSD-3-Clause" } else { "BSD-2-Clause" }
-        }
-        _ if has("This is free and unencumbered software released into the public domain") => "Unlicense",
         _ if has("Boost Software License") => "BSL-1.0",
+        _ if has("UNICODE LICENSE V3") => "Unicode-3.0",
+        _ if has("Permission is hereby granted, free of charge") => match () {
+            _ if has("The above copyright notice and this permission notice") => "MIT",
+            _ if has("MIT No Attribution") => "MIT-0",
+            _ => return None,
+        },
+        _ if has("Permission to use, copy, modify, and/or distribute this software for any purpose") => {
+            if has("this permission notice appear in all copies") { "ISC" } else { "0BSD" }
+        }
+        _ if has("Redistribution and use in source and binary forms") => match () {
+            _ if has("All advertising materials mentioning features") => "BSD-4-Clause",
+            _ if has("Neither the name") || has("names of its contributors") => "BSD-3-Clause",
+            _ => "BSD-2-Clause",
+        },
+        _ if has("This is free and unencumbered software released into the public domain") => "Unlicense",
         _ if has("CC0 1.0 Universal") => "CC0-1.0",
         _ => return None,
     })
 }
 
-/// Whether a file at the top of the tree is the license.
+/// Whether a file at the top of the tree is a license: `LICENSE.md`, say,
+/// or `LICENSE-MIT`, but no program and no list of others' licenses.
 pub(crate) fn is_license_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let stem = lower.split('.').next().unwrap_or_default();
-    matches!(stem, "license" | "licence" | "copying" | "unlicense") && !lower.ends_with(".rs")
+    let rest = ["license", "licence", "unlicense", "unlicence", "copying"].iter().find_map(|start| lower.strip_prefix(start));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '_'])) && !lower.contains("third") && language_of(name).is_none()
+}
+
+/// The licenses in `files` (their names and texts) by name, with the file
+/// each is in: every one once, and at most three. One that isn't known has
+/// no name, and is only there if no other is.
+pub(crate) fn licenses(mut files: Vec<(String, String)>) -> Vec<(Option<&'static str>, String)> {
+    // `LICENSE` before `LICENSE-MIT`.
+    files.sort_by_cached_key(|(file, _)| (file.split('.').next().unwrap_or_default().len(), file.clone()));
+    // The LGPL adds to the GPL, which is beside it then.
+    let lesser = |file: &str| file.to_ascii_lowercase().starts_with("copying.lesser");
+    if files.iter().any(|(file, _)| lesser(file)) {
+        files.retain(|(file, _)| lesser(file) || !file.to_ascii_lowercase().starts_with("copying"));
+    }
+    let mut found: Vec<(Option<&'static str>, String)> = Vec::new();
+    for (file, text) in files {
+        let name = license_name(&text);
+        if found.iter().all(|(other, _)| *other != name) {
+            found.push((name, file));
+        }
+    }
+    if found.iter().any(|(name, _)| name.is_some()) {
+        found.retain(|(name, _)| name.is_some());
+    }
+    found.truncate(3);
+    found
 }
 
 pub(crate) struct LanguageView {
@@ -185,8 +225,9 @@ pub(crate) struct ReleaseView {
 /// Everything the sidebar shows.
 pub(crate) struct RepoSide {
     pub readme: bool,
-    /// The license's short name (or "License" if unknown) and its file.
-    pub license: Option<(String, String)>,
+    /// The licenses' short names (empty for one that's unknown) with where
+    /// their files are.
+    pub licenses: Vec<(&'static str, String)>,
     pub latest_release: Option<ReleaseView>,
     pub new_release_url: Option<String>,
     pub languages: Vec<LanguageView>,
@@ -202,7 +243,11 @@ pub(crate) async fn languages(state: &AppState, repo: &Repo, commit: Oid) -> App
     if let Some(hit) = state.languages.get(&commit) {
         return Ok(hit);
     }
-    let files = crate::repo::with_git(state, repo, move |g| Ok(g.file_sizes(commit)?)).await?;
+    let files = match crate::repo::with_git(state, repo, move |g| Ok(g.file_sizes(commit)?)).await {
+        // The rest of the page can be shown.
+        Err(AppError::TooLarge(_)) => Vec::new(),
+        files => files?,
+    };
     let langs = Arc::new(breakdown(&files));
     state.languages.insert(commit, langs.clone());
     Ok(langs)
@@ -216,7 +261,7 @@ pub(crate) async fn load(
     rev: &str,
     commit: Oid,
     readme: bool,
-    license: Option<(String, Option<&'static str>)>,
+    licenses: Vec<(Option<&'static str>, String)>,
 ) -> AppResult<RepoSide> {
     let base = format!("/{}/{}", repo.owner, repo.name);
     let latest_release = state.core.latest_release(repo.id).await?.map(|r| {
@@ -282,9 +327,10 @@ pub(crate) async fn load(
 
     Ok(RepoSide {
         readme,
-        license: license.map(|(file, name)| {
-            (name.map_or_else(|| "License".to_owned(), |n| format!("{n} license")), format!("{base}/blob/{}/{}", encode_path(rev), encode_path(&file)))
-        }),
+        licenses: licenses
+            .into_iter()
+            .map(|(name, file)| (name.unwrap_or_default(), format!("{base}/blob/{}/{}", encode_path(rev), encode_path(&file))))
+            .collect(),
         latest_release,
         new_release_url: (view.can_write && view.mirror.is_none()).then(|| format!("{base}/releases/new")),
         languages,
@@ -323,14 +369,30 @@ mod tests {
     }
 
     #[test]
-    fn licenses() {
-        assert_eq!(license_name("MIT License\n\nPermission is hereby granted, free of\ncharge, to any person"), Some("MIT"), "however it's wrapped");
-        assert_eq!(license_name("Permission is hereby granted, free of charge, to any person obtaining a copy"), Some("MIT"));
+    fn license_names() {
+        let mit = "MIT License\n\nPermission is hereby granted, free of\ncharge, to any person. The above copyright\nnotice and this permission notice shall be included.";
+        assert_eq!(license_name(mit), Some("MIT"), "however it's wrapped");
+        assert_eq!(license_name(&format!("\"Commons Clause\" License Condition v1.0\n{mit}")), None);
+        assert_eq!(license_name("Boost Software License\nPermission is hereby granted, free of charge"), Some("BSL-1.0"));
+        assert_eq!(license_name("Business Source License 1.1\nChange License: Apache License, Version 2.0"), None);
         assert_eq!(license_name("Apache License\n                           Version 2.0, January 2004"), Some("Apache-2.0"));
         assert_eq!(license_name("GNU GENERAL PUBLIC LICENSE\n Version 3, 29 June 2007"), Some("GPL-3.0"));
         assert_eq!(license_name("GNU LESSER GENERAL PUBLIC LICENSE Version 2.1"), Some("LGPL-2.1"));
         assert_eq!(license_name("Our own terms."), None);
         assert!(is_license_file("LICENSE") && is_license_file("LICENSE.md") && is_license_file("COPYING"));
-        assert!(!is_license_file("license.rs") && !is_license_file("README.md"));
+        assert!(is_license_file("LICENSE-MIT") && is_license_file("LICENSE_APACHE") && is_license_file("COPYING.LESSER"));
+        assert!(!is_license_file("license.rs") && !is_license_file("license.py") && !is_license_file("README.md"));
+        assert!(!is_license_file("licensed.md") && !is_license_file("LICENSE-THIRD-PARTY"));
+
+        let apache = "Apache License\nVersion 2.0, January 2004";
+        let (gpl, lgpl) = ("GNU GENERAL PUBLIC LICENSE\nVersion 3", "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3");
+        let names = |files: &[(&str, &str)]| {
+            let found = licenses(files.iter().map(|(file, text)| (file.to_string(), text.to_string())).collect());
+            found.iter().map(|(name, file)| format!("{} in {file}", name.unwrap_or("?"))).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[("LICENSE-APACHE", apache), ("LICENSE-MIT", mit)]), ["MIT in LICENSE-MIT", "Apache-2.0 in LICENSE-APACHE"]);
+        assert_eq!(names(&[("COPYING", gpl), ("COPYING.LESSER", lgpl)]), ["LGPL-3.0 in COPYING.LESSER"]);
+        assert_eq!(names(&[("LICENSE", "See the others."), ("LICENSE-MIT", mit), ("LICENSE.txt", mit)]), ["MIT in LICENSE.txt"]);
+        assert_eq!(names(&[("LICENSE", "Our own terms.")]), ["? in LICENSE"]);
     }
 }

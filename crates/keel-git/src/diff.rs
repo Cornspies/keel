@@ -1,5 +1,6 @@
 use git2::{Delta, DiffFindOptions, DiffOptions, Oid, Patch};
 
+use crate::trees::{Limits, Room};
 use crate::{EntryKind, GitRepo, Result};
 
 /// git's default `diff.renameLimit`: once added × deleted files are more
@@ -20,6 +21,9 @@ const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Longer lines are cut off: they're generated files or data.
 const MAX_LINE_BYTES: usize = 4000;
+/// How much is gone through to find which files changed. It's far more than
+/// a diff shows, but renames are only found among those.
+const LOOKED_AT: Limits = Limits { read: 64 << 20, entries: 10_000, paths: 8 << 20 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffStatus {
@@ -110,7 +114,7 @@ pub struct CommitDiff {
     pub files: Vec<FileDiff>,
     pub additions: usize,
     pub deletions: usize,
-    /// More files changed than `max_files`; the rest were left out.
+    /// More files changed than are shown; the rest were left out.
     pub truncated: bool,
 }
 
@@ -131,17 +135,32 @@ impl GitRepo {
     /// reported with stats only, and in the end not even with those
     /// ([`MAX_COMPARED_BYTES`]).
     pub fn diff_range(&self, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
-        let new_tree = self.repo.find_commit(new)?.tree()?;
-        let old_tree = match old {
-            Some(c) => Some(self.repo.find_commit(c)?.tree()?),
-            None => None,
-        };
-
+        let (old, new) = (old.map(|c| self.root(c)).transpose()?, self.root(new)?);
+        // libgit2 goes through all files of both sides, changed or not, of
+        // which there can be billions, unless it's told which ones matter.
+        let mut changed: Vec<Vec<u8>> = Vec::new();
+        let compared = self.compare(old, Some(new), LOOKED_AT, |_, _| true, |d| changed.push(d.path.to_vec()))?;
+        let mut out = CommitDiff { truncated: !compared.complete, ..CommitDiff::default() };
+        if !compared.complete {
+            // To libgit2, the name of a file is also that of a folder that
+            // took its place, with everything in it. If that comes after
+            // the last change found, it wasn't looked into.
+            let last = changed.last().cloned().unwrap_or_default();
+            changed.retain(|path| !last.starts_with(path));
+        }
+        if changed.is_empty() {
+            return Ok(out);
+        }
         let mut opts = DiffOptions::new();
-        opts.context_lines(3).max_size(MAX_DIFF_FILE_BYTES as i64);
-        let mut diff = self
-            .repo
-            .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))?;
+        opts.context_lines(3).max_size(MAX_DIFF_FILE_BYTES as i64).disable_pathspec_match(true);
+        for path in changed {
+            opts.pathspec(path)?;
+        }
+        let mut diff = {
+            let _room = Room::for_bytes(compared.held);
+            let old = old.map(|id| self.repo.find_tree(id)).transpose()?;
+            self.repo.diff_tree_to_tree(old.as_ref(), Some(&self.repo.find_tree(new)?), Some(&mut opts))?
+        };
         // Finding renames compares every added file with every deleted
         // one: past git's limit (`diff.renameLimit`), only exact renames,
         // as git does. It reads the files whole, so also if that's a lot.
@@ -171,7 +190,6 @@ impl GitRepo {
         find.renames(true).exact_match_only(much);
         diff.find_similar(Some(&mut find))?;
 
-        let mut out = CommitDiff::default();
         let mut budget = Budget { lines: max_lines, text: MAX_TEXT_BYTES, compared: MAX_COMPARED_BYTES };
         for idx in 0..diff.deltas().len() {
             if out.files.len() == max_files {
@@ -320,6 +338,7 @@ fn line_text(line: &[u8]) -> (String, bool) {
 mod tests {
     use super::*;
     use crate::read::tests::Scratch;
+    use crate::trees::tests::endless;
 
     impl GitRepo {
         /// The diff of `commit` with its first parent.
@@ -383,6 +402,87 @@ mod tests {
         assert_eq!(d.files.len(), 3, "the others are still shown");
         let d = repo.diff_commit(c, 100, 2).unwrap();
         assert!(d.files.iter().find(|f| f.path() == "a.txt").unwrap().collapsed);
+    }
+
+    /// What git itself says has changed.
+    fn by_git(s: &Scratch, old: Oid, new: Oid) -> Vec<String> {
+        s.git(&["diff", "--name-status", "--no-renames", &old.to_string(), &new.to_string()]).lines().map(|l| l.replace('\t', " ")).collect()
+    }
+
+    fn names(d: &CommitDiff) -> Vec<String> {
+        let status = |f: &FileDiff| match f.status {
+            DiffStatus::Added => 'A',
+            DiffStatus::Deleted => 'D',
+            _ => 'M',
+        };
+        d.files.iter().map(|f| format!("{} {}", status(f), f.path())).collect()
+    }
+
+    /// Files that become folders and the other way round, with others that
+    /// come between the two in git's order.
+    #[test]
+    fn files_and_folders_of_the_same_name() {
+        let s = Scratch::new();
+        for path in ["a", "a-b", "a.c", "b/x", "b/y/z", "b-", "same/x", "*", "[a]", ":(glob)*"] {
+            s.write(path, &format!("the file {path}, with enough in it\n"));
+        }
+        let one = s.commit("one");
+        for path in ["a", "a-b", "b-"] {
+            std::fs::remove_file(s.dir.path().join(path)).unwrap();
+        }
+        std::fs::remove_dir_all(s.dir.path().join("b")).unwrap();
+        for path in ["a/1", "a/2/3", "a-b/1", "b", "b-/1"] {
+            s.write(path, &format!("now it's {path}, and different\n"));
+        }
+        s.write("*", "a star\n");
+        s.write(":(glob)*", "not a pattern\n");
+        let two = s.commit("two");
+        let repo = s.open();
+        for (old, new) in [(one, two), (two, one)] {
+            let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
+            assert!(!d.truncated);
+            assert_eq!(names(&d), by_git(&s, old, new));
+        }
+        assert_eq!(repo.diff_range(Some(two), two, 100, 1000).unwrap().files.len(), 0);
+        assert_eq!(repo.diff_range(None, two, 100, 1000).unwrap().files.len(), 10);
+    }
+
+    #[test]
+    fn endless_folders() {
+        let s = Scratch::new();
+        s.write("file", "one\n");
+        s.write("other/file", "one\n");
+        s.write("f0", "a file\n");
+        s.write("f0-", "another\n");
+        let base = s.commit("base");
+        let repo = s.open();
+        let endless = repo.root(endless(&repo, 9, 10, "x\n")).unwrap();
+        let who = git2::Signature::now("Ada", "ada@example.com").unwrap();
+        // `base` with `endless` in the place of something.
+        let with = |name: &str, file: &str| {
+            let mut root = repo.repo.treebuilder(Some(&repo.repo.find_tree(repo.root(base).unwrap()).unwrap())).unwrap();
+            root.insert(name, endless, 0o040000).unwrap();
+            root.insert("file", repo.repo.blob(file.as_bytes()).unwrap(), 0o100644).unwrap();
+            let root = repo.repo.find_tree(root.write().unwrap()).unwrap();
+            repo.repo.commit(None, &who, &who, name, &root, &[]).unwrap()
+        };
+        let started = std::time::Instant::now();
+        // Beside what changes, it doesn't matter.
+        let d = repo.diff_range(Some(with("more", "one\n")), with("more", "two\n"), 100, 1000).unwrap();
+        assert_eq!((names(&d), d.truncated), (vec!["M file".to_owned()], false));
+        // Where it's what changes, the first ones are shown.
+        for (old, new) in [(base, with("more", "two\n")), (with("more", "two\n"), base)] {
+            let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
+            assert_eq!((d.files.len(), d.truncated), (100, true));
+            assert_eq!(names(&d)[0], "M file");
+        }
+        // Also in the place of a file, where another change comes between.
+        for (old, new) in [(base, with("f0", "two\n")), (with("f0", "two\n"), base)] {
+            let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
+            assert_eq!((d.files.len(), d.truncated), (100, true));
+            assert!(d.files.iter().all(|f| f.path().starts_with("f0/")), "not the file, which has the same name: {:?}", names(&d));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
     }
 
     #[test]

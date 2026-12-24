@@ -3,9 +3,11 @@
   <div class="dropdown-menu refs-menu">
     <div class="menu-title">Branches</div>
     {% for b in refs.branches %}<a href="{{ b.url }}"{% if b.name == rev %} class="current"{% endif %}>{{ b.name }}</a>{% endfor %}
+    {% if refs.branches.len() < refs.branch_count %}<a class="muted" href="/{{ repo.owner }}/{{ repo.name }}/branches">All {{ refs.branch_count }} branches…</a>{% endif %}
     {% if !refs.tags.is_empty() %}
     <div class="menu-title">Tags</div>
     {% for t in refs.tags %}<a href="{{ t.url }}"{% if t.name == rev %} class="current"{% endif %}>{{ t.name }}</a>{% endfor %}
+    {% if refs.tags.len() < refs.tag_count %}<a class="muted" href="/{{ repo.owner }}/{{ repo.name }}/branches#tags">All {{ refs.tag_count }} tags…</a>{% endif %}
     {% endif %}
   </div>
 </details>

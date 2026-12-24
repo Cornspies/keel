@@ -239,7 +239,10 @@ impl Core {
             tracing::error!(repo = id, "a push couldn't be checked: {problem}");
         }
         match changes? {
-            Some(changes) if target.wiki => self.after_wiki_push(&target.repo, pusher, changes).await,
+            Some(changes) if target.wiki => {
+                self.after_wiki_push(&target.repo, pusher, changes).await;
+                Ok(())
+            }
             Some(changes) => self.after_push(id, pusher, changes).await,
             None => {
                 // What it sent may be there still, taking space.
@@ -431,6 +434,14 @@ impl Push {
     fn refusals(&self, repo: &GitRepo, updates: &[Update]) -> anyhow::Result<Vec<String>> {
         if updates.len() > MAX_UPDATES {
             return Ok(vec![format!("a push can change at most {MAX_UPDATES} branches and tags; push them in several parts")]);
+        }
+        let created = updates.iter().filter(|u| u.old.is_none()).count();
+        let deleted = updates.iter().filter(|u| u.new.is_none()).count();
+        if created > deleted {
+            match repo.check_ref_limit(created - deleted) {
+                Err(keel_git::Error::TooLarge(why)) => return Ok(vec![why]),
+                checked => checked?,
+            }
         }
         for update in updates.iter().filter(|u| u.new.is_none()) {
             // git deletes without looking if what the client says is there
@@ -932,6 +943,14 @@ mod tests {
         assert!(why(&many).await.contains("at most 10000 branches and tags"));
         // The wiki's branches aren't the repository's.
         assert!(refusals(&core, &repo, true, &ada, &[("refs/heads/release/1", old, new)]).await.is_empty());
+
+        // There can only be so many. Four branches are there, and with
+        // these there's a place for one more.
+        let packed: String = (0..keel_git::MAX_REFS - 5).map(|i| format!("{first} refs/notes/n{i:06}\n")).collect();
+        std::fs::write(core.repo_path(&repo).join("packed-refs"), packed).unwrap();
+        assert_eq!(why(&[("refs/heads/topic", old, new), ("refs/tags/v1", None, old)]).await, "");
+        assert_eq!(why(&many[..2]).await, "a repository can have at most 100000 branches and tags");
+        assert_eq!(why(&[many[0], many[1], ("refs/heads/topic", old, None)]).await, "");
     }
 
     #[tokio::test]

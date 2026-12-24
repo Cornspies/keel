@@ -11,30 +11,35 @@ mod diff;
 mod edit;
 mod files;
 mod incoming;
+mod last_commits;
 mod memory;
 mod merge;
 mod mirror;
 mod push;
 mod read;
+mod refs;
 mod signed;
 mod stats;
 mod store;
 mod transport;
+mod trees;
 
 pub use archive::{ArchiveFormat, archive_command};
 pub use diff::{CommitDiff, DiffLine, DiffLineKind, DiffStatus, FileDiff, Hunk};
 pub use read::{
-    Blob, BlobInfo, CommitDetail, CommitSummary, EntryKind, GitRepo, RefInfo, RefNames, Resolved,
+    Blob, BlobInfo, CommitDetail, CommitSummary, EntryKind, GitRepo, RefInfo, Resolved,
     Signature, TreeEntry,
 };
 pub use edit::{FileChange, replace_line};
-pub use files::{FileChanges, FileRef, cat_blob_command};
+pub use files::{FileChanges, FileRef, MAX_FILES, cat_blob_command};
 pub use incoming::{check_objects, copy_commits};
+pub use last_commits::{Effort, LastCommits};
 pub use memory::{limit_memory, process_limit, total_memory};
 pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer, remove_leftover_fetch};
 pub use push::{Pushed, RefChange, Refs, ref_changes};
+pub use refs::{MAX_REFS, RefNames};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;
 pub use store::{Repacked, backup, clean_up, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
@@ -110,14 +115,17 @@ impl ChildGuard {
         Self(Some(child))
     }
 
-    pub(crate) fn child_mut(&mut self) -> Option<&mut std::process::Child> {
-        self.0.as_mut()
-    }
-
     pub(crate) fn kill(&mut self) {
         if let Some(mut child) = self.0.take() {
             stop_child(&mut child);
         }
+    }
+
+    /// Waits for the child to end by itself, as it does once everything it
+    /// had to write is read.
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().ok_or(std::io::ErrorKind::NotFound)?;
+        child.wait()
     }
 
     /// The status of the child, if it ended by itself (the guard then has
@@ -212,16 +220,18 @@ pub(crate) fn run_watched(
         // Fails if git ends before reading it all; its status says why.
         std::thread::spawn(move || drop(std::io::Write::write_all(&mut stdin, &input)))
     });
-    let out_handle = std::thread::spawn(move || read_capped_bytes(stdout, max_stdout));
+    let (written, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || written.send(read_capped_bytes(stdout, max_stdout)));
     let err_handle = std::thread::spawn(move || read_capped_bytes(stderr, max_stderr));
-    let mut backoff = std::time::Duration::from_millis(1);
-    let max_sleep = std::time::Duration::from_millis(25);
+    let mut stdout = None;
+    let mut pause = std::time::Duration::from_micros(50);
     let mut checked = std::time::Instant::now();
     let ended = loop {
         if let Some(status) = guard.ended()? {
             break Ok(status);
         }
-        if std::time::Instant::now() > deadline {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             break Err(Error::TimedOut);
         }
         if checked.elapsed() > std::time::Duration::from_millis(100) {
@@ -230,15 +240,20 @@ pub(crate) fn run_watched(
                 break Err(e);
             }
         }
-        std::thread::sleep(backoff);
-        backoff = (backoff * 2).min(max_sleep);
+        if stdout.is_none() {
+            // It usually ends as soon as it has written everything.
+            stdout = output.recv_timeout(left.min(std::time::Duration::from_millis(50))).ok();
+        } else {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(25));
+        }
     };
     // Whatever is left of it, so that the threads end.
     guard.kill();
     if let Some(handle) = in_handle {
         let _ = handle.join();
     }
-    let stdout = out_handle.join().unwrap_or_default();
+    let stdout = stdout.or_else(|| output.recv().ok()).unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     Ok(BoundedOutput { status: ended?, stdout, stderr })
 }
@@ -268,8 +283,8 @@ pub enum Error {
     /// show.
     #[error("{0}")]
     Rebase(String),
-    /// Why something isn't copied: it's larger than there is room for; fine
-    /// to show.
+    /// Something is too large to be read, or to be copied where there's no
+    /// room for it; fine to show.
     #[error("{0}")]
     TooLarge(String),
     /// Why something can't come into a repository: a file keel was to

@@ -66,6 +66,11 @@ pub async fn download(
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
 
+    // Such an archive would never end.
+    if !with_git(&state, &repo, move |g| Ok(g.can_list(commit)?)).await? {
+        return Err(AppError::TooLarge("There are too many files for an archive. Clone the repository instead.".into()));
+    }
+
     let base = format!("{}-{}", repo.name, file_label(rev));
     let permit = state.archives.clone().acquire_owned().await.map_err(|e| AppError::Internal(e.into()))?;
     let cmd = archive_command(&state.core.repo_path(&repo), commit, format, &base);

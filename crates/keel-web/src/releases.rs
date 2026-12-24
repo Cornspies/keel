@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{AppResult, html};
 use crate::render::{datetime, human_size, relative_time};
-use crate::repo::{RepoView, encode_path, load, with_git};
+use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer, still_signed_in};
 use crate::texts::{Listed, Renderer};
 use crate::{AppError, AppState, Page};
@@ -246,10 +246,11 @@ struct Draft {
 }
 
 async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&Release>, d: Draft, error: Option<String>) -> AppResult {
-    let st = state.clone();
-    let (tags, branches, default) = with_git(state, repo, move |g| {
-        let names = crate::repo::ref_names(&st, g)?;
-        Ok((names.tags.clone(), names.branches.clone(), g.default_branch()?.unwrap_or_default()))
+    let (st, chosen) = (state.clone(), d.target.clone());
+    let (tags, branches, target) = with_git(state, repo, move |g| {
+        let names = ref_names(&st, g)?;
+        let target = if chosen.is_empty() { g.default_branch()?.unwrap_or_default() } else { chosen };
+        Ok((choices(&names.tags, ""), choices(&names.branches, &target), target))
     })
     .await?;
     let view = match release {
@@ -268,7 +269,7 @@ async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&R
         release: view,
         tags,
         branches,
-        target: if d.target.is_empty() { default } else { d.target },
+        target,
         tag: d.tag,
         title: d.title,
         notes: d.notes,

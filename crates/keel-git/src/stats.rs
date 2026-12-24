@@ -5,6 +5,9 @@ use git2::Oid;
 use crate::read::shorten_name;
 use crate::{Error, GitRepo, Result};
 
+/// How many files [`GitRepo::file_sizes`] looks at.
+const MAX_SIZES: usize = 100_000;
+
 /// A commit's author and time, with names and addresses limited as in a
 /// [`Signature`](crate::Signature).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,32 +52,12 @@ impl GitRepo {
 }
 
 impl GitRepo {
-    /// Every file at `commit` with its size in bytes (submodules left
-    /// out), via `git ls-tree`, which reads sizes from object headers
-    /// without loading the files.
+    /// Files at `commit` with their size in bytes (submodules left out),
+    /// which is read without loading them: all of them, unless there are
+    /// more than [`MAX_SIZES`].
     pub fn file_sizes(&self, commit: Oid) -> Result<Vec<(String, u64)>> {
-        let mut cmd = crate::command();
-        cmd.arg("--git-dir")
-            .arg(self.repo.path())
-            .args(["ls-tree", "-r", "-l", "-z", "--full-tree"])
-            .arg(commit.to_string());
-        let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(60), 32 * 1024 * 1024, 256 * 1024)?;
-        if !out.status.success() {
-            return Err(Error::Other(format!("git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim())));
-        }
-        Ok(out
-            .stdout
-            .split(|&b| b == 0)
-            .filter_map(|entry| {
-                // `<mode> <type> <id> <size>\t<path>`, the size padded.
-                let entry = std::str::from_utf8(entry).ok()?;
-                let (meta, path) = entry.split_once('\t')?;
-                let mut fields = meta.split_whitespace();
-                let kind = fields.nth(1)?;
-                let size = fields.nth(1)?.parse().ok()?;
-                (kind == "blob").then(|| (path.to_owned(), size))
-            })
-            .collect())
+        let (files, _) = self.files(commit, MAX_SIZES)?;
+        files.into_iter().map(|f| Ok((f.path, self.blob_size(f.id)? as u64))).collect()
     }
 }
 

@@ -57,20 +57,6 @@ pub struct Pushed {
 type Fresh = HashMap<Oid, (i64, Vec<Oid>)>;
 
 impl GitRepo {
-    /// All branches and tags.
-    pub fn refs_snapshot(&self) -> Result<Refs> {
-        let mut out = Refs::new();
-        for glob in ["refs/heads/*", "refs/tags/*"] {
-            for r in self.repo.references_glob(glob)? {
-                let r = r?;
-                if let (Ok(name), Some(target)) = (r.name(), r.target()) {
-                    out.insert(name.to_owned(), target);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// All branches and tags as they were before `changes`.
     pub fn refs_before(&self, changes: &[RefChange]) -> Result<Refs> {
         let mut refs = self.refs_snapshot()?;

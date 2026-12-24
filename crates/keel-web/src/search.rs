@@ -12,26 +12,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use keel_core::{Repo, RepoEvent};
-use keel_git::{GitRepo, Oid};
+use keel_git::{FileRef, GitRepo, MAX_FILES, Oid};
 use keel_search::{FileDoc, MIN_QUERY_CHARS, SearchIndex};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::{AppResult, html};
 use crate::render::escape;
-use crate::repo::{RepoView, encode_path, load, with_git};
+use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::Viewer;
 use crate::{AppError, AppState, Page};
 
 /// Larger files (minified bundles, data dumps) aren't worth indexing.
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+/// Files are read and indexed so many at a time, or fewer if they're large.
+const BATCH_FILES: usize = 256;
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 400;
 const MAX_RESULTS: usize = 50;
 const LINES_PER_FILE: usize = 3;
 /// A branch differing from the indexed commit in more files than this is
 /// searched by reading all its files.
 const MAX_DIFF_FILES: usize = 5_000;
-/// How much file content a search without the index reads at most.
+/// How many files a search without the index looks at, and how much of
+/// their content it reads at most.
+const MAX_SCAN_FILES: usize = 200_000;
 const MAX_SCAN_BYTES: usize = 256 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 240;
 /// Longest query: each distinct trigram is a clause of the index query,
@@ -101,63 +106,125 @@ pub fn start_indexer(state: AppState) {
     });
 }
 
+/// What to do to index a commit.
+struct Plan {
+    changed: Vec<FileRef>,
+    deleted: Vec<String>,
+    /// Whether these are all files, and what the index has goes first.
+    full: bool,
+    /// How much text the index has been given then.
+    text: u64,
+}
+
+/// How much text the index takes of a repository that takes `disk` bytes.
+/// (git stores text in a fifth of its size or less, and the same text only
+/// once. Without a limit, a small push that repeats some a million times
+/// would fill the disk.)
+fn allowed_text(disk: u64) -> u64 {
+    disk.saturating_mul(20).saturating_add(64 << 20)
+}
+
+/// About how much the index has to store for `files`.
+fn text_size(g: &GitRepo, files: &[FileRef]) -> u64 {
+    /// For each file, besides its text and path.
+    const FILE: usize = 256;
+    let text = |f: &FileRef| g.blob_size(f.id).ok().filter(|size| *size <= MAX_FILE_BYTES).unwrap_or(0);
+    files.iter().map(|f| (FILE + 2 * f.path.len() + text(f)) as u64).sum()
+}
+
+/// Stored as the indexed commit of a repository that's too large, whose
+/// default branch was at `head`.
+fn too_large(head: Oid) -> String {
+    format!("{head} is too large")
+}
+
 async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, rebuild: bool) -> AppResult<()> {
     let Some(repo) = state.core.repo_by_id(repo_id).await? else {
         return Ok(());
     };
-    let indexed = if rebuild { None } else { state.core.search_indexed_commit(repo_id).await? };
+    let mut known = state.core.search_state(repo_id).await?;
+    if rebuild {
+        known.commit_id.clear();
+    }
+    let allowed = allowed_text(known.disk_bytes.max(0) as u64);
     let started = std::time::Instant::now();
-    let plan = with_git(state, &repo, move |g| {
+    let planned = with_git(state, &repo, move |g| {
         let Some(head) = g.default_branch()?.and_then(|b| g.resolve_rev(&b)) else {
             return Ok(None);
         };
-        let old = indexed.as_deref().and_then(|c| Oid::from_str(c).ok());
-        if old == Some(head) {
+        if known.commit_id == head.to_string() || known.commit_id == too_large(head) {
             return Ok(None);
         }
         // Incremental if the old commit still exists, otherwise everything.
-        let (changed, deleted, full) = match old.and_then(|o| g.changed_files(o, head).ok()) {
-            Some(c) => (c.changed, c.deleted, false),
-            None => (g.files(head)?, Vec::new(), true),
+        let old = Oid::from_str(&known.commit_id).ok();
+        let changes = old.and_then(|old| g.changed_files(old, head, MAX_FILES).ok().flatten());
+        if let Some(c) = changes.as_ref() {
+            let text = known.text_bytes.max(0) as u64 + text_size(g, &c.changed);
+            if text <= allowed {
+                return Ok(Some((head, changes.map(|c| Plan { changed: c.changed, deleted: c.deleted, full: false, text }))));
+            }
+        }
+        // Text that was replaced since was counted as well.
+        let (files, all) = match g.files(head, MAX_FILES) {
+            Err(keel_git::Error::TooLarge(_)) => (Vec::new(), false),
+            files => files?,
         };
-        Ok(Some((head, changed, deleted, full)))
+        let text = text_size(g, &files);
+        if !all || text > allowed {
+            return Ok(Some((head, None)));
+        }
+        Ok(Some((head, Some(match changes {
+            Some(c) => Plan { changed: c.changed, deleted: c.deleted, full: false, text },
+            None => Plan { changed: files, deleted: Vec::new(), full: true, text },
+        }))))
     })
     .await?;
-    let Some((head, changed, mut deleted, full)) = plan else {
+    let Some((head, plan)) = planned else {
         return Ok(());
     };
-    if full {
+    if plan.as_ref().is_none_or(|plan| plan.full) {
+        // First: with only some of them, the index doesn't have a commit.
+        state.core.set_search_state(repo_id, "", 0).await?;
         let idx = index.clone();
         tokio::task::spawn_blocking(move || idx.delete_repo(repo_id as u64))
             .await
             .map_err(AppError::from)?
             .map_err(AppError::Internal)?;
     }
-    let mut added = 0usize;
-    let mut skipped = Vec::new();
-    for chunk in changed.chunks(256) {
-        let chunk = chunk.to_vec();
-        let (docs, mut chunk_skipped) = with_git(state, &repo, move |g| {
-            let mut docs = Vec::with_capacity(chunk.len());
-            let mut skipped = Vec::new();
-            for f in chunk {
+    let Some(Plan { changed, mut deleted, full, text }) = plan else {
+        tracing::warn!(repo = repo_id, "the repository has too many files, or too much text for its size, to be indexed for search");
+        state.core.set_search_state(repo_id, &too_large(head), 0).await?;
+        return Ok(());
+    };
+    let (files, mut done, mut added) = (Arc::new(changed), 0, 0);
+    while done < files.len() {
+        let batch = files.clone();
+        let (docs, mut without) = with_git(state, &repo, move |g| {
+            let (mut docs, mut without, mut read) = (Vec::new(), Vec::new(), 0);
+            for f in batch[done..].iter().take(BATCH_FILES) {
+                if read >= BATCH_BYTES {
+                    break;
+                }
                 let content = (g.blob_size(f.id).ok().is_some_and(|s| s <= MAX_FILE_BYTES))
                     .then(|| g.blob_by_id(f.id).ok().flatten())
                     .flatten()
                     .filter(|(_, binary)| !binary);
                 match content {
-                    Some((data, _)) => docs.push(FileDoc {
-                        path: f.path,
-                        blob: f.id.to_string(),
-                        content: String::from_utf8_lossy(&data).into_owned(),
-                    }),
-                    None => skipped.push(f.path),
+                    Some((data, _)) => {
+                        read += data.len();
+                        let content = String::from_utf8(data).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                        docs.push(FileDoc { path: f.path.clone(), blob: f.id.to_string(), content });
+                    }
+                    None => without.push(f.path.clone()),
                 }
             }
-            Ok((docs, skipped))
+            Ok((docs, without))
         })
         .await?;
-        skipped.append(&mut chunk_skipped);
+        done += docs.len() + without.len();
+        if !full {
+            deleted.append(&mut without);
+        }
         if !docs.is_empty() {
             let idx = index.clone();
             added += tokio::task::spawn_blocking(move || idx.update(repo_id as u64, &[], docs))
@@ -166,7 +233,6 @@ async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, re
                 .map_err(AppError::Internal)?;
         }
     }
-    deleted.append(&mut skipped);
     if !deleted.is_empty() {
         let idx = index.clone();
         tokio::task::spawn_blocking(move || idx.update(repo_id as u64, &deleted, []))
@@ -174,7 +240,7 @@ async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, re
             .map_err(AppError::from)?
             .map_err(AppError::Internal)?;
     }
-    state.core.set_search_indexed_commit(repo_id, &head.to_string()).await?;
+    state.core.set_search_state(repo_id, &head.to_string(), text).await?;
     tracing::info!(repo = repo_id, files = added, "indexed for search in {:?}", started.elapsed());
     Ok(())
 }
@@ -502,7 +568,7 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
 /// regular expression without literal text or without an index) is read.
 async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: String) -> AppResult<Option<(Vec<FileResult>, bool)>> {
     let indexed = match &state.search {
-        Some(_) => state.core.search_indexed_commit(repo.id).await?.and_then(|c| Oid::from_str(&c).ok()),
+        Some(_) => Oid::from_str(&state.core.search_state(repo.id).await?.commit_id).ok(),
         None => None,
     };
     let index = state.search.clone();
@@ -514,8 +580,8 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
         // Files to read, and whether the index covers the rest.
         let plan = match (&index, indexed) {
             (Some(index), Some(base)) if !grams.is_empty() => {
-                let changes = if base == tip { Some(Default::default()) } else { g.changed_files(base, tip).ok() };
-                match changes.filter(|c: &keel_git::FileChanges| c.changed.len() <= MAX_DIFF_FILES) {
+                let changes = if base == tip { Some(Default::default()) } else { g.changed_files(base, tip, MAX_DIFF_FILES).ok().flatten() };
+                match changes {
                     Some(c) => {
                         let skip: std::collections::HashSet<&str> =
                             c.changed.iter().map(|f| f.path.as_str()).chain(c.deleted.iter().map(String::as_str)).collect();
@@ -551,14 +617,17 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
     let t = Target { repo: format!("{}/{}", repo.owner, repo.name), base: format!("/{}/{}", repo.owner, repo.name), rev: target_rev };
     with_git(state, repo, move |g: &GitRepo| {
         let _turn = turn; // held until the scan is done
-        let files = match plan {
-            Some(files) => files,
-            None => g.files(tip)?.into_iter().map(|f| (f.path, f.id)).collect(),
+        let (files, all) = match plan {
+            Some(files) => (files, true),
+            None => {
+                let (files, all) = g.files(tip, MAX_SCAN_FILES)?;
+                (files.into_iter().map(|f| (f.path, f.id)).collect(), all)
+            }
         };
         let mut out = Vec::new();
         let mut budget = MAX_SCAN_BYTES;
         let stopped = scan(g, &m, files, &t, MAX_RESULTS, &mut budget, &cancelled, &mut out);
-        Ok(Some((out, stopped)))
+        Ok(Some((out, stopped || !all)))
     })
     .await
 }
@@ -651,12 +720,12 @@ pub async fn in_repo(
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let q = sq.q.trim().to_owned();
     let regex = sq.regex.is_some();
-    let st = state.clone();
-    let (default, branches) = with_git(&state, &repo, move |g| {
-        Ok((g.default_branch()?.unwrap_or_default(), crate::repo::ref_names(&st, g)?.branches.clone()))
+    let (st, chosen) = (state.clone(), sq.rev.filter(|r| !r.trim().is_empty()));
+    let (rev, branches) = with_git(&state, &repo, move |g| {
+        let rev = chosen.map_or_else(|| Ok(g.default_branch()?.unwrap_or_default()), AppResult::Ok)?;
+        Ok((rev.clone(), choices(&ref_names(&st, g)?.branches, &rev)))
     })
     .await?;
-    let rev = sq.rev.filter(|r| !r.trim().is_empty()).unwrap_or(default);
     let matcher = if q.is_empty() { None } else { Some(Matcher::parse(&q, regex)) };
     let mut problem = matcher.as_ref().and_then(|m| m.as_ref().err().cloned());
     let (results, truncated) = match &matcher {
@@ -690,7 +759,7 @@ pub async fn in_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Scratch, scratch_state};
+    use crate::tests::{Scratch, git, scratch_state};
 
     fn find_all(line: &str, needle: &str) -> Vec<(usize, usize)> {
         Text::new(needle).find(line)
@@ -767,7 +836,7 @@ mod tests {
         let who = keel_git::Identity::new("Ada", "ada@example.com");
         let changes = [("a.txt", Some("needle\n".as_bytes())), ("b.txt", Some("no needle here\n".as_bytes()))];
         let tip = g.commit_files("main", None, &changes, "two files", &who).unwrap();
-        let files: Vec<(String, Oid)> = g.files(tip).unwrap().into_iter().map(|f| (f.path, f.id)).collect();
+        let files: Vec<(String, Oid)> = g.files(tip, MAX_FILES).unwrap().0.into_iter().map(|f| (f.path, f.id)).collect();
         let m = Matcher::parse("needle", false).unwrap();
         let t = Target { repo: "ada/x".into(), base: "/ada/x".into(), rev: "main".into() };
         // (stopped early, files found, bytes read)
@@ -856,6 +925,53 @@ mod tests {
             let all = run_search(&state, &m, vec![repo.clone()]);
             assert_eq!(abandon(&state.scan_slots, all).await, (0, 1), "the scan holds the slot until it's done");
         });
+    }
+
+    #[tokio::test]
+    async fn repositories_that_are_too_large() {
+        let (state, repo, _dir) = scratch_state("search-limits", &[("a.txt", "needle\n"), ("b.bin", "\0")]).await;
+        let path = state.core.repo_path(&repo);
+        let index = state.search.as_ref().unwrap();
+        // The commit it has, how much text it was given, and what it finds.
+        let indexed = async || {
+            index_repo(&state, index, repo.id, false).await.unwrap();
+            let known = state.core.search_state(repo.id).await.unwrap();
+            let mut found: Vec<String> = index.candidates("needle", &[repo.id as u64], 10).unwrap().into_iter().map(|c| c.path).collect();
+            found.sort();
+            (known.commit_id, known.text_bytes, found)
+        };
+        let commit = |tip: Oid, path_: &str, text: Option<&str>| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            GitRepo::open(&path).unwrap().commit_files("main", Some(tip), &[(path_, text.map(str::as_bytes))], "change", &who).unwrap()
+        };
+        let first: Oid = git(&path, &["rev-parse", "main"], "").parse().unwrap();
+        let of_file = |text: usize| (256 + 2 * "a.txt".len() + text) as i64;
+        assert_eq!(indexed().await, (first.to_string(), of_file(7) + of_file(1), vec!["a.txt".to_owned()]));
+
+        // Only what changed is read again. What it had before counts, until
+        // there would be too much.
+        let second = commit(first, "c.txt", Some("needle 2"));
+        let all = 2 * of_file(7) + of_file(1) + 1;
+        assert_eq!(indexed().await, (second.to_string(), all, vec!["a.txt".to_owned(), "c.txt".to_owned()]));
+        state.core.set_search_state(repo.id, &second.to_string(), allowed_text(0)).await.unwrap();
+        let third = commit(second, "a.txt", Some("none"));
+        assert_eq!(indexed().await, (third.to_string(), all - 3, vec!["c.txt".to_owned()]));
+
+        // Too many files, or too much text: none of it is in there, until
+        // that's over.
+        let many = crate::tests::endless(&path, 9, "needle");
+        let nothing = |head: Oid| (too_large(head), 0, Vec::new());
+        assert_eq!(indexed().await, nothing(many));
+        assert_eq!(indexed().await, nothing(many), "also the next time");
+        let long = crate::tests::endless(&path, 2, &"needle\n".repeat(MAX_FILE_BYTES / 8));
+        assert_eq!(indexed().await, nothing(long));
+        git(&path, &["update-ref", "refs/heads/main", &third.to_string()], "");
+        assert_eq!(indexed().await, (third.to_string(), all - 3, vec!["c.txt".to_owned()]));
+        // Searching such a branch looks at as many files as there's time for.
+        let many = crate::tests::endless(&path, 6, "needle");
+        let m = Matcher::parse("needle", false).unwrap();
+        let (found, stopped) = search_rev(&state, &m, &repo, many.to_string()).await.unwrap().unwrap();
+        assert_eq!((found.len(), stopped), (MAX_RESULTS, true));
     }
 
     #[tokio::test]

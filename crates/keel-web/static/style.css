@@ -289,7 +289,7 @@ input:focus, textarea:focus { outline: 2px solid var(--link); outline-offset: -1
 .files td { padding: 7px 8px; border-top: 1px solid var(--border-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .files tr:first-child td { border-top: 0; }
 .files tr:hover td { background: var(--bg-subtle); }
-.files.loading tr[data-name] td.msg::after {
+.files.loading tr[data-name] td.msg:empty::after {
   content: ""; display: block; height: 8px; width: 60%; border-radius: 4px;
   background: var(--bg-hover); animation: pulse 1.2s ease-in-out infinite;
 }
@@ -399,7 +399,7 @@ input:focus, textarea:focus { outline: 2px solid var(--link); outline-offset: -1
 .commit-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .commit-main { min-width: 0; }
 .commit-summary { color: var(--text); font-weight: 600; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pager { display: flex; justify-content: center; gap: 8px; margin: 16px 0; }
+.pager { display: flex; justify-content: center; align-items: center; gap: 8px; margin: 16px 0; }
 
 /* Empty repository */
 .empty-repo { padding: 8px 24px 16px; }

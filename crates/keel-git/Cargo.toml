@@ -10,4 +10,5 @@ thiserror.workspace = true
 git2.workspace = true
 encoding_rs.workspace = true
 libc.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

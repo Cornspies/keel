@@ -62,8 +62,9 @@ pub fn limit_memory(id: u32) {
     }
 }
 
+/// Like [`limit_memory`], to so many bytes.
 #[cfg(target_os = "linux")]
-fn limit_memory_to(id: u32, bytes: u64) {
+pub(crate) fn limit_memory_to(id: u32, bytes: u64) {
     let Ok(id) = libc::pid_t::try_from(id) else { return };
     // 0 would be keel itself.
     if id > 0 {
@@ -74,7 +75,7 @@ fn limit_memory_to(id: u32, bytes: u64) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn limit_memory_to(_: u32, _: u64) {}
+pub(crate) fn limit_memory_to(_: u32, _: u64) {}
 
 #[cfg(test)]
 mod tests {

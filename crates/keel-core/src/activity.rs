@@ -227,11 +227,10 @@ impl Core {
             return Ok(());
         }
         let sha = status.sha.clone();
-        // The branches whose tip it is, as GitHub sends.
+        // The branches whose tip it is, at most ten, as GitHub sends.
         let branches: Vec<String> = self
             .git(repo_id, move |g| {
-                let id = Oid::from_str(&sha)?;
-                Ok(g.branches()?.into_iter().filter(|b| b.commit.id == id).map(|b| b.name).collect())
+                g.branches_at(Oid::from_str(&sha)?, 10)
             })
             .await?;
         let mut payload = self.status_json(&repo, &status);

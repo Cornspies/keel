@@ -252,6 +252,11 @@ impl GitRepo {
     /// `head` merged into `base`.
     fn merged(&self, base: Oid, head: Oid) -> Result<Mergeability> {
         let bases = self.merge_bases(base, head)?;
+        // Nothing changed on one side since: the other is the result.
+        if bases == [base] || bases == [head] {
+            let changed = if bases == [base] { head } else { base };
+            return Ok(Mergeability::Clean(self.repo.find_commit(changed)?.tree_id()));
+        }
         let Some(from) = self.joined(&bases)? else { return Ok(Mergeability::Unrelated) };
         // git finds a single one itself, and before 2.40 can't be told
         // which to take. It then joins several itself, much as here.
@@ -321,10 +326,9 @@ impl GitRepo {
             Mergeability::Conflicts(_) => return Err(Error::Other("the branches have conflicts".into())),
             Mergeability::Unrelated => return Err(Error::Other("the branches have no commit in common".into())),
         };
-        let tree = self.repo.find_tree(tree)?;
         let (ours, theirs) = (self.repo.find_commit(base)?, self.repo.find_commit(head)?);
         // Pushes don't check this tree: e.g. a `.gitmodules` git refuses.
-        self.fsck_new_files(&tree, &[ours.tree_id(), theirs.tree_id()])?;
+        self.fsck_new_files(tree, &[ours.tree_id(), theirs.tree_id()])?;
         let mut parents = vec![ours];
         if style == MergeStyle::Merge {
             parents.push(theirs);
@@ -332,7 +336,7 @@ impl GitRepo {
         let sig = git2::Signature::now(who.name, who.email)?;
         // As `git commit -m` writes it.
         let message = format!("{}\n", message.trim_end_matches('\n'));
-        let commit = self.create_commit(&sig, &sig, &message, &tree, &parents.iter().collect::<Vec<_>>(), who)?;
+        let commit = self.create_commit(&sig, &sig, &message, tree, &parents.iter().collect::<Vec<_>>(), who)?;
         self.update_ref(&format!("refs/heads/{base_branch}"), Some(commit), Some(base))?;
         Ok(commit)
     }
@@ -386,10 +390,9 @@ impl GitRepo {
                 &author.when(),
             )?;
             let message = String::from_utf8_lossy(commit.message_raw_bytes());
-            let tree = self.repo.find_tree(tree)?;
             // Each commit lands, not just the last one.
-            self.fsck_new_files(&tree, &[tip.tree_id(), commit.tree_id()])?;
-            let new = self.create_commit(&author, &committer, &message, &tree, &[&tip], who)?;
+            self.fsck_new_files(tree, &[tip.tree_id(), commit.tree_id()])?;
+            let new = self.create_commit(&author, &committer, &message, tree, &[&tip], who)?;
             tip = self.repo.find_commit(new)?;
         }
         Ok(tip.id())
@@ -401,25 +404,32 @@ impl GitRepo {
         author: &git2::Signature<'_>,
         committer: &git2::Signature<'_>,
         message: &str,
-        tree: &git2::Tree<'_>,
+        tree: Oid,
         parents: &[&git2::Commit<'_>],
         who: &Identity<'_>,
     ) -> Result<Oid> {
+        let tree = self.folder(tree)?;
         let Some(signer) = who.signer else {
-            return Ok(self.repo.commit(None, author, committer, message, tree, parents)?);
+            return Ok(self.repo.commit(None, author, committer, message, &tree, parents)?);
         };
-        let buffer = self.repo.commit_create_buffer(author, committer, message, tree, parents)?;
+        let buffer = self.repo.commit_create_buffer(author, committer, message, &tree, parents)?;
+        drop(tree);
         let content = std::str::from_utf8(&buffer).map_err(|_| Error::Other("commit isn't UTF-8".into()))?;
         let signature = signer.sign(content.as_bytes()).map_err(|e| Error::Other(format!("signing the commit: {e}")))?;
         Ok(self.repo.commit_signed(content, &signature, None)?)
     }
 
     /// Sets (`new` = `Some`) or deletes a ref. With `old`, only if the ref
-    /// currently points there.
+    /// currently points there. Makes no new branch or tag if there are
+    /// [`MAX_REFS`](crate::MAX_REFS).
     pub fn update_ref(&self, name: &str, new: Option<Oid>, old: Option<Oid>) -> Result<()> {
         // Full ref names only, so the name can't be taken for an option.
         if !name.starts_with("refs/") || !crate::valid_ref_name(name) {
             return Err(Error::Other(format!("{name} isn't a ref name")));
+        }
+        let limited = name.starts_with("refs/heads/") || name.starts_with("refs/tags/");
+        if limited && new.is_some() && self.repo.find_reference(name).is_err() {
+            self.check_ref_limit(1)?;
         }
         let mut cmd = self.command();
         cmd.arg("update-ref");
@@ -544,6 +554,35 @@ mod tests {
         let squashed = repo.merge("main", main, feature, MergeStyle::Squash, "Feature (#1)", &who).unwrap();
         assert_eq!(repo.commit_detail(squashed).unwrap().parents, [main]);
         assert_eq!(s.git(&["show", "main:new.txt"]), "x");
+    }
+
+    /// When only one side changed anything, its files are the result, as
+    /// with git, without going through them.
+    #[test]
+    fn one_side_changed() {
+        let s = Scratch::new();
+        s.write("a.txt", "1");
+        s.write("b.txt", "gone");
+        let base = s.commit("base");
+        std::fs::remove_file(s.dir.path().join("b.txt")).unwrap();
+        s.write("dir/a.txt", "2");
+        let head = s.commit("change");
+        let repo = s.open();
+        let of = |commit: Oid| repo.repo.find_commit(commit).unwrap().tree_id();
+        for (ours, theirs) in [(base, head), (head, base), (head, head)] {
+            let Mergeability::Clean(tree) = repo.mergeability(ours, theirs).unwrap() else { panic!("conflicts") };
+            assert_eq!(tree, of(head));
+            assert_eq!(s.git(&["merge-tree", "--write-tree", &ours.to_string(), &theirs.to_string()]), tree.to_string());
+        }
+
+        // Ten billion files.
+        let files = repo.repo.find_commit(crate::trees::tests::endless(&repo, 10, 10, "x")).unwrap().tree().unwrap();
+        let who = git2::Signature::now("Ada", "ada@example.com").unwrap();
+        let many = repo.repo.commit(None, &who, &who, "many", &files, &[&repo.repo.find_commit(head).unwrap()]).unwrap();
+        repo.update_ref("refs/heads/target", Some(head), None).unwrap();
+        let who = Identity::new("Ada", "ada@example.com");
+        let merged = repo.merge("target", head, many, MergeStyle::Squash, "Many files", &who).unwrap();
+        assert_eq!(of(merged), files.id());
     }
 
     #[test]

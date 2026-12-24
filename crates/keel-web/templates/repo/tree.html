@@ -8,8 +8,8 @@
 <div class="toolbar">
   {% include "repo/refswitch.html" %}
   {% if path.is_empty() %}
-  <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches"><span class="side-icon side-icon-branch" aria-hidden="true"></span><strong>{{ refs.branches.len() }}</strong> {% if refs.branches.len() == 1 %}Branch{% else %}Branches{% endif %}</a>
-  <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches#tags"><span class="side-icon side-icon-tag" aria-hidden="true"></span><strong>{{ refs.tags.len() }}</strong> {% if refs.tags.len() == 1 %}Tag{% else %}Tags{% endif %}</a>
+  <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches"><span class="side-icon side-icon-branch" aria-hidden="true"></span><strong>{{ refs.branch_count }}</strong> {% if refs.branch_count == 1 %}Branch{% else %}Branches{% endif %}</a>
+  <a class="ref-count" href="/{{ repo.owner }}/{{ repo.name }}/branches#tags"><span class="side-icon side-icon-tag" aria-hidden="true"></span><strong>{{ refs.tag_count }}</strong> {% if refs.tag_count == 1 %}Tag{% else %}Tags{% endif %}</a>
   {% else %}{% include "repo/crumbs.html" %}{% endif %}
   <div class="row-end">
   {% if let Some(new_url) = new_file_url %}
@@ -35,7 +35,7 @@
     {% for e in entries %}
       <tr data-name="{{ e.name }}">
         <td class="icon"><span class="ficon ficon-{{ e.kind }}" aria-hidden="true"></span></td>
-        <td class="name"><a href="{{ e.url }}">{{ e.name }}</a>{% if e.kind == "submodule" %} <span class="muted small">(submodule)</span>{% endif %}</td>
+        <td class="name"><a href="/{{ repo.owner }}/{{ repo.name }}/{{ e.mode }}/{{ dir_url }}/{{ e.name_url }}">{{ e.name }}</a>{% if e.kind == "submodule" %} <span class="muted small">(submodule)</span>{% endif %}</td>
         {% if let Some(c) = e.last %}
         <td class="msg"><a class="muted" href="{{ c.url }}">{{ c.summary }}</a></td>
         <td class="when muted"><time title="{{ c.when_full }}">{{ c.when }}</time></td>
@@ -47,6 +47,13 @@
     </tbody>
   </table>
 </div>
+{% if let Some(part) = part %}
+<div class="pager">
+  {% if let Some(u) = previous_url %}<a class="btn" href="{{ u }}">← Previous</a>{% endif %}
+  <span class="muted">{{ part }}</span>
+  {% if let Some(u) = next_url %}<a class="btn" href="{{ u }}">Next →</a>{% endif %}
+</div>
+{% endif %}
 {% if let Some(html) = readme %}
 <div class="box readme" id="readme">
   <div class="box-head">{{ readme_name }}</div>

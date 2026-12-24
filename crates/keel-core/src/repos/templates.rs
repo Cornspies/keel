@@ -128,7 +128,7 @@ impl Core {
             let template = GitRepo::open(&from)?;
             let Some(head) = template.default_branch()? else { return Ok(Vec::new()) };
             let branches = if all_branches {
-                template.branches()?.into_iter().map(|b| b.name).collect()
+                template.ref_names()?.branches
             } else {
                 vec![head.clone()]
             };
@@ -280,7 +280,7 @@ mod tests {
         let (branches, head, count) = core
             .git(repo.id, |g| {
                 let tip = g.branch_tip("trunk").unwrap();
-                Ok((g.branches()?.len(), g.default_branch()?, g.log(tip, "", 0, 10)?.len()))
+                Ok((g.ref_names()?.branches.len(), g.default_branch()?, g.log(tip, "", 0, 10)?.len()))
             })
             .await
             .unwrap();
@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(core.template_of(&repo, Some(&bob)).await.unwrap().map(|t| t.id), Some(template.id));
 
         let all = core.generate_repo(&template, &bob, &bob, "all", "", false, true).await.unwrap();
-        assert_eq!(core.git(all.id, |g| Ok(g.branches()?.len())).await.unwrap(), 2);
+        assert_eq!(core.git(all.id, |g| Ok(g.ref_names()?.branches.len())).await.unwrap(), 2);
         assert!(core.generate_repo(&template, &bob, &bob, "all", "", false, true).await.is_err(), "name taken");
 
         // Private templates are only for those who can read them.

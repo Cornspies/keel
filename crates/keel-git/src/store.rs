@@ -622,7 +622,7 @@ mod tests {
         let repo = GitRepo::open(&bare).unwrap();
         assert_eq!(repo.branch_tip("main"), Some(first));
         assert_eq!(repo.resolve_rev("v39"), Some(first));
-        assert_eq!(repo.tags().unwrap().len(), 40);
+        assert_eq!(repo.ref_names().unwrap().tags.len(), 40);
 
         // Objects: a few loose ones are left alone.
         assert!(loose_objects(&bare, usize::MAX) > 0);

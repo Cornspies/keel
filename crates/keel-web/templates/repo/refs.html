@@ -2,15 +2,21 @@
 {% block content %}
 {% include "repo/header.html" %}
 <div class="toolbar">
-  <h2 class="toolbar-title">Branches</h2>
+  <h2 class="toolbar-title">Branches{% if branches.next_url.is_some() || branches.previous_url.is_some() %} <span class="count">{{ branches.total }}</span>{% endif %}</h2>
   <div class="spacer"></div>
+  {% if let Some(q) = filter %}
+  <form method="get" action="/{{ repo.owner }}/{{ repo.name }}/branches" class="form form-inline" role="search">
+    <input type="search" name="q" value="{{ q }}" placeholder="Find a branch or tag…" aria-label="Find a branch or tag">
+    <button class="btn">Find</button>
+  </form>
+  {% endif %}
   {% if repo.can_admin %}<a class="btn" href="/{{ repo.owner }}/{{ repo.name }}/settings/branches">Branch protection</a>{% endif %}
 </div>
-{% if branches.is_empty() %}
-<p class="empty">No branches yet.</p>
+{% if branches.shown.is_empty() %}
+<p class="empty">{% if filter.is_some() %}No branches match.{% else %}No branches yet.{% endif %}</p>
 {% else %}
 <ul class="card-list">
-  {% for b in branches %}
+  {% for b in branches.shown %}
   <li class="card-row">
     <div>
       <a class="mono" href="{{ b.url }}"><strong>{{ b.name }}</strong></a>{% if b.is_default %} <span class="badge">default</span>{% endif %}{% if b.protected %} <span class="badge badge-protected" title="A branch protection rule applies">protected</span>{% endif %}
@@ -20,11 +26,12 @@
   </li>
   {% endfor %}
 </ul>
+{% let list = branches %}{% include "repo/refs_pager.html" %}
 {% endif %}
-{% if !tags.is_empty() %}
-<h2 id="tags">Tags</h2>
+{% if !tags.shown.is_empty() %}
+<h2 id="tags">Tags{% if tags.next_url.is_some() || tags.previous_url.is_some() %} <span class="count">{{ tags.total }}</span>{% endif %}</h2>
 <ul class="card-list">
-  {% for t in tags %}
+  {% for t in tags.shown %}
   <li class="card-row">
     <div>
       <a class="mono" href="{{ t.url }}"><strong>{{ t.name }}</strong></a>
@@ -34,5 +41,6 @@
   </li>
   {% endfor %}
 </ul>
+{% let list = tags %}{% include "repo/refs_pager.html" %}
 {% endif %}
 {% endblock %}

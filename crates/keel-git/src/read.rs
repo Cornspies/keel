@@ -1,13 +1,13 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::io::{BufRead, BufReader};
-use std::process::Stdio;
+use std::time::Duration;
 
-use git2::{ObjectType, Oid, Repository, Sort, Tree};
+use git2::{Oid, Repository, Sort};
 
+use crate::trees::MAX_DEPTH;
 use crate::{Error, Result};
 
 /// A bare repository opened for reading.
@@ -101,16 +101,6 @@ pub struct RefInfo {
     pub commit: CommitSummary,
 }
 
-#[derive(Default)]
-struct NameWalk {
-    found: HashMap<String, Oid>,
-    /// Entries attributed to merges, to confirm with `git log -1`.
-    recheck: Vec<String>,
-    /// Every entry name any walked commit changed.
-    touched: HashSet<String>,
-    complete: bool,
-}
-
 /// The result of splitting a URL tail like `feature/x/src/lib.rs` into a
 /// revision and a path inside the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,12 +123,27 @@ pub struct BlobInfo {
     pub size: usize,
 }
 
-/// Branches and tags by name, newest commit first. See
-/// [`GitRepo::ref_names`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RefNames {
-    pub branches: Vec<String>,
-    pub tags: Vec<String>,
+/// Folders with more entries than this are listed in git's order, in which
+/// they're stored: sorting them for each page would take too long.
+const MAX_SORTED: usize = 10_000;
+/// How much of an entry's name is shown, in bytes. No file system has any
+/// that are longer.
+const MAX_ENTRY_NAME: usize = 1024;
+
+impl TreeEntry {
+    fn of(entry: &git2::TreeEntry<'_>) -> Self {
+        let name = entry.name_bytes();
+        let name = match name.get(..MAX_ENTRY_NAME) {
+            Some(start) if name.len() > MAX_ENTRY_NAME => format!("{}…", String::from_utf8_lossy(start)),
+            _ => String::from_utf8_lossy(name).into_owned(),
+        };
+        Self { name, kind: entry_kind(entry.filemode()), id: entry.id() }
+    }
+
+    /// Folders first, each kind without regard to case.
+    fn sort(entries: &mut [Self]) {
+        entries.sort_by_cached_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
+    }
 }
 
 /// History further down than this is listed by `git log`: it reads the
@@ -204,16 +209,22 @@ pub(crate) fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
     }
 }
 
-const MAX_TREE_DEPTH: usize = 64;
-const GIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG_STDOUT: usize = 16 * 1024 * 1024;
 const MAX_LOG_STDERR: usize = 256 * 1024;
-const MAX_WALK_RECORD_BYTES: usize = 1024 * 1024;
 
 /// The commits `git log` lists from `start`, limited to `path` (if not
 /// empty) and to commits whose author's address is `author` (if given, with
 /// the setting for the [`mailmap`](GitRepo::mailmap)).
-fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<(&str, &str)>, skip: usize, limit: usize) -> Result<Vec<Oid>> {
+pub(crate) fn git_log(
+    git_dir: &Path,
+    start: Oid,
+    path: &str,
+    author: Option<(&str, &str)>,
+    skip: usize,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<Oid>> {
     let mut cmd = crate::command();
     // By default git reads the mailmap for every log, and it can be large.
     let mailmap = author.map_or("log.mailmap=false", |(_, mailmap)| mailmap);
@@ -234,7 +245,7 @@ fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<(&str, &str)>,
         .args((!path.is_empty()).then_some(path))
         // Paths are literal, never pathspec magic like `:(glob)`.
         .env("GIT_LITERAL_PATHSPECS", "1");
-    let out = crate::run_bounded(&mut cmd, GIT_READ_TIMEOUT, MAX_LOG_STDOUT, MAX_LOG_STDERR)?;
+    let out = crate::run_bounded(&mut cmd, timeout, MAX_LOG_STDOUT, MAX_LOG_STDERR)?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git log: {}",
@@ -244,8 +255,9 @@ fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<(&str, &str)>,
     String::from_utf8_lossy(&out.stdout).lines().map(|id| Ok(Oid::from_str(id)?)).collect()
 }
 
-fn entry_kind(entry: &git2::TreeEntry<'_>) -> EntryKind {
-    match entry.filemode() {
+/// What an entry of a folder with this mode is.
+pub(crate) fn entry_kind(mode: i32) -> EntryKind {
+    match mode {
         0o040000 => EntryKind::Dir,
         0o100755 => EntryKind::Executable,
         0o120000 => EntryKind::Symlink,
@@ -396,7 +408,7 @@ impl GitRepo {
     pub fn resolve_rev_path(&self, rest: &str) -> Option<Resolved> {
         let rest = rest.trim_matches('/');
         let segments: Vec<&str> = rest.split('/').collect();
-        if segments.len() > MAX_TREE_DEPTH {
+        if segments.len() > MAX_DEPTH {
             return None;
         }
         (1..=segments.len()).rev().find_map(|i| {
@@ -442,71 +454,72 @@ impl GitRepo {
         })
     }
 
-    /// The git setting for reading names and addresses through the
-    /// `.mailmap` of `commit`, unless it's too large for one: git reads all
-    /// of it each time.
-    pub(crate) fn mailmap(&self, commit: Oid) -> Result<String> {
+    /// The `.mailmap` of `commit`, unless it's too large for one: git reads
+    /// all of it each time.
+    fn mailmap_file(&self, commit: Oid) -> Result<Option<Oid>> {
         const MAX_MAILMAP: usize = 256 * 1024;
-        Ok(match self.blob_info(commit, ".mailmap")? {
-            Some(file) if file.size <= MAX_MAILMAP => format!("mailmap.blob={}", file.id),
-            _ => "mailmap.blob=".to_owned(),
-        })
+        Ok(self.blob_info(commit, ".mailmap")?.filter(|file| file.size <= MAX_MAILMAP).map(|file| file.id))
     }
 
-    fn subtree<'r>(&'r self, commit: Oid, path: &str) -> Result<Option<Tree<'r>>> {
-        let root = self.repo.find_commit(commit)?.tree()?;
-        if path.is_empty() {
-            return Ok(Some(root));
-        }
-        if path.split('/').filter(|s| !s.is_empty()).count() > MAX_TREE_DEPTH {
-            return Ok(None);
-        }
-        let Ok(entry) = root.get_path(Path::new(path)) else {
-            return Ok(None);
-        };
-        if entry.kind() != Some(ObjectType::Tree) {
-            return Ok(None);
-        }
-        Ok(Some(self.repo.find_tree(entry.id())?))
+    /// The git setting for reading names and addresses through the
+    /// `.mailmap` of `commit`.
+    pub(crate) fn mailmap(&self, commit: Oid) -> Result<String> {
+        Ok(self.mailmap_file(commit)?.map_or_else(|| "mailmap.blob=".to_owned(), |file| format!("mailmap.blob={file}")))
+    }
+
+    /// The address that the `.mailmap` in the file `map` has instead of
+    /// `email`, whatever the name beside it.
+    fn mapped(&self, map: Oid, email: &str) -> Option<String> {
+        let map = git2::Mailmap::from_buffer(&String::from_utf8_lossy(self.repo.find_blob(map).ok()?.content())).ok()?;
+        let who = map.resolve_signature(&git2::Signature::now("-", email).ok()?).ok()?;
+        Some(who.email().ok()?.to_owned())
+    }
+
+    /// The folder at `path`, if there's one.
+    pub(crate) fn dir(&self, commit: Oid, path: &str) -> Result<Option<Oid>> {
+        let at = self.item_at(self.root(commit)?, path)?;
+        Ok(at.filter(|item| item.kind() == EntryKind::Dir).map(|item| item.id))
     }
 
     pub fn is_dir(&self, commit: Oid, path: &str) -> Result<bool> {
-        Ok(self.subtree(commit, path)?.is_some())
+        Ok(self.dir(commit, path)?.is_some())
     }
 
-    /// Lists a directory: directories first, then files, case-insensitively.
-    /// Returns `None` if `path` is not a directory.
-    pub fn tree(&self, commit: Oid, path: &str) -> Result<Option<Vec<TreeEntry>>> {
-        let Some(tree) = self.subtree(commit, path)? else {
-            return Ok(None);
-        };
-        let mut entries: Vec<TreeEntry> = tree
-            .iter()
-            .map(|e| TreeEntry {
-                name: String::from_utf8_lossy(e.name_bytes()).into_owned(),
-                kind: entry_kind(&e),
-                id: e.id(),
-            })
-            .collect();
-        entries.sort_by_cached_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
-        Ok(Some(entries))
+    /// The entries of the folder at `path`, `take` of them after the first
+    /// `skip`, and how many it has: folders first, then files, sorted by
+    /// their names without regard to case (in folders with more than
+    /// [`MAX_SORTED`], as git sorts them). `None` if there's no folder.
+    pub fn list(&self, commit: Oid, path: &str, skip: usize, take: usize) -> Result<Option<(Vec<TreeEntry>, usize)>> {
+        let Some(id) = self.dir(commit, path)? else { return Ok(None) };
+        let folder = self.folder(id)?;
+        let all = folder.len();
+        if all <= MAX_SORTED {
+            let mut entries: Vec<TreeEntry> = folder.iter().map(|e| TreeEntry::of(&e)).collect();
+            TreeEntry::sort(&mut entries);
+            return Ok(Some((entries.into_iter().skip(skip).take(take).collect(), all)));
+        }
+        let is_dir = |e: &git2::TreeEntry<'_>| entry_kind(e.filemode()) == EntryKind::Dir;
+        let sorted = folder.iter().filter(is_dir).chain(folder.iter().filter(|e| !is_dir(e)));
+        Ok(Some((sorted.skip(skip).take(take).map(|e| TreeEntry::of(&e)).collect(), all)))
+    }
+
+    /// The entries of the folder at `path` that are `wanted`, the first `max`
+    /// of them, sorted as in a [`list`](Self::list). None if there's no
+    /// folder.
+    pub fn find_entries(&self, commit: Oid, path: &str, max: usize, wanted: impl Fn(&str, EntryKind) -> bool) -> Result<Vec<TreeEntry>> {
+        let Some(id) = self.dir(commit, path)? else { return Ok(Vec::new()) };
+        let folder = self.folder(id)?;
+        let is_wanted = |e: &git2::TreeEntry<'_>| wanted(&String::from_utf8_lossy(e.name_bytes()), entry_kind(e.filemode()));
+        let mut entries: Vec<TreeEntry> = folder.iter().filter(is_wanted).take(max).map(|e| TreeEntry::of(&e)).collect();
+        TreeEntry::sort(&mut entries);
+        Ok(entries)
     }
 
     /// The file at `path` and its size, read from the object's header:
     /// nothing of its content is loaded. `None` if there's no file there.
     pub fn blob_info(&self, commit: Oid, path: &str) -> Result<Option<BlobInfo>> {
-        if path.split('/').filter(|s| !s.is_empty()).count() > MAX_TREE_DEPTH {
-            return Ok(None);
-        }
-        let tree = self.repo.find_commit(commit)?.tree()?;
-        let Ok(entry) = tree.get_path(Path::new(path)) else {
-            return Ok(None);
-        };
-        if entry.kind() != Some(ObjectType::Blob) {
-            return Ok(None);
-        }
-        let (size, _) = self.repo.odb()?.read_header(entry.id())?;
-        Ok(Some(BlobInfo { id: entry.id(), size }))
+        let Some(item) = self.item_at(self.root(commit)?, path)?.filter(|item| item.is_file()) else { return Ok(None) };
+        Ok(Some(BlobInfo { id: item.id, size: self.blob_size(item.id)? }))
     }
 
     /// The file at `path`, if there's one of at most `max` bytes. A larger
@@ -530,19 +543,21 @@ impl GitRepo {
         })
     }
 
-    /// History starting at `start`, optionally limited to commits that
-    /// changed `path` (with git's default history simplification).
-    /// Like [`log`](Self::log), but only commits authored by the address
-    /// `email`.
+    /// Like [`log`](Self::log), but only commits by whoever has the address
+    /// `email`: also those with another one of theirs, if `.mailmap` says so.
     pub fn log_by(&self, start: Oid, path: &str, email: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-        let mailmap = self.mailmap(start)?;
-        self.listed(git_log(self.repo.path(), start, path, Some((email, &mailmap)), skip, limit)?)
+        // git looks for the address after replacing those in commits.
+        let mapped = self.mailmap_file(start)?.and_then(|map| self.mapped(map, email));
+        let author = (mapped.as_deref().unwrap_or(email), &*self.mailmap(start)?);
+        self.listed(git_log(self.repo.path(), start, path, Some(author), skip, limit, GIT_READ_TIMEOUT)?)
     }
 
     fn listed(&self, ids: Vec<Oid>) -> Result<Vec<CommitSummary>> {
         ids.into_iter().map(|id| self.commit_summary(id)).collect()
     }
 
+    /// History starting at `start`, optionally limited to commits that
+    /// changed `path` (with git's default history simplification).
     pub fn log(
         &self,
         start: Oid,
@@ -560,7 +575,7 @@ impl GitRepo {
             return self.log_path(start, path, skip, limit);
         }
         if skip > libgit2_max_skip {
-            return self.listed(git_log(self.repo.path(), start, "", None, skip, limit)?);
+            return self.listed(git_log(self.repo.path(), start, "", None, skip, limit, GIT_READ_TIMEOUT)?);
         }
         let mut walk = self.repo.revwalk()?;
         // Not `Sort::TIME`: any explicit sorting makes libgit2 walk the
@@ -579,305 +594,15 @@ impl GitRepo {
     /// On large repositories this is two orders of magnitude faster than
     /// walking with libgit2.
     fn log_path(&self, start: Oid, path: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-        self.listed(git_log(self.repo.path(), start, path, None, skip, limit)?)
+        self.listed(git_log(self.repo.path(), start, path, None, skip, limit, GIT_READ_TIMEOUT)?)
     }
 
-    /// For each entry of directory `path` at `commit`, finds the most recent
-    /// commit that changed it, like `git log -1 -- <path>/<entry>` would,
-    /// but with one history walk for the whole directory.
-    ///
-    /// The walk is `git log --name-only`, streamed and stopped as soon as
-    /// every entry is resolved. For subdirectories git skips unrelated
-    /// commits using the commit-graph's changed-path Bloom filters. Merges
-    /// count when they differ from every parent (`-c`). Each attribution is
-    /// checked against the entry's current object id, so a change on a side
-    /// branch that a merge discarded is not reported.
-    ///
-    /// That is exact for files. A directory, however, can differ from every
-    /// parent of a merge even though each file inside it matches one of
-    /// them; only git's per-path history simplification gets those right.
-    /// Directories the walk doesn't settle are therefore looked up with
-    /// `git log -1 -- <dir>` (cheap thanks to the Bloom filters), in
-    /// parallel, once all files are resolved. So are entries attributed to
-    /// a merge: when the same change reached history through several merges
-    /// (e.g. into `master` and a maintenance branch), git prefers the
-    /// first-parent line, which a date-ordered walk can't tell.
-    ///
-    /// At most `max_commits` commits are read; if that is not enough, the
-    /// entries found so far are returned with `false`.
-    pub fn last_commits(
-        &self,
-        commit: Oid,
-        path: &str,
-        max_commits: usize,
-    ) -> Result<(HashMap<String, CommitSummary>, bool)> {
-        let Some(mut pending) = self.dir_entries(commit, path)? else {
-            return Ok((HashMap::new(), true));
-        };
-        let walk = self.walk_names(&[commit.to_string()], path, &mut pending, Some(max_commits))?;
-        let mut found = walk.found;
-        if walk.complete {
-            let mut rest: Vec<String> = pending.into_keys().collect();
-            rest.extend(walk.recheck);
-            found.extend(self.lookup_paths(commit, path, &rest)?);
-        }
-        Ok((self.commit_summaries(found)?, walk.complete))
-    }
-
-    /// Like [`last_commits`](Self::last_commits), but starting from a known
-    /// result `base` (entry name → commit) for an ancestor `base_commit`.
-    /// Only the commits in `base_commit..commit` are walked; entries they
-    /// didn't touch keep their previous answer. After a push that is a
-    /// handful of commits instead of the whole history.
-    ///
-    /// Returns `None` if `base_commit` isn't an ancestor or the range has
-    /// more than `max_commits` commits.
-    pub fn last_commits_since(
-        &self,
-        commit: Oid,
-        path: &str,
-        base_commit: Oid,
-        base: &HashMap<String, Oid>,
-        max_commits: usize,
-    ) -> Result<Option<HashMap<String, CommitSummary>>> {
-        if commit != base_commit && !self.repo.graph_descendant_of(commit, base_commit)? {
-            return Ok(None);
-        }
-        let Some(mut pending) = self.dir_entries(commit, path)? else {
-            return Ok(Some(HashMap::new()));
-        };
-        let range = [commit.to_string(), format!("^{base_commit}")];
-        let walk = self.walk_names(&range, path, &mut pending, Some(max_commits))?;
-        if !walk.complete {
-            return Ok(None);
-        }
-        let mut found = walk.found;
-        let base_entries = self.dir_entries(base_commit, path)?.unwrap_or_default();
-        let mut rest = walk.recheck;
-        for (name, (id, _)) in pending {
-            let unchanged = !walk.touched.contains(&name)
-                && base_entries.get(&name).is_some_and(|(base_id, _)| *base_id == id);
-            match base.get(&name) {
-                Some(c) if unchanged => {
-                    found.insert(name, *c);
-                }
-                _ => rest.push(name),
-            }
-        }
-        found.extend(self.lookup_paths(commit, path, &rest)?);
-        self.commit_summaries(found).map(Some)
-    }
-
-    /// Entries of directory `path`: name → (object id, is a directory).
-    fn dir_entries(&self, commit: Oid, path: &str) -> Result<Option<HashMap<String, (Oid, bool)>>> {
-        let Some(tree) = self.subtree(commit, path)? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            tree.iter()
-                .map(|e| {
-                    let name = String::from_utf8_lossy(e.name_bytes()).into_owned();
-                    (name, (e.id(), e.kind() == Some(ObjectType::Tree)))
-                })
-                .collect(),
-        ))
-    }
-
-    /// Streams `git log --name-only` over `revs`, attributing entries of
-    /// `pending` (removing them) to the first commit that produced their
-    /// current content. Stops once no files are pending, or after
-    /// `max_commits` (then `complete` is false).
-    fn walk_names(
-        &self,
-        revs: &[String],
-        path: &str,
-        pending: &mut HashMap<String, (Oid, bool)>,
-        max_commits: Option<usize>,
-    ) -> Result<NameWalk> {
-        let files_pending = |p: &HashMap<String, (Oid, bool)>| p.values().any(|(_, dir)| !dir);
-        let mut cmd = crate::command();
-        cmd.arg("--git-dir")
-            .arg(self.repo.path())
-            .args(["-c", "log.showSignature=false", "-c", "log.mailmap=false", "log", "--no-color", "-z"])
-            .args(["--name-only", "--no-renames", "-c"])
-            .arg("--format=%x01%P%x1f%H")
-            .args(revs)
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if !path.is_empty() {
-            cmd.arg("--").arg(path);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut guard = crate::ChildGuard::new(cmd.spawn()?);
-        let stdout = guard.child_mut().expect("child").stdout.take().expect("piped");
-        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
-
-        let mut walk = NameWalk {
-            complete: true,
-            ..NameWalk::default()
-        };
-        let deadline = std::time::Instant::now() + GIT_READ_TIMEOUT;
-        let mut reader = BufReader::new(stdout);
-        let mut token = Vec::new();
-        // The commit whose names come next, whether it's a merge, and its
-        // version of the directory, once that's needed.
-        let mut current: Option<(Oid, bool)> = None;
-        let mut directory: Option<Option<Tree<'_>>> = None;
-        let mut read_commits = 0;
-        loop {
-            if std::time::Instant::now() > deadline {
-                walk.complete = false;
-                break;
-            }
-            token.clear();
-            let mut limited = std::io::Read::take(&mut reader, (MAX_WALK_RECORD_BYTES + 1) as u64);
-            if limited.read_until(0, &mut token)? == 0 {
-                break;
-            }
-            if token.len() > MAX_WALK_RECORD_BYTES {
-                walk.complete = false;
-                break;
-            }
-            if token.last() == Some(&0) {
-                token.pop();
-            }
-            let t = token.strip_prefix(b"\n").unwrap_or(&token);
-            if let Some(header) = t.strip_prefix(b"\x01") {
-                if !files_pending(pending) {
-                    break;
-                }
-                if max_commits == Some(read_commits) {
-                    walk.complete = false;
-                    break;
-                }
-                read_commits += 1;
-                current = header.iter().position(|&b| b == 0x1f).and_then(|i| {
-                    let is_merge = header[..i].contains(&b' ');
-                    Some((Oid::from_str(std::str::from_utf8(&header[i + 1..]).ok()?).ok()?, is_merge))
-                });
-                directory = None;
-                continue;
-            }
-            let Some((c, is_merge)) = current else { continue };
-            let changed = String::from_utf8_lossy(t);
-            let Some(name) = changed
-                .strip_prefix(prefix.as_str())
-                .and_then(|rest| rest.split('/').next())
-            else {
-                continue;
-            };
-            if !walk.touched.contains(name) {
-                walk.touched.insert(name.to_owned());
-            }
-            if let Some((target, _)) = pending.get(name)
-                && let Some(tree) = directory.get_or_insert_with(|| self.subtree(c, path).ok().flatten())
-                && tree.get_name(name).is_some_and(|e| e.id() == *target)
-            {
-                pending.remove(name);
-                if is_merge {
-                    walk.recheck.push(name.to_owned());
-                }
-                walk.found.insert(name.to_owned(), c);
-            }
-        }
-        // Stop git early if we have what we need (or timed out).
-        guard.kill();
-        Ok(walk)
-    }
-
-    /// `git log -1 -- <path>/<name>` for each name, eight at a time.
-    fn lookup_paths(&self, commit: Oid, path: &str, names: &[String]) -> Result<Vec<(String, Oid)>> {
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let git_dir = self.repo.path();
-        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
-        let lookups = std::thread::scope(|scope| {
-            let workers: Vec<_> = names
-                .chunks(names.len().div_ceil(8))
-                .map(|names| {
-                    let prefix = &prefix;
-                    scope.spawn(move || {
-                        names
-                            .iter()
-                            .map(|n| {
-                                let latest = git_log(git_dir, commit, &format!("{prefix}{n}"), None, 0, 1)?;
-                                Ok(latest.into_iter().next().map(|c| (n.clone(), c)))
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| w.join().unwrap_or_else(|_| Err(Error::Other("lookup thread panicked".into()))))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        Ok(lookups.into_iter().flatten().flatten().collect())
-    }
-
-
-    /// The names of all branches and tags with what they point at (a
-    /// commit, or a tag object), read from the refs alone: no object is
-    /// loaded. Cheap enough for every page, and it changes exactly when
-    /// [`ref_names`](Self::ref_names) does, so it serves as the key to
-    /// cache that under.
-    pub fn ref_targets(&self) -> Result<Vec<(String, Oid)>> {
-        let mut out = Vec::new();
-        for glob in ["refs/heads/*", "refs/tags/*"] {
-            for r in self.repo.references_glob(glob)? {
-                let r = r?;
-                // A ref that names another ref: what that one points at.
-                if let Some(target) = r.target().or_else(|| r.resolve().ok()?.target()) {
-                    out.push((String::from_utf8_lossy(r.name_bytes()).into_owned(), target));
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
-    /// Branch and tag names, newest commit first, for choosing between
-    /// them. Reads every ref's commit to order them: 15 ms for a thousand
-    /// tags, so callers showing this on every page keep it (see
-    /// [`ref_targets`](Self::ref_targets)).
-    pub fn ref_names(&self) -> Result<RefNames> {
-        let names = |refs: Vec<RefInfo>| refs.into_iter().map(|r| r.name).collect();
-        Ok(RefNames { branches: names(self.branches()?), tags: names(self.tags()?) })
-    }
-
-    pub fn branches(&self) -> Result<Vec<RefInfo>> {
-        self.refs("refs/heads/*")
-    }
-
-    pub fn tags(&self) -> Result<Vec<RefInfo>> {
-        self.refs("refs/tags/*")
-    }
-
-    /// References under `glob`, newest commit first.
-    fn refs(&self, glob: &str) -> Result<Vec<RefInfo>> {
-        let mut out = Vec::new();
-        // Many can point at the same commit.
-        let mut read: HashMap<Oid, Option<CommitSummary>> = HashMap::new();
-        for r in self.repo.references_glob(glob)? {
-            let r = r?;
-            let summary = || r.peel_to_commit().ok().map(|c| summarize(&c));
-            let commit = match r.target() {
-                Some(target) => read.entry(target).or_insert_with(summary).clone(),
-                None => summary(),
-            };
-            // Not e.g. a tag pointing at a tree.
-            if let Some(commit) = commit {
-                out.push(RefInfo { name: String::from_utf8_lossy(r.shorthand_bytes()).into_owned(), commit });
-            }
-        }
-        out.sort_by_key(|r| std::cmp::Reverse(r.commit.author.time));
-        Ok(out)
+    /// The branches called `names` (or, if they're `tags`, the tags) with
+    /// their commits. Those that are gone are left out.
+    pub fn refs_called(&self, names: &[String], tags: bool) -> Vec<RefInfo> {
+        let kind = if tags { "tags" } else { "heads" };
+        let commit = |name: &String| self.repo.find_reference(&format!("refs/{kind}/{name}")).ok()?.peel_to_commit().ok();
+        names.iter().filter_map(|name| Some(RefInfo { name: name.clone(), commit: summarize(&commit(name)?) })).collect()
     }
 }
 
@@ -975,9 +700,9 @@ pub(crate) mod tests {
         shown(&repo.log(id, "", 0, 1).unwrap()[0]);
         shown(&repo.log(id, "a.txt", 0, 1).unwrap()[0]);
         shown(&repo.log_from(id, "", 0, 1, 0).unwrap()[0]);
-        shown(&repo.branches().unwrap()[0].commit);
-        let (found, complete) = repo.last_commits(id, "", 10).unwrap();
-        assert!(complete);
+        shown(&repo.refs_called(&["main".to_owned()], false)[0].commit);
+        let effort = crate::Effort { commits: 10, lookups: 10, until: std::time::Instant::now() + GIT_READ_TIMEOUT };
+        let found = repo.last_commits(id, "", effort).unwrap().by_name;
         shown(&found["a.txt"]);
         shown(&found["dir"]);
         let blame = repo.blame(id, "a.txt", GIT_READ_TIMEOUT).unwrap().unwrap();
@@ -1036,6 +761,8 @@ pub(crate) mod tests {
         assert_eq!(repo.commit_stamps(mapped, None).unwrap()[1].email, "countess@example.com");
         let by = |repo: &GitRepo, tip, email| repo.log_by(tip, "", email, 0, 10).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(by(&repo, mapped, "countess@example.com"), [mapped, first]);
+        // Links have the address that's in the commit.
+        assert_eq!(by(&repo, mapped, "ada@example.com"), [mapped, first]);
         assert_eq!(by(&repo, first, "ada@example.com"), [first]);
         // A huge one isn't used.
         s.write(".mailmap", &"Ada Lovelace <countess@example.com> <ada@example.com>\n".repeat(10_000));
@@ -1085,116 +812,6 @@ pub(crate) mod tests {
         assert!(repo.resolve_rev_path(&format!("main/{}", "a/".repeat(70))).is_none(), "deep path");
         assert!(repo.resolve_rev_path("nope/src").is_none());
         assert!(repo.resolve_rev("HEAD~0").is_none());
-    }
-
-    #[test]
-    fn last_commits_per_entry() {
-        let s = Scratch::new();
-        s.write("a.txt", "1");
-        s.write("dir/b.txt", "1");
-        let c1 = s.commit("add a and b");
-        s.write("a.txt", "2");
-        let c2 = s.commit("change a");
-        s.write("c.txt", "1");
-        let c3 = s.commit("add c");
-
-        let repo = s.open();
-        let (found, complete) = repo.last_commits(c3, "", 100).unwrap();
-        assert!(complete);
-        assert_eq!(found["a.txt"].id, c2);
-        assert_eq!(found["dir"].id, c1);
-        assert_eq!(found["c.txt"].id, c3);
-
-        let (found, _) = repo.last_commits(c3, "dir", 100).unwrap();
-        assert_eq!(found["b.txt"].id, c1);
-    }
-
-    #[test]
-    fn last_commits_ignores_discarded_side_of_merge() {
-        let s = Scratch::new();
-        s.write("f.txt", "base");
-        s.commit("base");
-        s.git(&["checkout", "-q", "-b", "side"]);
-        s.write("f.txt", "side");
-        s.commit("side change");
-        s.git(&["checkout", "-q", "main"]);
-        s.write("f.txt", "main");
-        let main_change = s.commit("main change");
-        // Newer side commit, but the merge keeps main's version of f.txt.
-        s.git(&["checkout", "-q", "side"]);
-        s.write("g.txt", "x");
-        s.commit("side again");
-        s.git(&["checkout", "-q", "main"]);
-        s.git(&["merge", "-q", "-s", "ours", "side", "-m", "merge"]);
-        let head = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
-
-        let (found, _) = s.open().last_commits(head, "", 100).unwrap();
-        assert_eq!(found["f.txt"].id, main_change);
-    }
-
-    #[test]
-    fn directory_changed_on_both_sides_of_a_merge() {
-        let s = Scratch::new();
-        s.write("dir/a", "1");
-        s.write("dir/b", "1");
-        s.commit("base");
-        s.git(&["checkout", "-q", "-b", "side"]);
-        s.write("dir/b", "side");
-        s.commit("side changes b");
-        s.git(&["checkout", "-q", "main"]);
-        s.write("dir/a", "main");
-        s.commit("main changes a");
-        s.git(&["merge", "-q", "--no-edit", "side"]);
-        let head = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
-        let expected = Oid::from_str(&s.git(&["log", "-1", "--format=%H", "--", "dir"])).unwrap();
-
-        let (found, complete) = s.open().last_commits(head, "", 100).unwrap();
-        assert!(complete);
-        // Neither branch's commit alone produced the current `dir`; the merge did.
-        assert_eq!(found["dir"].id, expected);
-        assert_eq!(expected, head);
-    }
-
-    #[test]
-    fn incremental_last_commits_match_full_computation() {
-        let s = Scratch::new();
-        s.write("a.txt", "1");
-        s.write("b.txt", "1");
-        s.write("dir/x", "1");
-        s.commit("base");
-        s.write("b.txt", "2");
-        let base = s.commit("change b");
-        let repo = s.open();
-        let (old, _) = repo.last_commits(base, "", 100).unwrap();
-        let old_ids: HashMap<String, Oid> = old.iter().map(|(k, v)| (k.clone(), v.id)).collect();
-
-        // New commits: change a file, a directory, add an entry; also a
-        // change that is reverted (content equal to base, but touched).
-        s.write("a.txt", "2");
-        s.commit("change a");
-        s.write("dir/y", "1");
-        s.write("new.txt", "1");
-        s.commit("add dir/y and new.txt");
-        s.write("b.txt", "3");
-        s.commit("change b again");
-        s.write("b.txt", "2");
-        let head = s.commit("revert b");
-        let repo = s.open();
-
-        let incremental = repo.last_commits_since(head, "", base, &old_ids, 100).unwrap().unwrap();
-        let (full, _) = repo.last_commits(head, "", 100).unwrap();
-        let ids = |m: &HashMap<String, CommitSummary>| {
-            let mut v: Vec<(String, Oid)> = m.iter().map(|(k, c)| (k.clone(), c.id)).collect();
-            v.sort();
-            v
-        };
-        assert_eq!(ids(&incremental), ids(&full));
-        assert_eq!(full["b.txt"].summary, "revert b");
-
-        // Same commit: everything is reused. Unrelated base: not usable.
-        assert_eq!(repo.last_commits_since(base, "", base, &old_ids, 100).unwrap().unwrap().len(), 3);
-        assert!(repo.last_commits_since(base, "", head, &old_ids, 100).unwrap().is_none());
-        assert!(repo.last_commits_since(head, "", base, &old_ids, 2).unwrap().is_none());
     }
 
     #[test]
@@ -1248,36 +865,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ref_names_and_targets() {
-        let s = Scratch::new();
-        s.write("a", "1");
-        let first = s.commit("first");
-        s.git(&["tag", "v1"]);
-        s.git(&["tag", "-a", "v2", "-m", "annotated"]);
-        s.write("a", "2");
-        let second = s.commit("second");
-        s.git(&["branch", "old", &first.to_string()]);
-        let repo = s.open();
-        let names = repo.ref_names().unwrap();
-        assert_eq!(names.branches, ["main", "old"], "newest commit first");
-        assert_eq!(names.tags.len(), 2);
-        let targets = repo.ref_targets().unwrap();
-        let of = |name: &str| targets.iter().find(|(n, _)| n == name).map(|(_, id)| *id);
-        assert_eq!(of("refs/heads/main"), Some(second));
-        assert_eq!(of("refs/tags/v1"), Some(first));
-        assert!(of("refs/tags/v2").is_some_and(|id| id != first), "the tag object, not its commit");
-        // They change when a ref moves, and only then.
-        assert_eq!(targets, repo.ref_targets().unwrap());
-        s.git(&["branch", "-f", "old", &second.to_string()]);
-        assert_ne!(targets, s.open().ref_targets().unwrap());
-        // A branch that names another one counts too.
-        s.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/old"]);
-        let with_alias = s.open().ref_targets().unwrap();
-        assert!(with_alias.contains(&("refs/heads/alias".to_owned(), second)), "{with_alias:?}");
-        assert_eq!(s.open().ref_names().unwrap().branches.len(), 3);
-    }
-
-    #[test]
     fn equal_timestamps_keep_children_before_parents() {
         let s = Scratch::new();
         s.write("a.txt", "1");
@@ -1291,12 +878,6 @@ pub(crate) mod tests {
         let ids: Vec<Oid> = repo.log(c3, "", 0, 10).unwrap().iter().map(|c| c.id).collect();
         assert_eq!(ids, [c3, c2, c1]);
         assert_eq!(repo.log(c3, "a.txt", 0, 1).unwrap()[0].id, c2);
-        assert_eq!(repo.last_commits(c3, "", 100).unwrap().0["a.txt"].id, c2);
-
-        // A budget too small to reach the first commit leaves entries out.
-        let (partial, complete) = repo.last_commits(c3, "", 1).unwrap();
-        assert!(!complete);
-        assert!(!partial.contains_key("a.txt"));
     }
 
     #[test]
@@ -1313,21 +894,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tree_sorting_and_default_branch() {
+    fn folder_lists_and_default_branch() {
         let s = Scratch::new();
         s.write("Zeta.txt", "");
         s.write("alpha.txt", "");
         s.write("src/x.rs", "");
+        s.write("Docs/x.md", "");
         let c = s.commit("files");
         let repo = s.open();
-        let names: Vec<String> = repo.tree(c, "").unwrap().unwrap().into_iter().map(|e| e.name).collect();
-        assert_eq!(names, ["src", "alpha.txt", "Zeta.txt"]);
-        assert!(repo.tree(c, "alpha.txt").unwrap().is_none());
+        let names = |entries: Vec<TreeEntry>| entries.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        let list = |skip, take| {
+            let (entries, all) = repo.list(c, "", skip, take).unwrap().unwrap();
+            assert_eq!(all, 4);
+            names(entries)
+        };
+        assert_eq!(list(0, 100), ["Docs", "src", "alpha.txt", "Zeta.txt"]);
+        assert_eq!(list(1, 2), ["src", "alpha.txt"]);
+        assert!(list(4, 10).is_empty());
+        assert!(repo.list(c, "alpha.txt", 0, 1).unwrap().is_none() && repo.list(c, "none", 0, 1).unwrap().is_none());
+        let found = |path, max| names(repo.find_entries(c, path, max, |name, kind| name.contains('a') && kind == EntryKind::File).unwrap());
+        assert_eq!(found("", 10), ["alpha.txt", "Zeta.txt"]);
+        assert_eq!(found("", 1), ["Zeta.txt"], "the first in git's order");
+        assert!(found("none", 1).is_empty());
         assert_eq!(repo.default_branch().unwrap().as_deref(), Some("main"));
         assert_eq!(repo.blob(c, "src/x.rs", 10).unwrap().unwrap().data, b"");
         // Sizes come from object headers; files over the limit aren't read.
         let info = repo.blob_info(c, "alpha.txt").unwrap().unwrap();
         assert_eq!((info.size, repo.read_blob(info.id).unwrap().data.len()), (0, 0));
         assert!(repo.blob_info(c, "src").unwrap().is_none() && repo.blob_info(c, "nope").unwrap().is_none());
+
+        // Too many to sort: folders first, each kind in git's order.
+        let mut tree = repo.repo.treebuilder(Some(&repo.repo.find_commit(c).unwrap().tree().unwrap())).unwrap();
+        let blob = repo.repo.blob(b"").unwrap();
+        for i in 0..MAX_SORTED {
+            tree.insert(format!("{i:05}"), blob, 0o100644).unwrap();
+        }
+        tree.insert("n".repeat(5000), blob, 0o100644).unwrap();
+        let tree = repo.repo.find_tree(tree.write().unwrap()).unwrap();
+        let who = git2::Signature::now("Ada", "ada@example.com").unwrap();
+        let many = repo.repo.commit(None, &who, &who, "many", &tree, &[]).unwrap();
+        let (start, all) = repo.list(many, "", 0, 4).unwrap().unwrap();
+        assert_eq!((names(start), all), (["Docs", "src", "00000", "00001"].map(str::to_owned).into(), MAX_SORTED + 5));
+        let (end, _) = repo.list(many, "", MAX_SORTED + 2, 1000).unwrap().unwrap();
+        assert_eq!(names(end), ["Zeta.txt", "alpha.txt", &format!("{}…", "n".repeat(MAX_ENTRY_NAME))]);
     }
 }

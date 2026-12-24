@@ -24,7 +24,7 @@
               <a class="blame-summary" href="{{ h.url }}" title="{{ h.summary }}">{{ h.summary }}</a>
               {% if let Some(u) = h.prior_url %}<a class="blame-prior" href="{{ u }}" rel="nofollow" title="Blame before this commit" aria-label="Blame before this commit"></a>{% endif %}
             </div>
-            <div class="muted small blame-meta"><a class="mono" href="{{ h.url }}">{{ h.short }}</a> · <a class="author-link" href="{{ h.author_url }}" title="Commits by {{ h.author }}">{{ h.author }}</a> · <time title="{{ h.when_full }}">{{ h.when }}</time></div>
+            <div class="muted small blame-meta"><a class="mono" href="{{ h.url }}">{{ h.short }}</a> · <a class="author-link" href="{{ h.author_url }}" rel="nofollow" title="Commits by {{ h.author }}">{{ h.author }}</a> · <time title="{{ h.when_full }}">{{ h.when }}</time></div>
           </td>
           {% else if row.uncovered %}
           <td class="blame-info"></td>

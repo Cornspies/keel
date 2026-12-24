@@ -8,6 +8,7 @@ use std::time::Duration;
 use git2::{ObjectType, Oid};
 
 use crate::read::short;
+use crate::trees::MAX_FOLDER;
 use crate::{Error, GitRepo, Result};
 
 /// A repository of its own in the one that something comes into, with that
@@ -96,7 +97,8 @@ impl Drop for Incoming {
 /// The largest commits and annotated tags that may come in. Whatever reads
 /// one, keel or git, has all of it in memory, for each list and each page
 /// that shows it, and git has no limit: a message of a gigabyte is a few
-/// megabytes to push.
+/// megabytes to push. The same goes for the lists of files in folders
+/// ([`MAX_FOLDER`]).
 const MAX_COMMIT: usize = 4 << 20;
 
 /// Checks what came into the quarantine whose objects are in the folder
@@ -109,16 +111,18 @@ pub fn check_objects(objects: &Path) -> Result<()> {
     odb.add_disk_alternate(&objects.to_string_lossy())?;
     let check = |id: Oid| {
         let (size, kind) = odb.read_header(id)?;
-        let what = match kind {
-            ObjectType::Commit => "commit",
-            ObjectType::Tag => "tag",
+        let (what, takes, most) = match kind {
+            ObjectType::Commit => ("commit", "takes", MAX_COMMIT),
+            ObjectType::Tag => ("tag", "takes", MAX_COMMIT),
+            ObjectType::Tree => ("folder", "has too many files: listing them takes", MAX_FOLDER),
             _ => return Ok(()),
         };
-        if size <= MAX_COMMIT {
+        if size <= most {
             return Ok(());
         }
-        let (has, most) = (size.div_ceil(1 << 20), MAX_COMMIT >> 20);
-        Err(Error::Refused(format!("the {what} {} takes {has} MiB, and commits and tags can have at most {most} MiB", short(id))))
+        let these = if kind == ObjectType::Tree { "such lists" } else { "commits and tags" };
+        let (has, most) = (size.div_ceil(1 << 20), most >> 20);
+        Err(Error::Refused(format!("the {what} {} {takes} {has} MiB, and {these} can have at most {most} MiB", short(id))))
     };
     let mut checked = Ok(());
     let listed = odb.foreach(|id| {
@@ -159,12 +163,22 @@ pub(crate) const UNIQUE_PREFIX: &str = "incoming-";
 /// fetch would, which takes any amount of memory for files that compress
 /// well.
 pub fn copy_commits(from: &Path, into: &Path, tip: Oid, known: &[Oid], max_bytes: Option<u64>, limit: Duration) -> Result<u64> {
-    let incoming = Incoming::unique(into, &[from])?;
-    let repo = GitRepo::open(into)?;
-    let mut have: Vec<Oid> = repo.refs_snapshot()?.into_values().chain(known.iter().copied()).collect();
+    let mut have: Vec<Oid> = GitRepo::open(into)?.refs_snapshot()?.into_values().chain(known.iter().copied()).collect();
     have.sort_unstable();
     have.dedup();
-    let mut revs = format!("{tip}\n");
+    let bytes = copy_objects(from, into, &[tip], &have, max_bytes, limit)?;
+    GitRepo::open(into)?.repo.find_commit(tip)?;
+    Ok(bytes)
+}
+
+/// [`copy_commits`], for any objects `wanted` (commits or folders) except
+/// for what's part of the commits `have`.
+pub(crate) fn copy_objects(from: &Path, into: &Path, wanted: &[Oid], have: &[Oid], max_bytes: Option<u64>, limit: Duration) -> Result<u64> {
+    let incoming = Incoming::unique(into, &[from])?;
+    let mut revs = String::new();
+    for id in wanted {
+        revs.push_str(&format!("{id}\n"));
+    }
     for id in have {
         revs.push_str(&format!("^{id}\n"));
     }
@@ -194,7 +208,6 @@ pub fn copy_commits(from: &Path, into: &Path, tip: Oid, known: &[Oid], max_bytes
         return Err(too_large(max));
     }
     incoming.move_objects(into, &objects)?;
-    GitRepo::open(into)?.repo.find_commit(tip)?;
     Ok(bytes)
 }
 
@@ -255,6 +268,20 @@ mod tests {
         s.git(&["tag", "-d", "too-large"]);
         s.git(&["commit", "-q", "--allow-empty", "-F", ".git/message"]);
         assert!(check(false).unwrap_err().to_string().starts_with("the commit "));
+        s.git(&["reset", "-q", "--soft", "HEAD~"]);
+        // A folder with half a million files.
+        check(false).unwrap();
+        let mut data = Vec::new();
+        for i in 0..MAX_FOLDER / 28 {
+            data.extend_from_slice(format!("100644 {i:07}\0").as_bytes());
+            data.extend_from_slice(&[0x12; 20]);
+        }
+        std::fs::write(s.dir.path().join(".git/folder"), data).unwrap();
+        let folder = s.git(&["hash-object", "-t", "tree", "-w", "--literally", ".git/folder"]);
+        let commit = s.git(&["commit-tree", "-m", "many", &folder]);
+        let refused = check_objects(&s.dir.path().join(".git/objects")).unwrap_err().to_string();
+        assert_eq!(refused, format!("the folder {} has too many files: listing them takes 20 MiB, and such lists can have at most 16 MiB", &folder[..10]));
+        assert!(!commit.is_empty());
         // Nothing came in.
         check_objects(&s.dir.path().join("nothing")).unwrap();
     }

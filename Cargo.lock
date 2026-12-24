@@ -2306,6 +2306,7 @@ dependencies = [
  "encoding_rs",
  "git2",
  "libc",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

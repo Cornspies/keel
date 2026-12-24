@@ -8,6 +8,7 @@
 //! Anyone who can read the repository can read its wiki; people with write
 //! access can change it.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use keel_git::{CommitSummary, GitRepo, Identity, Oid, RefChange};
@@ -22,6 +23,12 @@ const WIKI_BRANCH: &str = "main";
 const MAX_TITLE: usize = 100;
 /// The largest file shown as a page.
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// How many files and folders are looked at for pages, those at the top
+/// level first. (Every page shows a list of all of them.)
+const MAX_FILES: usize = 20_000;
+/// How many changed pages the activity feed and webhooks are told about.
+const FEED_PAGES: usize = 3;
+const HOOK_PAGES: usize = 300;
 /// Extensions of page files, the first for new pages.
 const EXTENSIONS: [&str; 2] = [".md", ".markdown"];
 /// Pages shown around every page.
@@ -81,8 +88,8 @@ fn name_of(path: &str) -> Option<&str> {
 
 /// All pages in the wiki at `commit`, by title (`Home` first).
 fn pages_at(g: &GitRepo, commit: Oid) -> keel_git::Result<Vec<WikiPage>> {
-    let mut pages: Vec<WikiPage> = g
-        .files(commit)?
+    let (files, _all) = g.files(commit, MAX_FILES)?;
+    let mut pages: Vec<WikiPage> = files
         .into_iter()
         .filter_map(|f| Some(WikiPage { name: name_of(&f.path)?.to_owned(), path: f.path }))
         .collect();
@@ -404,13 +411,15 @@ impl Core {
             .map(|c| json!({ "name": c.name, "action": c.action.as_str() }))
             .collect();
         if actor.is_some() && !pages.is_empty() {
-            self.add_event(repo.id, actor, "wiki", EventTarget::default(), json!({ "pages": pages })).await?;
+            let data = json!({ "count": pages.len(), "pages": pages.iter().take(FEED_PAGES).collect::<Vec<_>>() });
+            self.add_event(repo.id, actor, "wiki", EventTarget::default(), data).await?;
         }
         // GitHub's `gollum` event, which knows created and edited pages.
         let url = format!("{}/{}/{}/wiki", self.config.base_url, repo.owner, repo.name);
         let pages: Vec<Value> = changes
             .iter()
             .filter(|c| c.action != WikiAction::Deleted)
+            .take(HOOK_PAGES)
             .map(|c| {
                 json!({
                     "page_name": c.name,
@@ -469,7 +478,7 @@ impl Core {
     }
 
     /// Handles what a push to the wiki of `repo` changed.
-    pub(crate) async fn after_wiki_push(&self, repo: &Repo, pusher: Option<i64>, changes: Vec<RefChange>) -> Result<()> {
+    pub(crate) async fn after_wiki_push(&self, repo: &Repo, pusher: Option<i64>, changes: Vec<RefChange>) {
         let pages = self
             .wiki_git(repo.id, move |g| {
                 let Some((branch, _)) = wiki_tip(g)? else { return Ok(Vec::new()) };
@@ -479,9 +488,12 @@ impl Core {
                     _ => Ok(Vec::new()),
                 }
             })
-            .await?;
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(repo = repo.id, "looking for the pages a push to the wiki changed failed: {e}");
+                Vec::new()
+            });
         self.after_wiki_change(repo, pusher, pages).await;
-        Ok(())
     }
 }
 
@@ -491,23 +503,24 @@ fn wiki_tip(g: &GitRepo) -> keel_git::Result<Option<(String, Oid)>> {
     Ok(g.branch_tip(&branch).map(|tip| (branch, tip)))
 }
 
-/// Pages a push that moved the wiki's branch from `old` to `tip` changed.
+/// Pages a push that moved the wiki's branch from `old` to `tip` changed;
+/// none if there are more changes than pages are looked for in.
 fn page_changes(g: &GitRepo, old: Option<Oid>, tip: Oid) -> keel_git::Result<Vec<WikiChange>> {
     let mut out = Vec::new();
     match old {
         None => {
-            for f in g.files(tip)? {
+            for f in g.files(tip, MAX_FILES)?.0 {
                 if let Some(name) = name_of(&f.path) {
                     out.push(WikiChange { name: name.to_owned(), action: WikiAction::Created, commit: tip });
                 }
             }
         }
         Some(old) => {
-            let old_pages = pages_at(g, old)?;
-            let diff = g.changed_files(old, tip)?;
+            let Some(diff) = g.changed_files(old, tip, MAX_FILES)? else { return Ok(out) };
+            let before: HashSet<String> = pages_at(g, old)?.into_iter().map(|p| p.name.to_ascii_lowercase()).collect();
             for f in diff.changed {
                 if let Some(name) = name_of(&f.path) {
-                    let action = if find_page(&old_pages, name).is_some() { WikiAction::Edited } else { WikiAction::Created };
+                    let action = if before.contains(&name.to_ascii_lowercase()) { WikiAction::Edited } else { WikiAction::Created };
                     out.push(WikiChange { name: name.to_owned(), action, commit: tip });
                 }
             }
@@ -608,6 +621,40 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the wiki is still there");
+    }
+
+    #[tokio::test]
+    async fn many_pages() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.ensure_wiki(repo.id).await.unwrap();
+        let g = GitRepo::open(&core.wiki_path(repo.id)).unwrap();
+        let who = Identity::new("ada", "ada@example.com");
+        let commit = |tip: Option<Oid>, files: &[(String, Option<&'static str>)]| {
+            let files: Vec<(&str, Option<&[u8]>)> = files.iter().map(|(p, t)| (p.as_str(), t.map(str::as_bytes))).collect();
+            g.commit_files(WIKI_BRANCH, tip, &files, "Pages", &who).unwrap()
+        };
+        let pages: Vec<_> = (0..HOOK_PAGES + 10).map(|i| (format!("Page-{i:03}.md"), Some("text"))).collect();
+        let first = commit(None, &pages);
+        let changes = page_changes(&g, None, first).unwrap();
+        assert_eq!(changes.len(), pages.len());
+        assert!(changes.iter().all(|c| c.action == WikiAction::Created));
+        let second = [("page-001.md", Some("other case")), ("Page-002.md", None), ("New.md", Some("new")), ("image.png", Some(""))];
+        let second = commit(Some(first), &second.map(|(p, t)| (p.to_owned(), t)));
+        let found: Vec<_> = page_changes(&g, Some(first), second).unwrap().into_iter().map(|c| (c.name, c.action)).collect();
+        assert_eq!(found, [
+            ("New".to_owned(), WikiAction::Created),
+            ("Page-002".to_owned(), WikiAction::Deleted),
+            ("page-001".to_owned(), WikiAction::Edited),
+        ]);
+
+        // The feed says how many there are, and has the first ones.
+        core.after_wiki_change(&repo, Some(ada.id), changes).await;
+        let feed = core.feed(&ada, None, 50).await.unwrap();
+        let details = feed.iter().find(|e| e.kind == "wiki").unwrap().details();
+        assert_eq!(details["count"], pages.len());
+        assert_eq!(details["pages"].as_array().unwrap().len(), FEED_PAGES);
     }
 
     #[tokio::test]

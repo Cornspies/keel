@@ -1716,6 +1716,63 @@ sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10
     WHERE (SELECT count(*) FROM labels WHERE repo_id = $LONG_REPO) + i <= 1000"
 check "a repository can have 1000 labels" contains "$(curl -s -b "$T/ada" -H "$O" -d name=another -d color=blue -d description= "$B/ada/long/labels")" "at most 1000 labels"
 
+echo "== many files, folders without end, and many branches"
+check "create a repository" is "$(post "$T/ada" /new name=many)" 303
+MANYW=$T/many
+MANY="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/many.git"
+git init -q -b main "$MANYW" && mkdir "$MANYW/files"
+for i in $(seq 1001 2500); do echo needle >"$MANYW/files/$i"; done
+echo "Permission is hereby granted, free of charge. The above copyright notice and this permission notice shall be included." >"$MANYW/LICENSE-MIT"
+printf 'Apache License\nVersion 2.0\n' >"$MANYW/LICENSE-APACHE"
+git -C "$MANYW" add -A && git -C "$MANYW" commit -qm files && git -C "$MANYW" push -q "$MANY" main
+page() { curl -s -m 20 "$B/ada/many$1"; }                 # page <path>
+rows() { page "$1" | grep -c '<tr data-name='; }          # rows <path>: the files and folders it lists
+check "a folder with 1500 files has two pages" is "$(rows /tree/main/files) $(rows "/tree/main/files?page=2")" "1000 500"
+check "which lead to each other" contains "$(page /tree/main/files)" 'files?page=2">Next'
+check "and there are no more" is "$(status "$B/ada/many/tree/main/files?page=3")" 404
+check "beside a file is what there's room for" contains "$(page /blob/main/files/2500)" 'href="/ada/many/tree/main/files">[0-9]* more…'
+check "with the file itself" contains "$(page /blob/main/files/2500)" 'files/2500" aria-current="page"'
+check "opening the folder shows more" is "$(page /tree-list/main/files | field '["more"]')" 500
+FILES=$API/repos/ada/many/contents/files
+check "the API has pages, too" is "$(curl -s "$FILES" | field '[999]["name"]') $(curl -s "$FILES?page=2" | field '[499]["name"]')" "2000 2500"
+check "linked as in other lists" contains "$(curl -s -D - -o /dev/null "$FILES")" 'page=2>; rel="next"'
+check "as small as one likes" is "$(curl -s "$FILES?per_page=2&page=2" | field '[1]["name"]')" 1004
+check "both licenses are named" contains "$(page "")" 'LICENSE-MIT">MIT</a>, <a href="/ada/many/blob/main/LICENSE-APACHE">Apache-2.0</a> licenses'
+
+# Each folder has the one below it ten times: a few objects, and a billion
+# files.
+ITEM="100644 blob $(git -C "$MANYW" rev-parse HEAD:files/1001)"
+for _ in $(seq 1 9); do
+    ITEM="040000 tree $(for i in $(seq 0 9); do printf '%s\tf%s\n' "$ITEM" "$i"; done | git -C "$MANYW" mktree)"
+done
+ENDLESS=$(git -C "$MANYW" commit-tree -p main -m endless "${ITEM##* }")
+check "push folders with a billion files" timeout 20 git -C "$MANYW" push -q "$MANY" "$ENDLESS:refs/heads/endless"
+check "their pages work" is "$(rows /tree/endless) $(rows /tree/endless/f1/f2/f3) $(rows /tree/endless/f1/f2/f3/f4/f5/f6/f7/f8)" "10 10 10"
+check "with their last commits" is "$(page "/last-commits/$ENDLESS/f1" | field '["f9"]["summary"]')" endless
+check "the commit shows the first files" contains "$(page "/commit/$ENDLESS" | tr -d '\n')" "300 changed files.*left out because the change is very large"
+check "so does a comparison" contains "$(page /compare/main...endless | tr -d '\n')" "300 changed files.*left out because the change is very large"
+check "open a pull request" is "$(post "$T/ada" /ada/many/pulls title=Endless head=endless base=main)" 303
+check "it shows them, too" contains "$(page /pull/1/files | tr -d '\n')" "300 changed files.*left out because the change is very large"
+check "a search finds the first ones" contains "$(page "/search?q=needle&ref=endless")" "Showing the first 50 files matching .*needle.* in .*endless"
+check "there's no archive of them" contains "$(page /archive/endless.tar.gz)" "There are too many files for an archive"
+git -C "$MANYW" push -q "$MANY" "$ENDLESS:main"
+check "as the default branch, there's a front page" is "$(rows "") $(status "$B/ada/many/graphs/contributors")" "10 200"
+indexed() { sqlite3 "$T/data/keel.db" "SELECT s.commit_id FROM search_index_state s JOIN repositories r ON r.id = s.repo_id WHERE r.name = 'many'"; }
+for _ in $(seq 1 100); do [ "$(indexed)" = "$ENDLESS is too large" ] && break; sleep 0.2; done
+check "but no search over all repositories" is "$(indexed)" "$ENDLESS is too large"
+seq 1 350000 | awk -v id="$(git -C "$MANYW" rev-parse "$ENDLESS~1:files/1001")" '{ printf "100644 blob %s\tfile-%015d\n", id, $1 }' | git -C "$MANYW" mktree >"$T/huge"
+HUGE=$(git -C "$MANYW" commit-tree -m huge "$(cat "$T/huge")")
+check "a folder with 350,000 long names is refused" contains "$(git -C "$MANYW" push "$MANY" "$HUGE:refs/heads/huge" 2>&1)" "has too many files: listing them takes 17 MiB, and such lists can have at most 16 MiB"
+
+for i in $(seq 1001 1250); do echo "create refs/heads/b$i main"; done | git -C "$MANYW" update-ref --stdin
+git -C "$MANYW" push -q "$MANY" "refs/heads/b*:refs/heads/b*"
+names() { page "$1" | grep -c '<a class="mono" href="/ada/many/tree/'; } # names <path>: the branches it lists
+check "252 branches have three pages" is "$(names /branches) $(names "/branches?page=2") $(names "/branches?page=3") $(status "$B/ada/many/branches?page=4")" "100 100 52 404"
+check "which say how many there are" contains "$(page /branches)" 'Branches <span class="count">252</span>'
+check "one can look for names" is "$(names "/branches?q=B120")" 10
+check "menus have some of them" contains "$(page "")" 'href="/ada/many/branches">All 252 branches…'
+check "the API has all" is "$(for i in 1 2 3; do curl -s "$API/repos/ada/many/branches?per_page=100&page=$i" | field '.__len__()'; done | paste -sd' ')" "100 100 52"
+
 echo "== what pushes may do, and what comes of them"
 # Pushes as git's client wouldn't: `raw_push <user> <mode>` makes the
 # updates it reads ("<old> <new> <ref>" a line) in ada/race, of objects that

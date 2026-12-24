@@ -5,7 +5,7 @@
     {% if !repo.topics.is_empty() %}<p class="topics">{% for t in repo.topics %}<a class="topic" href="/explore?topic={{ t }}">{{ t }}</a>{% endfor %}</p>{% endif %}
     <ul class="side-links">
       {% if s.readme %}<li><span class="side-icon side-icon-book" aria-hidden="true"></span><a href="#readme">Readme</a></li>{% endif %}
-      {% if let Some((name, url)) = s.license %}<li><span class="side-icon side-icon-law" aria-hidden="true"></span><a href="{{ url }}">{{ name }}</a></li>{% endif %}
+      {% if !s.licenses.is_empty() %}<li><span class="side-icon side-icon-law" aria-hidden="true"></span>{% for (name, url) in s.licenses %}{% if s.licenses.len() > 1 %}{% if !loop.first %}, {% endif %}<a href="{{ url }}">{{ name }}</a>{% if loop.last %} licenses{% endif %}{% else %}<a href="{{ url }}">{% if name.is_empty() %}License{% else %}{{ name }} license{% endif %}</a>{% endif %}{% endfor %}</li>{% endif %}
       <li><span class="side-icon side-icon-star" aria-hidden="true"></span><a href="/{{ repo.owner }}/{{ repo.name }}/stargazers"><strong>{{ repo.stars }}</strong> star{% if repo.stars != 1 %}s{% endif %}</a></li>
       <li><span class="side-icon side-icon-eye" aria-hidden="true"></span><span><strong>{{ repo.watchers }}</strong> watching</span></li>
       <li><span class="side-icon side-icon-fork" aria-hidden="true"></span><a href="/{{ repo.owner }}/{{ repo.name }}/forks"><strong>{{ repo.fork_count }}</strong> fork{% if repo.fork_count != 1 %}s{% endif %}</a></li>

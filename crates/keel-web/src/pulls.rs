@@ -18,7 +18,7 @@ use crate::issues::{
     load_issue,
 };
 use crate::render::{datetime, escape, relative_time};
-use crate::repo::{CommitView, RepoView, encode_path, load, with_git};
+use crate::repo::{CommitView, RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::{Renderer, Text};
 use crate::{AppError, AppState, Page};
@@ -172,20 +172,17 @@ pub async fn compare_index(
         .and_then(|h| related.iter().find(|r| full_name(r) == h))
         .unwrap_or(&repo)
         .clone();
-    let (default, branches) = with_git(&state, &repo, |g| {
-        Ok((g.default_branch()?.unwrap_or_default(), g.branches()?))
+    let st = state.clone();
+    let (default, names) = with_git(&state, &repo, move |g| {
+        Ok((g.default_branch()?.unwrap_or_default(), ref_names(&st, g)?))
     })
     .await?;
-    let base = q.base.filter(|b| branches.iter().any(|x| x.name == *b)).unwrap_or_else(|| default.clone());
+    let base = q.base.filter(|b| names.branches.contains(b)).unwrap_or_else(|| default.clone());
     let head = match q.head {
         Some(h) => h,
         // Default head: the most recently updated other branch here, or
         // the default branch of a fork.
-        None if head_repo.id == repo.id => branches
-            .iter()
-            .find(|b| b.name != base)
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| base.clone()),
+        None if head_repo.id == repo.id => names.branches.iter().find(|b| **b != base).cloned().unwrap_or_else(|| base.clone()),
         None => with_git(&state, &head_repo, |g| Ok(g.default_branch()?.unwrap_or_default())).await?,
     };
     Ok(Redirect::to(&format!(
@@ -232,12 +229,12 @@ async fn compare_page(
     let (head_repo, head) = resolve_head(&related, &head_label).ok_or(AppError::NotFound)?;
     let (b, st) = (base.clone(), state.clone());
     let (default, branches, base_tip) = with_git(state, repo, move |g| {
-        Ok((g.default_branch()?.unwrap_or_default(), crate::repo::ref_names(&st, g)?.branches.clone(), g.branch_tip(&b)))
+        Ok((g.default_branch()?.unwrap_or_default(), choices(&ref_names(&st, g)?.branches, &b), g.branch_tip(&b)))
     })
     .await?;
     let (h, st) = (head.clone(), state.clone());
     let (head_branches, head_tip) = with_git(state, &head_repo, move |g| {
-        Ok((crate::repo::ref_names(&st, g)?.branches.clone(), g.branch_tip(&h)))
+        Ok((choices(&ref_names(&st, g)?.branches, &h), g.branch_tip(&h)))
     })
     .await?;
 

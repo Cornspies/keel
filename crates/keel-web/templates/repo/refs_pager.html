@@ -1,0 +1,6 @@
+{% if list.previous_url.is_some() || list.next_url.is_some() %}
+<div class="pager">
+  {% if let Some(u) = list.previous_url %}<a class="btn" href="{{ u }}">← Newer</a>{% endif %}
+  {% if let Some(u) = list.next_url %}<a class="btn" href="{{ u }}">Older →</a>{% endif %}
+</div>
+{% endif %}

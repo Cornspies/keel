@@ -1,9 +1,7 @@
 //! Which commit last changed each line of a file.
 
 use std::collections::HashMap;
-use std::io::Read;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use git2::Oid;
 
@@ -22,7 +20,7 @@ const MAX_IGNORE_REVS_FILE: usize = 1 << 20;
 /// Most output a blame may have. Plenty for any file small enough to be
 /// blamed, and a bound for crafted ones (a hunk for every line, each
 /// repeating a long path).
-const MAX_OUTPUT: u64 = 64 << 20;
+const MAX_OUTPUT: usize = 64 << 20;
 
 /// Lines of the file that one commit last changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +62,7 @@ impl GitRepo {
     /// Blames `path` as of `commit`, with `git blame`, which uses the
     /// commit-graph's changed-path Bloom filters to skip commits that didn't
     /// touch the file. `None` if it takes longer than `timeout` (git is
-    /// stopped then).
+    /// stopped then) or there's more than [`MAX_OUTPUT`].
     pub fn blame(&self, commit: Oid, path: &str, timeout: Duration) -> Result<Option<Blame>> {
         let mut cmd = crate::command();
         cmd.arg("--git-dir")
@@ -76,68 +74,27 @@ impl GitRepo {
         }
         cmd.arg(commit.to_string())
             .arg("--")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(Error::Other("git blame: no output".into()));
+            .arg(path);
+        let out = match crate::run_bounded(&mut cmd, timeout, MAX_OUTPUT + 1, 64 << 10) {
+            Err(Error::TimedOut) => return Ok(None),
+            out => out?,
         };
-        // Read while waiting, so a full pipe doesn't stall git.
-        let too_much = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let out = std::thread::spawn({
-            let too_much = too_much.clone();
-            move || {
-                let mut buf = Vec::new();
-                (&mut stdout).take(MAX_OUTPUT + 1).read_to_end(&mut buf)?;
-                // Set before the pipe closes, so git exiting because of that
-                // isn't taken for a failure.
-                too_much.store(buf.len() as u64 > MAX_OUTPUT, std::sync::atomic::Ordering::Relaxed);
-                Ok::<_, std::io::Error>(buf)
-            }
-        });
-        let err = std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            buf
-        });
-        let deadline = Instant::now() + timeout;
-        let too_much = || too_much.load(std::sync::atomic::Ordering::Relaxed);
-        let status = loop {
-            if Instant::now() >= deadline || too_much() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
-            }
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let out = out.join().map_err(|_| Error::Other("git blame: reading failed".into()))??;
-        if too_much() {
+        if !out.status.success() {
+            return Err(Error::Other(format!("git blame: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        if out.stdout.len() > MAX_OUTPUT {
             return Ok(None);
         }
-        if !status.success() {
-            let err = err.join().unwrap_or_default();
-            return Err(Error::Other(format!("git blame: {}", err.trim())));
-        }
-        Ok(Some(parse_incremental(&String::from_utf8_lossy(&out))))
+        Ok(Some(parse_incremental(&String::from_utf8_lossy(&out.stdout))))
     }
 
     /// The commits [`IGNORE_REVS_FILE`] lists at `commit`: full object ids
     /// of commits in this repository (git refuses unknown ones).
     fn ignored_revs(&self, commit: Oid) -> Result<Vec<Oid>> {
-        let tree = self.repo.find_commit(commit)?.tree()?;
-        let Ok(entry) = tree.get_path(std::path::Path::new(IGNORE_REVS_FILE)) else { return Ok(Vec::new()) };
         // It's read for every blame: one too large to be a list of commits
         // is ignored.
-        if entry.kind() != Some(git2::ObjectType::Blob) || self.blob_size(entry.id())? > MAX_IGNORE_REVS_FILE {
-            return Ok(Vec::new());
-        }
-        let Some((data, _)) = self.blob_by_id(entry.id())? else { return Ok(Vec::new()) };
-        let text = String::from_utf8_lossy(&data);
+        let Some(file) = self.blob(commit, IGNORE_REVS_FILE, MAX_IGNORE_REVS_FILE)? else { return Ok(Vec::new()) };
+        let text = String::from_utf8_lossy(&file.data);
         Ok(text
             .lines()
             .map(|l| l.split('#').next().unwrap_or_default().trim())

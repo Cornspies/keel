@@ -10,24 +10,27 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use keel_core::{Access, Repo, User};
-use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved};
+use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeEntry};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
 use crate::changes::DiffView;
 use crate::error::{AppResult, html};
-use crate::lastcommit::{BACKGROUND_WALK, last_commits_for};
+use crate::lastcommit;
 use crate::render::{self, datetime, human_size, relative_time};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::Renderer;
 use crate::{AppError, AppState, Page};
 
-/// Commits to walk while rendering a tree page. If that doesn't resolve
-/// every entry's last commit, the page is sent without them and the browser
-/// fetches them from `last-commits` (without a budget) instead, so a large
-/// history never delays the first paint.
-const LAST_COMMIT_SYNC_WALK: usize = 500;
 const COMMITS_PER_PAGE: usize = 50;
+/// Files and folders on a folder's page.
+const ENTRIES_PER_PAGE: usize = 1_000;
+/// Branches, and tags, on the page that lists them.
+const REFS_PER_PAGE: usize = 100;
+/// As many of them are in the menu to switch between them, on every page
+/// with code, and in the lists of forms.
+const REFS_IN_MENU: usize = 100;
+const REFS_IN_FORM: usize = 1_000;
 /// Larger files are offered as a raw download instead of being rendered.
 pub(crate) const MAX_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
 /// And of a file with more lines only these are shown: each is a row of a
@@ -35,6 +38,8 @@ pub(crate) const MAX_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINES: usize = 50_000;
 /// How long a file waits until it can be highlighted.
 const HIGHLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// And a list of an author's or a file's commits until it can be made.
+const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How much of a file or archive is read at a time when it's streamed.
 /// The 4 KiB `ReaderStream` reads by default make a system call, and for
@@ -46,6 +51,8 @@ const MAX_BUFFERED_RAW: usize = 1024 * 1024;
 /// Git LFS pointer files are smaller than this.
 const MAX_POINTER_BYTES: usize = 1024;
 const README_NAMES: &[&str] = &["readme.md", "readme.markdown", "readme", "readme.txt"];
+/// How many files called like that, or like a license, are considered.
+const SPELLINGS: usize = 10;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif"];
 
 // ---------------------------------------------------------------------------
@@ -107,6 +114,33 @@ fn latest_commit(st: &AppState, g: &GitRepo, commit: Oid, path: &str) -> AppResu
         st.latest_commits.insert(key, Arc::new(c.clone()));
     }
     Ok(found)
+}
+
+/// Lists commits up to `start`: those that changed `path` (if not empty) and
+/// are by the author with the address `author`. Finding few of either takes
+/// git the whole history, so only some of these lists are made at once, also
+/// if whoever asked for them doesn't wait.
+pub(crate) async fn history(
+    state: &AppState,
+    repo: &Repo,
+    (start, path, author): (Oid, String, Option<String>),
+    skip: usize,
+    limit: usize,
+) -> AppResult<Vec<CommitSummary>> {
+    let turn = if path.is_empty() && author.is_none() {
+        None
+    } else {
+        let turn = tokio::time::timeout(HISTORY_WAIT, state.history_slots.clone().acquire_owned()).await;
+        Some(turn.map_err(|_| AppError::Busy)?.map_err(|e| AppError::Internal(e.into()))?)
+    };
+    with_git(state, repo, move |g| {
+        let _turn = turn;
+        Ok(match &author {
+            Some(email) => g.log_by(start, &path, email, skip, limit)?,
+            None => g.log(start, &path, skip, limit)?,
+        })
+    })
+    .await
 }
 
 /// Like [`with_git`], but `repo` can also read the objects of `other` (a
@@ -347,48 +381,69 @@ pub(crate) struct RefLink {
     pub url: String,
 }
 
-/// Branches and tags for the revision switcher, linking to `{base}/{mode}/<ref>`.
+/// Branches and tags for the revision switcher, linking to
+/// `{base}/{mode}/<ref>`: the newest ones, if there are many.
 pub(crate) struct RefNames {
     pub branches: Vec<RefLink>,
     pub tags: Vec<RefLink>,
+    /// How many there are.
+    pub branch_count: usize,
+    pub tag_count: usize,
+    /// Whether what's shown is a branch, rather than a tag or a commit.
+    pub on_branch: bool,
 }
 
 impl RefNames {
-    pub(crate) fn load(state: &AppState, g: &GitRepo, base: &str, mode: &str) -> AppResult<Self> {
+    /// For a page that shows `rev`.
+    pub(crate) fn load(state: &AppState, g: &GitRepo, base: &str, mode: &str, rev: &str) -> AppResult<Self> {
         let names = ref_names(state, g)?;
         let link = |name: &String| RefLink {
             url: format!("{base}/{mode}/{}", encode_path(name)),
             name: name.clone(),
         };
+        let default = g.default_branch()?.unwrap_or_default();
         Ok(Self {
-            branches: names.branches.iter().map(link).collect(),
-            tags: names.tags.iter().map(link).collect(),
+            branches: some_of(&names.branches, REFS_IN_MENU, &[&default, rev]).into_iter().map(link).collect(),
+            tags: some_of(&names.tags, REFS_IN_MENU, &[rev]).into_iter().map(link).collect(),
+            branch_count: names.branches.len(),
+            tag_count: names.tags.len(),
+            on_branch: names.branches.iter().any(|b| b == rev),
         })
     }
+}
+
+/// The first `max` of `names`, after those of `also` that would be missing.
+fn some_of<'a>(names: &'a [String], max: usize, also: &[&str]) -> Vec<&'a String> {
+    let (first, rest) = names.split_at(max.min(names.len()));
+    rest.iter().filter(|name| also.contains(&name.as_str())).chain(first).collect()
+}
+
+/// The branches or tags `names` for a form to choose from: the newest ones,
+/// if there are many, and what's `chosen`.
+pub(crate) fn choices(names: &[String], chosen: &str) -> Vec<String> {
+    some_of(names, REFS_IN_FORM, &[chosen]).into_iter().cloned().collect()
 }
 
 /// The repository's branch and tag names, newest commit first.
 ///
 /// Ordering them reads the commit of every ref, 15 ms for a repository
 /// with a thousand tags, and most pages want the list (for the switcher).
-/// So it's kept, under what the refs point at: listing that reads no
-/// objects (a fraction of a millisecond), and it changes exactly when the
-/// names or their order can. Nothing needs to say that refs changed.
+/// So it's kept, under what tells whether any of them changed: finding that
+/// out takes a fraction of a millisecond, however many there are. Nothing
+/// needs to say that refs changed.
 pub(crate) fn ref_names(state: &AppState, g: &GitRepo) -> AppResult<Arc<keel_git::RefNames>> {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for (name, target) in g.ref_targets()? {
-        hash.update(name.as_bytes());
-        hash.update([0]);
-        hash.update(target.as_bytes());
+    let version = g.refs_version()?;
+    let mut listed = false;
+    // Everyone who asks meanwhile waits for the same list.
+    let names = state.ref_names.try_get_with(version, || {
+        listed = true;
+        g.ref_names().map(Arc::new)
+    });
+    let names = names.map_err(|e| AppError::Internal(anyhow::anyhow!("listing branches and tags: {e}")))?;
+    // They may have changed meanwhile, and the list with them.
+    if listed && g.refs_version()? != version {
+        state.ref_names.invalidate(&version);
     }
-    let mut key = [0; 32];
-    key.copy_from_slice(&hash.finalize());
-    if let Some(hit) = state.ref_names.get(&key) {
-        return Ok(hit);
-    }
-    let names = Arc::new(g.ref_names()?);
-    state.ref_names.insert(key, names.clone());
     Ok(names)
 }
 
@@ -398,7 +453,10 @@ pub(crate) fn ref_names(state: &AppState, g: &GitRepo) -> AppResult<Arc<keel_git
 
 pub(crate) struct EntryView {
     pub name: String,
-    pub url: String,
+    /// The name, URL-encoded.
+    pub name_url: String,
+    /// `tree` or `blob`: what its page is.
+    pub mode: &'static str,
     pub kind: &'static str,
     pub last: Option<CommitView>,
 }
@@ -413,6 +471,13 @@ struct TreePage {
     path: String,
     crumbs: Vec<Crumb>,
     entries: Vec<EntryView>,
+    /// What comes before their names in links: revision and path. (They
+    /// don't each have it, since it can be long.)
+    dir_url: String,
+    /// Which of the entries these are, if there are more of them.
+    part: Option<String>,
+    previous_url: Option<String>,
+    next_url: Option<String>,
     latest: Option<CommitView>,
     history_url: String,
     /// Set when last commits are loaded asynchronously.
@@ -458,36 +523,45 @@ enum TreeData {
     Dir {
         resolved: Resolved,
         default_branch: String,
-        entries: Vec<keel_git::TreeEntry>,
+        /// Those on the page, and how many there are.
+        entries: Vec<TreeEntry>,
+        total: usize,
         latest: Option<CommitSummary>,
         /// Its name and text.
         readme: Option<(String, String)>,
         refs: RefNames,
-        /// At the top of the tree: the license file and which license it is.
-        license: Option<(String, Option<&'static str>)>,
+        /// At the top of the tree: which licenses there are, and their files.
+        licenses: Vec<(Option<&'static str>, String)>,
         tree: String,
     },
+}
+
+#[derive(Deserialize)]
+pub struct TreeQuery {
+    page: Option<usize>,
 }
 
 pub async fn home(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name)): Path<(String, String)>,
+    Query(q): Query<TreeQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     if repo.owner != owner || repo.name != name {
         return Ok(Redirect::permanent(&format!("/{}/{}", repo.owner, repo.name)).into_response());
     }
-    render_tree(state, viewer, repo, access, None).await
+    render_tree(state, viewer, repo, access, None, q.page).await
 }
 
 pub async fn tree(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name, rest)): Path<(String, String, String)>,
+    Query(q): Query<TreeQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
-    render_tree(state, viewer, repo, access, Some(rest)).await
+    render_tree(state, viewer, repo, access, Some(rest), q.page).await
 }
 
 async fn render_tree(
@@ -496,10 +570,13 @@ async fn render_tree(
     repo: Repo,
     access: Access,
     rest: Option<String>,
+    page_no: Option<usize>,
 ) -> AppResult {
     let base = format!("/{}/{}", repo.owner, repo.name);
     let st = state.clone();
     let link_base = base.clone();
+    let page_no = page_no.unwrap_or(1).max(1);
+    let skipped = (page_no - 1).saturating_mul(ENTRIES_PER_PAGE);
     let data = with_git(&state, &repo, move |g| {
         let default_branch = g.default_branch()?;
         let resolved = match (rest, &default_branch) {
@@ -511,36 +588,38 @@ async fn render_tree(
                 path: String::new(),
             },
         };
-        let Some(entries) = g.tree(resolved.commit, &resolved.path)? else {
+        let Some((entries, total)) = g.list(resolved.commit, &resolved.path, skipped, ENTRIES_PER_PAGE)? else {
             return Ok(TreeData::File(resolved));
         };
+        if page_no > 1 && entries.is_empty() {
+            return Err(AppError::NotFound);
+        }
 
         let latest = latest_commit(&st, g, resolved.commit, &resolved.path)?;
 
-        let readme_entry = entries.iter().find(|e| {
-            matches!(e.kind, EntryKind::File | EntryKind::Executable)
-                && README_NAMES.contains(&e.name.to_ascii_lowercase().as_str())
-        });
-        let readme = match readme_entry {
-            Some(e) => g
-                .blob(resolved.commit, &join(&resolved.path, &e.name), MAX_DISPLAY_BYTES)?
-                .filter(|b| !b.binary)
-                .map(|b| (e.name.clone(), text_of(b.data))),
-            None => None,
+        // They can be on another page.
+        let find = |wanted: fn(&str) -> bool| {
+            g.find_entries(resolved.commit, &resolved.path, SPELLINGS, |name, kind| {
+                matches!(kind, EntryKind::File | EntryKind::Executable) && wanted(name)
+            })
         };
-
-        let license = match entries.iter().find(|e| {
-            resolved.path.is_empty()
-                && matches!(e.kind, EntryKind::File | EntryKind::Executable)
-                && crate::repo_side::is_license_file(&e.name)
-        }) {
-            Some(e) => {
-                let text = g.blob(resolved.commit, &e.name, 256 * 1024)?.filter(|b| !b.binary);
-                let kind = text.and_then(|b| crate::repo_side::license_name(&String::from_utf8_lossy(&b.data)));
-                Some((e.name.clone(), kind))
+        let text = |file: &TreeEntry, max: usize| -> AppResult<Option<Vec<u8>>> {
+            if g.blob_size(file.id)? > max {
+                return Ok(None);
             }
+            Ok(Some(g.read_blob(file.id)?).filter(|b| !b.binary).map(|b| b.data))
+        };
+        let readme = match find(|name| README_NAMES.contains(&name.to_ascii_lowercase().as_str()))?.into_iter().next() {
+            Some(file) => text(&file, MAX_DISPLAY_BYTES)?.map(|data| (file.name, text_of(data))),
             None => None,
         };
+        let mut licenses = Vec::new();
+        if resolved.path.is_empty() {
+            for file in find(crate::repo_side::is_license_file)? {
+                let text = text(&file, 256 * 1024)?.unwrap_or_default();
+                licenses.push((file.name, text_of(text)));
+            }
+        }
 
         let tree = if resolved.path.is_empty() {
             String::new()
@@ -549,11 +628,12 @@ async fn render_tree(
         };
         Ok(TreeData::Dir {
             tree,
-            license,
-            refs: RefNames::load(&st, g, &link_base, "tree")?,
+            licenses: crate::repo_side::licenses(licenses),
+            refs: RefNames::load(&st, g, &link_base, "tree", &resolved.rev)?,
             default_branch: default_branch.unwrap_or_default(),
             resolved,
             entries,
+            total,
             latest,
             readme,
         })
@@ -568,13 +648,21 @@ async fn render_tree(
             encode_path(&r.path)
         ))
         .into_response()),
-        TreeData::Dir { resolved, default_branch, entries, latest, readme, refs, license, tree } => {
-            let last = last_commits_for(&state, &repo, resolved.commit, &resolved.path, LAST_COMMIT_SYNC_WALK).await?;
+        TreeData::Dir { resolved, default_branch, entries, total, latest, readme, refs, licenses, tree } => {
+            // Old commits are what crawlers look at.
+            let by_id = resolved.commit.to_string().starts_with(&resolved.rev);
+            let (last, more) = lastcommit::for_page(&state, &repo, resolved.commit, &resolved.path, !by_id).await;
             let rev_url = encode_path(&resolved.rev);
+            let shown = skipped + entries.len();
+            let dir_url = join(&rev_url, &encode_path(&resolved.path));
+            let page_url = |page: usize| match page {
+                1 => format!("{base}/tree/{}", dir_url.trim_end_matches('/')),
+                _ => format!("{base}/tree/{}?page={page}", dir_url.trim_end_matches('/')),
+            };
+            let (previous_url, next_url) = ((page_no > 1).then(|| page_url(page_no - 1)), (shown < total).then(|| page_url(page_no + 1)));
             let entries = entries
                 .into_iter()
                 .map(|e| {
-                    let full = join(&resolved.path, &e.name);
                     let (kind, mode) = match e.kind {
                         EntryKind::Dir => ("dir", "tree"),
                         EntryKind::Submodule => ("submodule", "tree"),
@@ -583,9 +671,10 @@ async fn render_tree(
                         EntryKind::File => ("file", "blob"),
                     };
                     EntryView {
-                        url: format!("{base}/{mode}/{rev_url}/{}", encode_path(&full)),
+                        name_url: encode_path(&e.name),
+                        mode,
                         kind,
-                        last: last.as_ref().and_then(|l| l.get(&e.name)).map(|c| CommitView::new(&base, c)),
+                        last: last.as_ref().and_then(|l| l.by_name.get(&e.name)).map(|c| CommitView::new(&base, c)),
                         name: e.name,
                     }
                 })
@@ -614,15 +703,19 @@ async fn render_tree(
             let side = if resolved.path.is_empty() {
                 view.about_in_side = true;
                 let has_readme = readme.is_some();
-                Some(crate::repo_side::load(&state, &repo, &view, &resolved.rev, resolved.commit, has_readme, license).await?)
+                Some(crate::repo_side::load(&state, &repo, &view, &resolved.rev, resolved.commit, has_readme, licenses).await?)
             } else {
                 None
             };
-            let here = (view.can_write && view.mirror.is_none() && refs.branches.iter().any(|b| b.name == resolved.rev))
+            let here = (view.can_write && view.mirror.is_none() && refs.on_branch)
                 .then(|| format!("{rev_url}{}", if resolved.path.is_empty() { String::new() } else { format!("/{}", encode_path(&resolved.path)) }));
             html(TreePage {
                 side,
                 tree,
+                dir_url: dir_url.trim_end_matches('/').to_owned(),
+                part: (previous_url.is_some() || next_url.is_some()).then(|| format!("{}–{shown} of {total}", skipped + 1)),
+                previous_url,
+                next_url,
                 new_file_url: here.as_ref().map(|h| format!("{base}/new/{h}")),
                 upload_url: here.map(|h| format!("{base}/upload/{h}")),
                 repo: view,
@@ -631,7 +724,7 @@ async fn render_tree(
                 history_url: format!("{base}/commits/{rev_url}/{}", encode_path(&resolved.path)),
                 // A full commit id keeps the URL stable (and cacheable) even
                 // if the branch moves while the page is open.
-                last_commits_url: last.is_none().then(|| {
+                last_commits_url: more.then(|| {
                     format!("{base}/last-commits/{}/{}", resolved.commit, encode_path(&resolved.path))
                 }),
                 latest,
@@ -656,7 +749,7 @@ struct LastCommitJson {
 }
 
 /// JSON map of entry name to its last commit, for tree pages that were
-/// rendered before this was known.
+/// rendered before all of them were known.
 pub async fn last_commits_json(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
@@ -672,10 +765,9 @@ pub async fn last_commits_json(
         Ok(r)
     })
     .await?;
-    let found = last_commits_for(&state, &repo, r.commit, &r.path, BACKGROUND_WALK)
-        .await?
-        .unwrap_or_default();
+    let found = lastcommit::all(&state, &repo, r.commit, &r.path).await?;
     let json: HashMap<&str, LastCommitJson> = found
+        .by_name
         .iter()
         .map(|(name, c)| {
             let v = CommitView::new(&base, c);
@@ -686,14 +778,13 @@ pub async fn last_commits_json(
         })
         .collect();
     let cache = if repo.is_private { "private, max-age=300" } else { "public, max-age=300" };
-    Ok((
-        [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, cache)],
-        serde_json::to_string(&json).map_err(anyhow::Error::from)?,
-    )
-        .into_response())
+    let mut res = crate::send::json(&json)?;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    Ok(res)
 }
 
-fn join(dir: &str, name: &str) -> String {
+/// The path of `name` in the folder `dir`, which is empty for the topmost.
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
     } else {
@@ -795,7 +886,8 @@ pub async fn blob(
         let latest = latest_commit(&st, g, r.commit, &r.path)?;
         let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
-        Ok(Ok((r, filename, blob, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))
+        let refs = RefNames::load(&st, g, &link_base, "tree", &r.rev)?;
+        Ok(Ok((r, filename, blob, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, refs, lfs, image, tree)))
     })
     .await?;
 
@@ -839,7 +931,7 @@ pub async fn blob(
     }
     let locked_by = state.core.lfs_locks(repo.id, Some(&r.path), None, 0, 1).await?.into_iter().next().map(|l| l.owner);
     let view = RepoView::new(&state, &repo, access, viewer.as_ref(), "code", &default_branch).await?;
-    let changeable = view.can_write && view.mirror.is_none() && refs.branches.iter().any(|b| b.name == r.rev);
+    let changeable = view.can_write && view.mirror.is_none() && refs.on_branch;
     let editable = changeable && size <= 1024 * 1024 && matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
     let mut latest = latest.as_ref().map(|c| CommitView::new(&base, c));
     if let Some(c) = latest.as_mut() {
@@ -1120,19 +1212,16 @@ pub async fn commits(
     let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let link_base = base.clone();
     let author = q.author.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty() && a.len() <= 254);
-    let by = author.clone();
     let st = state.clone();
-    let (r, default_branch, mut list, refs) = with_git(&state, &repo, move |g| {
+    let (r, default_branch, refs) = with_git(&state, &repo, move |g| {
         let r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
-        // One extra to know whether there is an older page.
-        let (skip, limit) = (page_no.saturating_sub(1).saturating_mul(COMMITS_PER_PAGE), COMMITS_PER_PAGE + 1);
-        let list = match &by {
-            Some(email) => g.log_by(r.commit, &r.path, email, skip, limit)?,
-            None => g.log(r.commit, &r.path, skip, limit)?,
-        };
-        Ok((r, g.default_branch()?.unwrap_or_default(), list, RefNames::load(&st, g, &link_base, "commits")?))
+        let refs = RefNames::load(&st, g, &link_base, "commits", &r.rev)?;
+        Ok((r, g.default_branch()?.unwrap_or_default(), refs))
     })
     .await?;
+    // One extra to know whether there is an older page.
+    let (skip, limit) = (page_no.saturating_sub(1).saturating_mul(COMMITS_PER_PAGE), COMMITS_PER_PAGE + 1);
+    let mut list = history(&state, &repo, (r.commit, r.path.clone(), author.clone()), skip, limit).await?;
 
     let has_older = list.len() > COMMITS_PER_PAGE;
     list.truncate(COMMITS_PER_PAGE);
@@ -1233,27 +1322,74 @@ pub(crate) struct RefView {
     pub protected: bool,
 }
 
+/// A page of a repository's branches, or of its tags.
+struct RefList {
+    shown: Vec<RefView>,
+    /// How many there are on all pages.
+    total: usize,
+    previous_url: Option<String>,
+    next_url: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "repo/refs.html")]
 struct RefsPage {
     page: Page,
     repo: RepoView,
-    branches: Vec<RefView>,
-    tags: Vec<RefView>,
+    branches: RefList,
+    tags: RefList,
+    /// What their names have to contain, if there's a reason to look.
+    filter: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RefsQuery {
+    #[serde(default)]
+    q: String,
+    /// The page of the list of branches, and of the one of tags.
+    page: Option<usize>,
+    tags: Option<usize>,
 }
 
 pub async fn refs(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name)): Path<(String, String)>,
+    Query(query): Query<RefsQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
-    let (branches, tags, default_branch) = with_git(&state, &repo, |g| {
-        Ok((g.branches()?, g.tags()?, g.default_branch()?.unwrap_or_default()))
+    let q = query.q.trim().to_owned();
+    let (branch_page, tag_page) = (query.page.unwrap_or(1).max(1), query.tags.unwrap_or(1).max(1));
+    let (st, wanted) = (state.clone(), q.to_lowercase());
+    let (branches, tags, many, default_branch) = with_git(&state, &repo, move |g| {
+        let all = ref_names(&st, g)?;
+        let part = |names: &[String], page: usize, tags: bool| {
+            let found: Vec<&String> = names.iter().filter(|name| wanted.is_empty() || name.to_lowercase().contains(&wanted)).collect();
+            let first = (page - 1).saturating_mul(REFS_PER_PAGE).min(found.len());
+            let shown: Vec<String> = found[first..].iter().take(REFS_PER_PAGE).map(|name| (*name).clone()).collect();
+            if page > 1 && shown.is_empty() { Err(AppError::NotFound) } else { Ok((g.refs_called(&shown, tags), found.len())) }
+        };
+        let many = all.branches.len().max(all.tags.len()) > REFS_PER_PAGE;
+        Ok((part(&all.branches, branch_page, false)?, part(&all.tags, tag_page, true)?, many, g.default_branch()?.unwrap_or_default()))
     })
     .await?;
     let rules = state.core.branch_rules(repo.id).await?;
+    let url = |branch_page: usize, tag_page: usize, list: &str| {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        if !q.is_empty() {
+            query.append_pair("q", &q);
+        }
+        for (key, page) in [("page", branch_page), ("tags", tag_page)] {
+            if page > 1 {
+                query.append_pair(key, &page.to_string());
+            }
+        }
+        let query = query.finish();
+        format!("{base}/branches{}{query}{list}", if query.is_empty() { "" } else { "?" })
+    };
+    let previous = |page: usize| (page > 1).then(|| page - 1);
+    let next = |page: usize, total: usize| (page.saturating_mul(REFS_PER_PAGE) < total).then(|| page + 1);
     let view = |r: &keel_git::RefInfo, branch: bool| RefView {
         url: format!("{base}/tree/{}", encode_path(&r.name)),
         name_url: encode_path(&r.name),
@@ -1262,14 +1398,25 @@ pub async fn refs(
         protected: branch && keel_core::rule_for(&rules, &r.name).is_some(),
         name: r.name.clone(),
     };
-    let mut branches: Vec<RefView> = branches.iter().map(|b| view(b, true)).collect();
-    let mut tags: Vec<RefView> = tags.iter().map(|t| view(t, false)).collect();
-    crate::statuses::attach(&state, &repo, &mut branches.iter_mut().map(|b| &mut b.commit).collect::<Vec<_>>()).await?;
-    let mut commits: Vec<&mut CommitView> = branches.iter_mut().chain(tags.iter_mut()).map(|r| &mut r.commit).collect();
+    let mut branches = RefList {
+        shown: branches.0.iter().map(|b| view(b, true)).collect(),
+        previous_url: previous(branch_page).map(|page| url(page, tag_page, "")),
+        next_url: next(branch_page, branches.1).map(|page| url(page, tag_page, "")),
+        total: branches.1,
+    };
+    let tags = RefList {
+        shown: tags.0.iter().map(|t| view(t, false)).collect(),
+        previous_url: previous(tag_page).map(|page| url(branch_page, page, "#tags")),
+        next_url: next(tag_page, tags.1).map(|page| url(branch_page, page, "#tags")),
+        total: tags.1,
+    };
+    crate::statuses::attach(&state, &repo, &mut branches.shown.iter_mut().map(|b| &mut b.commit).collect::<Vec<_>>()).await?;
+    let mut commits: Vec<&mut CommitView> = branches.shown.iter_mut().map(|r| &mut r.commit).collect();
     link_authors(&state, &format!("{base}/commits"), &mut commits).await?;
     html(RefsPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "branches", &default_branch).await?,
         page: Page::new(&state, viewer, format!("Branches · {}/{}", repo.owner, repo.name)),
+        filter: (many || !q.is_empty()).then_some(q),
         branches,
         tags,
     })
@@ -1669,6 +1816,86 @@ pub async fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{git, scratch_state, text};
+
+    fn x() -> Path<(String, String)> {
+        Path(("ada".into(), "x".into()))
+    }
+
+    #[tokio::test]
+    async fn folders_in_pages() {
+        let names: Vec<String> = (0..2 * ENTRIES_PER_PAGE).map(|i| format!("{i:04}")).collect();
+        let mut files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "")).collect();
+        files.extend([("LICENSE", "Apache License Version 2.0"), ("README", "Read this"), ("sub/a", "")]);
+        let (state, _repo, _dir) = scratch_state("folder-pages", &files).await;
+        let page = async |page| home(State(state.clone()), Viewer(None), x(), Query(TreeQuery { page })).await;
+        let first = text(page(None).await).await;
+        assert_eq!(first.matches("<tr data-name=").count(), ENTRIES_PER_PAGE);
+        // What's on another page of the folder is on its page nonetheless.
+        for part in ["1–1000 of 2003", r#"href="/ada/x/tree/main?page=2">Next"#, "Read this", "Apache-2.0 license", r#"href="/ada/x/tree/main/sub">sub</a>"#] {
+            assert!(first.contains(part), "{part}");
+        }
+        assert!(!first.contains("Previous"));
+        assert!(text(page(Some(2)).await).await.contains(r#"href="/ada/x/tree/main">← Previous"#));
+        let last = text(page(Some(3)).await).await;
+        assert_eq!(last.matches("<tr data-name=").count(), 3);
+        for part in ["2001–2003 of 2003", r#"href="/ada/x/tree/main?page=2">← Previous"#, r#"href="/ada/x/blob/main/1999">1999</a>"#] {
+            assert!(last.contains(part), "{part}");
+        }
+        assert!(!last.contains("Next →"));
+        for none in [4, usize::MAX] {
+            assert!(matches!(page(Some(none)).await, Err(AppError::NotFound)), "{none}");
+        }
+        let sub = async |page| tree(State(state.clone()), Viewer(None), Path(("ada".into(), "x".into(), "main/sub".into())), Query(TreeQuery { page })).await;
+        assert!(!text(sub(Some(1)).await).await.contains(r#"class="pager""#));
+        assert!(matches!(sub(Some(2)).await, Err(AppError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn many_branches_and_tags() {
+        let (state, repo, _dir) = scratch_state("many-refs", &[("a", "1\n")]).await;
+        let path = state.core.repo_path(&repo);
+        let tip = git(&path, &["rev-parse", "main"], "");
+        let new: String = (0..250).map(|i| format!("create refs/heads/b{i:03} {tip}\n")).chain([format!("create refs/tags/v1 {tip}\n")]).collect();
+        git(&path, &["update-ref", "--stdin"], &new);
+
+        // In the menus: some, but always the default branch and what's shown.
+        let menu = |rev: &str| RefNames::load(&state, &GitRepo::open(&path).unwrap(), "/ada/x", "tree", rev).unwrap();
+        let names = |menu: &RefNames| menu.branches.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        let all = ref_names(&state, &GitRepo::open(&path).unwrap()).unwrap().branches.clone();
+        let (first, late) = (&all[..REFS_IN_MENU], all[200].as_str());
+        for rev in [late, "main", "v1"] {
+            let menu = menu(rev);
+            assert_eq!((menu.branch_count, menu.tag_count, menu.on_branch), (251, 1, rev != "v1"));
+            let shown = names(&menu);
+            assert!(shown.ends_with(first) && shown.contains(&"main".to_owned()));
+            assert_eq!((shown.contains(&late.to_owned()), shown.len() <= REFS_IN_MENU + 2), (rev == late, true));
+        }
+        assert_eq!(choices(&all, "b007"), all);
+
+        let list = async |query: RefsQuery| refs(State(state.clone()), Viewer(None), x(), Query(query)).await;
+        let of = |q: &str, page: usize| RefsQuery { q: q.into(), page: Some(page), tags: None };
+        let shown = |page: &str| page.matches(r#"class="mono" href="/ada/x/tree/"#).count();
+        let first = text(list(of("", 1)).await).await;
+        assert_eq!(shown(&first), 101, "with the tag");
+        assert!(first.contains(r#"<span class="count">251</span>"#) && first.contains(r#"href="/ada/x/branches?page=2">Older"#), "{first}");
+        let last = text(list(of("", 3)).await).await;
+        assert_eq!(shown(&last), 52);
+        assert!(last.contains(r#"href="/ada/x/branches?page=2">← Newer"#) && !last.contains("Older →"));
+        assert!(matches!(list(of("", 4)).await, Err(AppError::NotFound)));
+        let found = text(list(of(" B24", 1)).await).await;
+        assert_eq!((shown(&found), found.contains("Older →")), (10, false));
+        assert!(text(list(of("b", 2)).await).await.contains(r#"href="/ada/x/branches?q=b&#38;page=3">Older"#));
+        assert!(text(list(of("none", 1)).await).await.contains("No branches match."));
+    }
+
+    #[test]
+    fn some_names() {
+        let names = ["a", "b", "c", "d"].map(str::to_owned);
+        assert_eq!(some_of(&names, 2, &["d", "a", "x"]), ["d", "a", "b"]);
+        assert_eq!(some_of(&names, 9, &["d"]), ["a", "b", "c", "d"]);
+        assert!(some_of(&[], 9, &["d"]).is_empty());
+    }
 
     #[test]
     fn encodes_paths() {

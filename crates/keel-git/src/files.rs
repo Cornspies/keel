@@ -1,10 +1,15 @@
 //! Listing files for indexing.
 
-use git2::{Delta, DiffOptions, ObjectType, Oid, TreeWalkMode, TreeWalkResult};
+use git2::Oid;
 
-use crate::{GitRepo, Result};
+use crate::trees::{Item, Limits, WHOLE_COMMIT};
+use crate::{Error, GitRepo, Result};
 
-/// A regular file in a tree.
+/// The most files that are ever listed: more than there are in the largest
+/// projects.
+pub const MAX_FILES: usize = WHOLE_COMMIT.entries;
+
+/// A file or link in a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRef {
     pub path: String,
@@ -41,43 +46,49 @@ pub struct FileChanges {
 }
 
 impl GitRepo {
-    /// Every blob in the tree of `commit` (not submodules).
-    pub fn files(&self, commit: Oid) -> Result<Vec<FileRef>> {
-        let tree = self.repo.find_commit(commit)?.tree()?;
-        let mut out = Vec::new();
-        tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
-            if entry.kind() == Some(ObjectType::Blob) {
-                let name = String::from_utf8_lossy(entry.name_bytes());
-                out.push(FileRef {
-                    path: format!("{dir}{name}"),
-                    id: entry.id(),
-                });
+    /// The files and links in `commit`, sorted by path; and whether these
+    /// are all of them. If there are more than `max`, folders included, some
+    /// are left out.
+    pub fn files(&self, commit: Oid, max: usize) -> Result<(Vec<FileRef>, bool)> {
+        let mut files = Vec::new();
+        let complete = self.each_file(self.root(commit)?, Limits { entries: max, ..WHOLE_COMMIT }, |path, item| {
+            if item.is_file() {
+                files.push(FileRef { path: String::from_utf8_lossy(path).into_owned(), id: item.id });
             }
-            TreeWalkResult::Ok
         })?;
-        Ok(out)
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok((files, complete))
     }
 
-    /// Files changed between `old` and `new` (renames as delete + add).
-    pub fn changed_files(&self, old: Oid, new: Oid) -> Result<FileChanges> {
-        let old_tree = self.repo.find_commit(old)?.tree()?;
-        let new_tree = self.repo.find_commit(new)?.tree()?;
-        let mut opts = DiffOptions::new();
-        opts.ignore_submodules(true);
-        let diff = self.repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))?;
-        let mut out = FileChanges::default();
-        for delta in diff.deltas() {
-            let path = |f: git2::DiffFile<'_>| f.path_bytes().map(|p| String::from_utf8_lossy(p).into_owned());
-            match delta.status() {
-                Delta::Deleted => out.deleted.extend(path(delta.old_file())),
-                _ => {
-                    if let Some(p) = path(delta.new_file()) {
-                        out.changed.push(FileRef { path: p, id: delta.new_file().id() });
-                    }
-                }
-            }
+    /// Whether `commit` has no more files than can be listed. A few small
+    /// folders can have billions of them, by containing each other.
+    pub fn can_list(&self, commit: Oid) -> Result<bool> {
+        match self.each_file(self.root(commit)?, WHOLE_COMMIT, |_, _| {}) {
+            Err(Error::TooLarge(_)) => Ok(false),
+            listed => listed,
         }
-        Ok(out)
+    }
+
+    /// Files and links changed between `old` and `new` (renames as delete +
+    /// add), sorted by path. `None` if there are more than `max`.
+    pub fn changed_files(&self, old: Oid, new: Oid, max: usize) -> Result<Option<FileChanges>> {
+        let mut out = FileChanges::default();
+        let compared = self.compare(
+            Some(self.root(old)?),
+            Some(self.root(new)?),
+            Limits { entries: max, ..WHOLE_COMMIT },
+            |_, _| true,
+            |changed| {
+                let path = || String::from_utf8_lossy(changed.path).into_owned();
+                match (changed.old.filter(|&i| Item::is_file(i)), changed.new.filter(|&i| Item::is_file(i))) {
+                    (_, Some(new)) => out.changed.push(FileRef { path: path(), id: new.id }),
+                    (Some(_), None) => out.deleted.push(path()),
+                    // Submodules.
+                    (None, None) => {}
+                }
+            },
+        )?;
+        Ok(compared.complete.then_some(out))
     }
 
     /// Size of a blob without loading it.
@@ -98,6 +109,7 @@ impl GitRepo {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::read::tests::Scratch;
 
     #[test]
@@ -112,9 +124,15 @@ mod tests {
         let c2 = s.commit("two");
         let repo = s.open();
 
-        let paths: Vec<String> = repo.files(c1).unwrap().into_iter().map(|f| f.path).collect();
-        assert_eq!(paths, ["a.txt", "dir/b.txt"]);
-        let changes = repo.changed_files(c1, c2).unwrap();
+        let (files, complete) = repo.files(c1, MAX_FILES).unwrap();
+        assert!(complete);
+        assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt", "dir/b.txt"]);
+        let (first, complete) = repo.files(c1, 2).unwrap();
+        assert_eq!((first.len(), complete), (1, false), "the folder counts as well");
+        assert!(repo.can_list(c1).unwrap());
+        assert!(repo.changed_files(c1, c2, 2).unwrap().is_none());
+        assert_eq!(repo.changed_files(c1, c1, 0).unwrap().unwrap(), FileChanges::default());
+        let changes = repo.changed_files(c1, c2, MAX_FILES).unwrap().unwrap();
         let changed: Vec<&str> = changes.changed.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(changed, ["a.txt", "c.txt"]);
         assert_eq!(changes.deleted, ["dir/b.txt"]);
@@ -124,5 +142,20 @@ mod tests {
         let out = super::cat_blob_command(repo.repo.path(), id).output().unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"x");
+
+        // Submodules aren't files, also where one was; links are.
+        s.git(&["rm", "-q", "--cached", "a.txt"]);
+        s.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{c1},a.txt")]);
+        s.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{c1},lib")]);
+        s.git(&["update-index", "--cacheinfo", &format!("120000,{id},c.txt")]);
+        s.git(&["commit", "-q", "-m", "three"]);
+        let c3 = git2::Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
+        let repo = s.open();
+        let changes = repo.changed_files(c2, c3, MAX_FILES).unwrap().unwrap();
+        let link = FileRef { path: "c.txt".into(), id };
+        assert_eq!((&changes.changed[..], &changes.deleted[..]), (&[link.clone()][..], &["a.txt".to_owned()][..]));
+        assert_eq!(repo.files(c3, MAX_FILES).unwrap(), (vec![link], true));
+        let changes = repo.changed_files(c3, c2, MAX_FILES).unwrap().unwrap();
+        assert_eq!((changes.changed.len(), changes.deleted.len()), (2, 0));
     }
 }

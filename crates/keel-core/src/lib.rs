@@ -78,7 +78,7 @@ pub use auto_merge::{parse_style, style_name};
 pub use backup::{BackupReport, backup};
 pub use activity::{Activity, IssueAction, label_json, time as json_time};
 pub use admin::{AdminUser, SiteSettings, SiteStats};
-pub use cache::EntryCommits;
+pub use cache::{EntryCommits, SearchState};
 pub use deploy_keys::{DeployKey, MAX_DEPLOY_KEYS};
 pub use config::{Config, MailConfig, Network, OidcConfig, SshConfig};
 pub use conversation::{Entry, Gap, ThreadPlace, Timeline};
@@ -148,8 +148,18 @@ impl From<sqlx::Error> for Error {
 
 impl From<keel_git::Error> for Error {
     fn from(e: keel_git::Error) -> Self {
-        Self::Internal(e.into())
+        match e {
+            // It's what somebody pushed, not something wrong here.
+            keel_git::Error::TooLarge(why) => Self::Invalid(sentence(&why)),
+            e => Self::Internal(e.into()),
+        }
     }
+}
+
+/// `why`, a part of a sentence, as one of its own.
+pub fn sentence(why: &str) -> String {
+    let mut chars = why.chars();
+    chars.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), chars.as_str()))
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

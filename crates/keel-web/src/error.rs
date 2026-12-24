@@ -9,6 +9,8 @@ pub enum AppError {
     NotFound,
     Forbidden,
     BadRequest(String),
+    /// Something in a repository is too large to be shown.
+    TooLarge(String),
     Conflict(String),
     /// There's no room for this now, but there will be soon.
     Busy,
@@ -29,6 +31,15 @@ impl From<keel_core::Error> for AppError {
     }
 }
 
+impl From<keel_git::Error> for AppError {
+    fn from(e: keel_git::Error) -> Self {
+        match e {
+            keel_git::Error::TooLarge(why) => Self::TooLarge(keel_core::sentence(&why)),
+            e => Self::Internal(e.into()),
+        }
+    }
+}
+
 macro_rules! internal_from {
     ($($t:ty),*) => {$(
         impl From<$t> for AppError {
@@ -38,7 +49,7 @@ macro_rules! internal_from {
         }
     )*};
 }
-internal_from!(anyhow::Error, keel_git::Error, askama::Error, tokio::task::JoinError, std::io::Error);
+internal_from!(anyhow::Error, askama::Error, tokio::task::JoinError, std::io::Error);
 
 #[derive(Template)]
 #[template(path = "error.html")]
@@ -65,6 +76,7 @@ impl IntoResponse for AppError {
                 "You don’t have permission to do that.",
             ),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad request", msg.as_str()),
+            Self::TooLarge(msg) => (StatusCode::UNPROCESSABLE_ENTITY, "Too large to show", msg.as_str()),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg.as_str()),
             Self::Busy => (
                 StatusCode::SERVICE_UNAVAILABLE,

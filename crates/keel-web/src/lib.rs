@@ -118,20 +118,25 @@ pub struct Inner {
     search: Option<Arc<keel_search::SearchIndex>>,
     /// Git objects are immutable, so caches keyed by object ids never need
     /// invalidation; they only need a size bound.
-    last_commits: Cache<(Oid, String), lastcommit::LastCommits>,
+    last_commits: Cache<(Oid, String), lastcommit::Found>,
     highlighted: Cache<(Oid, String), Arc<Vec<String>>>,
     /// Limits how many files are highlighted at once.
     highlight_slots: Arc<tokio::sync::Semaphore>,
     /// Texts people write, as HTML: comments, READMEs, wiki pages.
     texts: texts::Texts,
     /// Branch and tag names in the order they're listed, by a hash of what
-    /// the refs point at (see `repo::ref_names`).
+    /// tells whether they changed (see `repo::ref_names`).
     ref_names: Cache<[u8; 32], Arc<keel_git::RefNames>>,
     /// Directories whose last commits are being computed in full, with
     /// the result once it's there (see `lastcommit`).
     last_commit_jobs: std::sync::Mutex<HashMap<(Oid, String), lastcommit::Job>>,
-    /// Limits how many of those run at once.
-    last_commit_slots: tokio::sync::Semaphore,
+    /// Limits how many of those run at once, and how many pages look for
+    /// some themselves.
+    last_commit_slots: Arc<tokio::sync::Semaphore>,
+    last_commit_pages: Arc<tokio::sync::Semaphore>,
+    /// Limits how many searches through history (for an author's commits, or
+    /// a file's) run at once.
+    history_slots: Arc<tokio::sync::Semaphore>,
     /// Languages per commit, for repositories' front pages.
     languages: Cache<Oid, Arc<Vec<repo_side::Language>>>,
     /// The newest commit that changed a path, per (commit, path).
@@ -196,10 +201,11 @@ impl AppState {
             assets: assets::Assets::new(),
             last_commits: Cache::builder()
                 .max_capacity(lastcommit::MAX_KEPT)
-                .weigher(|k: &(Oid, String), v: &lastcommit::LastCommits| {
-                    let entries: usize = v.iter().map(|(name, c)| name.len() + 32 + lastcommit::kept_bytes(c)).sum();
+                .weigher(|k: &(Oid, String), v: &lastcommit::Found| {
+                    let entries: usize = v.by_name.iter().map(|(name, c)| name.len() + 32 + lastcommit::kept_bytes(c)).sum();
                     (k.1.len() + entries + 128).min(u32::MAX as usize) as u32
                 })
+                .expire_after(lastcommit::Keep)
                 .build(),
             highlighted: Cache::builder()
                 .max_capacity(mib(128))
@@ -217,7 +223,9 @@ impl AppState {
                 })
                 .build(),
             last_commit_jobs: std::sync::Mutex::default(),
-            last_commit_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
+            last_commit_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
+            last_commit_pages: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get()))),
+            history_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
             languages: Cache::new(10_000),
             latest_commits: Cache::builder()
                 .max_capacity(mib(8))
@@ -854,6 +862,39 @@ pub(crate) mod tests {
         let who = keel_git::Identity::new("Ada", "ada@example.com");
         keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap().commit_files("main", None, &changes, "files", &who).unwrap();
         (AppState::build(core), repo, dir)
+    }
+
+    /// What git prints in the bare repository `dir`, given `input`.
+    pub(crate) fn git(dir: &std::path::Path, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let who = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"].map(|name| (name, "ada@example.com"));
+        let git = Command::new("git").arg("--git-dir").arg(dir).args(args).envs(who).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let mut git = git.unwrap();
+        git.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = git.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// Makes `main` a commit whose folders, `depth` deep, each have the same
+    /// folder ten times, and the lowest ones a file ten times: a few small
+    /// objects, and a number of files with `depth` zeros.
+    pub(crate) fn endless(dir: &std::path::Path, depth: usize, content: &str) -> keel_git::Oid {
+        let mut item = format!("100644 blob {}", git(dir, &["hash-object", "-w", "--stdin"], content));
+        for _ in 0..depth {
+            let list: String = (0..10).map(|i| format!("{item}\tf{i}\n")).collect();
+            item = format!("040000 tree {}", git(dir, &["mktree"], &list));
+        }
+        let commit = git(dir, &["commit-tree", "-m", "endless", item.rsplit(' ').next().unwrap()], "");
+        git(dir, &["update-ref", "refs/heads/main", &commit], "");
+        commit.parse().unwrap()
+    }
+
+    /// The text of a page.
+    pub(crate) async fn text(page: AppResult) -> String {
+        let body = axum::body::to_bytes(page.unwrap().into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
     }
 
     #[test]

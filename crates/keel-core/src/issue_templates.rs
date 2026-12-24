@@ -11,7 +11,7 @@
 //! in `.keel/`, `.github/`, `.gitea/`, the top level or `docs/` (the first
 //! that has any), with names in any case.
 
-use keel_git::{EntryKind, GitRepo, Oid};
+use keel_git::{EntryKind, GitRepo, Oid, TreeEntry};
 
 use crate::{Core, Result};
 
@@ -19,6 +19,12 @@ use crate::{Core, Result};
 const LOCATIONS: [&str; 5] = [".keel", ".github", ".gitea", "", "docs"];
 /// Bigger files aren't templates.
 const MAX_SIZE: usize = 64 * 1024;
+/// How many issue templates there are to choose from, and how large they
+/// are together.
+const MAX_TEMPLATES: usize = 50;
+const MAX_TOTAL: usize = 512 * 1024;
+/// How many spellings of the same name are looked at.
+const SPELLINGS: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IssueTemplate {
@@ -140,71 +146,80 @@ fn is_markdown(name: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-fn read_text(g: &GitRepo, commit: Oid, path: &str) -> keel_git::Result<Option<String>> {
-    Ok(g.blob(commit, path, MAX_SIZE)?
-        .filter(|b| !b.binary)
-        .map(|b| String::from_utf8_lossy(&b.data).replace("\r\n", "\n")))
+/// The text of `file`, if it's one that can be a template.
+fn read_text(g: &GitRepo, file: &TreeEntry) -> keel_git::Result<Option<String>> {
+    if !matches!(file.kind, EntryKind::File | EntryKind::Executable) || g.blob_size(file.id)? > MAX_SIZE {
+        return Ok(None);
+    }
+    let blob = g.read_blob(file.id)?;
+    Ok((!blob.binary).then(|| String::from_utf8_lossy(&blob.data).replace("\r\n", "\n")))
 }
 
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") }
 }
 
-/// The location's entries named `name` (ignoring case) of the given kind.
-fn entry(entries: &[keel_git::TreeEntry], name: &str, dir: bool) -> Option<String> {
-    entries
-        .iter()
-        .find(|e| (e.kind == EntryKind::Dir) == dir && e.name.eq_ignore_ascii_case(name))
-        .map(|e| e.name.clone())
+/// What's called `folder` or, if it isn't a folder, one of `files` at
+/// `location` (ignoring case).
+fn find(g: &GitRepo, commit: Oid, location: &str, folder: Option<&str>, files: &[&str]) -> keel_git::Result<Vec<TreeEntry>> {
+    g.find_entries(commit, location, SPELLINGS, |name, kind| {
+        let names = if kind == EntryKind::Dir { folder.as_slice() } else { files };
+        names.iter().any(|n| name.eq_ignore_ascii_case(n))
+    })
+}
+
+/// The text of the first of `files` that's among `found`, with its name.
+fn first_text(g: &GitRepo, found: &[TreeEntry], files: &[&str]) -> keel_git::Result<Option<(String, String)>> {
+    for name in files {
+        let file = found.iter().find(|e| e.kind != EntryKind::Dir && e.name.eq_ignore_ascii_case(name));
+        if let Some(file) = file
+            && let Some(text) = read_text(g, file)?
+        {
+            return Ok(Some((file.name.clone(), text)));
+        }
+    }
+    Ok(None)
 }
 
 fn find_issue_templates(g: &GitRepo) -> keel_git::Result<IssueTemplates> {
+    const FILES: [&str; 2] = ["ISSUE_TEMPLATE.md", "ISSUE_TEMPLATE.markdown"];
     let Some(tip) = g.default_branch()?.and_then(|b| g.branch_tip(&b)) else { return Ok(IssueTemplates::default()) };
     for location in LOCATIONS {
-        let Some(entries) = g.tree(tip, location)? else { continue };
-        if let Some(dir) = entry(&entries, "ISSUE_TEMPLATE", true) {
-            let dir = join(location, &dir);
-            let files = g.tree(tip, &dir)?.unwrap_or_default();
-            let mut templates = Vec::new();
-            let mut blank_allowed = true;
+        let found = find(g, tip, location, Some("ISSUE_TEMPLATE"), &FILES)?;
+        if let Some(dir) = found.iter().find(|e| e.kind == EntryKind::Dir) {
+            let dir = join(location, &dir.name);
+            let files = g.find_entries(tip, &dir, MAX_TEMPLATES, |name, kind| kind != EntryKind::Dir && is_markdown(name))?;
+            let (mut templates, mut total) = (Vec::new(), 0);
             for f in &files {
-                let path = join(&dir, &f.name);
-                let lower = f.name.to_ascii_lowercase();
-                if lower == "config.yml" || lower == "config.yaml" {
-                    blank_allowed = read_text(g, tip, &path)?.is_none_or(|c| blank_issues_enabled(&c));
-                } else if is_markdown(&f.name)
-                    && let Some(text) = read_text(g, tip, &path)?
-                {
-                    templates.push(parse_issue_template(&f.name, &text));
+                let Some(text) = read_text(g, f)? else { continue };
+                total += text.len();
+                if total > MAX_TOTAL {
+                    break;
                 }
+                templates.push(parse_issue_template(&f.name, &text));
             }
             if !templates.is_empty() {
-                templates.sort_by_cached_key(|t| t.file.to_lowercase());
+                let config = find(g, tip, &dir, None, &["config.yml", "config.yaml"])?;
+                let config = first_text(g, &config, &["config.yml", "config.yaml"])?;
+                let blank_allowed = config.is_none_or(|(_, config)| blank_issues_enabled(&config));
                 return Ok(IssueTemplates { templates, blank_allowed, choose: true });
             }
         }
-        for name in ["ISSUE_TEMPLATE.md", "ISSUE_TEMPLATE.markdown"] {
-            if let Some(file) = entry(&entries, name, false)
-                && let Some(text) = read_text(g, tip, &join(location, &file))?
-            {
-                return Ok(IssueTemplates { templates: vec![parse_issue_template(&file, &text)], blank_allowed: true, choose: false });
-            }
+        if let Some((file, text)) = first_text(g, &found, &FILES)? {
+            return Ok(IssueTemplates { templates: vec![parse_issue_template(&file, &text)], blank_allowed: true, choose: false });
         }
     }
     Ok(IssueTemplates::default())
 }
 
 fn find_pull_template(g: &GitRepo) -> keel_git::Result<Option<String>> {
+    const FILES: [&str; 2] = ["PULL_REQUEST_TEMPLATE.md", "PULL_REQUEST_TEMPLATE.markdown"];
     let Some(tip) = g.default_branch()?.and_then(|b| g.branch_tip(&b)) else { return Ok(None) };
     for location in LOCATIONS {
-        let Some(entries) = g.tree(tip, location)? else { continue };
-        for name in ["PULL_REQUEST_TEMPLATE.md", "PULL_REQUEST_TEMPLATE.markdown"] {
-            if let Some(file) = entry(&entries, name, false)
-                && let Some(text) = read_text(g, tip, &join(location, &file))?
-            {
-                // Front matter isn't shown to people writing the description.
-                return Ok(Some(front_matter(&text).1.to_owned()));
-            }
+        let found = find(g, tip, location, None, &FILES)?;
+        if let Some((_, text)) = first_text(g, &found, &FILES)? {
+            // Front matter isn't shown to people writing the description.
+            return Ok(Some(front_matter(&text).1.to_owned()));
         }
     }
     Ok(None)
@@ -271,5 +286,18 @@ mod tests {
         assert!(!found.blank_allowed && found.choose);
         assert_eq!(found.find("bug.md").unwrap().body, "Broken?");
         assert_eq!(core.pull_template(repo.id).await.unwrap().as_deref(), Some("## Changes\n"));
+
+        // Not more than anybody can choose from, nor very large ones.
+        let count = async |size: usize| {
+            let tip = g.branch_tip("main");
+            let text = "x".repeat(size);
+            let paths: Vec<String> = (0..60).map(|i| format!(".keel/issue_template/{i:02}.md")).collect();
+            let files: Vec<(&str, Option<&[u8]>)> = paths.iter().map(|p| (p.as_str(), Some(text.as_bytes()))).collect();
+            g.commit_files("main", tip, &files, "More", &who).unwrap();
+            core.issue_templates(repo.id).await.unwrap().templates.len()
+        };
+        assert_eq!(count(10).await, MAX_TEMPLATES);
+        assert_eq!(count(MAX_SIZE).await, MAX_TOTAL / MAX_SIZE);
+        assert_eq!(count(MAX_SIZE + 1).await, 2, "those of .github");
     }
 }
