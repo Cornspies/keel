@@ -86,6 +86,8 @@ where
             let _held = (turn, slot);
             let found = match f(g, &key) {
                 Ok(found) => Some(found),
+                // That's not about these commits.
+                Err(e @ keel_git::Error::NoMemory) => return Err(e.into()),
                 Err(e) => {
                     tracing::warn!(repo = id, "not tried again for {} minutes: {e}", RETRY_AFTER.as_secs() / 60);
                     None

@@ -1,17 +1,23 @@
-//! git running for a client: a clone, a fetch or a push.
+//! git running for a client: a clone, a fetch, a push or a download.
 
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 
+use keel_git::{Stopped, Watched, Whose};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A running git command, with everything it starts: it leads a process
-/// group of its own (see [`keel_git::git_command`]), which is stopped as a
-/// whole. That happens when this is dropped, too: of a clone nobody waits
-/// for any more, `git pack-objects` would go on otherwise.
+/// group of its own, which is stopped as a whole. That happens when this is
+/// dropped, too: of a clone nobody waits for any more, `git pack-objects`,
+/// which does most of the work, would go on otherwise. It's also stopped if
+/// there isn't enough memory for all git that runs (see
+/// [`keel_git::watch`]).
 pub struct GitProcess {
     /// `None` once it ended.
     child: Option<Child>,
     leader: u32,
+    /// Until it ended.
+    watched: Option<Watched>,
+    out_of_memory: Stopped,
 }
 
 /// A [`GitProcess`]'s ends of its pipes.
@@ -22,16 +28,25 @@ pub struct GitPipes {
 }
 
 impl GitProcess {
-    /// Starts `command`, whose stdin, stdout and stderr must be piped.
-    pub fn start(command: std::process::Command) -> std::io::Result<(Self, GitPipes)> {
+    /// Starts `command`, with pipes for its input and output.
+    pub fn start(mut command: std::process::Command, whose: Whose) -> std::io::Result<(Self, GitPipes)> {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = Command::from(command).spawn()?;
         let leader = child.id().unwrap_or(0);
+        let watched = keel_git::watch(leader, whose);
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let process = Self { child: Some(child), leader };
+        let process = Self { child: Some(child), leader, out_of_memory: watched.stopped().clone(), watched: Some(watched) };
         match pipes {
             (Some(stdin), Some(stdout), Some(stderr)) => Ok((process, GitPipes { stdin, stdout, stderr })),
             _ => Err(std::io::Error::other("git's input and output aren't piped")),
         }
+    }
+
+    /// Whether git was stopped because there wasn't enough memory for it.
+    pub fn ran_out_of_memory(&self) -> bool {
+        self.out_of_memory.is()
     }
 
     /// Waits until git has ended by itself, and stops what it may have left
@@ -40,6 +55,7 @@ impl GitProcess {
         let Some(child) = &mut self.child else { return Err(std::io::Error::other("git ended already")) };
         let status = child.wait().await;
         self.child = None;
+        self.watched = None;
         keel_git::kill_group(self.leader);
         status
     }
@@ -49,6 +65,7 @@ impl GitProcess {
         if let Some(child) = &mut self.child {
             stop(child, self.leader).await;
             self.child = None;
+            self.watched = None;
         }
     }
 }
@@ -66,11 +83,14 @@ async fn stop(child: &mut Child, leader: u32) {
 impl Drop for GitProcess {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else { return };
-        let leader = self.leader;
+        let (leader, watched) = (self.leader, self.watched.take());
         keel_git::stop_group(leader);
         // Make sure of it, without holding anyone up.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { stop(&mut child, leader).await });
+            runtime.spawn(async move {
+                stop(&mut child, leader).await;
+                drop(watched);
+            });
         }
     }
 }
@@ -78,7 +98,6 @@ impl Drop for GitProcess {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -87,9 +106,7 @@ mod tests {
     async fn start(child: &str) -> (GitProcess, GitPipes, i32) {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", &format!("{child} & echo $!; wait")]);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let (process, mut pipes) = GitProcess::start(cmd).unwrap();
+        let (process, mut pipes) = GitProcess::start(cmd, Whose::Anonymous).unwrap();
         let mut line = String::new();
         BufReader::new(&mut pipes.stdout).read_line(&mut line).await.unwrap();
         (process, pipes, line.trim().parse().unwrap())
@@ -126,9 +143,7 @@ mod tests {
         // What's left once it ended by itself.
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let (mut process, mut pipes) = GitProcess::start(cmd).unwrap();
+        let (mut process, mut pipes) = GitProcess::start(cmd, Whose::Anonymous).unwrap();
         let mut line = String::new();
         BufReader::new(&mut pipes.stdout).read_line(&mut line).await.unwrap();
         assert!(process.ended().await.unwrap().success());

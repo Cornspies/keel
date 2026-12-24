@@ -76,7 +76,7 @@ pub(crate) fn json_ids(ids: &[i64]) -> Result<String> {
 }
 
 /// How many git processes talk to other servers at once: each can take a
-/// good part of the memory (see [`keel_git::process_limit`]).
+/// good part of the memory there is for git (see [`keel_git::watch`]).
 const REMOTES: usize = 3;
 /// And how many of them push, or fetch for an import: they keep their turn
 /// for as long as they may take, so there's one left for mirrors.
@@ -1175,6 +1175,8 @@ mod tests {
         let imported = core.create_repo(&bob, "imported", "", false).await.unwrap();
         // Bob has room for all of it but a byte: something else is on its
         // way.
+        core.measure_repos().await.unwrap();
+        core.count_again();
         let room = core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap();
         let other = core.reserve_storage(bob.id, room - (fetched - 1)).await.unwrap();
         let remote = MirrorRemote { url: url.clone(), username: String::new(), password: String::new() };

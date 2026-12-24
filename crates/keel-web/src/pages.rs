@@ -371,7 +371,7 @@ pub async fn new_repo(
     };
     match created.await {
         Ok(repo) => Ok(Redirect::to(&format!("/{}/{}", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => html(NewRepoPage {
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Busy(msg)) => html(NewRepoPage {
             owners: possible_owners(&state, &user).await?,
             templates: template_names(&state, &user).await?,
             owner: owner.username,

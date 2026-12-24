@@ -298,7 +298,7 @@ pub async fn raw(
 ) -> AppResult {
     let (repo, _) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let file = state.core.wiki_file(repo.id, &path).await?.ok_or(AppError::NotFound)?;
-    let mut res = file_response(state.core.wiki_path(repo.id), file, &path).await?;
+    let mut res = file_response(state.core.wiki_path(repo.id), file, &path, viewer.as_ref()).await?;
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(if repo.is_private { "private, no-cache" } else { "public, no-cache" }));
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RAW_CSP));

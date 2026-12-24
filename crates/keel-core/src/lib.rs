@@ -65,6 +65,7 @@ mod statuses;
 mod system;
 mod tokens;
 mod totp;
+mod upkeep;
 mod users;
 mod webhooks;
 mod wiki;
@@ -156,6 +157,7 @@ impl From<keel_git::Error> for Error {
         match e {
             // It's what somebody pushed, not something wrong here.
             keel_git::Error::TooLarge(why) => Self::Invalid(sentence(&why)),
+            e @ keel_git::Error::NoMemory => Self::Busy(format!("{} Try again in a few minutes.", sentence(&e.to_string()))),
             e => Self::Internal(e.into()),
         }
     }
@@ -245,9 +247,12 @@ pub struct Core {
     webhook_throttle: moka::sync::Cache<(u8, i64), ()>,
     /// How much mail of some kinds there was for an account in this hour.
     mail_counts: moka::sync::Cache<(mail::Counted, i64), Arc<std::sync::atomic::AtomicU32>>,
-    /// Held while a repository is repacked: one at a time, as each uses
-    /// every core and plenty of disk.
-    repack_lock: Arc<tokio::sync::Mutex<()>>,
+    /// See [`upkeep::Copies`].
+    copies: Arc<upkeep::Copies>,
+    /// See [`upkeep::Packing`].
+    packing: Arc<upkeep::Packing>,
+    /// Turns for [`Core::maintain`].
+    upkeep: Arc<tokio::sync::Semaphore>,
     /// See [`repos::Creating`].
     creating: Arc<repos::Creating>,
     /// See [`quotas::Storage`].
@@ -452,7 +457,9 @@ impl Core {
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(5))
                 .build(),
-            repack_lock: Arc::default(),
+            copies: Arc::default(),
+            packing: Arc::default(),
+            upkeep: Arc::new(tokio::sync::Semaphore::new(upkeep::upkeep_at_once())),
             creating: Arc::default(),
             storage: Arc::default(),
             remote_turns: Arc::default(),

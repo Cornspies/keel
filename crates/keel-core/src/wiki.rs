@@ -395,10 +395,7 @@ impl Core {
     ) {
         let (path, core, repo_id) = (self.wiki_path(repo.id), self.clone(), repo.id);
         tokio::spawn(async move {
-            let maintained = path.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || keel_git::run_maintenance(&maintained)).await {
-                tracing::warn!("wiki maintenance failed: {e}");
-            }
+            core.maintain(repo_id, path.clone()).await;
             core.count_arrived(repo_id, room.as_deref()).await;
             core.repack(repo_id, path).await;
             core.remove_files_if_gone(repo_id).await;

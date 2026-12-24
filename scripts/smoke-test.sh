@@ -188,6 +188,14 @@ git init -q -b main "$T/big" && cp "$T/big.bin" "$T/big/" && git -C "$T/big" add
 check "pushes over --max-push-size are refused" bash -c "! git -C '$T/big' push -q 'http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/engine.git' main:big 2>/dev/null"
 check "and leave nothing behind" bash -c "! git ls-remote '$B/ada/engine.git' | grep -q refs/heads/big"
 check "bob cannot push" bash -c "! git -C '$W' push -q 'http://bob:password-bob@127.0.0.1:$HTTP_PORT/ada/engine.git' main"
+partial() { # partial <what to leave out> <repository>: how many objects that a clone knows of it didn't get
+    rm -rf "$T/partial"
+    git clone -q --bare --filter="$1" "$2" "$T/partial" && git -C "$T/partial" rev-list --objects --all --missing=print | grep -c '^?'
+}
+check "clones can leave out files" is "$(partial blob:none "$B/ada/engine.git")" 2
+check "or only large ones" is "$(partial blob:limit=12 "$B/ada/engine.git")" 1
+check "or folders as well" is "$(partial tree:0 "$B/ada/engine.git")" 1
+check "but not what takes long to find" contains "$(git clone -q --bare --filter=tree:9 "$B/ada/engine.git" "$T/deep" 2>&1)" "tree filter allows max depth 0"
 
 echo "== access tokens"
 page=$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=ci" --data-urlencode "expires=30" --data-urlencode "password=password-ada" "$B/settings/tokens")
@@ -208,6 +216,7 @@ check "adding SSH keys needs the password" contains "$(curl -s -b "$T/ada" -H "$
 check "add SSH key" is "$(post "$T/ada" /settings/keys "key=$(cat "$T/key.pub")" password=password-ada)" 303
 echo ssh >>"$W/README.md" && git -C "$W" commit -qam "Over SSH"
 check "push over SSH" git -C "$W" push -q "ssh://git@127.0.0.1:$SSH_PORT/ada/engine.git" main
+check "clones over SSH can leave out files too" bash -c "[ '$(partial blob:none "ssh://git@127.0.0.1:$SSH_PORT/ada/engine.git")' -gt 0 ]"
 
 echo "== blame"
 page=$(curl -s "$B/ada/engine/blame/main/README.md")
@@ -388,6 +397,7 @@ check "need literal text" contains "$(curl -s "$B/search?q=%5Cd%2B&regex=1")" "l
 echo "== forks"
 check "bob forks ada/engine" is "$(post "$T/bob" /ada/engine/fork owner=bob name=engine)" 303
 check "fork names its parent" contains "$(curl -s "$B/bob/engine")" "forked from"
+check "it has the same branches and tags" is "$(git ls-remote --heads --tags "$B/bob/engine.git")" "$(git ls-remote --heads --tags "$B/ada/engine.git")"
 check "forks are listed" contains "$(curl -s "$B/ada/engine/forks")" "bob/<strong>engine"
 check "can't fork into the same account" contains "$(curl -s -b "$T/bob" -H "$O" -d "owner=bob&name=engine2" "$B/bob/engine/fork")" "forked into the account"
 check "fork a private repo" is "$(post "$T/bob" /ada/secret/fork owner=bob name=secret)" 303

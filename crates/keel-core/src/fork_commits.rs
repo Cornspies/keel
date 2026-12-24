@@ -315,6 +315,7 @@ impl Core {
                 invalid(format!("they take more storage than {name} has left"))
             }
             Err(keel_git::Error::TimedOut) => invalid("it takes too long"),
+            Err(e @ keel_git::Error::NoMemory) => invalid(e.to_string()),
             copied => Ok(copied?),
         }
     }

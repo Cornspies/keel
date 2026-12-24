@@ -1,6 +1,9 @@
-use std::path::Path;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use crate::mirror::{RawRefs, matching_refs};
+use crate::transport::sparing;
 use crate::{Error, GitRepo, Result};
 
 /// Config written into every repository keel creates.
@@ -57,49 +60,71 @@ pub fn create_bare(path: &Path, default_branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Longest that copying a repository for a fork may take.
+const FORK_TIME: Duration = Duration::from_secs(600);
+
 /// Creates `dst` as a fork of the bare repository `src`: its branches,
-/// tags and HEAD, but not keel's pull request refs. Uses `--no-local` so
-/// transfers run `upload-pack` and `fsckObjects` without hardlinking object
-/// files across repositories.
+/// tags and HEAD, with what they reach. keel's refs of pull requests, and
+/// what only those reach, stay behind.
+///
+/// git packs the objects as they are stored in `src`, where they were
+/// checked when they arrived. A clone would unpack and check all of them
+/// again, which takes about twenty times as long, and any amount of memory
+/// for files that compress well. The copy has no bitmap index, which would
+/// take longer than the rest: it gets one from [`repack_if_due`].
 pub fn fork(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        return Err(Error::Other(format!("{} already exists", dst.display())));
-    }
-    let mut cmd = crate::command();
-    cmd.args(["clone", "--bare", "--no-local", "--quiet", "--"])
-        .arg(src)
-        .arg(dst);
-    let out = crate::run_bounded(&mut cmd, Duration::from_secs(600), 1024 * 1024, 256 * 1024)
-        .inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(dst);
-        })?;
-    if !out.status.success() {
-        let _ = std::fs::remove_dir_all(dst);
-        return Err(Error::Other(format!(
-            "git clone: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let finish = || -> Result<()> {
-        let repo = crate::read::open_bare(dst)?;
-        // The fork shouldn't know where its parent lives on disk.
-        repo.remote_delete("origin")?;
-        // An empty source has no branch for clone to copy HEAD from.
-        let source_head = crate::read::open_bare(src)?
-            .find_reference("HEAD")?
-            .symbolic_target()?
-            .map(str::to_owned);
-        if let Some(target) = source_head {
-            repo.set_head(&target)?;
+    let from = crate::read::open_bare(src)?;
+    let head = from.find_reference("HEAD")?.symbolic_target()?.map(str::to_owned);
+    // The refs first, then what they reach: that stays, whatever is pushed
+    // meanwhile.
+    let refs = matching_refs(src, &["refs/heads/*", "refs/tags/*"])?;
+    create_bare(dst, "main")?;
+    let copy = || -> Result<()> {
+        if !refs.is_empty() {
+            let mut cmd = crate::command();
+            cmd.arg("--git-dir").arg(src);
+            for setting in sparing(PACKING_THREADS) {
+                cmd.args(["-c", &setting]);
+            }
+            cmd.args(["pack-objects", "--revs", "--quiet", "--delta-base-offset", "--use-bitmap-index"])
+                .arg(dst.join("objects/pack/pack"));
+            let tips: String = refs.values().map(|id| format!("{id}\n")).collect();
+            let out = crate::run_watched(&mut cmd, tips.into_bytes(), FORK_TIME, 64 << 10, 64 << 10, || Ok(()))?;
+            if !out.status.success() {
+                return Err(Error::Other(format!("git pack-objects: {}", String::from_utf8_lossy(&out.stderr).trim())));
+            }
+            pack_new_refs(dst, &refs)?;
         }
-        drop(repo);
-        apply_config(dst)?;
-        let _ = std::fs::remove_dir_all(dst.join("hooks"));
+        if let Some(head) = head {
+            crate::read::open_bare(dst)?.set_head(&head)?;
+        }
         Ok(())
     };
-    finish().inspect_err(|_| {
+    copy().inspect_err(|_| {
         let _ = std::fs::remove_dir_all(dst);
     })
+}
+
+/// Writes `refs` as the `packed-refs` of the repository at `path`, which has
+/// no refs yet: a file for each, as git makes them first, takes a while for
+/// many.
+fn pack_new_refs(path: &Path, refs: &RawRefs) -> Result<()> {
+    let repo = crate::read::open_bare(path)?;
+    let odb = repo.odb()?;
+    // For annotated tags, the line after says what they point at.
+    let mut packed = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+    for (name, id) in refs {
+        packed.extend_from_slice(format!("{id} ").as_bytes());
+        packed.extend_from_slice(name);
+        packed.push(b'\n');
+        if odb.read_header(*id)?.1 == git2::ObjectType::Tag {
+            let target = repo.find_object(*id, None)?.peel(git2::ObjectType::Any)?.id();
+            packed.extend_from_slice(format!("^{target}\n").as_bytes());
+        }
+    }
+    let mut file = std::fs::File::create(path.join("packed-refs"))?;
+    std::io::Write::write_all(&mut file, &packed)?;
+    Ok(file.sync_all()?)
 }
 
 /// Copies the bare repository `src` to `dst` for a backup: every ref
@@ -148,10 +173,13 @@ pub fn backup(src: &Path, dst: &Path) -> Result<()> {
 const MAX_LOOSE_REFS: usize = 32;
 /// More packs than this are repacked into one.
 const MAX_PACKS: usize = 16;
-/// More loose objects than this are packed. Small pushes, edits in the
-/// browser and merges all leave loose objects: a file each, uncompressed
-/// against each other, and outside the bitmap index.
+/// More loose objects than this are packed, or larger ones than this
+/// together. Small pushes, edits in the browser and merges all leave loose
+/// objects: a file each, uncompressed against each other, and outside the
+/// bitmap index. git also compresses each again for every clone, which
+/// takes about a second for this many bytes.
 const MAX_LOOSE_OBJECTS: usize = 2000;
+const MAX_LOOSE_BYTES: u64 = 32 << 20;
 
 /// Runs after every push, before anything reads what was pushed. Quick:
 /// - points HEAD at an existing branch if it is unborn (first push was to a
@@ -167,17 +195,28 @@ pub fn run_maintenance(path: &Path) -> Result<()> {
     fix_unborn_head(path)?;
     apply_config(path)?;
     pack_refs_if_due(path)?;
-    git(path, &[
-        "commit-graph", "write", "--reachable", "--changed-paths", "--split",
-    ])?;
-    Ok(())
+    git(path, &["commit-graph", "write", "--reachable", "--changed-paths", MAX_FILTERS, "--split"], STEP_TIME)
 }
+
+/// Longest that git may take for one of these steps, and for packing all of
+/// a repository's objects.
+const STEP_TIME: Duration = Duration::from_secs(600);
+const REPACK_TIME: Duration = Duration::from_secs(3600);
+
+/// For how many new commits the commit-graph gets what they change (a
+/// "Bloom filter" each) at once: ten seconds' worth. The histories of single
+/// files take longer without.
+const MAX_FILTERS: &str = "--max-new-filters=100000";
+
+/// Threads that look for differences between files when a repository is
+/// packed, if there are as many processors.
+const PACKING_THREADS: usize = 4;
 
 /// Packs the repository's refs into one file once more than
 /// [`MAX_LOOSE_REFS`] are files of their own.
 pub fn pack_refs_if_due(path: &Path) -> Result<()> {
     if count_files(&path.join("refs"), MAX_LOOSE_REFS + 1) > MAX_LOOSE_REFS {
-        git(path, &["pack-refs", "--all"])?;
+        git(path, &["pack-refs", "--all"], STEP_TIME)?;
     }
     Ok(())
 }
@@ -328,24 +367,32 @@ fn count_files(dir: &Path, limit: usize) -> usize {
     found
 }
 
-/// Loose objects of the repository at `path`, counted up to `limit`.
-fn loose_objects(path: &Path, limit: usize) -> usize {
-    let Ok(dirs) = std::fs::read_dir(path.join("objects")) else { return 0 };
-    let mut found = 0;
+/// Whether the repository at `path` has more loose objects than it should.
+fn too_loose(path: &Path) -> bool {
+    let (objects, bytes) = loose_objects(path);
+    objects > MAX_LOOSE_OBJECTS || bytes > MAX_LOOSE_BYTES
+}
+
+/// How many loose objects the repository at `path` has, and their size,
+/// counted until there are too many.
+fn loose_objects(path: &Path) -> (usize, u64) {
+    let (mut objects, mut bytes) = (0, 0);
+    let Ok(dirs) = std::fs::read_dir(path.join("objects")) else { return (0, 0) };
     for dir in dirs.flatten() {
         // `objects/3f`, not `objects/pack` or `objects/info`.
         let name = dir.file_name();
         if name.len() != 2 || !name.to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())) {
             continue;
         }
-        if let Ok(files) = std::fs::read_dir(dir.path()) {
-            found += files.flatten().count();
-            if found >= limit {
-                return found;
-            }
+        for file in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            objects += 1;
+            bytes += file.metadata().map_or(0, |m| m.len());
+        }
+        if objects > MAX_LOOSE_OBJECTS || bytes > MAX_LOOSE_BYTES {
+            break;
         }
     }
-    found
+    (objects, bytes)
 }
 
 /// What decides whether a repository is repacked.
@@ -381,15 +428,21 @@ impl Packs {
     }
 }
 
-/// Repositories being repacked, and those a repack left without a bitmap
-/// index (nothing to index): they aren't repacked for one again.
 static REPACKING: std::sync::Mutex<Option<RepackState>> = std::sync::Mutex::new(None);
 
 #[derive(Default)]
 struct RepackState {
-    running: std::collections::HashSet<std::path::PathBuf>,
-    no_bitmap: std::collections::HashSet<std::path::PathBuf>,
+    /// Repositories being repacked.
+    running: HashSet<PathBuf>,
+    /// Those that a repack left without a bitmap index (nothing to index):
+    /// they aren't repacked for one again.
+    no_bitmap: HashSet<PathBuf>,
+    /// When packing failed for others, by itself or by taking too long.
+    failed: HashMap<PathBuf, Instant>,
 }
+
+/// How long until packing a repository is tried again after it failed.
+const RETRY_PACKING: Duration = Duration::from_secs(24 * 3600);
 
 fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
     let mut state = REPACKING.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,7 +454,8 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 /// - a repository whose packs have no bitmap index gets one pack with one
 ///   (unless a pack is shared with a fork: see [`Packs::shared`]),
 /// - loose objects are packed once there are more than
-///   [`MAX_LOOSE_OBJECTS`], into a pack of their own,
+///   [`MAX_LOOSE_OBJECTS`], or [`MAX_LOOSE_BYTES`] of them, into a pack of
+///   their own,
 /// - more than [`MAX_PACKS`] packs become one again.
 ///
 /// Objects nothing refers to any more go into a pack of their own (a
@@ -412,14 +466,13 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 ///
 /// Takes seconds for most repositories and minutes for very large ones;
 /// reading and pushing carry on meanwhile. Does nothing if the repository
-/// is being repacked already.
+/// is being repacked already, or for a day after that failed.
 pub fn repack_if_due(path: &Path) -> Result<Repacked> {
     let key = path.to_owned();
-    let (free, no_bitmap) = repack_state(|s| (s.running.insert(key.clone()), s.no_bitmap.contains(&key)));
-    if !free {
+    if !repack_state(|s| s.running.insert(key.clone())) {
         return Ok(Repacked::Nothing);
     }
-    struct Done(std::path::PathBuf);
+    struct Done(PathBuf);
     impl Drop for Done {
         fn drop(&mut self) {
             repack_state(|s| s.running.remove(&self.0));
@@ -428,9 +481,31 @@ pub fn repack_if_due(path: &Path) -> Result<Repacked> {
     let _done = Done(key.clone());
     remove_leftovers(path);
 
+    let (no_bitmap, failed) = repack_state(|s| {
+        s.failed.retain(|_, at| at.elapsed() < RETRY_PACKING);
+        (s.no_bitmap.contains(&key), s.failed.contains_key(&key))
+    });
+    if failed {
+        return Ok(Repacked::Nothing);
+    }
+    let packed = pack_objects_if_due(path, no_bitmap);
+    match &packed {
+        Ok(Repacked::Everything) if !Packs::of(path).bitmap => {
+            repack_state(|s| s.no_bitmap.insert(key));
+        }
+        // Not because of what's in it.
+        Ok(_) | Err(Error::NoMemory) => {}
+        Err(_) => {
+            repack_state(|s| s.failed.insert(key, Instant::now()));
+        }
+    }
+    packed
+}
+
+fn pack_objects_if_due(path: &Path, no_bitmap: bool) -> Result<Repacked> {
     let now = Packs::of(path);
     let unindexed = now.packs > 0 && !now.bitmap && !now.shared && !no_bitmap;
-    let loose = loose_objects(path, MAX_LOOSE_OBJECTS + 1) > MAX_LOOSE_OBJECTS;
+    let loose = too_loose(path);
     let mut all = now.packs > MAX_PACKS || unindexed || (loose && now.packs == 0);
     if !all && !loose {
         return Ok(Repacked::Nothing);
@@ -438,17 +513,14 @@ pub fn repack_if_due(path: &Path) -> Result<Repacked> {
     if !all {
         // Only what's loose, leaving the large pack (and its bitmap) as it
         // is. `repack.writeBitmaps` is for packing everything.
-        git(path, &["repack", "-d", "-q", "--no-write-bitmap-index"])?;
+        repack(path, &["-d", "-q", "--no-write-bitmap-index"])?;
         // Objects nothing refers to stay loose that way.
-        all = loose_objects(path, MAX_LOOSE_OBJECTS + 1) > MAX_LOOSE_OBJECTS;
+        all = too_loose(path);
     }
     if !all {
         return Ok(Repacked::Loose);
     }
     repack_all(path)?;
-    if !Packs::of(path).bitmap {
-        repack_state(|s| s.no_bitmap.insert(key));
-    }
     Ok(Repacked::Everything)
 }
 
@@ -464,7 +536,13 @@ pub enum Repacked {
 
 /// Everything into one pack with a bitmap index (see [`repack_if_due`]).
 fn repack_all(path: &Path) -> Result<()> {
-    git(path, &["repack", "--cruft", "--cruft-expiration=2.weeks.ago", "-d", "--write-bitmap-index", "-q"])
+    repack(path, &["--cruft", "--cruft-expiration=2.weeks.ago", "-d", "--write-bitmap-index", "-q"])
+}
+
+fn repack(path: &Path, args: &[&str]) -> Result<()> {
+    let settings = sparing(PACKING_THREADS);
+    let settings = settings.iter().flat_map(|setting| ["-c", setting]);
+    git(path, &settings.chain(["repack"]).chain(args.iter().copied()).collect::<Vec<_>>(), REPACK_TIME)
 }
 
 /// Writes keel's repository config; also brings repositories created by
@@ -496,8 +574,9 @@ fn fix_unborn_head(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<()> {
-    let out = crate::command().arg("-C").arg(path).args(args).output()?;
+/// Runs git in the repository at `path`, for as long as `limit` at most.
+fn git(path: &Path, args: &[&str], limit: Duration) -> Result<()> {
+    let out = crate::run_bounded(crate::command().arg("-C").arg(path).args(args), limit, 64 << 10, 64 << 10)?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git {}: {}",
@@ -625,16 +704,22 @@ mod tests {
         assert_eq!(repo.ref_names().unwrap().tags.len(), 40);
 
         // Objects: a few loose ones are left alone.
-        assert!(loose_objects(&bare, usize::MAX) > 0);
+        assert!(loose_objects(&bare).0 > 0 && !too_loose(&bare));
         assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
         // A pack without a bitmap index (a large push, an import) is
         // repacked with one, once.
-        git(&bare, &["repack", "-a", "-d", "-q", "--no-write-bitmap-index"]).unwrap();
+        repack(&bare, &["-a", "-d", "-q", "--no-write-bitmap-index"]).unwrap();
         let packs = Packs::of(&bare);
         assert!(packs.packs == 1 && !packs.bitmap && !packs.shared);
         assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
         assert!(Packs::of(&bare).bitmap);
-        assert_eq!(loose_objects(&bare, usize::MAX), 0);
+        assert_eq!(loose_objects(&bare), (0, 0));
+        // Large ones count for more.
+        let large = bare.join("objects/ab/cdef");
+        std::fs::create_dir_all(large.parent().unwrap()).unwrap();
+        std::fs::File::create(&large).unwrap().set_len(MAX_LOOSE_BYTES + 1).unwrap();
+        assert!(too_loose(&bare));
+        std::fs::remove_file(&large).unwrap();
         assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
 
         // What nothing refers to any more is kept (for two weeks).
@@ -644,15 +729,89 @@ mod tests {
         assert_eq!(repo.commit_summary(gone).unwrap().summary, "on a branch that's deleted");
         assert_eq!(repo.commit_summary(first).unwrap().summary, "first");
 
-        // `--no-local` gives the fork its own unshared pack without hardlinks
-        // and excludes unreachable objects such as `gone`.
+        // A fork has a pack of its own, which gets its index later, and
+        // nothing that's unreachable, such as `gone`.
         let forked = root.path().join("f.git");
         fork(&bare, &forked).unwrap();
-        assert!(!Packs::of(&forked).shared);
+        let packs = Packs::of(&forked);
+        assert!(packs.packs == 1 && !packs.bitmap && !packs.shared);
         assert!(GitRepo::open(&forked).unwrap().commit_summary(gone).is_err());
         assert_eq!(repack_if_due(&forked).unwrap(), Repacked::Everything);
         assert!(Packs::of(&forked).bitmap);
         assert_eq!(repack_if_due(&forked).unwrap(), Repacked::Nothing);
+    }
+
+    #[test]
+    fn failed_packing_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        let s = Scratch::new();
+        s.write("a", "1");
+        let first = s.commit("first");
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+        repack(&bare, &["-a", "-d", "-q", "--no-write-bitmap-index"]).unwrap();
+        // A branch whose commit isn't there stops git.
+        let missing = bare.join("refs/heads/missing");
+        std::fs::write(&missing, format!("{}\n", "1".repeat(40))).unwrap();
+        assert!(repack_if_due(&bare).is_err());
+        std::fs::remove_file(&missing).unwrap();
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing, "it isn't tried again so soon");
+        let key = bare.clone();
+        repack_state(|s| s.failed.insert(key, Instant::now().checked_sub(RETRY_PACKING).unwrap()));
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
+        assert_eq!(GitRepo::open(&bare).unwrap().branch_tip("main"), Some(first));
+    }
+
+    #[test]
+    fn forks_look_the_same() {
+        let root = tempfile::tempdir().unwrap();
+        let (bare, forked) = (root.path().join("r.git"), root.path().join("f.git"));
+        create_bare(&bare, "main").unwrap();
+        let s = Scratch::new();
+        s.write("src/a", "1");
+        s.commit("first");
+        s.git(&["tag", "v1"]);
+        s.git(&["tag", "-a", "v2", "-m", "two"]);
+        // Tags of a tag, a folder and a file.
+        s.git(&["tag", "-a", "of-a-tag", "-m", "of a tag", "v2"]);
+        s.git(&["tag", "-a", "of-a-folder", "-m", "of a folder", "HEAD:src"]);
+        s.git(&["tag", "of-a-file", "HEAD:src/a"]);
+        s.git(&["branch", "topic/a"]);
+        let push = |refs: &[&str]| s.git(&[&["push", "-q", bare.to_str().unwrap()], refs].concat());
+        push(&["main", "topic/a", "--tags"]);
+        run_maintenance(&bare).unwrap();
+        repack(&bare, &["-a", "-d", "-q"]).unwrap();
+        // More, which isn't in the pack, and a pull request's.
+        s.write("src/a", "2");
+        s.commit("second");
+        push(&["main", "main:topic-b"]);
+        s.write("src/a", "3");
+        let pulled = s.commit("of a pull request");
+        push(&["main:refs/heads/temporary"]);
+        let repo = GitRepo::open(&bare).unwrap();
+        repo.update_ref("refs/pull/1/head", Some(pulled), None).unwrap();
+        repo.update_ref("refs/heads/temporary", None, Some(pulled)).unwrap();
+
+        fork(&bare, &forked).unwrap();
+        let run = |path: &Path, args: &[&str]| {
+            let out = crate::command().arg("-C").arg(path).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let list = |path: &Path| run(path, &["ls-remote", path.to_str().unwrap(), "HEAD", "refs/heads/*", "refs/tags/*"]);
+        assert_eq!(list(&forked), list(&bare));
+        assert!(list(&forked).contains("refs/tags/of-a-tag^{}"));
+        run(&forked, &["fsck", "--full", "--strict"]);
+        assert!(GitRepo::open(&forked).unwrap().commit_summary(pulled).is_err());
+        // And it goes on from there.
+        s.git(&["push", "-q", forked.to_str().unwrap(), "main", "HEAD:refs/tags/v3", ":refs/tags/v1", ":refs/tags/v2"]);
+        let repo = GitRepo::open(&forked).unwrap();
+        assert_eq!(repo.branch_tip("main"), Some(pulled));
+        run_maintenance(&forked).unwrap();
+        run(&forked, &["pack-refs", "--all"]);
+        assert_eq!(repo.ref_names().unwrap().tags, ["v3", "of-a-tag"]);
+        run(&forked, &["fsck", "--full", "--strict"]);
     }
 
     /// Makes the file or folder at `path` (all of it) `age` seconds old.
@@ -720,7 +879,7 @@ mod tests {
         for (i, name) in refs.iter().enumerate() {
             repo.update_ref(name, Some(first), None).unwrap();
             if i == 1 {
-                git(&bare, &["pack-refs", "--all"]).unwrap();
+                git(&bare, &["pack-refs", "--all"], STEP_TIME).unwrap();
             }
         }
         assert_eq!(clean_up(&bare), 2);

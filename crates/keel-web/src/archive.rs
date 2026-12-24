@@ -1,34 +1,40 @@
 //! Downloading a branch, tag or commit as `.tar.gz` or `.zip`, streamed
 //! from `git archive`.
 
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
 use axum::response::IntoResponse;
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use keel_git::{ArchiveFormat, Oid, archive_command};
-use tokio_util::io::ReaderStream;
 
 use crate::error::AppResult;
+use crate::git_output::{Ended, Job, Running};
 use crate::repo::{load, with_git};
 use crate::session::Viewer;
+use crate::turns::{Busy, Limits, Turn, delivered};
 use crate::{AppError, AppState};
 
-/// Archives built at the same time; more wait their turn.
-pub(crate) const CONCURRENT_ARCHIVES: usize = 4;
-/// How long a download may make no progress before git is stopped: a
-/// client that stops reading would otherwise keep its turn for good. One
-/// that keeps reading may take as long as it needs (a large archive over a
-/// slow link): a limit on that would cut such downloads off, and wouldn't
-/// stop anyone holding the turns on purpose, since they could ask again.
-///
-/// Progress only shows once the socket has room for more, which the kernel
-/// reports only after a third of its send buffer drained: around a
-/// megabyte, also on loopback to a same-host proxy. A steady download looks
-/// idle until the client took that much, so this must be long enough for a
-/// slow one to: ten minutes keeps clients reading 4 KB/s or more going.
-const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-const MAX_ARCHIVE_STDERR: usize = 64 * 1024;
+/// Turns to download an archive, which git makes as it goes. A client that
+/// keeps reading may take as long as it needs (a large archive over a slow
+/// connection), unless others wait and it's slower than most connections
+/// are.
+pub(crate) const ARCHIVE_TURNS: Limits = Limits {
+    all: 4,
+    anonymous: 3,
+    per_account: 2,
+    // Proxies wait a minute for an answer.
+    wait: Duration::from_secs(30),
+    slow_rate: 64 * 1024,
+    idle: Duration::from_secs(60),
+    lead: 1,
+    // Clients reading 4 KB/s or more keep going.
+    unread: Duration::from_secs(10 * 60),
+    longest: Duration::MAX,
+};
 
 /// A name usable in a file name: `feature/x` becomes `feature-x`.
 fn file_label(rev: &str) -> String {
@@ -72,9 +78,14 @@ pub async fn download(
     }
 
     let base = format!("{}-{}", repo.name, file_label(rev));
-    let permit = state.archives.clone().acquire_owned().await.map_err(|e| AppError::Internal(e.into()))?;
+    let turn = state.archive_turns.turn(viewer.map(|v| v.id)).await.map_err(|why| {
+        AppError::Busy(match why {
+            Busy::Account => "You’re downloading other archives already. Try again once one is done, or clone the repository.".into(),
+            Busy::Server => "Many archives are being downloaded at the moment. Try again in a minute, or clone the repository.".into(),
+        })
+    })?;
     let cmd = archive_command(&state.core.repo_path(&repo), commit, format, &base);
-    let mut res = Body::from_stream(stream(cmd, permit, repo.id, STALL_LIMIT)?).into_response();
+    let mut res = Body::from_stream(stream(cmd, turn, repo.id)?).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(format.content_type()));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{base}.{}\"", format.extension())) {
@@ -85,100 +96,35 @@ pub async fn download(
     Ok(res)
 }
 
-/// Runs `cmd` (`git archive`, its stdout and stderr piped) and streams its
-/// output, holding `permit` until git is done. git is stopped once nothing
-/// was taken from the stream for `stall_limit`.
+/// Runs `cmd` (`git archive`) and streams its output.
 ///
 /// git's output ends alike whether it finished, failed or was stopped, so
 /// the stream only ends once git exited successfully, and fails otherwise.
 /// hyper then closes the connection without the response's last chunk:
 /// clients and caches see the download broke off, instead of taking part
 /// of an archive for all of it.
-fn stream(
-    cmd: std::process::Command,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    repo_id: i64,
-    stall_limit: std::time::Duration,
-) -> std::io::Result<impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static> {
-    let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn()?;
-    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err(std::io::Error::other("git archive: no output"));
-    };
-    // When (milliseconds after the start) some of it was last taken.
-    let started = std::time::Instant::now();
-    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let watched = progress.clone();
-    let git = tokio::spawn(async move {
-        let _permit = permit; // held until git is done
-        let mut err_buf = Vec::new();
-        let read_stderr = async {
-            let mut buf = [0u8; 4096];
-            loop {
-                match tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if err_buf.len() < MAX_ARCHIVE_STDERR {
-                            let take = n.min(MAX_ARCHIVE_STDERR - err_buf.len());
-                            err_buf.extend_from_slice(&buf[..take]);
-                        }
-                    }
-                }
-            }
-        };
-        let stalled = async {
-            loop {
-                tokio::time::sleep(stall_limit / 12).await;
-                let idle = (started.elapsed().as_millis() as u64).saturating_sub(watched.load(std::sync::atomic::Ordering::Relaxed));
-                if idle > stall_limit.as_millis() as u64 {
-                    break;
-                }
-            }
-        };
-        let stopped = tokio::select! {
-            () = read_stderr => false,
-            () = stalled => {
-                let _ = child.start_kill();
-                true
-            }
-        };
-        match child.wait().await {
-            // Finished, even if it was being stopped just then.
-            Ok(s) if s.success() => Ok(()),
-            _ if stopped => {
-                tracing::info!(repo = repo_id, "git archive stopped: the download stalled");
-                Err(std::io::Error::other("git archive stopped: the download stalled"))
-            }
-            Ok(s) => {
-                tracing::warn!(repo = repo_id, "git archive: {}", String::from_utf8_lossy(&err_buf).trim());
-                Err(std::io::Error::other(format!("git archive failed: {s}")))
-            }
-            Err(e) => {
-                tracing::warn!(repo = repo_id, "git archive: {e}");
-                Err(e)
-            }
+fn stream(cmd: std::process::Command, turn: Turn, repo: i64) -> std::io::Result<impl Stream<Item = std::io::Result<Bytes>> + Send + 'static> {
+    let progress = turn.progress();
+    let job = Job { turn, progress: progress.clone(), push: false, what: "git archive", repo };
+    let (git, _, output) = Running::start(cmd, job)?;
+    tokio::spawn(git.finish());
+    let whole = futures_util::stream::unfold(Some(output), |output| async move {
+        let mut output = output?;
+        match output.next().await {
+            Some(chunk) => Some((chunk, Some(output))),
+            None if output.ended() == Some(Ended::Fine) => None,
+            None => Some((Err(std::io::Error::other("git archive didn't finish")), None)),
         }
     });
-    // After the output, how git ended: nothing more if it finished.
-    let end = futures_util::stream::once(git).filter_map(|ended| async move {
-        match ended {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(Err(e)),
-            Err(e) => Some(Err(std::io::Error::other(e))),
-        }
-    });
-    Ok(ReaderStream::with_capacity(stdout, crate::repo::STREAM_CHUNK)
-        .inspect(move |_| progress.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed))
-        .chain(end))
+    Ok(delivered(Box::pin(whole), progress))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use crate::turns::Turns;
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Semaphore;
 
     #[test]
     fn labels() {
@@ -200,19 +146,24 @@ mod tests {
         assert_eq!(cache_control(true, "main", id, Version::HTTP_10), "no-store");
     }
 
-    /// A shell command in place of `git archive`, its output piped alike.
+    /// A shell command in place of `git archive`.
     fn sh(script: &str) -> std::process::Command {
         let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(script).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(["-c", script]);
         cmd
     }
 
-    async fn turn(slots: &Arc<Semaphore>) -> tokio::sync::OwnedSemaphorePermit {
-        slots.clone().acquire_owned().await.unwrap()
+    /// One turn, which ends once nothing was read for `unread`.
+    fn one(unread: Duration) -> Turns {
+        Turns::new(Limits { all: 1, unread, idle: Duration::from_millis(300), ..ARCHIVE_TURNS })
+    }
+
+    async fn output_of(script: &str, turns: &Turns) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static + use<> {
+        stream(sh(script), turns.turn(None).await.unwrap(), 0).unwrap()
     }
 
     /// The data a stream yields, and the error it ends with, if any.
-    async fn read_all(s: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>>) -> (Vec<u8>, Option<std::io::Error>) {
+    async fn read_all(s: impl Stream<Item = std::io::Result<Bytes>>) -> (Vec<u8>, Option<std::io::Error>) {
         let mut s = std::pin::pin!(s);
         let mut data = Vec::new();
         while let Some(chunk) = s.next().await {
@@ -226,72 +177,66 @@ mod tests {
 
     #[tokio::test]
     async fn failures_end_in_an_error() {
-        let slots = Arc::new(Semaphore::new(1));
-        let (data, error) = read_all(stream(sh("printf whole"), turn(&slots).await, 0, STALL_LIMIT).unwrap()).await;
+        let turns = one(ARCHIVE_TURNS.unread);
+        let (data, error) = read_all(output_of("printf whole", &turns).await).await;
         assert_eq!(data, b"whole");
         assert!(error.is_none(), "{error:?}");
 
         // git's output ends the same way when it fails; the stream mustn't.
-        let failed = stream(sh("printf partial; echo oops >&2; exit 3"), turn(&slots).await, 0, STALL_LIMIT).unwrap();
-        let (data, error) = read_all(failed).await;
+        let (data, error) = read_all(output_of("printf partial; echo oops >&2; exit 3", &turns).await).await;
         assert_eq!(data, b"partial");
         assert!(error.is_some(), "a failed archive ended like a whole one");
     }
 
     #[tokio::test]
     async fn stalled_downloads_stop_with_an_error() {
-        let slots = Arc::new(Semaphore::new(1));
-        let limit = Duration::from_millis(100);
-        let mut s = std::pin::pin!(stream(sh("exec yes"), turn(&slots).await, 0, limit).unwrap());
+        let turns = one(Duration::from_millis(100));
+        let mut s = Box::pin(output_of("exec yes", &turns).await);
         assert!(s.next().await.unwrap().is_ok());
         // The client stops reading: git is stopped, which frees its turn.
-        assert!(tokio::time::timeout(Duration::from_secs(10), turn(&slots)).await.is_ok(), "git wasn't stopped");
+        assert!(turns.turn(Some(1)).await.is_ok(), "git wasn't stopped");
         // What git wrote before is still sent, then the download fails.
         let (_, error) = read_all(s).await;
         assert!(error.is_some(), "a stopped archive ended like a whole one");
     }
 
     #[tokio::test]
-    async fn finished_downloads_end_whole_even_if_stopped() {
-        let slots = Arc::new(Semaphore::new(1));
-        // git exits at once, but what it leaves running keeps stderr open, so
-        // it's stopped after it finished; what it sent is still all of it.
-        let script = "printf whole; sleep 5 >/dev/null & exit 0";
-        let started = Instant::now();
-        let s = stream(sh(script), turn(&slots).await, 0, Duration::from_millis(250)).unwrap();
-        let (data, error) = read_all(s).await;
-        assert!(started.elapsed() < Duration::from_secs(5), "git wasn't stopped");
-        assert_eq!(data, b"whole");
-        assert!(error.is_none(), "a finished archive was broken off: {error:?}");
-    }
-
-    #[tokio::test]
-    async fn slow_downloads_finish() {
-        let slots = Arc::new(Semaphore::new(1));
-        let limit = Duration::from_millis(250);
-        let size = 3 << 20;
-        let s = stream(sh(&format!("head -c {size} /dev/zero")), turn(&slots).await, 0, limit).unwrap();
-        // At least 48 reads of at most 64 KiB, 10 ms apart: twice the limit
+    async fn slow_downloads_finish_unless_others_wait() {
+        let turns = one(Duration::from_millis(500));
+        // 48 reads of at most 64 KiB, 10 ms apart: as long as one could wait
         // in all, but never waiting long.
+        let size = 3 << 20;
         let started = Instant::now();
-        let slow = s.then(|chunk| async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            chunk
-        });
-        let (data, error) = read_all(slow).await;
+        let slow = |s: std::pin::Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>, pause: u64| {
+            s.then(move |chunk| async move {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                chunk
+            })
+        };
+        let script = format!("head -c {size} /dev/zero");
+        let (data, error) = read_all(slow(Box::pin(output_of(&script, &turns).await), 10)).await;
         assert!(error.is_none(), "{error:?}");
         assert_eq!(data.len(), size);
-        assert!(started.elapsed() > limit);
+        assert!(started.elapsed() > Duration::from_millis(400));
+
+        // A tenth of the rate that's asked for, and somebody waits.
+        let turns = Turns::new(Limits { all: 1, slow_rate: 4 << 20, idle: Duration::from_millis(300), ..ARCHIVE_TURNS });
+        let first = tokio::spawn(read_all(slow(Box::pin(output_of(&script, &turns).await), 150)));
+        let started = Instant::now();
+        let (data, error) = read_all(output_of(&script, &turns).await).await;
+        assert!(error.is_none() && data.len() == size && started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        let (data, error) = first.await.unwrap();
+        assert!(error.is_some() && data.len() < size, "a slow download didn't give way");
     }
 
     /// A connection with an HTTP/1.1 request sent for a download of
-    /// `script`'s output, served over loopback with a turn from `slots`.
-    async fn request(script: String, slots: Arc<Semaphore>, stall_limit: Duration) -> tokio::net::TcpStream {
+    /// `script`'s output, served over loopback with one of `turns`.
+    async fn request(script: String, turns: Turns) -> tokio::net::TcpStream {
         let app = axum::Router::new().route(
             "/",
             axum::routing::get(move || {
-                let (script, slots) = (script.clone(), slots.clone());
-                async move { Body::from_stream(stream(sh(&script), turn(&slots).await, 0, stall_limit).unwrap()) }
+                let (script, turns) = (script.clone(), turns.clone());
+                async move { Body::from_stream(output_of(&script, &turns).await) }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -305,7 +250,7 @@ mod tests {
     /// The response to an HTTP/1.1 request for a download of `script`'s
     /// output, as sent.
     async fn sent(script: &str) -> String {
-        let mut conn = request(script.to_owned(), Arc::new(Semaphore::new(1)), STALL_LIMIT).await;
+        let mut conn = request(script.to_owned(), one(ARCHIVE_TURNS.unread)).await;
         let mut response = Vec::new();
         let _ = conn.read_to_end(&mut response).await; // may end in a reset
         String::from_utf8_lossy(&response).into_owned()
@@ -333,9 +278,9 @@ mod tests {
         // looks idle. Read at the slowest promised rate, sped up as much as
         // the limit is shortened here, it must still arrive whole.
         let limit = Duration::from_secs(1);
-        let rate = (SLOWEST_DOWNLOAD * STALL_LIMIT.as_secs() / limit.as_secs()) as f64;
-        let slots = Arc::new(Semaphore::new(1));
-        let mut conn = request(format!("head -c {} /dev/zero", 6 << 20), slots.clone(), limit).await;
+        let rate = (SLOWEST_DOWNLOAD * ARCHIVE_TURNS.unread.as_secs() / limit.as_secs()) as f64;
+        let turns = one(limit);
+        let mut conn = request(format!("head -c {} /dev/zero", 6 << 20), turns.clone()).await;
         let mut response = Vec::new();
         let mut buf = vec![0; 16 << 10];
         let started = Instant::now();
@@ -343,7 +288,7 @@ mod tests {
             loop {
                 // At that rate while git runs: once it's done, the download
                 // can't be stopped any more.
-                let paced = slots.available_permits() == 0;
+                let paced = turns.running() > 0;
                 let due = (rate * started.elapsed().as_secs_f64()) as usize;
                 if paced && response.len() >= due {
                     tokio::time::sleep(Duration::from_millis(2)).await;

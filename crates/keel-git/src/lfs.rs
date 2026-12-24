@@ -143,7 +143,7 @@ fn each_line(mut cmd: std::process::Command, input: Vec<u8>, limit: Duration, mu
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    crate::limit_memory(child.id());
+    let watched = crate::watch(child.id(), crate::Whose::Keel);
     let mut stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -165,6 +165,9 @@ fn each_line(mut cmd: std::process::Command, input: Vec<u8>, limit: Duration, mu
     }
     if git.wait()?.success() {
         return Ok(());
+    }
+    if watched.stopped().is() {
+        return Err(Error::NoMemory);
     }
     let why = errors.join().unwrap_or_default();
     Err(Error::Other(format!("git: {}", String::from_utf8_lossy(&why).trim())))

@@ -529,7 +529,12 @@ async fn serve_http(
 async fn accept(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => return stream,
+            Ok((stream, _)) => {
+                // Answers of several parts, as git's are, would wait on the
+                // way for the client to confirm the first.
+                let _ = stream.set_nodelay(true);
+                return stream;
+            }
             // The client gave up already.
             Err(e)
                 if matches!(

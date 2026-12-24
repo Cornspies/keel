@@ -19,9 +19,9 @@ pub struct FileRef {
 /// The command that writes the file `blob` to stdout, for sending one too
 /// large to hold in memory: git reads it from the repository at `path`
 /// piece by piece (unless it's stored as a difference to another version,
-/// which git has to put together first). stdout is piped.
+/// which git has to put together first).
 pub fn cat_blob_command(path: &std::path::Path, blob: Oid) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = crate::git();
     cmd.arg("--git-dir")
         .arg(path)
         .env_clear()
@@ -30,10 +30,7 @@ pub fn cat_blob_command(path: &std::path::Path, blob: Oid) -> std::process::Comm
         // Below `core.bigFileThreshold` (512 MiB by default) git loads a
         // file before writing it.
         .args(["-c", "core.bigFileThreshold=1m", "cat-file", "blob"])
-        .arg(blob.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .arg(blob.to_string());
     cmd
 }
 

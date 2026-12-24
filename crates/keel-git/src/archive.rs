@@ -1,7 +1,7 @@
 //! Snapshots of a commit as `.tar.gz` or `.zip`, made by `git archive`.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use git2::Oid;
 
@@ -37,21 +37,20 @@ impl ArchiveFormat {
 }
 
 /// The command that writes an archive of `commit` to stdout, with every
-/// path under `prefix/`. stdout and stderr are piped.
+/// path under `prefix/`.
 pub fn archive_command(path: &Path, commit: Oid, format: ArchiveFormat, prefix: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git();
     cmd.arg("--git-dir")
         .arg(path)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default());
     crate::standard_env(&mut cmd)
-        .arg("archive")
+        // Larger files than this go out as they're read, rather than being
+        // held in memory.
+        .args(["-c", "core.bigFileThreshold=1m", "archive"])
         .arg(format!("--format={}", format.extension()))
         .arg(format!("--prefix={prefix}/"))
-        .arg(commit.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(commit.to_string());
     cmd
 }
 

@@ -80,7 +80,7 @@ pub async fn create(
     };
     match forked.await {
         Ok(fork) => Ok(Redirect::to(&format!("/{}/{}", fork.owner, fork.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => html(ForkPage {
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Busy(msg)) => html(ForkPage {
             repo: RepoView::new(&state, &repo, access, Some(&user), "code", "").await?,
             owners: possible_owners(&state, &user).await?.into_iter().filter(|o| *o != repo.owner).collect(),
             page: Page::new(&state, Some(user), format!("Fork {}/{}", repo.owner, repo.name)),

@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use bytes::Bytes;
 use keel_core::{Access, Core, GitPipes, GitProcess, Pusher, User};
-use keel_git::{Service, git_command};
+use keel_git::{Service, Whose, git_command};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
@@ -49,7 +49,8 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// removing the key or disabling its account also ends connections that
 /// only run git (which is checked before every command).
 const SIGNED_IN_CHECK: Duration = Duration::from_secs(60);
-/// Most git processes spawned at once across all SSH connections.
+/// Most git processes spawned at once across all SSH connections, if
+/// there's enough memory (see [`Limits::by_memory`]).
 const MAX_SSH_GIT: usize = 32;
 /// Most of those one account (see [`Account`]) may have, and most one
 /// address may have (with however many accounts): taking them all takes
@@ -109,6 +110,16 @@ const LIMITS: Limits = Limits {
     pre_push: PRE_PUSH_TIMEOUT,
 };
 
+impl Limits {
+    /// With fewer git processes at once if there's little memory: for each
+    /// address and account too, so that none can have all of them.
+    fn by_memory(self) -> Self {
+        let git = keel_git::at_once(self.git);
+        let part = |most: usize| (most * git).div_ceil(self.git);
+        Self { git, git_per_account: part(self.git_per_account), git_per_address: part(self.git_per_address), ..self }
+    }
+}
+
 /// Runs the SSH server.
 pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
     let key = load_or_create_host_key(&core.config.ssh_host_key_path())?;
@@ -116,7 +127,7 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("SSH server on {addr}"))?;
     tracing::info!("SSH server listening on {addr}");
-    match run(core, key, listener, LIMITS).await {}
+    match run(core, key, listener, LIMITS.by_memory()).await {}
 }
 
 /// Serves the connections `listener` accepts.
@@ -436,6 +447,7 @@ const TOO_MANY_GIT_HERE: &str =
 const GIT_BUSY: &str = "keel: the server is busy; try again in a moment";
 /// When it was stopped for being idle.
 const GIT_IDLE: &str = "keel: nothing was sent or received for too long, so git was stopped";
+const NO_MEMORY: &str = "keel: the server is short of memory, so git was stopped; try again in a few minutes";
 
 /// How many of something each key (an account, an address) may have at
 /// once.
@@ -1044,7 +1056,11 @@ impl ExecSession {
         // For pushes: their limits, and the hooks that check them.
         cmd.envs(session.env);
         let push = session.push;
-        let (mut git, GitPipes { mut stdin, stdout, stderr }) = GitProcess::start(cmd).context("starting git")?;
+        let whose = match self.account().context("git for nobody")? {
+            Account::User(id) => Whose::Account(id),
+            Account::Repo(id) => Whose::Repo(id),
+        };
+        let (mut git, GitPipes { mut stdin, stdout, stderr }) = GitProcess::start(cmd, whose).context("starting git")?;
 
         let activity = Activity::new();
         let input = activity.clone();
@@ -1114,6 +1130,9 @@ impl ExecSession {
             }
             drop(slot);
             let code = match ended {
+                Some(Ok(status)) if git.ran_out_of_memory() && !status.success() => {
+                    return Connection::fail(&handle, channel, NO_MEMORY).await;
+                }
                 Some(Ok(status)) => status.code().unwrap_or(1) as u32,
                 Some(Err(e)) => {
                     tracing::error!("waiting for git: {e}");

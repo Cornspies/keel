@@ -715,7 +715,7 @@ mod tests {
     async fn receive(session: &crate::GitSession, input: &[u8]) -> String {
         let mut cmd = git_command(Service::ReceivePack, &session.path, true, false, None);
         cmd.envs(session.env.iter().map(|(k, v)| (k, v)));
-        let (mut git, GitPipes { mut stdin, mut stdout, mut stderr }) = GitProcess::start(cmd).unwrap();
+        let (mut git, GitPipes { mut stdin, mut stdout, mut stderr }) = GitProcess::start(cmd, keel_git::Whose::Keel).unwrap();
         stdin.write_all(input).await.unwrap();
         drop(stdin);
         let (mut answer, mut errors) = (String::new(), String::new());

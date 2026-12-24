@@ -45,7 +45,7 @@ impl From<keel_git::Error> for AppError {
     fn from(e: keel_git::Error) -> Self {
         match e {
             keel_git::Error::TooLarge(why) => Self::TooLarge(keel_core::sentence(&why)),
-            e => Self::Internal(e.into()),
+            e => keel_core::Error::from(e).into(),
         }
     }
 }

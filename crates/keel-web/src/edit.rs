@@ -2,11 +2,15 @@
 //! deleting them, committed to the branch or to a new one for a pull
 //! request (see [`keel_core::FileEdit`]).
 
+use std::time::{Duration, Instant};
+
 use askama::Template;
 use axum::Form;
+use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{Multipart, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
+use bytes::Bytes;
 use keel_core::{Access, FileEdit, FileWrite, Repo, User};
 use keel_git::Oid;
 use serde::Deserialize;
@@ -15,6 +19,7 @@ use crate::error::{AppResult, html};
 use crate::render::human_size;
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, still_signed_in};
+use crate::turns::{Busy, Limits, Progress, Stop};
 use crate::{AppError, AppState, Page};
 
 /// Bigger files aren't edited in the browser.
@@ -22,13 +27,22 @@ const MAX_EDIT: usize = 1024 * 1024;
 /// Per uploaded file, and for all files of an upload.
 pub(crate) const MAX_UPLOAD_FILE: usize = 25 * 1024 * 1024;
 pub(crate) const MAX_UPLOAD: usize = 100 * 1024 * 1024;
-/// Uploads read at once; more wait their turn. Their files are held in
-/// memory until they're committed (up to [`MAX_UPLOAD`] each), which
-/// anyone with a repository can ask for.
-pub(crate) const CONCURRENT_UPLOADS: usize = 2;
-/// How long receiving one upload may take, so that slow ones don't keep
-/// their turn (and others waiting) for good.
-const UPLOAD_TIME: std::time::Duration = std::time::Duration::from_secs(600);
+const MAX_UPLOAD_FILES: usize = 100;
+/// Turns to upload files. They are held in memory until they're committed
+/// (up to [`MAX_UPLOAD`] each time), which anyone with a repository can ask
+/// for.
+pub(crate) const UPLOAD_TURNS: Limits = Limits {
+    all: 2,
+    anonymous: 0,
+    per_account: 1,
+    // Proxies wait a minute for some of the request to be read.
+    wait: Duration::from_secs(45),
+    slow_rate: 64 * 1024,
+    idle: Duration::from_secs(30),
+    lead: 1,
+    unread: Duration::MAX,
+    longest: Duration::from_secs(600),
+};
 
 /// Where a change happens: a branch, its tip (`None` in an empty
 /// repository) and a path in it.
@@ -500,26 +514,23 @@ struct Received {
     problem: Option<String>,
 }
 
+/// Fields that an upload's form can have, and how long those are that aren't
+/// files.
+const MAX_FORM_FIELDS: usize = 128;
+const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
+
 /// Reads an upload's form: the files (for folder `dir`) and the commit
 /// fields. Files are read piece by piece: once one is too big (or they're
 /// more than the limit, or than the `room` the repository's `owner` has
 /// left), the rest is still received, so the browser gets its answer, but
 /// nothing of the upload is kept.
-const MAX_UPLOAD_FILES: usize = 100;
-const MAX_FORM_FIELDS: usize = 128;
-const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
-
-/// Reads the uploaded files (`files`) and the commit fields. If they exceed
-/// the limits (one file is too big, all together are, or no storage space is
-/// left), the rest is still received, so the browser gets its answer, but
-/// nothing of the upload is kept.
-async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>) -> AppResult<Received> {
+async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>, progress: &Progress) -> AppResult<Received> {
     let mut received = Received { fields: CommitFields::default(), files: Vec::new(), problem: None };
     let mut total = 0;
     let mut field_count = 0usize;
     let mut file_count = 0usize;
-    let bad = |e: axum::extract::multipart::MultipartError| AppError::BadRequest(format!("The upload failed: {e}"));
-    while let Some(mut field) = form.next_field().await.map_err(bad)? {
+    let bad = |e: MultipartError| AppError::BadRequest(format!("The upload failed: {e}"));
+    while let Some(mut field) = arriving(progress, form.next_field(), |_| 0).await.map_err(bad)? {
         field_count += 1;
         if field_count > MAX_FORM_FIELDS {
             return Err(AppError::BadRequest("Too many form fields.".into()));
@@ -535,7 +546,7 @@ async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>
             }
             let mut data = Vec::new();
             let mut size = 0;
-            while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            while let Some(chunk) = next_chunk(&mut field, progress).await.map_err(bad)? {
                 size += chunk.len();
                 total += chunk.len();
                 if received.problem.is_none() {
@@ -561,7 +572,7 @@ async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>
             continue;
         }
         let mut raw = Vec::new();
-        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+        while let Some(chunk) = next_chunk(&mut field, progress).await.map_err(bad)? {
             if raw.len() + chunk.len() > MAX_TEXT_FIELD_BYTES {
                 return Err(AppError::BadRequest("Form field is too large.".into()));
             }
@@ -581,6 +592,18 @@ async fn receive(form: &mut Multipart, dir: &str, owner: &str, room: Option<u64>
     Ok(received)
 }
 
+async fn next_chunk(field: &mut Field<'_>, progress: &Progress) -> Result<Option<Bytes>, MultipartError> {
+    arriving(progress, field.chunk(), |chunk| chunk.as_ref().map_or(0, Bytes::len)).await
+}
+
+/// What the client sends `next`, `size` bytes of it, noted in `progress`.
+async fn arriving<T, E>(progress: &Progress, next: impl Future<Output = Result<T, E>>, size: impl FnOnce(&T) -> usize) -> Result<T, E> {
+    progress.awaiting(Instant::now());
+    let next = next.await;
+    progress.arrived(next.as_ref().map_or(0, size), false);
+    next
+}
+
 pub async fn upload(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
@@ -592,12 +615,21 @@ pub async fn upload(
     let s = spot(&state, &repo, &user, rest).await?;
     folder(&state, &repo, &s).await?;
     // Nothing is read before it's this upload's turn.
-    let _turn = state.upload_slots.acquire().await.map_err(|e| AppError::Internal(e.into()))?;
+    let mut turn = state.upload_turns.turn(Some(user.id)).await.map_err(|why| {
+        AppError::Busy(match why {
+            Busy::Account => "You’re uploading other files at the moment. Try again once that’s done, or push these with git.".into(),
+            Busy::Server => "Others are uploading files at the moment. Try again in a minute, or push yours with git.".into(),
+        })
+    })?;
     // What the owner may still store: more than that isn't kept either.
     let room = state.core.storage_room(repo.owner_id, MAX_UPLOAD as u64).await?;
-    let received = match tokio::time::timeout(UPLOAD_TIME, receive(&mut form, &s.path, &repo.owner, room)).await {
-        Ok(received) => received?,
-        Err(_) => return Err(AppError::BadRequest("The upload took too long; push the files with git instead.".into())),
+    let progress = turn.progress();
+    let received = tokio::select! {
+        received = receive(&mut form, &s.path, &repo.owner, room, &progress) => received?,
+        why = turn.over(&progress) => return Err(match why {
+            Stop::Slow => AppError::Busy("Your upload was slow, and others were waiting for theirs. Try again later, or push the files with git.".into()),
+            _ => AppError::BadRequest("The upload took too long; push the files with git instead.".into()),
+        }),
     };
     // Meanwhile the repository may have been deleted or given to someone
     // else, or the user may have lost their access.

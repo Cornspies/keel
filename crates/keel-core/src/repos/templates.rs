@@ -7,7 +7,6 @@ use keel_git::{GitRepo, Identity};
 use crate::{Access, Core, Error, Repo, Result, User, now};
 
 impl Core {
-    /// Marks `repo_id` as a template, or not.
     /// Templates `viewer` can use, by name.
     pub async fn templates(&self, viewer: &User) -> Result<Vec<Repo>> {
         Ok(sqlx::query_as(concat!(
@@ -41,14 +40,16 @@ impl Core {
             return Err(Error::NotFound);
         }
         // As for forks: the copy (at most the template's size) must fit in
-        // the owner's storage.
+        // the owner's storage, and has a turn.
         let room = self.reserve_storage(owner.id, self.repo_storage(template.id, false).await?).await?;
+        let turn = self.copy_turn(owner.id).await?;
         // In a task of its own, as for forks: a caller that stops waiting
         // mustn't leave the repository half filled.
         let core = self.clone();
         let (template, actor, owner) = (template.clone(), actor.clone(), owner.clone());
         let (name, description) = (name.trim().to_owned(), description.to_owned());
         tokio::spawn(async move {
+            let _turn = turn;
             // Making the repository removes the redirect a renamed one left
             // at the name; a failure puts it back.
             let redirect: Option<(i64, i64)> =

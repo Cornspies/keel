@@ -16,6 +16,7 @@ mod explore;
 mod file_view;
 mod feed;
 mod forks;
+mod git_output;
 mod githttp;
 mod import;
 mod insights;
@@ -28,6 +29,7 @@ mod lfs;
 mod notifications;
 mod oidc;
 mod orgs;
+mod packets;
 mod hooks;
 mod html_cost;
 mod images;
@@ -53,6 +55,7 @@ mod statuses;
 mod stored;
 mod texts;
 mod theme;
+mod turns;
 mod twofactor;
 mod unsaved;
 mod wiki;
@@ -168,14 +171,12 @@ pub struct Inner {
     /// The data directory's size, for the System page, and when it was
     /// measured.
     storage: tokio::sync::Mutex<Option<(keel_core::StorageUsage, std::time::Instant)>>,
-    /// Limits how many archives are built at once.
-    archives: Arc<tokio::sync::Semaphore>,
-    /// Turns to run git for HTTP requests, shared out between anonymous
-    /// requests and accounts.
-    git_ops: githttp::GitOps,
-    /// Limits how many uploads of files into a repository are held in
-    /// memory at once (see `edit::upload`).
-    upload_slots: tokio::sync::Semaphore,
+    /// Turns to run git for clones, fetches and pushes over HTTP.
+    git_turns: turns::Turns,
+    /// Turns to download an archive.
+    archive_turns: turns::Turns,
+    /// Turns to upload files into a repository in the browser.
+    upload_turns: turns::Turns,
 }
 
 impl Deref for AppState {
@@ -246,9 +247,9 @@ impl AppState {
             unread: Cache::new(100_000),
             started: std::time::Instant::now(),
             storage: tokio::sync::Mutex::new(None),
-            archives: Arc::new(tokio::sync::Semaphore::new(archive::CONCURRENT_ARCHIVES)),
-            git_ops: githttp::GitOps::new(),
-            upload_slots: tokio::sync::Semaphore::new(edit::CONCURRENT_UPLOADS),
+            git_turns: turns::Turns::new(githttp::git_turns()),
+            archive_turns: turns::Turns::new(archive::ARCHIVE_TURNS),
+            upload_turns: turns::Turns::new(edit::UPLOAD_TURNS),
         }))
     }
 

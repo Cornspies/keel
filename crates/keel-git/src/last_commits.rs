@@ -201,6 +201,7 @@ impl GitRepo {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn()?;
+        let _watched = crate::watch(child.id(), crate::Whose::Keel);
         crate::memory::limit_memory_to(child.id(), MAX_MEMORY);
         let stdout = child.stdout.take().expect("piped");
         let mut git = crate::ChildGuard::new(child);
@@ -311,7 +312,7 @@ impl GitRepo {
                 }
                 match git_log(git_dir, commit, &format!("{prefix}{name}"), None, 0, 1, left) {
                     Ok(latest) => found.extend(latest.first().map(|id| (name, *id))),
-                    Err(Error::TimedOut) => return Ok((found, false)),
+                    Err(Error::TimedOut | Error::NoMemory) => return Ok((found, false)),
                     Err(e) => return Err(e),
                 }
             }

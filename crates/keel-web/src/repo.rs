@@ -9,8 +9,8 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use keel_core::{Access, Repo, RepoChange, User};
-use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeEntry};
+use keel_core::{Access, GitPipes, GitProcess, Repo, RepoChange, User};
+use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeEntry, Whose};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
@@ -1098,7 +1098,7 @@ pub async fn raw(
     {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        file_response(state.core.repo_path(&repo), file, &r.path).await?
+        file_response(state.core.repo_path(&repo), file, &r.path, viewer.as_ref()).await?
     };
     let h = res.headers_mut();
     h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
@@ -1114,27 +1114,25 @@ pub async fn raw(
 /// content type (by the name in `path`) and length. Up to
 /// [`MAX_BUFFERED_RAW`] it's read and sent; a larger one is streamed from
 /// `git cat-file`, which stops when the client does.
-pub(crate) async fn file_response(git_dir: std::path::PathBuf, file: BlobInfo, path: &str) -> AppResult<Response> {
+pub(crate) async fn file_response(git_dir: std::path::PathBuf, file: BlobInfo, path: &str, viewer: Option<&User>) -> AppResult<Response> {
     use futures_util::StreamExt;
     use tokio::io::AsyncReadExt;
     let (body, binary) = if file.size <= MAX_BUFFERED_RAW {
         let blob = tokio::task::spawn_blocking(move || GitRepo::open(&git_dir)?.read_blob(file.id)).await??;
         (Body::from(blob.data), blob.binary)
     } else {
-        let mut child = tokio::process::Command::from(keel_git::cat_blob_command(&git_dir, file.id)).kill_on_drop(true).spawn()?;
-        let Some(mut stdout) = child.stdout.take() else {
-            return Err(AppError::Internal(anyhow::anyhow!("git cat-file: no output")));
-        };
+        let whose = viewer.map_or(Whose::Anonymous, |v| Whose::Account(v.id));
+        let (git, GitPipes { mut stdout, .. }) = GitProcess::start(keel_git::cat_blob_command(&git_dir, file.id), whose)?;
         // Whether it's text shows at its start, as git tells: no NUL byte
         // in the first 8000.
         let mut start = Vec::with_capacity(8000);
         (&mut stdout).take(8000).read_to_end(&mut start).await?;
         let binary = start.contains(&0);
-        // `child` lives as long as the response is read: dropping it
-        // (the client went away) stops git.
-        let rest = futures_util::stream::unfold((ReaderStream::with_capacity(stdout, STREAM_CHUNK), child), |(mut stream, child)| async move {
+        // `git` lives as long as the response is read: dropping it (the
+        // client went away) stops it.
+        let rest = futures_util::stream::unfold((ReaderStream::with_capacity(stdout, STREAM_CHUNK), git), |(mut stream, git)| async move {
             let chunk = stream.next().await?;
-            Some((chunk, (stream, child)))
+            Some((chunk, (stream, git)))
         });
         let start = futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes::Bytes::from(start)) });
         (Body::from_stream(start.chain(rest)), binary)

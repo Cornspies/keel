@@ -68,7 +68,7 @@ fn git(path: &Path, remote: &Remote<'_>) -> Command {
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         config.push(("http.extraHeader", format!("Authorization: Basic {basic}")));
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git();
     cmd.arg("--git-dir")
         .arg(path)
         .env_clear()
@@ -317,11 +317,11 @@ pub fn remove_leftover_fetch(repo: &Path) -> std::io::Result<()> {
 
 /// Refs by their names as git has them, which needn't be UTF-8, and what
 /// they point at.
-type RawRefs = std::collections::BTreeMap<Vec<u8>, git2::Oid>;
+pub(crate) type RawRefs = std::collections::BTreeMap<Vec<u8>, git2::Oid>;
 
 /// The refs of the repository at `path` that match `patterns`, and what
 /// they point at.
-fn matching_refs(path: &Path, patterns: &[&str]) -> Result<RawRefs> {
+pub(crate) fn matching_refs(path: &Path, patterns: &[&str]) -> Result<RawRefs> {
     let repo = crate::read::open_bare(path)?;
     let _room = crate::refs::room_for_refs(path);
     let mut refs = RawRefs::new();

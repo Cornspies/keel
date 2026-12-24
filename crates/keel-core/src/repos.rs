@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use keel_git::Repacked;
-
 use crate::labels::insert_default_labels;
 use crate::{Core, Error, Reservation, Result, User, invalid, now, validate_repo_name};
 
@@ -165,11 +163,15 @@ impl Core {
         // least once.
         let others = self.creating.count(owner.id) - 1;
         self.check_repo_limit_with(&self.db, owner, others).await?;
+        let turn = match &fork_of {
+            Some(_) => Some(self.copy_turn(owner.id).await?),
+            None => None,
+        };
         let core = self.clone();
         let (owner, name, description) = (owner.clone(), name.to_owned(), description.to_owned());
         let (fork_of, room) = fork_of.map(|(repo, room)| (repo.clone(), room)).unzip();
         tokio::spawn(async move {
-            let _name_taken = name_taken;
+            let _held = (name_taken, turn);
             let repo = core.make_repo(&owner, &name, &description, is_private, fork_of.as_ref()).await?;
             if let Some(room) = room {
                 room.stored();
@@ -477,11 +479,7 @@ impl Core {
         let path = self.config.repo_path(repo_id);
         let core = self.clone();
         tokio::spawn(async move {
-            let maintained = path.clone();
-            let maintenance = tokio::task::spawn_blocking(move || keel_git::run_maintenance(&maintained)).await;
-            if let Ok(Err(e)) = maintenance {
-                tracing::warn!(repo = repo_id, "maintenance failed: {e}");
-            }
+            core.maintain(repo_id, path.clone()).await;
             core.count_arrived(repo_id, room.as_deref()).await;
             let branches: Vec<String> =
                 changes.iter().filter_map(|c| c.name.strip_prefix("refs/heads/")).map(str::to_owned).collect();
@@ -502,36 +500,6 @@ impl Core {
             core.remove_files_if_gone(repo_id).await;
         });
         Ok(())
-    }
-
-    /// Packs the objects of repository `repo_id` (or of its wiki) at `path`
-    /// if that's due (see [`keel_git::repack_if_due`]), then measures it
-    /// again: packed, it's smaller. Failures are logged; the repository
-    /// works as before.
-    pub(crate) async fn repack(&self, repo_id: i64, path: std::path::PathBuf) {
-        let _one_at_a_time = self.repack_lock.lock().await;
-        let started = std::time::Instant::now();
-        // `7.git`, or `7.wiki.git` for its wiki.
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let is_repo = path == self.config.repo_path(repo_id);
-        let packed = tokio::task::spawn_blocking(move || keel_git::repack_if_due(&path)).await;
-        let packed = match packed.map_err(anyhow::Error::from).and_then(|packed| Ok(packed?)) {
-            Ok(Repacked::Nothing) => Repacked::Nothing,
-            Ok(packed) => {
-                tracing::info!(repo = repo_id, "repacked {name} in {:.1?}", started.elapsed());
-                packed
-            }
-            Err(e) => {
-                tracing::warn!(repo = repo_id, "repacking {name} failed: {e:#}");
-                Repacked::Loose
-            }
-        };
-        if is_repo && let Err(e) = self.recount_copies(repo_id, packed).await {
-            tracing::warn!(repo = repo_id, "measuring the commits of pull requests failed: {e}");
-        }
-        if packed != Repacked::Nothing {
-            self.count_arrived(repo_id, None).await;
-        }
     }
 
     /// Removes what git left in repositories when it was cut off (see
