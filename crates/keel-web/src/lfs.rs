@@ -14,7 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use keel_core::{Access, LFS_TOKEN_SECS, LfsAccess, LfsLock, Pusher, Repo, User, valid_oid};
+use keel_core::{Access, LFS_TOKEN_SECS, LfsAccess, LfsLock, Pusher, Repo, Reservation, User, file_bytes, valid_oid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -180,7 +180,8 @@ pub async fn batch(
     };
     let max = state.core.config.lfs_max_bytes;
     let mut room = if upload {
-        match state.core.storage_room(repo.owner_id).await {
+        let wanted = req.objects.iter().map(|o| file_bytes(o.size.max(0) as u64)).fold(0, u64::saturating_add);
+        match state.core.storage_room(repo.owner_id, wanted).await {
             Ok(r) => r,
             Err(e) => return internal(e),
         }
@@ -211,13 +212,13 @@ pub async fn batch(
                 let msg = format!("Larger than this server's limit of {} MiB", max >> 20);
                 out["error"] = json!({ "code": 422, "message": msg });
             }
-            (true, None) if room.is_some_and(|r| o.size as u64 > r) => {
+            (true, None) if room.is_some_and(|r| file_bytes(o.size as u64) > r) => {
                 let msg = format!("{} is out of storage on this server", repo.owner);
                 out["error"] = json!({ "code": 507, "message": msg });
             }
             (true, None) => {
                 if let Some(r) = room.as_mut() {
-                    *r -= o.size as u64;
+                    *r -= file_bytes(o.size as u64);
                 }
                 out["actions"] = json!({ "upload": action });
             }
@@ -271,13 +272,16 @@ pub async fn upload(
     if !valid_oid(&oid) {
         return fail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid object id");
     }
-    let room = match state.core.storage_room(repo.owner_id).await {
-        Ok(r) => r,
+    let announced = crate::announced(&headers);
+    if announced.is_some_and(|size| size > state.core.config.lfs_max_bytes) {
+        return too_large(&state);
+    }
+    let room = match state.core.reserve_file(repo.owner_id, announced).await {
+        Ok(room) => room,
+        Err(keel_core::Error::Invalid(msg)) => return fail(StatusCode::INSUFFICIENT_STORAGE, &msg),
         Err(e) => return internal(e),
     };
-    match receive(&state, &oid, body, room).await {
-        // The room is checked again before storing and inside the
-        // transaction as it's recorded.
+    match receive(&state, &oid, body, &room).await {
         Ok(Ok((tmp, size))) => {
             // If receiving it took a while, the repository may have been
             // deleted, or whoever sends it may have lost their access.
@@ -287,13 +291,7 @@ pub async fn upload(
                     Err(res) => return res,
                 };
             }
-            if let Err(e) = state.core.check_repo_storage(repo.id, size).await {
-                return match e {
-                    keel_core::Error::Invalid(msg) => fail(StatusCode::INSUFFICIENT_STORAGE, &msg),
-                    e => internal(e),
-                };
-            }
-            match state.core.lfs_store(repo.id, tmp.path(), &oid, size).await {
+            match state.core.lfs_store(repo.id, tmp.path(), &oid, size, room).await {
                 Ok(()) => {
                     state.core.metrics().lfs_transfer("upload", size);
                     StatusCode::OK.into_response()
@@ -319,11 +317,15 @@ fn timed_out(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+fn too_large(state: &AppState) -> Response {
+    let max = state.core.config.lfs_max_bytes;
+    fail(StatusCode::PAYLOAD_TOO_LARGE, &format!("Larger than this server's limit of {} MiB", max >> 20))
+}
+
 /// Writes an upload to a temporary file while hashing it. Returns the guarded
 /// file (for `lfs_store` to move into place) and its size, or the response for
-/// a bad upload. `room` is how much more the repository's owner may store, if
-/// limited.
-async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> std::io::Result<Result<(crate::TempFile, u64), Response>> {
+/// a bad upload. `room` was reserved for it, and grows with it if need be.
+async fn receive(state: &AppState, oid: &str, body: Body, room: &Reservation) -> std::io::Result<Result<(crate::TempFile, u64), Response>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp_dir = state.core.lfs_tmp_dir();
     tokio::fs::create_dir_all(&tmp_dir).await?;
@@ -352,10 +354,9 @@ async fn receive(state: &AppState, oid: &str, body: Body, room: Option<u64>) -> 
             };
             size += chunk.len() as u64;
             if size > max {
-                let msg = format!("Larger than this server's limit of {} MiB", max >> 20);
-                return Ok(Err(fail(StatusCode::PAYLOAD_TOO_LARGE, &msg)));
+                return Ok(Err(too_large(state)));
             }
-            if room.is_some_and(|r| size > r) {
+            if room.hold(file_bytes(size)).is_err() {
                 return Ok(Err(fail(StatusCode::INSUFFICIENT_STORAGE, "The repository's owner is out of storage on this server")));
             }
             hasher.update(&chunk);
@@ -562,6 +563,7 @@ pub async fn unlock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Site;
 
     /// An upload whose client stops sending, or goes away, is the client's
     /// failure: `408` or `400`, not `500`.
@@ -578,10 +580,67 @@ mod tests {
             let chunks: Vec<std::io::Result<bytes::Bytes>> =
                 vec![Ok(bytes::Bytes::from_static(b"some")), Err(std::io::Error::new(kind, "the client stopped sending"))];
             let body = Body::from_stream(futures_util::stream::iter(chunks));
-            let res = receive(&state, &oid, body, None).await.unwrap().err().expect("refused");
+            let room = state.core.reserve_file(1, None).await.unwrap();
+            let res = receive(&state, &oid, body, &room).await.unwrap().err().expect("refused");
             assert_eq!(res.status(), status, "{kind:?}");
         }
         assert!(std::fs::read_dir(state.core.lfs_tmp_dir()).unwrap().next().is_none(), "nothing left behind");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several uploads at once can't each use the same free space.
+    #[tokio::test]
+    async fn uploads_at_once_share_the_room() {
+        const MIB: usize = 1 << 20;
+        let site = Site::start("lfs-room", |config| {
+            config.quota_bytes = Some(5 * MIB as u64);
+            config.lfs_max_bytes = 4 * MIB as u64;
+        })
+        .await;
+        let core = &site.state.core;
+        let bob = site.user("bob").await;
+        core.create_repo(&bob, "x", "", false).await.unwrap();
+        let client = reqwest::Client::new();
+        let put = |content: Vec<u8>, body: Option<reqwest::Body>| {
+            let url = format!("{}/bob/x.git/info/lfs/objects/{}", core.config.base_url, hex::encode(Sha256::digest(&content)));
+            let request = client.put(url).basic_auth("bob", Some("password1"));
+            let answer = request.body(body.unwrap_or_else(|| content.into())).send();
+            async { answer.await.unwrap().status().as_u16() }
+        };
+        let of = |n: u8, mib: usize| vec![n; mib * MIB];
+        assert_eq!(put(of(1, 5), None).await, 413, "more than any file may have");
+
+        // One that's on its way, whose size is known.
+        let (first, content) = (of(2, 3), of(2, 3));
+        let (go_on, waits) = tokio::sync::oneshot::channel::<()>();
+        let slowly = futures_util::stream::iter([Ok::<_, std::io::Error>(first[..MIB].to_vec())])
+            .chain(futures_util::stream::once(async move {
+                waits.await.unwrap();
+                Ok(first[MIB..].to_vec())
+            }));
+        let url = format!("{}/bob/x.git/info/lfs/objects/{}", core.config.base_url, hex::encode(Sha256::digest(&content)));
+        let slow = client
+            .put(url)
+            .basic_auth("bob", Some("password1"))
+            .header("Content-Length", content.len())
+            .body(reqwest::Body::wrap_stream(slowly))
+            .send();
+        let others = async {
+            while core.storage_room(bob.id, 0).await.unwrap().unwrap() > 2 * MIB as u64 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(put(of(3, 3), None).await, 507);
+            // The same without saying how long it is.
+            let chunks: Vec<std::io::Result<Vec<u8>>> = of(4, 3).chunks(64 << 10).map(|c| Ok(c.to_vec())).collect();
+            assert_eq!(put(of(4, 3), Some(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))).await, 507);
+            assert_eq!(put(of(5, 1), None).await, 200, "there's room for a smaller one");
+            go_on.send(()).unwrap();
+        };
+        let (slow, ()) = tokio::join!(slow, others);
+        assert_eq!(slow.unwrap().status(), 200);
+        assert_eq!(put(of(6, 1), None).await, 507, "now they are stored");
+        let room = core.storage_room(bob.id, 0).await.unwrap().unwrap();
+        assert!((0..=MIB as u64).contains(&room), "{room}");
+        assert!(std::fs::read_dir(core.lfs_tmp_dir()).unwrap().next().is_none(), "nothing left behind");
     }
 }

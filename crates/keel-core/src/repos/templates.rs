@@ -42,7 +42,7 @@ impl Core {
         }
         // As for forks: the copy (at most the template's size) must fit in
         // the owner's storage.
-        self.check_storage(owner.id, self.repo_storage(template.id).await?).await?;
+        let room = self.reserve_storage(owner.id, self.repo_storage(template.id, false).await?).await?;
         // In a task of its own, as for forks: a caller that stops waiting
         // mustn't leave the repository half filled.
         let core = self.clone();
@@ -75,6 +75,7 @@ impl Core {
                 }
                 return Err(e);
             }
+            core.count_arrived(repo.id, Some(&room)).await;
             Ok(Repo { template_id: Some(template.id), ..repo })
         })
         .await
@@ -95,18 +96,7 @@ impl Core {
             let who = Identity::new(&name, &email).signed_by(&*signer);
             let dest = GitRepo::open(&to)?;
             dest.start_from_template(&template, &branches, &head, "Initial commit", &who)?;
-            let revs: Vec<(Option<keel_git::Oid>, keel_git::Oid)> = branches
-                .iter()
-                .filter_map(|b| dest.branch_tip(b))
-                .map(|id| (None, id))
-                .collect();
-            if revs.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut oids: Vec<String> = dest.lfs_pointers(&revs)?.into_iter().map(|(o, _)| o).collect();
-            oids.sort();
-            oids.dedup();
-            Ok::<_, crate::Error>(oids)
+            Ok::<_, crate::Error>(dest.lfs_pointers_in_objects()?.into_iter().map(|(oid, _)| oid).collect())
         })
         .await
         .map_err(anyhow::Error::from)??;

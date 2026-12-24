@@ -224,8 +224,10 @@ pub(crate) struct MirrorView {
     /// "synced 3 hours ago", or that the first sync is pending.
     pub status: String,
     pub failed: bool,
-    /// The last error, for people with write access.
+    /// What went wrong the last time, for people with write access.
     pub error: Option<String>,
+    /// How many Git LFS files it doesn't have (yet).
+    pub lfs_missing: i64,
 }
 
 impl RepoView {
@@ -254,8 +256,9 @@ impl RepoView {
                 None if m.last_error.is_none() => "first sync in progress".into(),
                 None => "not synced yet".into(),
             },
-            failed: m.last_error.is_some(),
+            failed: m.failed(),
             error: m.last_error.filter(|_| access >= Access::Write),
+            lfs_missing: m.lfs_missing,
             url: m.url,
         });
         let import = state.core.import(repo.id).await?.filter(|i| i.worth_showing());
@@ -526,11 +529,8 @@ struct EmptyPage {
 
 async fn empty_page(state: &AppState, repo: &Repo, access: Access, viewer: Option<User>, tab: &'static str) -> AppResult {
     let head = with_git(state, repo, |g| Ok(g.head_branch().unwrap_or_else(|| "main".into()))).await?;
-    let mut view = RepoView::new(state, repo, access, viewer.as_ref(), tab, "").await?;
-    // Mirrors are changed where they come from.
-    view.can_write &= view.mirror.is_none();
     html(EmptyPage {
-        repo: view,
+        repo: RepoView::new(state, repo, access, viewer.as_ref(), tab, "").await?,
         page: Page::new(state, viewer, format!("{}/{}", repo.owner, repo.name)),
         head: encode_path(&head),
     })

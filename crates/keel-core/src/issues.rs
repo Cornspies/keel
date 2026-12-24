@@ -9,7 +9,7 @@ use crate::{Access, Core, Error, Result, User, invalid, now};
 const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 65_536;
 /// Comments an issue or pull request can have, as on GitHub.
-const MAX_COMMENTS: i64 = 2_500;
+pub(crate) const MAX_COMMENTS: i64 = 2_500;
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Issue {

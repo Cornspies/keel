@@ -244,13 +244,15 @@ impl Core {
             return invalid(format!("You can't move repositories to {}.", new_owner.username));
         }
         self.check_repo_limit(new_owner).await?;
-        self.check_storage(new_owner.id, self.repo_storage(repo.id).await?).await?;
+        let room = self.reserve_storage(new_owner.id, self.repo_storage(repo.id, true).await?).await?;
         // A member of an organization can't add these to its repositories,
         // so they can't bring any along, either: they'd go on working when
         // they aren't a member any more.
         let alone = !actor.is_admin && !owns(new_owner.id).await?;
 
         let mut tx = self.write_tx().await?;
+        // Others may have been moved there meanwhile.
+        self.check_repo_limit_in(&mut *tx, new_owner).await?;
         self.move_repo_in(&mut tx, repo, new_owner.id, &new_owner.username, &repo.name).await?;
         // Cards on the boards of the organization that had it, and what
         // they left in its issues, name what's only for that one's members.
@@ -295,6 +297,7 @@ impl Core {
         // Those who could only read it at its old owner's.
         self.revoke_mail_for_lost_access(&mut *tx, None, Some(repo.id)).await?;
         tx.commit().await?;
+        room.stored();
         self.unread_cache.invalidate_all();
         let repo = self.repo_by_id(repo.id).await?.ok_or(Error::NotFound)?;
         Ok(Transferred { repo, alone, without_passwords })

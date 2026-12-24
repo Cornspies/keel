@@ -12,6 +12,7 @@ mod edit;
 mod files;
 mod incoming;
 mod last_commits;
+mod lfs;
 mod memory;
 mod merge;
 mod mirror;
@@ -34,10 +35,11 @@ pub use edit::{FileChange, replace_line};
 pub use files::{FileChanges, FileRef, MAX_FILES, cat_blob_command};
 pub use incoming::{check_objects, copy_commits};
 pub use last_commits::{Effort, LastCommits};
+pub use lfs::parse_lfs_pointer;
 pub use memory::{limit_memory, process_limit, total_memory};
 pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
-pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer, remove_leftover_fetch};
+pub use mirror::{Fetching, Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, remove_leftover_fetch};
 pub use push::{Pushed, RefChange, Refs, ref_changes};
 pub use refs::{MAX_REFS, RefNames};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
@@ -177,6 +179,52 @@ pub(crate) fn read_capped_bytes(mut reader: impl std::io::Read, max: usize) -> V
         }
     }
     out
+}
+
+/// What a command writes, for as long as there's time: after that, reading
+/// fails, also if the command writes nothing.
+pub(crate) struct Timed {
+    parts: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    part: std::io::Cursor<Vec<u8>>,
+    until: std::time::Instant,
+}
+
+impl Timed {
+    pub(crate) fn new(mut from: impl std::io::Read + Send + 'static, until: std::time::Instant) -> Self {
+        let (send, parts) = std::sync::mpsc::sync_channel(4);
+        // Ends with the command, or once nobody reads what it writes.
+        std::thread::spawn(move || {
+            loop {
+                let mut part = vec![0; 64 << 10];
+                let read = from.read(&mut part).map(|len| {
+                    part.truncate(len);
+                    part
+                });
+                let last = !matches!(&read, Ok(part) if !part.is_empty());
+                if send.send(read).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Self { parts, part: std::io::Cursor::default(), until }
+    }
+}
+
+impl std::io::Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let len = self.part.read(buf)?;
+        if len > 0 {
+            return Ok(len);
+        }
+        let left = self.until.saturating_duration_since(std::time::Instant::now());
+        self.part = match self.parts.recv_timeout(left) {
+            Ok(part) if !left.is_zero() => std::io::Cursor::new(part?),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => return Err(std::io::ErrorKind::TimedOut.into()),
+            Err(RecvTimeoutError::Disconnected) => return Ok(0),
+        };
+        self.part.read(buf)
+    }
 }
 
 /// Runs `cmd` with a timeout, process-group cleanup on drop/timeout, and

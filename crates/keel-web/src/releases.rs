@@ -9,7 +9,7 @@ use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use futures_util::StreamExt;
-use keel_core::{Access, Release, Repo, User};
+use keel_core::{Access, Release, Repo, Reservation, User, file_bytes};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
@@ -39,9 +39,7 @@ pub(crate) struct ReleaseView {
     pub draft: bool,
     pub prerelease: bool,
     pub latest: bool,
-    pub author: String,
-    /// The author's profile: here, or where an imported release came from.
-    pub author_url: String,
+    pub author: crate::issues::Person,
     pub when: String,
     pub when_full: String,
     pub url: String,
@@ -72,10 +70,6 @@ async fn view(state: &AppState, repo: &Repo, r: &Release, latest: Option<i64>, n
         })
         .collect();
     let when = r.published_at.unwrap_or(r.created_at);
-    let who = match &r.imported_author {
-        Some(_) => crate::issues::person(&None, &r.imported_author),
-        None => crate::issues::person(&r.author, &None),
-    };
     Ok(ReleaseView {
         id: r.id,
         name: r.name().to_owned(),
@@ -83,8 +77,7 @@ async fn view(state: &AppState, repo: &Repo, r: &Release, latest: Option<i64>, n
         draft: r.draft,
         prerelease: r.prerelease,
         latest: latest == Some(r.id),
-        author: who.name,
-        author_url: who.url,
+        author: crate::issues::person(&r.author, &r.imported_author),
         when: relative_time(when),
         when_full: datetime(when),
         url: format!("{b}/releases/tag/{tag}"),
@@ -394,7 +387,8 @@ pub async fn delete(
 
 /// Streams an upload to a temporary file next to the release files,
 /// refusing it past the size limit. Returns its guarded temp file and size.
-pub(crate) async fn receive_upload<S, E>(state: &AppState, room: Option<u64>, mut chunks: S) -> AppResult<Result<(crate::TempFile, u64), String>>
+/// `room` was reserved for it, and grows with it if need be.
+pub(crate) async fn receive_upload<S, E>(state: &AppState, room: &Reservation, mut chunks: S) -> AppResult<Result<(crate::TempFile, u64), String>>
 where
     S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Display,
@@ -419,7 +413,7 @@ where
             return Ok(Err(format!("Files can be at most {}.", human_size(max as usize))));
         }
         // Stop as soon as it can't fit, rather than after receiving it all.
-        if room.is_some_and(|r| size > r) {
+        if room.hold(file_bytes(size)).is_err() {
             drop(file);
             return Ok(Err("The repository's owner is out of storage on this server.".into()));
         }
@@ -449,8 +443,15 @@ pub async fn upload(
         }
         let content_type = field.content_type().unwrap_or("application/octet-stream").to_owned();
         let stream = field.map(|c| c.map_err(|e| e.body_text()));
-        let room = state.core.storage_room(repo.owner_id).await?;
-        let (mut tmp, size) = match receive_upload(&state, room, Box::pin(stream)).await? {
+        let room = match state.core.reserve_file(repo.owner_id, None).await {
+            Ok(room) => room,
+            Err(keel_core::Error::Invalid(msg)) => {
+                error = Some(msg);
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (mut tmp, size) = match receive_upload(&state, &room, Box::pin(stream)).await? {
             Ok(v) => v,
             Err(msg) => {
                 error = Some(msg);
@@ -461,15 +462,7 @@ pub async fn upload(
         // have been deleted, or the user may have lost their access.
         let user = still_signed_in(&state, &headers, &user).await?;
         (repo, release) = writable_release(&state, &user, &owner, &name, id).await?;
-        match state.core.check_repo_storage(repo.id, size).await {
-            Ok(()) => {}
-            Err(keel_core::Error::Invalid(msg)) => {
-                error = Some(msg);
-                break;
-            }
-            Err(e) => return Err(e.into()),
-        }
-        match state.core.add_release_asset(&release, &user, &file_name, &content_type, tmp.path(), size).await {
+        match state.core.add_release_asset(&release, &user, &file_name, &content_type, tmp.path(), size, room).await {
             Ok(_) => tmp.persist(),
             Err(keel_core::Error::Invalid(msg)) => {
                 error = Some(msg);
@@ -508,7 +501,51 @@ mod tests {
     use axum::http::{Method, StatusCode};
 
     use super::*;
-    use crate::tests::scratch_state;
+    use crate::tests::{Site, scratch_state};
+
+    /// Files that come at the same time can't each use the same free space,
+    /// whether their size is known (from the API) or not (from the form).
+    #[tokio::test]
+    async fn uploads_at_once_share_the_room() {
+        const MIB: usize = 1 << 20;
+        let site = Site::start("release-room", |config| config.quota_bytes = Some(5 * MIB as u64)).await;
+        let core = &site.state.core;
+        let bob = site.user("bob").await;
+        let repo = core.create_repo(&bob, "x", "", false).await.unwrap();
+        let who = keel_git::Identity::new("Bob", "bob@example.com");
+        let git = keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap();
+        git.commit_files("main", None, &[("a", Some(b"a"))], "a", &who).unwrap();
+        let release = core.create_release(&repo, &bob, "v1", "main", "", "", true, false).await.unwrap();
+        let files = async || {
+            let files = core.release_assets(release.id).await.unwrap();
+            files.into_iter().map(|a| (a.name, a.size as usize / MIB)).collect::<Vec<_>>()
+        };
+
+        let (client, token) = (reqwest::Client::new(), core.create_token(bob.id, "t", true, false, false, None).await.unwrap().1);
+        let with_api = async |name: &str, mib: usize| {
+            let url = format!("{}/api/v1/repos/bob/x/releases/{}/assets?name={name}", core.config.base_url, release.id);
+            let answer = client.post(url).bearer_auth(&token).body(vec![0u8; mib * MIB]).send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        };
+        let mut browser = site.signed_in("bob", 0).await;
+        let mut with_form = async |name: &str, mib: usize| {
+            browser.upload(&format!("/bob/x/releases/{}/assets", release.id), name, &vec![0u8; mib * MIB]).await
+        };
+
+        // Something else that's on its way.
+        let other = core.reserve_storage(bob.id, 3 * MIB as u64).await.unwrap();
+        let (status, text) = with_api("big.bin", 3).await;
+        assert!(status == 422 && text.contains("bob is out of storage"), "{status} {text}");
+        with_form("big.bin", 3).await.has(&["out of storage on this server"]);
+        assert_eq!(files().await, []);
+        assert_eq!(with_form("form.bin", 1).await.status, 303);
+        drop(other);
+        assert_eq!(with_api("api.bin", 3).await.0, 201);
+        assert_eq!(files().await, [("api.bin".to_owned(), 3), ("form.bin".to_owned(), 1)]);
+        assert_eq!(with_api("more.bin", 1).await.0, 422, "now they are stored");
+        let stored = std::fs::read_dir(core.config.data_dir.join("releases")).unwrap().count();
+        assert_eq!(stored, 2, "nothing left behind");
+    }
 
     /// A download that goes on where it stopped counts once, and no cache on
     /// the way keeps a private file for others.
@@ -520,7 +557,8 @@ mod tests {
         let release = core.create_release(&repo, &ada, "v1", "main", "One", "", false, false).await.unwrap();
         let upload = dir.0.join("upload");
         std::fs::write(&upload, "0123456789").unwrap();
-        let asset = core.add_release_asset(&release, &ada, "app.zip", "application/zip", &upload, 10).await.unwrap();
+        let room = core.reserve_file(ada.id, Some(10)).await.unwrap();
+        let asset = core.add_release_asset(&release, &ada, "app.zip", "application/zip", &upload, 10, room).await.unwrap();
         let get = async |method: Method, asked: &[(header::HeaderName, &str)]| {
             let headers = asked.iter().map(|(name, value)| (name.clone(), value.parse().unwrap())).collect();
             let path = ("ada".into(), "x".into(), "v1/app.zip".into());

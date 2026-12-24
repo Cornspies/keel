@@ -1052,8 +1052,25 @@ impl ExecSession {
         // it may be quiet until its pack starts, not just until it sends
         // something.
         let mut pack = (service == Service::ReceivePack).then(PackStart::default);
+        let mut room = push.as_ref().map(|push| push.room(&self.core));
+        let client = handle.clone();
         tokio::spawn(async move {
             while let Some(chunk) = stdin_rx.recv().await {
+                // Usually git has a limit for the owner's storage, and says
+                // so. But there can be several pushes.
+                if let Some(room) = &mut room
+                    && let Err(e) = room.more(chunk.len()).await
+                {
+                    let why = match e {
+                        keel_core::Error::Invalid(why) => why,
+                        e => {
+                            tracing::error!("counting a push: {e:#}");
+                            "internal error".into()
+                        }
+                    };
+                    let _ = client.extended_data(channel, 1, format!("keel: {why}\n").into_bytes()).await;
+                    break;
+                }
                 if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -1579,8 +1596,12 @@ mod tests {
 
     /// A keel with its SSH server on 127.0.0.1.
     async fn keel(limits: Limits) -> Keel {
+        keel_with_quota(limits, None).await
+    }
+
+    async fn keel_with_quota(limits: Limits, quota_bytes: Option<u64>) -> Keel {
         let dir = tempfile::tempdir().unwrap();
-        let config = keel_core::Config { data_dir: dir.path().to_owned(), ..Default::default() };
+        let config = keel_core::Config { data_dir: dir.path().to_owned(), quota_bytes, ..Default::default() };
         let core = Core::open(config).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2094,6 +2115,36 @@ mod tests {
             timeout(PATIENCE, recorded).await.expect("recorded");
             assert!(keel_git::GitRepo::open(&keel.core.repo_path(&engine)).unwrap().branch_tip(branch).is_some());
         }
+    }
+
+    /// Git gets no more of a push than there's room for, also if others took
+    /// it since git was told how much there is.
+    #[tokio::test]
+    async fn pushes_end_where_the_room_does() {
+        let keel = keel_with_quota(RELAXED, Some(1 << 20)).await;
+        account(&keel.core, "ada").await;
+        let (bob, key) = account(&keel.core, "bob").await;
+        let engine = keel.core.create_repo(&bob, "engine", "", false).await.unwrap();
+        let ssh = sign_in(keel.addr, &key).await;
+        let (commands, pack, _) = push_request("main");
+        let request = [commands, pack].concat();
+        let mut push = exec(&ssh, "git-receive-pack 'bob/engine.git'").await;
+        timeout(PATIENCE, git_started(&mut push)).await.expect("git runs");
+        let left = keel.core.storage_room(bob.id, 0).await.unwrap().unwrap();
+        let others = keel.core.reserve_storage(bob.id, left).await.unwrap();
+        push.data(&request[..]).await.unwrap();
+        let refused = timeout(PATIENCE, outcome(&mut push)).await.expect("done");
+        assert!(refused.stderr.starts_with("keel: bob is out of storage"), "{}", refused.stderr);
+        assert_ne!(refused.status, Some(0));
+        let main = || keel_git::GitRepo::open(&keel.core.repo_path(&engine)).unwrap().branch_tip("main");
+        assert!(main().is_none());
+
+        drop(others);
+        let mut push = exec(&ssh, "git-receive-pack 'bob/engine.git'").await;
+        push.data(&request[..]).await.unwrap();
+        push.eof().await.unwrap();
+        assert_eq!(timeout(PATIENCE, outcome(&mut push)).await.expect("done").status, Some(0));
+        assert!(main().is_some());
     }
 
     /// Git commands that keep going (here protocol v2 requests, which git's

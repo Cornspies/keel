@@ -986,11 +986,24 @@ check "brings new branches" synced engine-mirror refs/heads/later "$(git -C "$W"
 git -C "$W" push -q "$ADA_HTTP" :later
 check "and deletions" bash -c "post() { :; }; curl -s -o /dev/null -b '$T/ada' -H '$O' -d x=1 '$B/ada/engine-mirror/mirror/sync'; for _ in \$(seq 1 100); do [ -z \"\$(git ls-remote '$B/ada/engine-mirror.git' refs/heads/later)\" ] && exit 0; sleep 0.1; done; exit 1"
 check "private sources need credentials" is "$(post "$T/ada" /new name=vault-mirror private=on "mirror_url=$B/ada/secret.git")" 303
-failed() { for _ in $(seq 1 100); do curl -s -b "$T/ada" "$B/ada/vault-mirror" | grep -q "Last sync failed" && return 0; sleep 0.1; done; return 1; }
-check "without them it fails, and says why" failed
+failed() { # failed <repo> <why>
+    for _ in $(seq 1 100); do curl -s -b "$T/ada" "$B/ada/$1" | grep -q "Last sync failed: .*$2" && return 0; sleep 0.1; done
+    return 1
+}
+check "without them it fails, and says why" failed vault-mirror "username and password"
+check "and can be tried again" contains "$(curl -s -b "$T/ada" "$B/ada/vault-mirror")" "Sync now"
 check "add a token" is "$(post "$T/ada" /ada/vault-mirror/settings/mirror "url=$B/ada/secret.git" username=ada "password=$RO" interval=3600)" 303
 check "then it syncs" bash -c "curl -s -o /dev/null -b '$T/ada' -H '$O' -d x=1 '$B/ada/vault-mirror/mirror/sync'; for _ in \$(seq 1 100); do git ls-remote 'http://ada:$RO@127.0.0.1:$HTTP_PORT/ada/vault-mirror.git' refs/heads/main | grep -q . && exit 0; sleep 0.1; done; exit 1"
 check "the token isn't shown" bash -c "! curl -s -b '$T/ada' '$B/ada/vault-mirror/settings' | grep -q '$RO'"
+# A web server that has a repository's files, but isn't a git server.
+PLAIN="http://127.0.0.1:$((HTTP_PORT + 4))"
+git clone -q --bare "$B/ada/engine.git" "$T/plain/engine.git" && git --git-dir "$T/plain/engine.git" update-server-info
+python3 -m http.server --bind 127.0.0.1 --directory "$T/plain" "$((HTTP_PORT + 4))" >/dev/null 2>&1 &
+PLAIN_PID=$!
+for _ in $(seq 1 50); do curl -s -o /dev/null "$PLAIN/" && break; sleep 0.1; done
+check "mirror plain files" is "$(post "$T/ada" /new name=plain-mirror "mirror_url=$PLAIN/engine.git")" 303
+check "nothing would check those, so they aren't fetched" failed plain-mirror "only fetches from git servers"
+kill "$PLAIN_PID" 2>/dev/null
 check "stop mirroring" is "$(post "$T/ada" /ada/engine-mirror/settings/mirror/stop x=1)" 303
 check "then it takes pushes" git -C "$W" push -q "http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/engine-mirror.git" HEAD:refs/heads/x
 
@@ -1066,13 +1079,29 @@ git -C "$W" checkout -q -b lfs-pointer main
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 6\n' "$OID" >"$W/large.txt"
 git -C "$W" add -A && git -C "$W" commit -qm "Add large.txt with LFS"
 git -C "$W" push -q "$ADA_HTTP" lfs-pointer
+# And a branch where it replaced another one.
+printf 'older\n' >"$T/older.txt"
+OLDER=$(sha256sum "$T/older.txt" | cut -d' ' -f1)
+UP=$(batch "$RW" engine '{"operation":"upload","objects":[{"oid":"'$OLDER'","size":6}]}')
+curl -s -o /dev/null -X PUT -H "Authorization: $(field '["objects"][0]["actions"]["upload"]["header"]["Authorization"]' <<<"$UP")" \
+    --data-binary @"$T/older.txt" "$(field '["objects"][0]["actions"]["upload"]["href"]' <<<"$UP")"
+git -C "$W" checkout -q -b lfs-versions main
+for oid in "$OLDER" "$OID"; do
+    printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 6\n' "$oid" >"$W/versions.txt"
+    git -C "$W" add -A && git -C "$W" commit -qm "Change versions.txt"
+done
+git -C "$W" push -q "$ADA_HTTP" lfs-versions
+git -C "$W" checkout -q lfs-pointer
+older_arrived() { for _ in $(seq 1 100); do batch "$RW" "$1" '{"operation":"download","objects":[{"oid":"'$OLDER'","size":6}]}' | grep -q '"download"' && return 0; sleep 0.1; done; echo "no older LFS file in $1"; return 1; }
 check "pull mirrors bring LFS files" is "$(post "$T/ada" /new name=lfs-mirror "mirror_url=$B/ada/engine.git" mirror_interval=3600)" 303
 lfs_arrived() { for _ in $(seq 1 100); do [ "$(curl -s "$B/ada/$1/raw/lfs-pointer/large.txt")" = large ] && return 0; sleep 0.1; done; echo "no LFS file in $1"; return 1; }
 check "the file is there" lfs_arrived lfs-mirror
+check "and the version before it" older_arrived lfs-mirror
 check "create a repository to push to" is "$(post "$T/ada" /new name=engine-backup)" 303
 check "add a push mirror" is "$(post "$T/ada" /ada/engine/settings/push-mirrors "url=$B/ada/engine-backup.git" username=ada "password=$RW" confirm_password=password-ada)" 303
 check "it gets the branches" synced engine-backup refs/heads/lfs-pointer "$(git -C "$W" rev-parse HEAD)"
 check "and the LFS files" lfs_arrived engine-backup
+check "in every version" older_arrived engine-backup
 check "the settings show it" contains "$(curl -s -b "$T/ada" "$B/ada/engine/settings")" "pushed"
 git -C "$W" checkout -q -b pushed-later lfs-pointer && echo later >"$W/later2.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Later"
 git -C "$W" push -q "$ADA_HTTP" pushed-later
@@ -1398,6 +1427,7 @@ check "and Git LFS files" lfs_arrived imported
 IISSUE=$(curl -s "$B/ada/imported/issues/1")
 check "issues keep their numbers" contains "$IISSUE" "Crash on start"
 check "authors link to where they are" contains "$IISSUE" "href=\"http://127.0.0.1:$GITEA_PORT/octo\""
+check "and are named with that server" contains "$IISSUE" ">octo@127.0.0.1:$GITEA_PORT</a> opened this"
 check "comments come along" contains "$IISSUE" "Same here"
 check "marked as imported" contains "$IISSUE" ">imported</span>"
 check "with labels" contains "$IISSUE" '>bug</a>'
@@ -1405,8 +1435,10 @@ check "and milestones" contains "$IISSUE" "v2"
 IPULL=$(curl -s "$B/ada/imported/pull/2")
 check "pull requests too" contains "$IPULL" "Faster start"
 check "merged ones stay merged" contains "$IPULL" "state-merged"
-check "with reviews" contains "$IPULL" "approved these changes"
-check "releases" contains "$(curl -s "$B/ada/imported/releases")" "Imported release"
+check "with reviews" contains "$IPULL" ">hubot@127.0.0.1:$GITEA_PORT</a> approved these changes"
+IRELEASES=$(curl -s "$B/ada/imported/releases")
+check "releases" contains "$IRELEASES" "Imported release"
+check "by those who made them" contains "$IRELEASES" ">octo@127.0.0.1:$GITEA_PORT</a> released this"
 check "with their files" is "$(curl -s "$B/ada/imported/releases/download/v1.0/notes.txt")" hello
 check "and the wiki" contains "$(curl -s "$B/ada/imported/wiki")" "Welcome to the"
 check "new issues continue the numbering" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d "title=After the import" "$B/ada/imported/issues")" "$B/ada/imported/issues/3"

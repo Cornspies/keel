@@ -7,12 +7,20 @@
 //! to public addresses only. git is then pinned to the checked address and
 //! may not follow redirects.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use keel_git::Fetching;
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
+
+use crate::imports::short_error;
+use crate::lfs::{LFS_SEARCH, LfsFile};
+use crate::per_id::PerId;
 use crate::secrets::Purpose;
-use crate::{Core, Error, Repo, Result, User, invalid, is_private_ip, now};
+use crate::{Core, Error, Repo, Reservation, Result, User, invalid, is_private_ip, now};
 
 /// How often a mirror can sync: (seconds, label).
 pub const MIRROR_INTERVALS: &[(i64, &str)] =
@@ -23,14 +31,125 @@ const MAX_PUSH_MIRRORS: i64 = 10;
 const PUSH_RETRY_SECS: &[i64] = &[60, 300, 1800, 7200, 21_600];
 /// After a failure, try again within this long at the latest.
 const RETRY_SECS: i64 = 3600;
+/// Until when a push that was started has to end, or it was cut off.
+const PUSH_SECS: i64 = 1800;
+/// The most missing Git LFS files that are written down. If a mirror lacks
+/// more, each sync finds out again which ones.
+const MAX_LFS_PENDING: usize = 100_000;
+
+/// SQL for whom something is done for in a repository that `u` owns: for an
+/// organization's, whoever created that, or somebody with many of them would
+/// be as many accounts.
+macro_rules! account {
+    () => {
+        "COALESCE(u.creator_id, u.id)"
+    };
+}
+/// The same for the row's `repo_id`.
+macro_rules! account_of_repo {
+    () => {
+        concat!("(SELECT ", crate::mirrors::account!(), " FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = repo_id)")
+    };
+}
+pub(crate) use {account, account_of_repo};
 
 /// SQL for a mirror or push mirror `m` that runs: not while its repository
-/// is archived, nor once the account that owns it is disabled.
+/// is archived, nor once the account that owns it is disabled. And not now
+/// if it's for one of the `$busy` [accounts](account) (a JSON list of ids).
 macro_rules! syncs {
-    () => {
-        "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id
-                 WHERE r.id = m.repo_id AND r.archived_at IS NULL AND u.disabled_at IS NULL)"
+    ($busy:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id
+                     WHERE r.id = m.repo_id AND r.archived_at IS NULL AND u.disabled_at IS NULL
+                       AND ",
+            account!(),
+            " NOT IN (SELECT value FROM json_each(",
+            $busy,
+            ")))"
+        )
     };
+}
+
+/// `ids` as a JSON list.
+pub(crate) fn json_ids(ids: &[i64]) -> Result<String> {
+    Ok(serde_json::to_string(ids).map_err(anyhow::Error::from)?)
+}
+
+/// How many git processes talk to other servers at once: each can take a
+/// good part of the memory (see [`keel_git::process_limit`]).
+const REMOTES: usize = 3;
+/// And how many of them push, or fetch for an import: they keep their turn
+/// for as long as they may take, so there's one left for mirrors.
+const PATIENT_REMOTES: usize = 2;
+/// A mirror's fetch gives its turn to somebody who waits for one once it has
+/// taken so long, if fewer bytes than that came per second.
+const SLOW_AFTER: Duration = Duration::from_secs(120);
+const SLOW_RATE: u64 = 256 << 10;
+
+/// See [`REMOTES`].
+pub(crate) struct RemoteTurns {
+    /// Each [account] has one turn at a time, whatever it's for.
+    accounts: PerId<tokio::sync::Mutex<()>>,
+    all: Semaphore,
+    patient: Semaphore,
+    waiting: AtomicUsize,
+}
+
+impl Default for RemoteTurns {
+    fn default() -> Self {
+        Self {
+            accounts: PerId::default(),
+            all: Semaphore::new(REMOTES),
+            patient: Semaphore::new(PATIENT_REMOTES),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Who gets a turn to talk to another server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// A mirror's fetch: it gives way if it's [slow](RemoteTurns::slow).
+    Mirror,
+    /// A push, or an import.
+    Patient,
+}
+
+impl RemoteTurns {
+    /// Waits for a turn, which lasts until what this returns is dropped.
+    async fn wait(&self, account: i64, turn: Turn) -> (OwnedMutexGuard<()>, Option<SemaphorePermit<'_>>, SemaphorePermit<'_>) {
+        struct Waits<'a>(&'a AtomicUsize);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let own = self.accounts.of(account).lock_owned().await;
+        let patient = match turn {
+            Turn::Mirror => None,
+            Turn::Patient => Some(self.patient.acquire().await.expect("never closed")),
+        };
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waits = Waits(&self.waiting);
+        (own, patient, self.all.acquire().await.expect("never closed"))
+    }
+
+    /// Whether a fetch that has got `bytes` in the time it `took` is slow,
+    /// and somebody waits for a turn.
+    fn slow(&self, took: Duration, bytes: u64) -> bool {
+        took > SLOW_AFTER && bytes / took.as_secs() < SLOW_RATE && self.waiting.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// For something that's fetched into a repository: holds the bytes that
+/// came so far in `room`, if they fit.
+pub(crate) fn fits(room: &Reservation) -> impl FnMut(Fetching) -> keel_git::Result<()> {
+    move |fetching| match fetching {
+        Fetching::Arrived(bytes) => room.hold(bytes).map_err(|most| {
+            keel_git::Error::Other(format!("it's larger than the {} MiB of storage left", most >> 20))
+        }),
+        Fetching::MovingIn => Ok(()),
+    }
 }
 
 /// Where a mirror fetches from or pushes to, with credentials.
@@ -67,7 +186,40 @@ pub struct Mirror {
     pub interval_secs: i64,
     pub synced_at: Option<i64>,
     pub next_sync_at: i64,
+    /// What went wrong the last time, if something did; see
+    /// [`failed`](Self::failed).
     pub last_error: Option<String>,
+    /// How many Git LFS files it still has to get.
+    pub lfs_missing: i64,
+}
+
+/// What the message of a sync starts with that brought all commits, but not
+/// all Git LFS files.
+pub const SYNCED_BUT: &str = "Synced, but ";
+
+impl Mirror {
+    /// Whether the last sync failed.
+    pub fn failed(&self) -> bool {
+        self.last_error.as_ref().is_some_and(|e| !e.starts_with(SYNCED_BUT))
+    }
+}
+
+macro_rules! mirror_select {
+    () => {
+        "SELECT repo_id, url, username, password != '' AS has_password, interval_secs, synced_at, next_sync_at,
+            last_error, json_array_length(lfs_pending) AS lfs_missing
+         FROM mirrors "
+    };
+}
+
+/// What to do for a push mirror: see [`Core::before_push`].
+pub struct ToPush {
+    /// Git LFS files that the mirror has to get before the commits that
+    /// need them.
+    pub files: Vec<(String, u64)>,
+    /// The branches and tags whose files these are. `None` if the
+    /// repository has no Git LFS files.
+    refs: Option<keel_git::Refs>,
 }
 
 /// An http(s) URL taken apart.
@@ -139,6 +291,10 @@ impl Core {
         self.mirror_wakeup.clone()
     }
 
+    pub fn push_wakeup(&self) -> Arc<tokio::sync::Notify> {
+        self.push_wakeup.clone()
+    }
+
     /// Creates a repository that mirrors `url`. Credentials can be in the
     /// URL or given separately; either way they're stored apart from it.
     #[allow(clippy::too_many_arguments)]
@@ -205,28 +361,18 @@ impl Core {
     }
 
     pub async fn mirror(&self, repo_id: i64) -> Result<Option<Mirror>> {
-        Ok(sqlx::query_as(
-            "SELECT repo_id, url, username, password != '' AS has_password, interval_secs, synced_at, next_sync_at,
-                last_error
-             FROM mirrors WHERE repo_id = ?1",
-        )
-        .bind(repo_id)
-        .fetch_optional(&self.db)
-        .await?)
+        Ok(sqlx::query_as(concat!(mirror_select!(), "WHERE repo_id = ?1")).bind(repo_id).fetch_optional(&self.db).await?)
     }
 
     pub async fn mirrors_by_repo_ids(&self, repo_ids: &[i64]) -> Result<std::collections::HashMap<i64, Mirror>> {
         if repo_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let rows: Vec<Mirror> = sqlx::query_as(
-            "SELECT repo_id, url, username, password != '' AS has_password, interval_secs, synced_at, next_sync_at,
-                last_error
-             FROM mirrors WHERE repo_id IN (SELECT value FROM json_each(?1))",
-        )
-        .bind(serde_json::to_string(repo_ids).map_err(anyhow::Error::from)?)
-        .fetch_all(&self.db)
-        .await?;
+        let rows: Vec<Mirror> =
+            sqlx::query_as(concat!(mirror_select!(), "WHERE repo_id IN (SELECT value FROM json_each(?1))"))
+                .bind(json_ids(repo_ids)?)
+                .fetch_all(&self.db)
+                .await?;
         Ok(rows.into_iter().map(|m| (m.repo_id, m)).collect())
     }
 
@@ -282,29 +428,32 @@ impl Core {
         Ok(())
     }
 
-    /// Claims the mirror most overdue for a sync, if any.
-    pub async fn claim_mirror(&self) -> Result<Option<i64>> {
-        let now = now();
-        let row: Option<(i64,)> = sqlx::query_as(concat!(
+    /// Claims the mirror most overdue for a sync, if any, except for the
+    /// accounts `busy`: its repository, and which account it's for (see
+    /// [`account!`]).
+    pub async fn claim_mirror(&self, busy: &[i64]) -> Result<Option<(i64, i64)>> {
+        Ok(sqlx::query_as(concat!(
             "UPDATE mirrors SET next_sync_at = ?1 + 3600
              WHERE repo_id = (
                  SELECT repo_id FROM mirrors m WHERE m.next_sync_at <= ?1 AND ",
-            syncs!(),
+            syncs!("?2"),
             "    ORDER BY m.next_sync_at LIMIT 1
              )
-             RETURNING repo_id",
+             RETURNING repo_id, ",
+            account_of_repo!(),
         ))
-        .bind(now)
+        .bind(now())
+        .bind(json_ids(busy)?)
         .fetch_optional(&self.db)
-        .await?;
-        Ok(row.map(|(id,)| id))
+        .await?)
     }
 
-    /// When the next mirror is due.
-    pub async fn next_mirror_due(&self) -> Result<Option<i64>> {
-        let (t,): (Option<i64>,) = sqlx::query_as(concat!("SELECT MIN(next_sync_at) FROM mirrors m WHERE ", syncs!()))
-        .fetch_one(&self.db)
-        .await?;
+    /// When the next mirror is due, except for the accounts `busy`.
+    pub async fn next_mirror_due(&self, busy: &[i64]) -> Result<Option<i64>> {
+        let (t,): (Option<i64>,) = sqlx::query_as(concat!("SELECT MIN(next_sync_at) FROM mirrors m WHERE ", syncs!("?1")))
+            .bind(json_ids(busy)?)
+            .fetch_one(&self.db)
+            .await?;
         Ok(t)
     }
 
@@ -321,40 +470,69 @@ impl Core {
 
     /// Fetches a mirror's branches and tags, then handles what changed
     /// like a push (webhooks, search, caches). Returns where it fetched from
-    /// and the LFS files it needs (those the new commits point to, and
-    /// earlier ones still missing); `None` if it isn't a mirror (any more).
-    /// Errors are for the mirror's page; a fetch that fails changes nothing,
-    /// so the next sync brings (and handles) all of it.
+    /// and the LFS files it needs and doesn't have; `None` if it isn't a
+    /// mirror (any more). Errors are for the mirror's page; a fetch that
+    /// fails changes nothing, so the next sync brings (and handles) all of
+    /// it.
     pub async fn fetch_mirror(&self, repo_id: i64) -> Result<Option<(MirrorRemote, Vec<(String, u64)>)>> {
         let Some(remote) = self.mirror_remote(repo_id).await? else { return Ok(None) };
-        self.check_repo_storage(repo_id, 1).await?;
         // Refused, keeping nothing, if it brings more than the owner may
         // still store.
-        let room = self.repo_storage_room(repo_id).await?;
+        let room = self.reserve_growing(self.owner_of(repo_id).await?, 1).await?;
         let before = self.ref_snapshot(repo_id).await?;
-        let path = self.config.repo_path(repo_id);
-        self.with_remote(&remote, move |r| keel_git::mirror_fetch(&path, r, FETCH_LIMIT, room)).await?;
-        let changes = keel_git::ref_changes(&before, &self.ref_snapshot(repo_id).await?);
-        let mut wanted = self.lfs_pending(repo_id).await?;
+        let (unknown,): (bool,) =
+            sqlx::query_as("SELECT lfs_unknown FROM mirrors WHERE repo_id = ?1").bind(repo_id).fetch_one(&self.db).await?;
+        let (core, runtime) = (self.clone(), tokio::runtime::Handle::current());
+        // Whatever stops this once new commits are there, the next sync
+        // must not take it that their files are known.
+        let forget = move || {
+            let forget = sqlx::query("UPDATE mirrors SET lfs_unknown = 1 WHERE repo_id = ?1").bind(repo_id).execute(&core.db);
+            runtime.block_on(forget).map(drop).map_err(|e| keel_git::Error::Io(std::io::Error::other(e)))
+        };
+        let (path, turns) = (self.config.repo_path(repo_id), self.remote_turns.clone());
+        let fetch = move |r: &keel_git::Remote<'_>| {
+            let (mut fits, started) = (fits(&room), Instant::now());
+            let arrived = keel_git::mirror_fetch(&path, r, FETCH_LIMIT, |fetching| {
+                match fetching {
+                    Fetching::Arrived(bytes) if turns.slow(started.elapsed(), bytes) => {
+                        return Err(keel_git::Error::Other("the server was slow, and other mirrors were waiting".into()));
+                    }
+                    Fetching::Arrived(_) => {}
+                    Fetching::MovingIn => forget()?,
+                }
+                fits(fetching)
+            })?;
+            drop(fits);
+            Ok((arrived, room))
+        };
+        let (arrived, room) = self.with_remote(repo_id, &remote, Turn::Mirror, fetch).await?;
+        self.count_arrived(repo_id, Some(&room)).await;
+        let after = self.ref_snapshot(repo_id).await?;
+        let changes = keel_git::ref_changes(&before, &after);
         if !changes.is_empty() {
-            // The refs moved: handle the push even if the LFS scan fails.
-            let new: Vec<_> = changes.iter().filter_map(|c| Some((c.old, c.new?))).collect();
-            let pointers = self.git(repo_id, move |g| g.lfs_pointers(&new)).await;
             self.after_push(repo_id, None, changes).await?;
-            wanted.extend(pointers?);
         }
-        wanted.sort();
-        wanted.dedup();
-        let mut missing = Vec::new();
-        for (oid, size) in wanted {
-            if self.lfs_object(repo_id, &oid).await?.is_none() {
-                missing.push((oid, size));
-            }
-        }
+        let wanted = if !unknown {
+            // The ones from before first, in their order (see
+            // [`finish_mirror_sync`](Self::finish_mirror_sync)).
+            let mut wanted = self.lfs_pending(repo_id).await?;
+            let before: HashSet<LfsFile> = wanted.iter().cloned().collect();
+            wanted.extend(arrived.into_iter().filter(|file| !before.contains(file)));
+            wanted
+        } else if before.is_empty() {
+            // Its commits need all that's there, and looking at that is
+            // faster.
+            self.git(repo_id, |g| g.lfs_pointers_in_objects()).await?
+        } else {
+            let tips: Vec<_> = after.into_values().collect();
+            self.git(repo_id, move |g| g.lfs_pointers_between(&[], &tips, LFS_SEARCH)).await?
+        };
+        let (_, missing) = self.lfs_stored(repo_id, wanted).await?;
+        self.note_lfs_missing(repo_id, &missing).await?;
         Ok(Some((remote, missing)))
     }
 
-    async fn lfs_pending(&self, repo_id: i64) -> Result<Vec<(String, u64)>> {
+    async fn lfs_pending(&self, repo_id: i64) -> Result<Vec<LfsFile>> {
         let (json,): (String,) = sqlx::query_as("SELECT lfs_pending FROM mirrors WHERE repo_id = ?1")
             .bind(repo_id)
             .fetch_one(&self.db)
@@ -362,8 +540,22 @@ impl Core {
         Ok(serde_json::from_str(&json).unwrap_or_default())
     }
 
-    /// Records a sync's outcome: LFS files still missing (`None`: as
-    /// before), and an error.
+    /// Notes that `missing` are all the LFS files that a mirror still needs.
+    async fn note_lfs_missing(&self, repo_id: i64, missing: &[LfsFile]) -> Result<()> {
+        let too_many = missing.len() > MAX_LFS_PENDING;
+        let some = &missing[..missing.len().min(MAX_LFS_PENDING)];
+        sqlx::query("UPDATE mirrors SET lfs_pending = ?2, lfs_unknown = ?3 WHERE repo_id = ?1")
+            .bind(repo_id)
+            .bind(serde_json::to_string(some).map_err(anyhow::Error::from)?)
+            .bind(too_many)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    /// Records a sync's outcome: an error, and unless that kept it from
+    /// getting the commits, the LFS files still missing, in the order in
+    /// which the next one should try to get them.
     pub async fn finish_mirror_sync(&self, repo_id: i64, lfs_missing: Option<&[(String, u64)]>, error: Option<String>) -> Result<()> {
         let (interval,): (i64,) = match sqlx::query_as("SELECT interval_secs FROM mirrors WHERE repo_id = ?1")
             .bind(repo_id)
@@ -376,26 +568,26 @@ impl Core {
                 return Ok(());
             }
         };
+        if let Some(missing) = lfs_missing {
+            self.note_lfs_missing(repo_id, missing).await?;
+        }
         let now = now();
         let next = if error.is_some() { now + interval.min(RETRY_SECS) } else { now + interval };
         sqlx::query(
-            "UPDATE mirrors SET next_sync_at = ?2, last_error = ?3, lfs_pending = COALESCE(?5, lfs_pending),
-                synced_at = CASE WHEN ?3 IS NULL THEN ?4 ELSE synced_at END
+            "UPDATE mirrors SET next_sync_at = ?2, last_error = ?3,
+                synced_at = CASE WHEN ?5 THEN ?4 ELSE synced_at END
              WHERE repo_id = ?1",
         )
         .bind(repo_id)
         .bind(next)
-        .bind(&error)
+        .bind(error.as_deref().map(short_error))
         .bind(now)
-        .bind(match lfs_missing {
-            Some(m) => Some(serde_json::to_string(m).map_err(anyhow::Error::from)?),
-            None => None,
-        })
+        .bind(lfs_missing.is_some())
         .execute(&self.db)
         .await?;
         self.metrics.mirror_run("pull", error.is_none());
         if let Some(e) = error {
-            tracing::info!(repo = repo_id, "mirror sync failed: {e}");
+            tracing::info!(repo = repo_id, "mirror sync: {e}");
         }
         Ok(())
     }
@@ -411,14 +603,27 @@ impl Core {
         }
     }
 
-    /// Runs `f` (git, blocking) against a remote after checking its host,
-    /// pinned to a checked address. Errors are for people to read.
+    /// Runs `f` (git, blocking) for the repository `repo_id` against a remote
+    /// once it's its `turn`, after checking its host, pinned to a checked
+    /// address. Errors are for people to read.
     pub(crate) async fn with_remote<T: Send + 'static>(
         &self,
+        repo_id: i64,
         remote: &MirrorRemote,
+        turn: Turn,
         f: impl FnOnce(&keel_git::Remote<'_>) -> keel_git::Result<T> + Send + 'static,
     ) -> Result<T> {
         let parsed = parse_mirror_url(&remote.url)?;
+        let (account,): (i64,) = sqlx::query_as(concat!(
+            "SELECT ",
+            account!(),
+            " FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = ?1"
+        ))
+        .bind(repo_id)
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or(Error::NotFound)?;
+        let _turn = self.remote_turns.wait(account, turn).await;
         let addrs = self.check_mirror_host(&parsed).await?;
         let (user, pass) = (remote.username.clone(), remote.password.clone());
         let (host, port) = (parsed.host.clone(), parsed.port);
@@ -477,7 +682,7 @@ impl Core {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.mirror_wakeup.notify_one();
+        self.push_wakeup.notify_one();
         Ok(id)
     }
 
@@ -494,7 +699,7 @@ impl Core {
             .bind(now())
             .execute(&self.db)
             .await?;
-        self.mirror_wakeup.notify_one();
+        self.push_wakeup.notify_one();
         Ok(())
     }
 
@@ -507,25 +712,52 @@ impl Core {
             .execute(&self.db)
             .await?;
         if done.rows_affected() > 0 {
-            self.mirror_wakeup.notify_one();
+            self.push_wakeup.notify_one();
         }
         Ok(())
     }
 
-    /// Claims the push mirror most overdue, if any: (id, repository).
-    pub async fn claim_push_mirror(&self) -> Result<Option<(i64, i64)>> {
-        let now = now();
+    /// When keel starts: whatever was being pushed when it stopped is pushed
+    /// again.
+    pub async fn resume_pushes(&self) -> Result<()> {
+        sqlx::query(
+            "UPDATE push_mirrors SET pending = 1, next_attempt_at = ?1
+             WHERE pending = 0 AND COALESCE(pushed_at, 0) < next_attempt_at - ?2",
+        )
+        .bind(now())
+        .bind(PUSH_SECS)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Claims the push mirror most overdue, if any, except for the accounts
+    /// `busy`: its id, its repository, and which account it's for.
+    pub async fn claim_push_mirror(&self, busy: &[i64]) -> Result<Option<(i64, i64, i64)>> {
         // Not pending while it runs, so changes meanwhile make it pending again.
         Ok(sqlx::query_as(concat!(
-            "UPDATE push_mirrors SET pending = 0, next_attempt_at = ?1 + 1800
+            "UPDATE push_mirrors SET pending = 0, next_attempt_at = ?1 + ?3
              WHERE id = (SELECT id FROM push_mirrors m WHERE m.pending = 1 AND m.next_attempt_at <= ?1 AND ",
-            syncs!(),
+            syncs!("?2"),
             "            ORDER BY m.next_attempt_at LIMIT 1)
-             RETURNING id, repo_id",
+             RETURNING id, repo_id, ",
+            account_of_repo!(),
         ))
-        .bind(now)
+        .bind(now())
+        .bind(json_ids(busy)?)
+        .bind(PUSH_SECS)
         .fetch_optional(&self.db)
         .await?)
+    }
+
+    /// When the next push mirror is due, except for the accounts `busy`.
+    pub async fn next_push_due(&self, busy: &[i64]) -> Result<Option<i64>> {
+        let (t,): (Option<i64>,) =
+            sqlx::query_as(concat!("SELECT MIN(next_attempt_at) FROM push_mirrors m WHERE m.pending = 1 AND ", syncs!("?1")))
+                .bind(json_ids(busy)?)
+                .fetch_one(&self.db)
+                .await?;
+        Ok(t)
     }
 
     pub async fn push_mirror_remote(&self, id: i64) -> Result<Option<MirrorRemote>> {
@@ -539,39 +771,61 @@ impl Core {
         .transpose()
     }
 
-    /// The LFS files to upload before pushing: those that commits the
-    /// remote doesn't have point to, and that are stored here.
-    pub async fn lfs_files_to_push(&self, repo_id: i64, remote: &MirrorRemote) -> Result<Vec<(String, u64)>> {
-        let path = self.config.repo_path(repo_id);
-        let theirs = self.with_remote(remote, move |r| keel_git::ls_remote(&path, r)).await?;
+    /// What push mirror `id` at `remote` has to get before the commits: the
+    /// LFS files that those it doesn't have point to, as far as they are
+    /// stored here. Or if it's not known whether it has all the other ones,
+    /// those of all commits; its server says which it lacks.
+    pub async fn before_push(&self, id: i64, repo_id: i64, remote: &MirrorRemote) -> Result<ToPush> {
+        let state: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT lfs_unknown, EXISTS (SELECT 1 FROM lfs_objects WHERE repo_id = ?2) FROM push_mirrors WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(repo_id)
+        .fetch_optional(&self.db)
+        .await?;
+        let Some((all, true)) = state else { return Ok(ToPush { files: Vec::new(), refs: None }) };
         let ours = self.ref_snapshot(repo_id).await?;
-        let changes: Vec<_> = ours
-            .iter()
-            .filter(|(name, id)| theirs.get(*name) != Some(id))
-            .map(|(name, id)| (theirs.get(name).copied(), *id))
-            .collect();
-        if changes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pointers = self.git(repo_id, move |g| g.lfs_pointers(&changes)).await?;
-        let mut out = Vec::new();
-        for (oid, size) in pointers {
-            if self.lfs_object(repo_id, &oid).await?.is_some() {
-                out.push((oid, size));
-            }
-        }
-        Ok(out)
+        let (new, old): (Vec<_>, Vec<_>) = if all {
+            (ours.values().copied().collect(), Vec::new())
+        } else {
+            let path = self.config.repo_path(repo_id);
+            let theirs = self.with_remote(repo_id, remote, Turn::Patient, move |r| keel_git::ls_remote(&path, r)).await?;
+            let new = ours.iter().filter(|(name, id)| theirs.get(*name) != Some(id)).map(|(_, id)| *id).collect();
+            (new, theirs.into_values().collect())
+        };
+        let files = if new.is_empty() {
+            Vec::new()
+        } else {
+            let pointers = self.git(repo_id, move |g| g.lfs_pointers_between(&old, &new, LFS_SEARCH)).await?;
+            self.lfs_stored(repo_id, pointers).await?.0
+        };
+        Ok(ToPush { files, refs: Some(ours) })
     }
 
-    /// Pushes branches and tags to push mirror `id`, if `remote` is still
-    /// where it is: it may have been removed or changed since that was read,
-    /// as finding out what to upload and uploading it takes a while.
-    pub async fn push_to_mirror(&self, id: i64, repo_id: i64, remote: &MirrorRemote) -> Result<()> {
+    /// Pushes branches and tags to push mirror `id`, which has got what
+    /// they need, if `remote` is still where it is: it may have been removed
+    /// or changed since that was read, as finding out what to upload and
+    /// uploading it takes a while.
+    pub async fn push_to_mirror(&self, id: i64, repo_id: i64, remote: &MirrorRemote, pushed: &ToPush) -> Result<()> {
         if self.push_mirror_remote(id).await?.as_ref() != Some(remote) {
             return invalid("The mirror was removed or changed meanwhile.");
         }
+        let unknown = async |unknown: bool| {
+            sqlx::query("UPDATE push_mirrors SET lfs_unknown = ?2 WHERE id = ?1").bind(id).bind(unknown).execute(&self.db).await
+        };
+        if pushed.refs.is_some() {
+            unknown(true).await?;
+        }
         let path = self.config.repo_path(repo_id);
-        self.with_remote(remote, move |r| keel_git::mirror_push(&path, r, FETCH_LIMIT)).await
+        let result = self.with_remote(repo_id, remote, Turn::Patient, move |r| keel_git::mirror_push(&path, r, FETCH_LIMIT)).await;
+        // Unless others pushed here meanwhile, and it brought their commits
+        // along, without their files.
+        if let Some(refs) = &pushed.refs
+            && self.ref_snapshot(repo_id).await? == *refs
+        {
+            unknown(false).await?;
+        }
+        result
     }
 
     /// Records a push's outcome; failures are retried with growing delays.
@@ -598,7 +852,7 @@ impl Core {
                 )
                 .bind(id)
                 .bind(now + delay)
-                .bind(e)
+                .bind(short_error(e))
                 .execute(&self.db)
                 .await?;
                 tracing::info!(push_mirror = id, "push mirror failed: {e}");
@@ -606,20 +860,6 @@ impl Core {
         }
         self.metrics.mirror_run("push", error.is_none());
         Ok(())
-    }
-
-    /// When the next pull or push mirror is due.
-    pub async fn next_mirror_work(&self) -> Result<Option<i64>> {
-        let (t,): (Option<i64>,) = sqlx::query_as(concat!(
-            "SELECT MIN(t) FROM (SELECT MIN(m.next_sync_at) AS t FROM mirrors m WHERE ",
-            syncs!(),
-            " UNION ALL SELECT MIN(m.next_attempt_at) FROM push_mirrors m WHERE m.pending = 1 AND ",
-            syncs!(),
-            ")",
-        ))
-        .fetch_one(&self.db)
-        .await?;
-        Ok(t)
     }
 }
 
@@ -677,15 +917,41 @@ mod tests {
         ] {
             sqlx::query(sql).bind(repo.id).execute(&core.db).await.unwrap();
         }
-        assert_eq!((core.next_mirror_due().await.unwrap(), core.next_mirror_work().await.unwrap()), (Some(5), Some(5)));
+        let due = async |busy: &[i64]| (core.next_mirror_due(busy).await.unwrap(), core.next_push_due(busy).await.unwrap());
+        let claim = async |busy: &[i64]| {
+            let push = core.claim_push_mirror(busy).await.unwrap().map(|(_, repo, owner)| (repo, owner));
+            (core.claim_mirror(busy).await.unwrap(), push)
+        };
+        assert_eq!(due(&[]).await, (Some(5), Some(5)));
         core.set_disabled(&ada, &bob, true).await.unwrap();
-        assert_eq!((core.next_mirror_due().await.unwrap(), core.next_mirror_work().await.unwrap()), (None, None));
-        assert_eq!((core.claim_mirror().await.unwrap(), core.claim_push_mirror().await.unwrap()), (None, None));
-        // They go on when it's enabled again.
+        assert_eq!((due(&[]).await, claim(&[]).await), ((None, None), (None, None)));
+        // They go on when it's enabled again, once nothing else is done for
+        // Bob.
         core.set_disabled(&ada, &bob, false).await.unwrap();
-        assert_eq!(core.next_mirror_work().await.unwrap(), Some(5));
-        assert_eq!(core.claim_mirror().await.unwrap(), Some(from.id));
-        assert_eq!(core.claim_push_mirror().await.unwrap().map(|(_, repo)| repo), Some(to.id));
+        let busy = [ada.id, bob.id];
+        assert_eq!((due(&busy).await, claim(&busy).await), ((None, None), (None, None)));
+        assert_eq!(due(&[ada.id]).await, (Some(5), Some(5)));
+        assert_eq!(claim(&[ada.id]).await, (Some((from.id, bob.id)), Some((to.id, bob.id))));
+        assert_eq!(claim(&[]).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn pushes_that_were_cut_off_are_started_again() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let id = core.add_push_mirror(repo.id, "https://93.184.216.34/a.git", "", "").await.unwrap();
+        let claim = async || core.claim_push_mirror(&[]).await.unwrap().map(|(id, ..)| id);
+        assert_eq!((claim().await, claim().await), (Some(id), None));
+        core.finish_push(id, None).await.unwrap();
+        core.resume_pushes().await.unwrap();
+        assert_eq!(claim().await, None, "it was done");
+        core.request_push(repo.id, id).await.unwrap();
+        assert_eq!(claim().await, Some(id));
+        // keel stops, some time after the last push that worked.
+        sqlx::query("UPDATE push_mirrors SET pushed_at = pushed_at - 10").execute(&core.db).await.unwrap();
+        core.resume_pushes().await.unwrap();
+        assert_eq!(claim().await, Some(id));
     }
 
     #[tokio::test]
@@ -737,8 +1003,9 @@ mod tests {
         // finds out what to push gets nothing any more.
         let id = core.push_mirrors(src.id).await.unwrap()[0].id;
         let remote = core.push_mirror_remote(id).await.unwrap().unwrap();
+        let to_push = core.before_push(id, src.id, &remote).await.unwrap();
         core.delete_push_mirror(src.id, id).await.unwrap();
-        let e = core.push_to_mirror(id, src.id, &remote).await.unwrap_err();
+        let e = core.push_to_mirror(id, src.id, &remote, &to_push).await.unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m.contains("was removed or changed")), "{e:?}");
     }
 
@@ -807,15 +1074,29 @@ mod tests {
         stream.write_all(&out[end + 4..]).unwrap();
     }
 
-    #[tokio::test]
-    async fn syncs_past_the_quota_change_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        std::fs::create_dir(&work).unwrap();
-        let git = |args: &[&str]| {
+    /// A repository on another server, `up.git` at `url`, and a working copy
+    /// to push there from.
+    struct Upstream {
+        root: tempfile::TempDir,
+        url: String,
+    }
+
+    impl Upstream {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("work")).unwrap();
+            let url = format!("{}/up.git", serve(root.path()));
+            let upstream = Self { root, url };
+            upstream.git(&["init", "-q", "-b", "main"]);
+            upstream.git(&["init", "-q", "--bare", "-b", "main", "../up.git"]);
+            upstream.git(&["-C", "../up.git", "config", "http.receivepack", "true"]);
+            upstream
+        }
+
+        fn git(&self, args: &[&str]) -> String {
             let out = std::process::Command::new("git")
                 .args(args)
-                .current_dir(&work)
+                .current_dir(self.root.path().join("work"))
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_AUTHOR_NAME", "Ada")
                 .env("GIT_AUTHOR_EMAIL", "ada@example.com")
@@ -824,42 +1105,78 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.root.path().join("work").join(name), text).unwrap();
+        }
+
+        /// Commits everything and pushes it.
+        fn publish(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-qm", message]);
+            self.git(&["push", "-q", "--mirror", "../up.git"]);
+        }
+
+        /// A keel whose data is next to it.
+        async fn core(&self, quota_bytes: Option<u64>) -> Core {
+            let config = crate::Config {
+                data_dir: self.root.path().join("data"),
+                quota_bytes,
+                webhook_allow_private: true,
+                ..crate::Config::default()
+            };
+            Core::open(config).await.unwrap()
+        }
+    }
+
+    /// The id of a Git LFS file whose content is `n` (it doesn't matter
+    /// here), and a pointer to it.
+    fn lfs_file(n: u32) -> (LfsFile, String) {
+        let oid = format!("{n:0>64}");
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {n}\n");
+        ((oid, u64::from(n)), pointer)
+    }
+
+    /// Lets `repo` read `file`, which is stored.
+    async fn store(core: &Core, repo_id: i64, file: &LfsFile) {
+        let path = core.lfs_path(&file.0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+        core.lfs_link(repo_id, &file.0, file.1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn syncs_past_the_quota_change_nothing() {
+        let up = Upstream::new();
         // Many small files, so the pack's index is about as large again,
         // and a Git LFS file.
-        git(&["init", "-q", "-b", "main"]);
         for i in 0..400 {
-            std::fs::write(work.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+            up.write(&format!("f{i}.txt"), &format!("file {i}\n"));
         }
-        let oid = "a".repeat(64);
-        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 123\n");
-        std::fs::write(work.join("big.bin"), pointer).unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "files"]);
-        git(&["clone", "-q", "--bare", ".", root.path().join("up.git").to_str().unwrap()]);
-        let url = format!("{}/up.git", serve(root.path()));
+        let (file, pointer) = lfs_file(123);
+        up.write("big.bin", &pointer);
+        up.publish("files");
+        let url = up.url.clone();
+        let root = &up.root;
         // How much a fetch of it brings, indexes included.
         let probe = root.path().join("probe.git");
         keel_git::create_bare(&probe, "main").unwrap();
         let upstream = keel_git::Remote { url: &url, auth: None, pin: None };
-        keel_git::mirror_fetch(&probe, &upstream, FETCH_LIMIT, None).unwrap();
+        keel_git::mirror_fetch(&probe, &upstream, FETCH_LIMIT, |_| Ok(())).unwrap();
         let packs = std::fs::read_dir(probe.join("objects/pack")).unwrap().flatten();
         let fetched: u64 = packs.map(|f| f.metadata().unwrap().len()).sum();
 
-        let config = crate::Config {
-            data_dir: root.path().join("data"),
-            quota_bytes: Some(1 << 20),
-            webhook_allow_private: true,
-            ..crate::Config::default()
-        };
-        let core = Core::open(config).await.unwrap();
+        let core = up.core(Some(2 << 20)).await;
         core.register("ada", "ada@example.com", "password1").await.unwrap();
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
-        // Bob has room for all of it but a byte.
-        let filler = core.create_repo(&bob, "filler", "", false).await.unwrap();
-        core.lfs_link(filler.id, &"f".repeat(64), (1 << 20) - (fetched - 1)).await.unwrap();
         let mirror = core.create_mirror(&bob, "m", "", false, &url, "", "", 3600).await.unwrap();
         let imported = core.create_repo(&bob, "imported", "", false).await.unwrap();
+        // Bob has room for all of it but a byte: something else is on its
+        // way.
+        let room = core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap();
+        let other = core.reserve_storage(bob.id, room - (fetched - 1)).await.unwrap();
         let remote = MirrorRemote { url: url.clone(), username: String::new(), password: String::new() };
         // Refused, keeping nothing, so the next try is refused too (and the
         // mirror's page still says why).
@@ -868,69 +1185,160 @@ mod tests {
             let error = core.mirror(mirror.id).await.unwrap().unwrap().last_error.unwrap_or_default();
             assert!(error.contains("larger than"), "{error}");
             assert!(core.ref_snapshot(mirror.id).await.unwrap().is_empty());
-            assert!(core.import_git(imported.id, &remote).await.is_err());
+            assert!(core.import_git(imported.id, &remote, false).await.is_err());
             assert!(core.ref_snapshot(imported.id).await.unwrap().is_empty());
         }
 
         // With room, it arrives and is handled: the LFS file is wanted.
-        core.delete_repo(&filler).await.unwrap();
+        drop(other);
         core.sync_mirror(mirror.id).await.unwrap();
         assert_eq!(core.mirror(mirror.id).await.unwrap().unwrap().last_error, None);
         assert_eq!(core.ref_snapshot(mirror.id).await.unwrap().len(), 1);
-        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), [(oid.clone(), 123)]);
-        assert_eq!(core.import_git(imported.id, &remote).await.unwrap(), [(oid, 123)]);
+        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), std::slice::from_ref(&file));
+        assert_eq!(core.import_git(imported.id, &remote, false).await.unwrap(), [file]);
         assert_eq!(core.ref_snapshot(imported.id).await.unwrap().len(), 1);
+        // All of it counts, and nothing twice. (What came is measured again
+        // in the background, where more files are made of it.)
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let used = core.storage_used(bob.id).await.unwrap();
+            assert!(used > 2 * fetched, "{used}");
+            core.count_again();
+            let room = core.storage_room(bob.id, u64::MAX).await.unwrap();
+            if room == Some((2 << 20) - used) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{used} used, but there's room for {room:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn every_version_of_large_files_is_wanted() {
+        let up = Upstream::new();
+        let files: Vec<_> = (1..=9).map(lfs_file).collect();
+        let wants = |numbers: &[usize]| numbers.iter().map(|n| files[n - 1].0.clone()).collect::<Vec<_>>();
+        for n in 1..=3 {
+            up.write("big.bin", &files[n - 1].1);
+            up.publish("another version");
+        }
+        let core = up.core(None).await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let mirror = core.create_mirror(&ada, "m", "", false, &up.url, "", "", 3600).await.unwrap().id;
+        let state = async || {
+            let (unknown,): (bool,) =
+                sqlx::query_as("SELECT lfs_unknown FROM mirrors WHERE repo_id = ?1").bind(mirror).fetch_one(&core.db).await.unwrap();
+            let m = core.mirror(mirror).await.unwrap().unwrap();
+            assert_eq!(m.lfs_missing as usize, core.lfs_pending(mirror).await.unwrap().len());
+            (core.lfs_pending(mirror).await.unwrap(), unknown, m.last_error)
+        };
+        assert_eq!(state().await, (vec![], true, None));
+        core.sync_mirror(mirror).await.unwrap();
+        assert_eq!(state().await, (wants(&[1, 2, 3]), false, None));
+
+        // Two more at once, one of which is gone again. What's stored isn't
+        // wanted any more, and the rest still is.
+        store(&core, mirror, &files[1].0).await;
+        up.write("big.bin", &files[3].1);
+        up.git(&["commit", "-qam", "one"]);
+        up.write("big.bin", &files[4].1);
+        up.publish("and the next");
+        core.sync_mirror(mirror).await.unwrap();
+        assert_eq!(state().await, (wants(&[1, 3, 4, 5]), false, None));
+
+        // Syncs that fail don't change that.
+        let up_git = up.root.path().join("up.git");
+        std::fs::rename(&up_git, up_git.with_extension("gone")).unwrap();
+        core.sync_mirror(mirror).await.unwrap();
+        let (pending, unknown, error) = state().await;
+        assert_eq!((pending, unknown, error.is_some()), (wants(&[1, 3, 4, 5]), false, true));
+        std::fs::rename(up_git.with_extension("gone"), &up_git).unwrap();
+
+        // keel stops once new commits are there, before their files are
+        // noted: the next sync looks at all commits.
+        up.write("big.bin", &files[5].1);
+        up.publish("cut off");
+        let (path, core2) = (core.config.repo_path(mirror), core.clone());
+        let remote = core.mirror_remote(mirror).await.unwrap().unwrap();
+        let fetch = move |r: &keel_git::Remote<'_>| keel_git::mirror_fetch(&path, r, FETCH_LIMIT, |_| Ok(()));
+        core2.with_remote(mirror, &remote, Turn::Mirror, fetch).await.unwrap();
+        sqlx::query("UPDATE mirrors SET lfs_unknown = 1").execute(&core.db).await.unwrap();
+        core.sync_mirror(mirror).await.unwrap();
+        assert_eq!(state().await, (wants(&[1, 3, 4, 5, 6]), false, None));
+    }
+
+    #[tokio::test]
+    async fn push_mirrors_get_every_version_first() {
+        let up = Upstream::new();
+        let files: Vec<_> = (1..=9).map(lfs_file).collect();
+        let core = up.core(None).await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap().id;
+        let commit = async |n: usize| {
+            let pointer = files[n - 1].1.clone();
+            let who = keel_git::Identity::new("ada", "ada@example.com");
+            let commit = move |g: &keel_git::GitRepo| {
+                g.commit_files("main", g.branch_tip("main"), &[("big.bin", Some(pointer.as_bytes()))], "big", &who)
+            };
+            core.git(repo, commit).await.unwrap();
+        };
+        let id = core.add_push_mirror(repo, &up.url, "", "").await.unwrap();
+        let remote = core.push_mirror_remote(id).await.unwrap().unwrap();
+        let before = async || {
+            let to_push = core.before_push(id, repo, &remote).await.unwrap();
+            let mut sizes: Vec<u64> = to_push.files.iter().map(|(_, size)| *size).collect();
+            sizes.sort_unstable();
+            (to_push, sizes)
+        };
+        for n in 1..=3 {
+            commit(n).await;
+        }
+        assert_eq!(before().await.1, [0; 0], "none are stored");
+        for n in [1, 2, 3, 5] {
+            store(&core, repo, &files[n - 1].0).await;
+        }
+        let (to_push, sizes) = before().await;
+        assert_eq!(sizes, [1, 2, 3]);
+        core.push_to_mirror(id, repo, &remote, &to_push).await.unwrap();
+        assert_eq!(before().await.1, [0; 0], "it has them");
+        // Only what's new, as far as it's stored.
+        commit(4).await;
+        commit(5).await;
+        let (to_push, sizes) = before().await;
+        assert_eq!(sizes, [5]);
+        // A push here, just before git pushes, takes its file's place in the
+        // next push: which others it lacks isn't known then.
+        store(&core, repo, &files[5].0).await;
+        commit(6).await;
+        core.push_to_mirror(id, repo, &remote, &to_push).await.unwrap();
+        let (to_push, sizes) = before().await;
+        assert_eq!(sizes, [1, 2, 3, 5, 6]);
+        core.push_to_mirror(id, repo, &remote, &to_push).await.unwrap();
+        assert_eq!(before().await.1, [0; 0]);
     }
 
     #[tokio::test]
     async fn syncs_bringing_a_submodule_are_handled() {
-        let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        std::fs::create_dir(&work).unwrap();
-        let up = root.path().join("up.git");
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&work)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Ada")
-                .env("GIT_AUTHOR_EMAIL", "ada@example.com")
-                .env("GIT_COMMITTER_NAME", "Ada")
-                .env("GIT_COMMITTER_EMAIL", "ada@example.com")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        git(&["init", "-q", "-b", "main"]);
-        std::fs::write(work.join("a.txt"), "a").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "first"]);
-        git(&["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()]);
-        git(&["push", "-q", "--mirror", up.to_str().unwrap()]);
-        let url = format!("{}/up.git", serve(root.path()));
-        let config = crate::Config {
-            data_dir: root.path().join("data"),
-            webhook_allow_private: true,
-            ..crate::Config::default()
-        };
-        let core = Core::open(config).await.unwrap();
+        let up = Upstream::new();
+        up.write("a.txt", "a");
+        up.publish("first");
+        let core = up.core(None).await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
-        let mirror = core.create_mirror(&ada, "m", "", false, &url, "", "", 3600).await.unwrap();
+        let mirror = core.create_mirror(&ada, "m", "", false, &up.url, "", "", 3600).await.unwrap();
         core.sync_mirror(mirror.id).await.unwrap();
         let first = core.ref_snapshot(mirror.id).await.unwrap();
 
         // Upstream adds a submodule (whose commit the mirror never has) and
         // a Git LFS file in one commit.
-        let oid = "d".repeat(64);
-        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 9\n");
-        std::fs::write(work.join("big.bin"), pointer).unwrap();
-        git(&["add", "big.bin"]);
-        git(&["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", "1".repeat(40))]);
-        git(&["commit", "-qm", "add a submodule"]);
-        git(&["push", "-q", "--mirror", up.to_str().unwrap()]);
+        let (file, pointer) = lfs_file(9);
+        up.write("big.bin", &pointer);
+        up.git(&["add", "big.bin"]);
+        up.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", "1".repeat(40))]);
+        up.git(&["commit", "-qm", "add a submodule"]);
+        up.git(&["push", "-q", "--mirror", "../up.git"]);
         core.sync_mirror(mirror.id).await.unwrap();
         assert_eq!(core.mirror(mirror.id).await.unwrap().unwrap().last_error, None);
         assert_ne!(core.ref_snapshot(mirror.id).await.unwrap(), first);
-        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), [(oid, 9)]);
+        assert_eq!(core.lfs_pending(mirror.id).await.unwrap(), [file]);
     }
 }

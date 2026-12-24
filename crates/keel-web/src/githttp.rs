@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use keel_core::{Access, GitPipes, GitProcess, GitSession, GitTarget, Pusher, TokenId, User, looks_like_token};
+use keel_core::{Access, GitPipes, GitProcess, GitSession, GitTarget, PushRoom, Pusher, TokenId, User, looks_like_token};
 use keel_git::{Service, git_command};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -521,26 +521,42 @@ impl Arriving {
 /// [`MAX_NEGOTIATION`], in which case git only got the start. Uncompressed
 /// bodies go through as they are, also capped if `negotiation` (git
 /// upload-pack has no limit of its own). Fails with a `TimedOut` error if
-/// the client falls behind (see [`Arriving`]).
-async fn write_body(body: Arriving, gzip: bool, negotiation: bool, mut stdin: impl AsyncWrite + Unpin) -> anyhow::Result<bool> {
+/// the client falls behind (see [`Arriving`]), or with that of the `room` for
+/// a push once it's full.
+async fn write_body(
+    body: Arriving,
+    gzip: bool,
+    negotiation: bool,
+    mut stdin: impl AsyncWrite + Unpin,
+    mut room: Option<PushRoom>,
+) -> anyhow::Result<bool> {
     let mut stream = Box::pin(body.into_stream());
     if !gzip && !negotiation {
         while let Some(chunk) = stream.next().await {
-            stdin.write_all(&chunk?).await?;
+            let chunk = chunk?;
+            if let Some(room) = &mut room {
+                room.more(chunk.len()).await?;
+            }
+            stdin.write_all(&chunk).await?;
         }
         return Ok(false);
     }
     let body = StreamReader::new(stream);
     if gzip {
-        copy_capped(async_compression::tokio::bufread::GzipDecoder::new(body), stdin).await
+        copy_capped(async_compression::tokio::bufread::GzipDecoder::new(body), stdin, room).await
     } else {
-        copy_capped(body, stdin).await
+        copy_capped(body, stdin, room).await
     }
 }
 
 /// Whether [`write_body`] failed because the client fell behind.
 fn stalled(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// Whether it did because there's no room for all of the push.
+fn no_room(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(keel_core::Error::Invalid(_)))
 }
 
 /// What became of a request body sent to git.
@@ -552,6 +568,9 @@ enum Input {
     TooLarge,
     /// The client fell behind sending it: git got the end of its input.
     Stalled,
+    /// So it did because the owner's storage is full. (Usually git has a
+    /// limit for that, and says so. But there can be several pushes.)
+    NoRoom,
     /// Git was stopped before it had all of it (see `rpc`).
     Stopped,
 }
@@ -619,7 +638,11 @@ where
 /// Copies `plain` to `stdin`, up to [`MAX_NEGOTIATION`] bytes; whether
 /// there was more. Keeps counting if git stops reading (e.g. at garbage), so
 /// oversized requests are always recognized.
-async fn copy_capped(mut plain: impl AsyncRead + Unpin, mut stdin: impl AsyncWrite + Unpin) -> anyhow::Result<bool> {
+async fn copy_capped(
+    mut plain: impl AsyncRead + Unpin,
+    mut stdin: impl AsyncWrite + Unpin,
+    mut room: Option<PushRoom>,
+) -> anyhow::Result<bool> {
     let mut buf = vec![0; 64 * 1024];
     let (mut total, mut git_reads) = (0, true);
     loop {
@@ -630,6 +653,9 @@ async fn copy_capped(mut plain: impl AsyncRead + Unpin, mut stdin: impl AsyncWri
         total += n as u64;
         if total > MAX_NEGOTIATION {
             return Ok(true);
+        }
+        if let Some(room) = &mut room {
+            room.more(n).await?;
         }
         git_reads = git_reads && stdin.write_all(&buf[..n]).await.is_ok();
     }
@@ -948,12 +974,14 @@ async fn rpc(
     let gzip = headers
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let room = push.as_ref().map(|push| push.room(&state.core));
     let mut writer = tokio::spawn(async move {
         // Dropping stdin at the end signals EOF to git.
-        match write_body(body, gzip, service == Service::UploadPack, &mut stdin).await {
+        match write_body(body, gzip, service == Service::UploadPack, &mut stdin, room).await {
             Ok(false) => Input::Sent,
             Ok(true) => Input::TooLarge,
             Err(e) if stalled(&e) => Input::Stalled,
+            Err(e) if no_room(&e) => Input::NoRoom,
             Err(e) => {
                 tracing::debug!("git http request body: {e}");
                 Input::Sent
@@ -1050,6 +1078,9 @@ async fn rpc(
     match input {
         Some(Input::TooLarge) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large"),
         Some(Input::Stalled) => return late(),
+        Some(Input::NoRoom) => {
+            return text(StatusCode::INSUFFICIENT_STORAGE, "The repository's owner is out of storage on this server");
+        }
         Some(Input::Stopped) => return try_again("The request came too slowly, and its turn went to another; try again"),
         _ => {}
     }
@@ -1110,27 +1141,89 @@ mod tests {
         };
         let plain = |body: Body| arriving(body, IDLE_LIMIT);
         let mut out = Vec::new();
-        assert!(!write_body(gzip(1000), true, true, &mut out).await.unwrap());
+        assert!(!write_body(gzip(1000), true, true, &mut out, None).await.unwrap());
         assert_eq!(out, vec![b'0'; 1000]);
         // Too large, whether git reads it all or gives up early.
         let mut out = Vec::new();
-        assert!(write_body(gzip(MAX_NEGOTIATION as usize + 1), true, false, &mut out).await.unwrap());
+        assert!(write_body(gzip(MAX_NEGOTIATION as usize + 1), true, false, &mut out, None).await.unwrap());
         assert!(out.len() as u64 <= MAX_NEGOTIATION);
         let (stdin, stopped) = tokio::io::duplex(1024);
         drop(stopped);
-        assert!(write_body(gzip(MAX_NEGOTIATION as usize + 1), true, true, stdin).await.unwrap());
-        assert!(write_body(plain(Body::from("not gzip")), true, true, Vec::new()).await.is_err());
+        assert!(write_body(gzip(MAX_NEGOTIATION as usize + 1), true, true, stdin, None).await.unwrap());
+        assert!(write_body(plain(Body::from("not gzip")), true, true, Vec::new(), None).await.is_err());
         let mut out = Vec::new();
-        assert!(!write_body(plain(Body::from("plain")), false, true, &mut out).await.unwrap());
+        assert!(!write_body(plain(Body::from("plain")), false, true, &mut out, None).await.unwrap());
         assert_eq!(out, b"plain");
         // Uncompressed fetch requests have the same limit; pushes don't.
         let big = || plain(Body::from(vec![b'0'; MAX_NEGOTIATION as usize + 1]));
         let mut out = Vec::new();
-        assert!(write_body(big(), false, true, &mut out).await.unwrap());
+        assert!(write_body(big(), false, true, &mut out, None).await.unwrap());
         assert!(out.len() as u64 <= MAX_NEGOTIATION);
         let mut out = Vec::new();
-        assert!(!write_body(big(), false, false, &mut out).await.unwrap());
+        assert!(!write_body(big(), false, false, &mut out, None).await.unwrap());
         assert_eq!(out.len() as u64, MAX_NEGOTIATION + 1);
+    }
+
+    /// A push that others leave no room for ends there: git gets no more of
+    /// it.
+    #[tokio::test]
+    async fn pushes_end_where_the_room_does() {
+        const MIB: usize = 1 << 20;
+        let site = crate::tests::Site::start("push-room", |config| config.quota_bytes = Some(5 * MIB as u64)).await;
+        let core = &site.state.core;
+        let bob = site.user("bob").await;
+        let repo = core.create_repo(&bob, "x", "", false).await.unwrap();
+        let target = GitTarget { repo, wiki: false };
+        let push = || async { core.git_session(&target, Some(&Pusher::Password(bob.id))).await.unwrap().unwrap().push.unwrap() };
+        let send = async |mib: usize, gzip: bool, room: PushRoom| {
+            let body = vec![b'0'; mib * MIB];
+            let body = if gzip {
+                use std::io::Write;
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(&body).unwrap();
+                e.finish().unwrap()
+            } else {
+                body
+            };
+            let mut out = Vec::new();
+            let sent = write_body(arriving(Body::from(body), IDLE_LIMIT), gzip, false, &mut out, Some(room)).await;
+            (sent, out.len())
+        };
+        // Git is told the same limit for both.
+        let (first, second) = (push().await, push().await);
+        assert!(matches!(send(3, false, first.room(core)).await, (Ok(false), n) if n == 3 * MIB));
+        // What the first one sent stays held until it's done.
+        for gzip in [false, true] {
+            let (sent, got) = send(3, gzip, second.room(core)).await;
+            assert!(no_room(&sent.unwrap_err()) && got < 2 * MIB, "{got}");
+        }
+        drop(first);
+        assert!(matches!(send(3, false, second.room(core)).await, (Ok(false), n) if n == 3 * MIB));
+        drop(second);
+
+        // The client is told: here the room goes after git has started.
+        let before = core.storage_room(bob.id, 0).await.unwrap();
+        let update = format!("{} {} refs/heads/main\0report-status", "0".repeat(40), "1".repeat(40));
+        let (go_on, waits) = tokio::sync::oneshot::channel::<()>();
+        let start = futures_util::stream::iter([Ok::<_, std::io::Error>(format!("{}0000", pkt_line(&update)).into_bytes())]);
+        let rest = futures_util::stream::once(async move {
+            waits.await.unwrap();
+            Ok(vec![b'0'; MIB])
+        });
+        let push = reqwest::Client::new()
+            .post(format!("{}/bob/x.git/git-receive-pack", core.config.base_url))
+            .basic_auth("bob", Some("password1"))
+            .body(reqwest::Body::wrap_stream(start.chain(rest)))
+            .send();
+        let others = async {
+            until("git has the start", async || core.storage_room(bob.id, 0).await.unwrap() != before).await;
+            let left = core.storage_room(bob.id, 0).await.unwrap().unwrap();
+            let room = core.reserve_storage(bob.id, left).await.unwrap();
+            go_on.send(()).unwrap();
+            room
+        };
+        let (answer, _room) = tokio::join!(push, others);
+        assert_eq!(answer.unwrap().status(), StatusCode::INSUFFICIENT_STORAGE);
     }
 
     #[test]
@@ -1305,17 +1398,17 @@ mod tests {
         for (start, gzip, negotiation) in [(b"0000".to_vec(), false, false), (b"0000".to_vec(), false, true), (gzipped, true, true)] {
             let start = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(start))]);
             let body = Body::from_stream(start.chain(futures_util::stream::pending()));
-            let e = write_body(arriving(body, idle), gzip, negotiation, Vec::new()).await.unwrap_err();
+            let e = write_body(arriving(body, idle), gzip, negotiation, Vec::new(), None).await.unwrap_err();
             assert!(stalled(&e), "{e:#}");
         }
         // One that keeps coming, but too slowly, fails long before it's in.
         let started = Instant::now();
-        let e = write_body(arriving(trickle(100, ms(30), 16), idle), false, false, Vec::new()).await.unwrap_err();
+        let e = write_body(arriving(trickle(100, ms(30), 16), idle), false, false, Vec::new(), None).await.unwrap_err();
         assert!(stalled(&e), "{e:#}");
         assert!(started.elapsed() < ms(1500), "{:?}", started.elapsed());
         // One that comes fast enough is fine, however long it takes...
         let mut out = Vec::new();
-        assert!(!write_body(arriving(trickle(20, ms(30), 256), idle), false, false, &mut out).await.unwrap());
+        assert!(!write_body(arriving(trickle(20, ms(30), 256), idle), false, false, &mut out, None).await.unwrap());
         assert_eq!(out.len(), 20 * 256);
         // ...and so is git taking its time reading it.
         let chunks = (0..3).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'0'; 64])));
@@ -1331,7 +1424,7 @@ mod tests {
             }
         };
         let body = arriving(Body::from_stream(futures_util::stream::iter(chunks)), idle);
-        let (written, read) = tokio::join!(write_body(body, false, false, stdin), slow_git);
+        let (written, read) = tokio::join!(write_body(body, false, false, stdin, None), slow_git);
         assert!(!written.unwrap());
         assert_eq!(read, 3 * 64);
     }

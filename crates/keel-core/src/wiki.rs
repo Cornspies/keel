@@ -10,13 +10,14 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use keel_git::{CommitSummary, GitRepo, Identity, Oid, RefChange};
 use serde_json::{Value, json};
 
 use crate::events::EventTarget;
 use crate::pushes::{Pusher, Receiving};
-use crate::{Core, Error, Repo, Result, User, invalid};
+use crate::{Core, Error, Repo, Reservation, Result, User, invalid};
 
 /// Branch for new wikis (pushes may use another, e.g. GitHub's `master`).
 const WIKI_BRANCH: &str = "main";
@@ -278,7 +279,7 @@ impl Core {
         let name = page_name(edit.title)?;
         let text = edit.text.replace("\r\n", "\n");
         // Wikis count towards the owner's storage.
-        self.check_repo_storage(repo.id, text.len() as u64 + 1).await?;
+        let room = self.reserve_repo_storage(repo.id, text.len() as u64 + 1).await?;
         self.ensure_wiki(repo.id).await?;
         let old = edit.page.map(str::to_owned);
         let (message, base) = (edit.message.trim().to_owned(), edit.base);
@@ -350,7 +351,8 @@ impl Core {
             })
             .await?;
         let (commit, action) = saved.or_else(invalid)?;
-        self.after_wiki_change(repo, Some(user.id), vec![WikiChange { name: name.clone(), action, commit }]).await;
+        let change = WikiChange { name: name.clone(), action, commit };
+        self.after_wiki_change(repo, Some(user.id), vec![change], Some(Arc::new(room))).await;
         Ok(name)
     }
 
@@ -377,22 +379,27 @@ impl Core {
             })
             .await?;
         let (name, commit) = deleted.ok_or(Error::NotFound)?;
-        self.after_wiki_change(repo, Some(user.id), vec![WikiChange { name, action: WikiAction::Deleted, commit }]).await;
+        self.after_wiki_change(repo, Some(user.id), vec![WikiChange { name, action: WikiAction::Deleted, commit }], None).await;
         Ok(())
     }
 
     /// Maintenance, the activity feed and `gollum` webhooks after the wiki
-    /// changed. Failures are logged: the change itself happened.
-    pub(crate) async fn after_wiki_change(&self, repo: &Repo, actor: Option<i64>, changes: Vec<WikiChange>) {
+    /// changed. `room` was held for what came with it, if something did.
+    /// Failures are logged: the change itself happened.
+    pub(crate) async fn after_wiki_change(
+        &self,
+        repo: &Repo,
+        actor: Option<i64>,
+        changes: Vec<WikiChange>,
+        room: Option<Arc<Reservation>>,
+    ) {
         let (path, core, repo_id) = (self.wiki_path(repo.id), self.clone(), repo.id);
         tokio::spawn(async move {
             let maintained = path.clone();
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || keel_git::run_maintenance(&maintained)).await {
                 tracing::warn!("wiki maintenance failed: {e}");
             }
-            if let Err(e) = core.measure_repo(repo_id).await {
-                tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
-            }
+            core.count_arrived(repo_id, room.as_deref()).await;
             core.repack(repo_id, path).await;
             core.remove_files_if_gone(repo_id).await;
         });
@@ -469,16 +476,23 @@ impl Core {
             let there = !target.wiki || self.has_wiki(target.repo.id);
             return Ok(there.then(|| GitSession { path, env: Vec::new(), push: None }));
         };
-        self.check_storage(target.repo.owner_id, 1).await?;
+        let room = self.reserve_storage(target.repo.owner_id, 1).await?;
         if target.wiki && !self.has_wiki(target.repo.id) {
             self.ensure_wiki(target.repo.id).await?;
         }
-        let (env, push) = self.receive_push(target, pusher).await?;
+        let (env, push) = self.receive_push(target, pusher, room).await?;
         Ok(Some(GitSession { path, env, push: Some(push) }))
     }
 
-    /// Handles what a push to the wiki of `repo` changed.
-    pub(crate) async fn after_wiki_push(&self, repo: &Repo, pusher: Option<i64>, changes: Vec<RefChange>) {
+    /// Handles what a push to the wiki of `repo` changed, and brought
+    /// (`room` was held for that).
+    pub(crate) async fn after_wiki_push(
+        &self,
+        repo: &Repo,
+        pusher: Option<i64>,
+        changes: Vec<RefChange>,
+        room: Arc<Reservation>,
+    ) {
         let pages = self
             .wiki_git(repo.id, move |g| {
                 let Some((branch, _)) = wiki_tip(g)? else { return Ok(Vec::new()) };
@@ -493,7 +507,7 @@ impl Core {
                 tracing::warn!(repo = repo.id, "looking for the pages a push to the wiki changed failed: {e}");
                 Vec::new()
             });
-        self.after_wiki_change(repo, pusher, pages).await;
+        self.after_wiki_change(repo, pusher, pages, Some(room)).await;
     }
 }
 
@@ -650,7 +664,7 @@ mod tests {
         ]);
 
         // The feed says how many there are, and has the first ones.
-        core.after_wiki_change(&repo, Some(ada.id), changes).await;
+        core.after_wiki_change(&repo, Some(ada.id), changes, None).await;
         let feed = core.feed(&ada, None, 50).await.unwrap();
         let details = feed.iter().find(|e| e.kind == "wiki").unwrap().details();
         assert_eq!(details["count"], pages.len());

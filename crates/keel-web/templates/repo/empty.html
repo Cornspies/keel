@@ -3,7 +3,9 @@
 {% include "repo/header.html" %}
 <div class="box empty-repo">
   <h2>This repository is empty</h2>
-  {% if repo.can_write %}
+  {% if repo.mirror.is_some() %}
+  <p class="muted">Nothing has arrived from where it’s mirrored yet.</p>
+  {% else if repo.can_write %}
   <p><a href="/{{ repo.owner }}/{{ repo.name }}/new/{{ head }}">Create a file</a>, <a href="/{{ repo.owner }}/{{ repo.name }}/upload/{{ head }}">upload files</a>, or push:</p>
   <pre class="cmd">git remote add origin {% if let Some(ssh) = repo.ssh_url %}{{ ssh }}{% else %}{{ repo.http_url }}{% endif %}
 git push -u origin main</pre>

@@ -594,7 +594,7 @@ pub async fn upload(
     // Nothing is read before it's this upload's turn.
     let _turn = state.upload_slots.acquire().await.map_err(|e| AppError::Internal(e.into()))?;
     // What the owner may still store: more than that isn't kept either.
-    let room = state.core.storage_room(repo.owner_id).await?;
+    let room = state.core.storage_room(repo.owner_id, MAX_UPLOAD as u64).await?;
     let received = match tokio::time::timeout(UPLOAD_TIME, receive(&mut form, &s.path, &repo.owner, room)).await {
         Ok(received) => received?,
         Err(_) => return Err(AppError::BadRequest("The upload took too long; push the files with git instead.".into())),

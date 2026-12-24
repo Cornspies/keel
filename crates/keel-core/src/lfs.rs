@@ -7,11 +7,15 @@
 //! stored.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::{Core, Error, Pusher, Repo, Result, User, invalid, now, sign};
+use crate::{Core, Error, Pusher, Repo, Reservation, Result, User, file_bytes, invalid, now, sign};
+
+/// A stored file: its id (the SHA-256 of its content) and its size.
+pub(crate) type LfsFile = (String, u64);
 
 /// A file locked with `git lfs lock`.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -33,6 +37,11 @@ macro_rules! lock_select {
 
 /// Most files that can be locked in a repository.
 const MAX_LOCKS: i64 = 10_000;
+
+/// How long looking for the files that some commits point to may take.
+pub(crate) const LFS_SEARCH: Duration = Duration::from_secs(600);
+/// And while somebody waits for their pull request to be merged.
+const MERGE_SEARCH: Duration = Duration::from_secs(120);
 
 /// How long LFS tokens are valid.
 pub const LFS_TOKEN_SECS: i64 = 3600;
@@ -80,25 +89,40 @@ impl Core {
         Ok(row.map(|(s,)| s as u64).filter(|_| self.lfs_path(oid).is_file()))
     }
 
-    /// Moves a downloaded file, whose SHA-256 the caller checked is `oid`,
-    /// into the store and lets `repo_id` read it, if its owner has room.
-    pub async fn lfs_store(&self, repo_id: i64, tmp: &std::path::Path, oid: &str, size: u64) -> Result<()> {
+    /// Of `files` (id and size), those that `repo_id` may read and that are
+    /// stored, and the others.
+    pub(crate) async fn lfs_stored(&self, repo_id: i64, files: Vec<LfsFile>) -> Result<(Vec<LfsFile>, Vec<LfsFile>)> {
+        let mut listed = std::collections::HashSet::new();
+        for some in files.chunks(10_000) {
+            let oids: Vec<&str> = some.iter().map(|(oid, _)| oid.as_str()).collect();
+            let found: Vec<(String,)> = sqlx::query_as(
+                "SELECT oid FROM lfs_objects WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?2))",
+            )
+            .bind(repo_id)
+            .bind(serde_json::to_string(&oids).map_err(anyhow::Error::from)?)
+            .fetch_all(&self.db)
+            .await?;
+            listed.extend(found.into_iter().map(|(oid,)| oid));
+        }
+        let core = self.clone();
+        let look = move || files.into_iter().partition(|(oid, _)| listed.contains(oid) && core.lfs_path(oid).is_file());
+        Ok(tokio::task::spawn_blocking(look).await.map_err(anyhow::Error::from)?)
+    }
+
+    /// Moves a file, whose SHA-256 the caller checked is `oid`, into the
+    /// store and lets `repo_id` read it. `room` was reserved for it (its
+    /// [`file_bytes`]).
+    pub async fn lfs_store(&self, repo_id: i64, tmp: &std::path::Path, oid: &str, size: u64, room: Reservation) -> Result<()> {
+        let room = self.for_owner_now(repo_id, room, file_bytes(size)).await?;
         let _storing = self.lfs_gc.read().await;
         let path = self.lfs_path(oid);
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(anyhow::Error::from)?;
         }
         tokio::fs::rename(tmp, &path).await.map_err(anyhow::Error::from)?;
-        self.lfs_link_new(repo_id, oid, size).await
-    }
-
-    /// [`lfs_link`](Self::lfs_link) for a new upload or download: refused
-    /// if it takes the repository's owner past their quota (unless they
-    /// store the object already), checked in the transaction that records
-    /// it, so that concurrent uploads can't each use the same free space.
-    /// An object refused here stays unlinked, for `prune_lfs` to remove.
-    pub async fn lfs_link_new(&self, repo_id: i64, oid: &str, size: u64) -> Result<()> {
         let mut tx = self.write_tx().await?;
+        // Files count once, however many of the owner's repositories have
+        // them.
         let (exists, counted): (bool, bool) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1),
                     EXISTS (SELECT 1 FROM lfs_objects l JOIN repositories r ON r.id = l.repo_id
@@ -112,9 +136,6 @@ impl Core {
             // Deleted while the file was being sent.
             return Err(crate::Error::NotFound);
         }
-        if !counted {
-            self.check_repo_storage_in(&mut tx, repo_id, size).await?;
-        }
         sqlx::query("INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at) VALUES (?1, ?2, ?3, ?4)")
             .bind(repo_id)
             .bind(oid)
@@ -123,6 +144,9 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if !counted {
+            room.stored();
+        }
         Ok(())
     }
 
@@ -157,7 +181,7 @@ impl Core {
         if !any {
             return Ok(Vec::new());
         }
-        let found = self.git(repo_id, move |g| g.lfs_pointers_between(base, head)).await?;
+        let found = self.git(repo_id, move |g| g.lfs_pointers_between(&[base], &[head], MERGE_SEARCH)).await?;
         Ok(found.into_iter().map(|(oid, _)| oid).collect())
     }
 
@@ -563,7 +587,8 @@ mod tests {
         let tmp = core.lfs_tmp_dir().join(oid);
         std::fs::create_dir_all(core.lfs_tmp_dir()).unwrap();
         std::fs::write(&tmp, "x").unwrap();
-        core.lfs_store(repo.id, &tmp, oid, 1).await.unwrap();
+        let room = core.reserve_repo_storage(repo.id, file_bytes(1)).await.unwrap();
+        core.lfs_store(repo.id, &tmp, oid, 1, room).await.unwrap();
     }
 
     #[tokio::test]

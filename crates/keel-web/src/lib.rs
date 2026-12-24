@@ -87,6 +87,11 @@ pub(crate) fn now() -> i64 {
         .unwrap_or_default()
 }
 
+/// How long a request's body is, if it says so.
+pub(crate) fn announced(headers: &axum::http::HeaderMap) -> Option<u64> {
+    headers.get(axum::http::header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
+}
+
 pub(crate) struct TempFile(Option<std::path::PathBuf>);
 
 impl TempFile {
@@ -988,6 +993,14 @@ pub(crate) mod tests {
         pub(crate) async fn post(&mut self, path: &str, form: &[(&str, &str)]) -> Answer {
             let req = self.client.post(format!("{}{path}", self.base_url));
             self.send(req.header(header::ORIGIN, &self.base_url).form(form)).await
+        }
+
+        /// Sends a form with a file, in its field `file`.
+        pub(crate) async fn upload(&mut self, path: &str, name: &str, content: &[u8]) -> Answer {
+            let head = format!("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n");
+            let body = [head.as_bytes(), content, b"\r\n--x--\r\n"].concat();
+            let req = self.client.post(format!("{}{path}", self.base_url)).header(header::ORIGIN, &self.base_url);
+            self.send(req.header(header::CONTENT_TYPE, "multipart/form-data; boundary=x").body(body)).await
         }
 
         async fn send(&mut self, req: reqwest::RequestBuilder) -> Answer {

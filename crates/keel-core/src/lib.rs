@@ -44,7 +44,7 @@ mod names;
 mod notifications;
 mod milestones;
 mod mirrors;
-mod per_repo;
+mod per_id;
 mod permissions;
 mod profiles;
 mod projects;
@@ -92,10 +92,11 @@ pub use mail::Mail;
 pub use names::{validate_email, validate_repo_name, validate_username};
 pub use notifications::{Notification, Subscription, mentions};
 pub use milestones::{Milestone, parse_due_date};
-pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror};
+pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror, SYNCED_BUT};
+pub use quotas::{Reservation, file_bytes};
 pub use permissions::{Access, OrgRole};
 pub use protection::{BranchRule, MergeCheck, rule_for};
-pub use pushes::{Pusher, Receiving, TokenId, own_program, run_hook};
+pub use pushes::{PushRoom, Pusher, Receiving, TokenId, own_program, run_hook};
 pub use fork_commits::{Behind, PullTips};
 pub use git_process::{GitPipes, GitProcess};
 pub use events::Event;
@@ -200,15 +201,17 @@ pub struct Core {
     mail_wakeup: Arc<tokio::sync::Notify>,
     /// Signalled when a mirror should sync.
     mirror_wakeup: Arc<tokio::sync::Notify>,
+    /// Signalled when something is to be pushed to a push mirror.
+    push_wakeup: Arc<tokio::sync::Notify>,
     /// Signalled when an import is queued.
     import_wakeup: Arc<tokio::sync::Notify>,
     /// See [`auto_merge::AutoMerge`].
-    auto_merge: Arc<per_repo::PerRepo<auto_merge::AutoMerge>>,
+    auto_merge: Arc<per_id::PerId<auto_merge::AutoMerge>>,
     /// Commits (of a base and a head branch) that auto-merge couldn't merge
     /// lately.
     unmergeable: moka::sync::Cache<(keel_git::Oid, keel_git::Oid), ()>,
     /// See [`pulls::PullSync`].
-    pull_sync: Arc<per_repo::PerRepo<pulls::PullSync>>,
+    pull_sync: Arc<per_id::PerId<pulls::PullSync>>,
     /// See [`fork_commits`].
     fork_copies: Arc<fork_commits::ForkCopies>,
     /// Commit counts for graphs, by repository id.
@@ -243,6 +246,10 @@ pub struct Core {
     repack_lock: Arc<tokio::sync::Mutex<()>>,
     /// See [`repos::Creating`].
     creating: Arc<repos::Creating>,
+    /// See [`quotas::Storage`].
+    storage: Arc<quotas::Storage>,
+    /// See [`mirrors::RemoteTurns`].
+    remote_turns: Arc<mirrors::RemoteTurns>,
     /// See [`Core::hooks_problem`].
     hooks_problem: Option<Arc<str>>,
 }
@@ -408,6 +415,7 @@ impl Core {
             hook_wakeup: Arc::default(),
             mail_wakeup: Arc::default(),
             mirror_wakeup: Arc::default(),
+            push_wakeup: Arc::default(),
             import_wakeup: Arc::default(),
             auto_merge: Arc::default(),
             unmergeable: moka::sync::Cache::builder()
@@ -440,6 +448,8 @@ impl Core {
                 .build(),
             repack_lock: Arc::default(),
             creating: Arc::default(),
+            storage: Arc::default(),
+            remote_turns: Arc::default(),
             hooks_problem: None,
         }
     }

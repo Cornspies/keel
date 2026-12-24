@@ -953,7 +953,7 @@ mod tests {
         let second = commit(first, "c.txt", Some("needle 2"));
         let all = 2 * of_file(7) + of_file(1) + 1;
         assert_eq!(indexed().await, (second.to_string(), all, vec!["a.txt".to_owned(), "c.txt".to_owned()]));
-        state.core.set_search_state(repo.id, &second.to_string(), allowed_text(0)).await.unwrap();
+        state.core.set_search_state(repo.id, &second.to_string(), allowed_text(1 << 20)).await.unwrap();
         let third = commit(second, "a.txt", Some("none"));
         assert_eq!(indexed().await, (third.to_string(), all - 3, vec!["c.txt".to_owned()]));
 

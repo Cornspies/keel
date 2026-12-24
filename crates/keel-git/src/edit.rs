@@ -383,7 +383,7 @@ impl GitRepo {
         let mut ids: Vec<Oid> = trees.iter().map(|(_, tree)| *tree).collect();
         ids.sort_unstable();
         ids.dedup();
-        copy_objects(template.repo.path(), self.repo.path(), &ids, &[], None, TEMPLATE_TIMEOUT)?;
+        copy_objects(template.repo.path(), self.repo.path(), &ids, &[], TEMPLATE_TIMEOUT, |_| Ok(()))?;
         self.repo.odb()?.refresh()?;
         let sig = git2::Signature::now(who.name, who.email)?;
         for (branch, tree) in trees {

@@ -3,14 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use git2::Oid;
 
 use crate::read::{CommitSummary, git_log};
-use crate::{Error, GitRepo, Result};
+use crate::{Error, GitRepo, Result, Timed};
 
 /// For the entries of folders with more than this, it isn't looked for.
 const MAX_ENTRIES: usize = 10_000;
@@ -70,51 +69,6 @@ struct Walk {
     /// Entries that aren't found, though some of the commits changed them.
     touched: HashSet<String>,
     complete: bool,
-}
-
-/// What a command writes, for as long as there's time: after that, reading
-/// fails, also if the command writes nothing.
-struct Timed {
-    parts: Receiver<std::io::Result<Vec<u8>>>,
-    part: std::io::Cursor<Vec<u8>>,
-    until: Instant,
-}
-
-impl Timed {
-    fn new(mut from: impl Read + Send + 'static, until: Instant) -> Self {
-        let (send, parts) = std::sync::mpsc::sync_channel(4);
-        // Ends with the command, or once nobody reads what it writes.
-        std::thread::spawn(move || {
-            loop {
-                let mut part = vec![0; 64 << 10];
-                let read = from.read(&mut part).map(|len| {
-                    part.truncate(len);
-                    part
-                });
-                let last = !matches!(&read, Ok(part) if !part.is_empty());
-                if send.send(read).is_err() || last {
-                    return;
-                }
-            }
-        });
-        Self { parts, part: std::io::Cursor::default(), until }
-    }
-}
-
-impl Read for Timed {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let len = self.part.read(buf)?;
-        if len > 0 {
-            return Ok(len);
-        }
-        let left = self.until.saturating_duration_since(Instant::now());
-        self.part = match self.parts.recv_timeout(left) {
-            Ok(part) if !left.is_zero() => std::io::Cursor::new(part?),
-            Ok(_) | Err(RecvTimeoutError::Timeout) => return Err(std::io::ErrorKind::TimedOut.into()),
-            Err(RecvTimeoutError::Disconnected) => return Ok(0),
-        };
-        self.part.read(buf)
-    }
 }
 
 impl GitRepo {

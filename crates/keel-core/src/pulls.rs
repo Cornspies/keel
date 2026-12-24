@@ -7,7 +7,7 @@ use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange};
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, touch};
-use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
+use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now};
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct PullRequest {
@@ -238,10 +238,10 @@ impl Core {
             let _turn = self.fork_copies.turn().await?;
             match self.copy_from_fork(head_repo.id, repo.id, Some(author.id), head, None).await {
                 Err(Error::Invalid(why)) => return invalid(format!("The commits of {head_ref} can’t be copied: {why}.")),
-                copied => copied?,
+                copied => Some(copied?),
             }
         } else {
-            0
+            None
         };
         let mut tx = self.write_tx().await?;
         // Another request for the same can have been faster.
@@ -262,7 +262,9 @@ impl Core {
         .bind(draft)
         .execute(&mut *tx)
         .await?;
-        self.count_copy(&mut *tx, issue_id, copied).await?;
+        if let Some((bytes, _)) = copied {
+            self.count_copy(&mut *tx, issue_id, bytes).await?;
+        }
         tx.commit().await?;
 
         // It's open now: what fails from here on is made up for by the next
@@ -270,7 +272,8 @@ impl Core {
         if let Err(e) = self.git(repo.id, move |g| g.update_ref(&pull_ref(number), Some(head), None)).await {
             tracing::warn!(repo = repo.id, "keeping the commits of pull request #{number}: {e}");
         }
-        if copied > 0 {
+        if let Some((_, room)) = copied {
+            room.stored();
             self.copied_into(repo.id);
         }
         let issue = self.issue(repo.id, number).await?.ok_or(Error::NotFound)?;
@@ -701,9 +704,9 @@ impl Core {
         };
         // First, so that nothing that goes wrong can leave the branch with
         // commits whose large files the repository can't read.
-        let linked = match pull.head_repo_id {
-            Some(fork) if fork != repo.id => self.take_over(fork, issue, base, head).await?,
-            _ => Vec::new(),
+        let (linked, room) = match pull.head_repo_id {
+            Some(fork) if fork != repo.id => self.take_over(fork, repo, issue, base, head).await.map(|(l, r)| (l, Some(r)))?,
+            _ => (Vec::new(), None),
         };
         let base_ref = pull.base_ref.clone();
         let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
@@ -740,6 +743,9 @@ impl Core {
             tracing::warn!(repo = repo.id, "keeping the commits of pull request #{number}: {e}");
         }
         self.mark_merged(issue, Some(user.id), &bases, head, Some(commit)).await?;
+        if let Some(room) = room {
+            room.stored();
+        }
 
         let mut changes = vec![RefChange::branch(&pull.base_ref, Some(base), Some(commit))];
         if delete_branch && let Some(head_repo) = self.head_to_delete(issue, &pull, user).await? {
@@ -761,22 +767,23 @@ impl Core {
     /// `head` that `base` doesn't have: lets the repository read the large
     /// files they point to, and makes sure that its owner has room for all of
     /// it, as it counts towards their storage from then on. Returns the ids
-    /// of the large files that the repository didn't have.
-    async fn take_over(&self, fork: i64, issue: &Issue, base: Oid, head: Oid) -> Result<Vec<String>> {
-        let files = self.lfs_files_between(fork, issue.repo_id, base, head).await?;
-        let mut tx = self.write_tx().await?;
-        let linked = crate::lfs::link_from(&mut tx, fork, issue.repo_id, &files).await?;
+    /// of the large files that the repository didn't have, and that room.
+    async fn take_over(&self, fork: i64, repo: &Repo, issue: &Issue, base: Oid, head: Oid) -> Result<(Vec<String>, Reservation)> {
+        let files = self.lfs_files_between(fork, repo.id, base, head).await?;
+        let owner = self.owner_of(repo.id).await?;
         // What the owner opened counts already.
-        let (copied,): (i64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(c.bytes), 0) FROM pull_copies c JOIN repositories r ON r.id = c.repo_id
-             WHERE c.issue_id = ?1 AND c.user_id IS NOT r.owner_id",
-        )
-        .bind(issue.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.check_repo_storage_in(&mut tx, issue.repo_id, copied.max(1) as u64).await?;
+        let (copied,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(SUM(bytes), 0) FROM pull_copies WHERE issue_id = ?1 AND user_id IS NOT ?2")
+                .bind(issue.id)
+                .bind(owner)
+                .fetch_one(&self.db)
+                .await?;
+        let bytes = copied.max(0) as u64 + self.lfs_files_new_to(owner, fork, &files).await?;
+        let room = self.reserve_storage(owner, bytes.max(1)).await?;
+        let mut tx = self.write_tx().await?;
+        let linked = crate::lfs::link_from(&mut tx, fork, repo.id, &files).await?;
         tx.commit().await?;
-        Ok(linked)
+        Ok((linked, room))
     }
 
     /// The repository to delete a pull request's head branch from once it's

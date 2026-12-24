@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::issues::ensure_unarchived;
 use crate::pulls::{PullRequest, private_into_public, pull_ref};
-use crate::{Access, Core, Error, Issue, Result, conflict, invalid, now};
+use crate::{Access, Core, Error, Issue, Reservation, Result, conflict, invalid, now};
 
 /// How many pull requests' commits are copied at once. Each takes a core
 /// and the disk.
@@ -248,12 +248,12 @@ impl Core {
             return Ok(());
         }
         let copied = async {
-            let bytes = self.copy_from_fork(fork, repo_id, issue.author_id, tip, known).await?;
+            let copied = self.copy_from_fork(fork, repo_id, issue.author_id, tip, known).await?;
             self.git(repo_id, move |g| g.update_ref(&pull_ref(number), Some(tip), None)).await?;
-            Ok(bytes)
+            Ok(copied)
         };
-        let bytes = match copied.await {
-            Ok(bytes) => bytes,
+        let (bytes, room) = match copied.await {
+            Ok(copied) => copied,
             Err(Error::Invalid(why)) => {
                 self.fork_copies.failed.insert((issue.id, tip), why.into());
                 return Ok(());
@@ -268,6 +268,7 @@ impl Core {
         // commits is still to be announced.
         self.sync_unless_pushed(fork, pull.head_ref);
         self.count_copy(&self.db, issue.id, bytes).await?;
+        room.stored();
         self.copied_into(repo_id);
         Ok(())
     }
@@ -277,9 +278,7 @@ impl Core {
     pub(crate) fn copied_into(&self, repo_id: i64) {
         let core = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = core.measure_repo(repo_id).await {
-                tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
-            }
+            core.count_arrived(repo_id, None).await;
             core.repack(repo_id, core.config.repo_path(repo_id)).await;
             core.remove_files_if_gone(repo_id).await;
         });
@@ -288,8 +287,10 @@ impl Core {
     /// Copies commit `tip` of the repository `fork`, with all that
     /// `repo_id` doesn't have of it yet, into that one: for a pull request
     /// that `author` opened, whose head was at `known` before. Refs stay as
-    /// they are. Returns how many bytes it takes; if it can't be done,
-    /// [`Error::Invalid`] says why, as part of a sentence.
+    /// they are. Returns how many bytes it takes, and the room held for them
+    /// in the author's storage until they are [counted](Self::count_copy);
+    /// if it can't be done, [`Error::Invalid`] says why, as part of a
+    /// sentence.
     pub(crate) async fn copy_from_fork(
         &self,
         fork: i64,
@@ -297,13 +298,17 @@ impl Core {
         author: Option<i64>,
         tip: Oid,
         known: Option<Oid>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Reservation)> {
         let Some(author) = author else {
             return invalid("whoever opened the pull request has no account any more");
         };
-        let room = self.storage_room(author).await?;
+        let room = self.reserve_growing(author, 0).await?;
         let (from, into) = (self.config.repo_path(fork), self.config.repo_path(repo_id));
-        let copy = move || keel_git::copy_commits(&from, &into, tip, known.as_slice(), room, COPY_TIME);
+        let copy = move || {
+            let fits = |bytes| room.hold(bytes).map_err(|most| keel_git::Error::TooLarge(format!("they take more than {most} bytes")));
+            let bytes = keel_git::copy_commits(&from, &into, tip, known.as_slice(), COPY_TIME, fits)?;
+            Ok((bytes, room))
+        };
         match tokio::task::spawn_blocking(copy).await.map_err(anyhow::Error::from)? {
             Err(keel_git::Error::TooLarge(_)) => {
                 let name = self.user_by_id(author).await?.map(|u| u.username).unwrap_or_default();
@@ -414,6 +419,7 @@ mod tests {
             core.repack(r.id, core.repo_path(r)).await;
             core.measure_repo(r.id).await.unwrap();
         }
+        core.count_again();
         let used = async |who: &User| core.storage_used(who.id).await.unwrap() as i64;
         let near = |a: i64, b: i64| (a - b).abs() < 40 << 10;
         let (bobs, eves) = (used(&bob).await, used(&eve).await);
@@ -446,10 +452,12 @@ mod tests {
         work.push(&core, &fork, "big");
         let filler = "a".repeat(64);
         core.lfs_link(repo.id, &filler, 1900 << 10).await.unwrap();
+        core.count_again();
         let e = core.merge_pull(&repo, &issue, &bob, keel_git::MergeStyle::Merge, false, None).await.unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m.contains("bob is out of storage")), "{e:?}");
         assert!(core.issue(repo.id, issue.number).await.unwrap().unwrap().is_open());
         core.unlink_lfs(repo.id, &[filler]).await.unwrap();
+        core.count_again();
         core.merge_pull(&repo, &issue, &bob, keel_git::MergeStyle::Merge, false, None).await.unwrap();
         assert_eq!(counted(&core, &issue).await, None);
         core.measure_repo(repo.id).await.unwrap();

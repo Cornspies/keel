@@ -2,6 +2,8 @@
 //! deleting them, committed as the person doing it, to the branch or to a
 //! new branch for a pull request. Branch protection applies as for pushes.
 
+use std::sync::Arc;
+
 use keel_git::{FileChange, GitRepo, Identity, Oid, RefChange};
 
 use crate::{Access, Core, Error, Repo, Result, User, invalid};
@@ -128,7 +130,7 @@ impl Core {
         // Refused if the files written don't fit in what the owner may
         // still store.
         let written: u64 = edit.files.iter().filter_map(|f| f.content.as_ref()).map(|c| c.len() as u64).sum();
-        self.check_repo_storage(repo.id, written.max(1)).await?;
+        let room = self.reserve_repo_storage(repo.id, written.max(1)).await?;
         for f in &mut edit.files {
             f.path = clean_path(&f.path)?;
             if let Some(from) = &f.from {
@@ -213,7 +215,8 @@ impl Core {
             })
             .await?;
         let (old, commit) = committed.or_else(invalid)?;
-        self.after_push(repo.id, Some(user.id), vec![RefChange::branch(&target, old, Some(commit))]).await?;
+        let change = RefChange::branch(&target, old, Some(commit));
+        self.after_arrival(repo.id, Some(user.id), vec![change], Some(Arc::new(room))).await?;
         Ok((target, commit))
     }
 }

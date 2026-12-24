@@ -1,6 +1,8 @@
 //! Code review on pull requests: comments on lines of the diff (with reply
 //! threads), suggested changes, review requests and review verdicts.
 
+use std::sync::Arc;
+
 use keel_git::{Identity, Oid, RefChange, replace_line};
 
 use crate::activity::{Activity, IssueAction};
@@ -373,7 +375,7 @@ impl Core {
         if self.is_mirror(head_repo.id).await? {
             return invalid("The branch is in a mirror, which can't be changed here.");
         }
-        self.check_repo_storage(head_repo.id, replacement.len() as u64 + 1).await?;
+        let room = self.reserve_repo_storage(head_repo.id, replacement.len() as u64 + 1).await?;
         if !self.may_update_branch(head_repo.id, &pull.head_ref, false, false).await? {
             return invalid(format!("{} is protected; change it through a pull request.", pull.head_ref));
         }
@@ -422,7 +424,7 @@ impl Core {
             Err(e) => return Err(e),
         };
         let change = RefChange::branch(&pull.head_ref, Some(old), Some(commit));
-        self.after_push(head_repo.id, Some(user.id), vec![change]).await?;
+        self.after_arrival(head_repo.id, Some(user.id), vec![change], Some(Arc::new(room))).await?;
         Ok(commit)
     }
 }

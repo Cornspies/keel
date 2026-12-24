@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
-use crate::mirrors::{FETCH_LIMIT, MirrorRemote, parse_mirror_url};
+use serde::{Deserialize, Serialize};
+
+use crate::mirrors::{FETCH_LIMIT, MirrorRemote, Turn, account, account_of_repo, fits, json_ids, parse_mirror_url};
 use crate::secrets::Purpose;
 use crate::{Core, Release, Repo, Result, User, invalid, now};
 
@@ -171,7 +173,7 @@ pub struct ImportedIssue {
     pub pull: Option<ImportedPull>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedComment {
     pub issue_number: i64,
     /// `comment`, `approved` or `changes_requested`.
@@ -184,7 +186,7 @@ pub struct ImportedComment {
     pub commit_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedRelease {
     pub tag: String,
     pub title: String,
@@ -213,8 +215,25 @@ fn cut(text: &str, max: usize) -> String {
 
 /// The first `max` characters: names, addresses and the like, of which no
 /// real one is longer.
-fn first(max: usize, text: &str) -> String {
+pub(crate) fn first(max: usize, text: &str) -> String {
     text.chars().take(max).collect()
+}
+
+/// What went wrong with another server, for the repository's page. Some of
+/// it may be what that one said, which can be anything.
+pub(crate) fn short_error(error: &str) -> String {
+    first(2000, error)
+}
+
+/// `id` if it can be a commit's: some servers send other things, such as an
+/// empty text for a pull request that was merged without a merge commit.
+fn commit_id(id: &str) -> Option<String> {
+    keel_git::Oid::from_str(id).ok().filter(|_| id.len() == 40).map(|id| id.to_string())
+}
+
+/// A label's name as it's stored, which is how issues name it.
+fn label_name(name: &str) -> String {
+    first(50, name.trim())
 }
 
 /// A milestone's title as it's stored, which is how issues name it.
@@ -319,16 +338,24 @@ impl Core {
         self.unseal(Purpose::Import, &token)
     }
 
-    /// Takes the next queued import, marking it as running.
-    pub async fn claim_import(&self) -> Result<Option<i64>> {
-        Ok(sqlx::query_as::<_, (i64,)>(
+    /// Takes the next queued import, if any, except for the accounts `busy`,
+    /// marking it as running: its repository, and which account it's for
+    /// (see [`account!`]).
+    pub async fn claim_import(&self, busy: &[i64]) -> Result<Option<(i64, i64)>> {
+        Ok(sqlx::query_as(concat!(
             "UPDATE imports SET status = 'running', progress = 'Starting'
-             WHERE repo_id = (SELECT repo_id FROM imports WHERE status = 'queued' ORDER BY created_at LIMIT 1)
-             RETURNING repo_id",
-        )
+             WHERE repo_id = (SELECT i.repo_id FROM imports i JOIN repositories r ON r.id = i.repo_id
+                              JOIN users u ON u.id = r.owner_id
+                              WHERE i.status = 'queued' AND ",
+            account!(),
+            " NOT IN (SELECT value FROM json_each(?1))
+                              ORDER BY i.created_at LIMIT 1)
+             RETURNING repo_id, ",
+            account_of_repo!(),
+        ))
+        .bind(json_ids(busy)?)
         .fetch_optional(&self.db)
-        .await?
-        .map(|(id,)| id))
+        .await?)
     }
 
     /// Imports that were running when the server stopped won't finish.
@@ -360,7 +387,7 @@ impl Core {
         )
         .bind(repo_id)
         .bind(if error.is_some() { "failed" } else { "done" })
-        .bind(error)
+        .bind(error.map(short_error))
         .bind(now())
         .execute(&self.db)
         .await?;
@@ -378,20 +405,20 @@ impl Core {
         Ok(MirrorRemote { url: git_url.to_owned(), username, password: token })
     }
 
-    /// Fetches the branches, tags and pull request heads, handled like a
-    /// push. Returns the Git LFS files the commits need.
-    pub async fn import_git(&self, repo_id: i64, remote: &MirrorRemote) -> Result<Vec<(String, u64)>> {
-        self.check_repo_storage(repo_id, 1).await?;
+    /// Fetches the branches and tags, and with `pulls` the heads of pull
+    /// requests, handled like a push. Returns the Git LFS files the commits
+    /// need.
+    pub async fn import_git(&self, repo_id: i64, remote: &MirrorRemote, pulls: bool) -> Result<Vec<(String, u64)>> {
         // git has no size limit for fetches (as it has for pushes), so the
         // fetch is refused, keeping nothing, if it brings more than the
         // owner may still store.
-        let room = self.repo_storage_room(repo_id).await?;
+        let room = self.reserve_growing(self.owner_of(repo_id).await?, 1).await?;
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);
-        self.with_remote(remote, move |r| keel_git::import_fetch(&path, r, FETCH_LIMIT, room)).await?;
+        let fetch = move |r: &keel_git::Remote<'_>| Ok((keel_git::import_fetch(&path, r, FETCH_LIMIT, pulls, fits(&room))?, room));
+        let (wanted, room) = self.with_remote(repo_id, remote, Turn::Patient, fetch).await?;
+        self.count_arrived(repo_id, Some(&room)).await;
         let changes = keel_git::ref_changes(&before, &self.ref_snapshot(repo_id).await?);
-        let new: Vec<_> = changes.iter().filter_map(|c| Some((c.old, c.new?))).collect();
-        let wanted = self.git(repo_id, move |g| g.lfs_pointers(&new)).await?;
         self.after_push(repo_id, None, changes).await?;
         Ok(wanted)
     }
@@ -401,31 +428,35 @@ impl Core {
         let wiki_url = format!("{}.wiki.git", remote.url.strip_suffix(".git").unwrap_or(&remote.url));
         let wiki = MirrorRemote { url: wiki_url, ..remote.clone() };
         let path = self.config.repo_path(repo.id);
-        match self.with_remote(&wiki, move |r| keel_git::ls_remote(&path, r)).await {
+        match self.with_remote(repo.id, &wiki, Turn::Patient, move |r| keel_git::ls_remote(&path, r)).await {
             Ok(refs) if !refs.is_empty() => {}
             // No wiki (or an empty one).
             _ => return Ok(false),
         }
         self.ensure_wiki(repo.id).await?;
         let git = self.wiki_path(repo.id);
-        let room = self.repo_storage_room(repo.id).await?;
-        self.with_remote(&wiki, move |r| keel_git::mirror_fetch(&git, r, FETCH_LIMIT, room)).await?;
+        let room = self.reserve_growing(self.owner_of(repo.id).await?, 1).await?;
+        // (Wikis have no Git LFS files.)
+        let fetch = move |r: &keel_git::Remote<'_>| keel_git::mirror_fetch(&git, r, FETCH_LIMIT, fits(&room)).map(|_| room);
+        let room = self.with_remote(repo.id, &wiki, Turn::Patient, fetch).await?;
         // Maintenance (and a HEAD pointing at an existing branch).
-        self.after_wiki_change(repo, None, Vec::new()).await;
+        self.after_wiki_change(repo, None, Vec::new(), Some(Arc::new(room))).await;
         Ok(true)
     }
 
     // -- Data ---------------------------------------------------------------
 
     /// Adds labels, or updates those with the same name, as long as there
-    /// are no more than a repository can have.
-    pub async fn import_labels(&self, repo_id: i64, labels: &[ImportedLabel]) -> Result<()> {
+    /// are no more than a repository can have. Returns whether there was
+    /// room for all of them.
+    pub async fn import_labels(&self, repo_id: i64, labels: &[ImportedLabel]) -> Result<bool> {
+        let mut all = true;
         for l in labels {
-            let name = first(50, l.name.trim());
+            let name = label_name(&l.name);
             if name.is_empty() {
                 continue;
             }
-            sqlx::query(
+            let done = sqlx::query(
                 "INSERT INTO labels (repo_id, name, color, description, created_at)
                  SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT COUNT(*) FROM labels WHERE repo_id = ?1) < ?6
                  ON CONFLICT DO UPDATE SET color = excluded.color, description = excluded.description",
@@ -438,29 +469,40 @@ impl Core {
             .bind(crate::labels::MAX_LABELS)
             .execute(&self.db)
             .await?;
+            all &= done.rows_affected() > 0;
         }
-        Ok(())
+        Ok(all)
     }
 
-    /// Adds a milestone, unless there's one with its title, or as many as a
-    /// repository can have.
-    pub async fn import_milestone(&self, repo_id: i64, m: &ImportedMilestone) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO milestones (repo_id, title, description, due_on, state, created_at, closed_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE (SELECT COUNT(*) FROM milestones WHERE repo_id = ?1) < ?8
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(repo_id)
-        .bind(milestone_title(&m.title))
-        .bind(cut(&m.description, MAX_DESCRIPTION))
-        .bind(m.due_on)
-        .bind(if m.closed { "closed" } else { "open" })
-        .bind(m.created_at)
-        .bind(m.closed_at)
-        .bind(crate::milestones::MAX_MILESTONES)
-        .execute(&self.db)
-        .await?;
-        Ok(())
+    /// Adds milestones, except for those whose title there is already, as
+    /// long as there are no more than a repository can have. Returns whether
+    /// there was room for all of them.
+    pub async fn import_milestones(&self, repo_id: i64, milestones: &[ImportedMilestone]) -> Result<bool> {
+        let mut all = true;
+        for m in milestones {
+            let done = sqlx::query(
+                "INSERT INTO milestones (repo_id, title, description, due_on, state, created_at, closed_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE (SELECT COUNT(*) FROM milestones WHERE repo_id = ?1) < ?8
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(repo_id)
+            .bind(milestone_title(&m.title))
+            .bind(cut(&m.description, MAX_DESCRIPTION))
+            .bind(m.due_on)
+            .bind(if m.closed { "closed" } else { "open" })
+            .bind(m.created_at)
+            .bind(m.closed_at)
+            .bind(crate::milestones::MAX_MILESTONES)
+            .execute(&self.db)
+            .await?;
+            all &= done.rows_affected() > 0;
+        }
+        if all {
+            return Ok(true);
+        }
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM milestones WHERE repo_id = ?1").bind(repo_id).fetch_one(&self.db).await?;
+        Ok(count < crate::milestones::MAX_MILESTONES)
     }
 
     /// Adds an issue or pull request with its number. `false` if the
@@ -496,11 +538,11 @@ impl Core {
         for label in i.labels.iter().take(crate::labels::MAX_ISSUE_LABELS) {
             sqlx::query(
                 "INSERT OR IGNORE INTO issue_labels (issue_id, label_id)
-                 SELECT ?1, id FROM labels WHERE repo_id = ?2 AND lower(name) = lower(?3)",
+                 SELECT ?1, id FROM labels WHERE repo_id = ?2 AND name = ?3",
             )
             .bind(id)
             .bind(repo_id)
-            .bind(label)
+            .bind(label_name(label))
             .execute(&mut *tx)
             .await?;
         }
@@ -513,8 +555,8 @@ impl Core {
             .bind(first(250, &p.base_ref))
             .bind(first(250, &p.head_ref))
             .bind(repo_id)
-            .bind(p.head_commit.as_deref().map(|id| first(64, id)))
-            .bind(p.merge_commit.as_deref().map(|id| first(64, id)))
+            .bind(p.head_commit.as_deref().and_then(commit_id))
+            .bind(p.merge_commit.as_deref().and_then(commit_id))
             .bind(p.merged_at)
             .bind(p.draft)
             .execute(&mut *tx)
@@ -524,42 +566,52 @@ impl Core {
         Ok(true)
     }
 
-    /// Adds a comment or review to issue `issue_number`. `false` if there's
-    /// no such issue.
-    pub async fn import_comment(&self, repo_id: i64, c: &ImportedComment) -> Result<bool> {
-        let kind = match c.kind.as_str() {
-            "approved" | "changes_requested" => c.kind.as_str(),
-            _ => "comment",
-        };
-        let inserted = sqlx::query(
-            "INSERT INTO comments (issue_id, author_id, original_author, kind, body, created_at, updated_at, commit_id)
-             SELECT id, NULL, ?3, ?4, ?5, ?6, ?7, ?8 FROM issues WHERE repo_id = ?1 AND number = ?2",
-        )
-        .bind(repo_id)
-        .bind(c.issue_number)
-        .bind(first(500, &c.author))
-        .bind(kind)
-        .bind(cut(&c.body, MAX_TEXT))
-        .bind(c.created_at)
-        .bind(c.updated_at.max(c.created_at))
-        .bind(c.commit_id.as_deref().map(|id| first(64, id)))
-        .execute(&self.db)
-        .await?
-        .rows_affected()
-            > 0;
-        if inserted && kind == "comment" {
-            sqlx::query("UPDATE issues SET comment_count = comment_count + 1 WHERE repo_id = ?1 AND number = ?2")
-                .bind(repo_id)
-                .bind(c.issue_number)
-                .execute(&self.db)
-                .await?;
+    /// Adds comments and reviews to the issues that they name, but for those
+    /// that there aren't, or that have as many as they can have. They are
+    /// shown in the order in which they were added.
+    pub async fn import_comments(&self, repo_id: i64, comments: &[ImportedComment]) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        for c in comments {
+            let kind = match c.kind.as_str() {
+                "approved" | "changes_requested" => c.kind.as_str(),
+                _ => "comment",
+            };
+            let issue: Option<(i64,)> = sqlx::query_as(
+                "UPDATE issues SET comment_count = comment_count + ?3
+                 WHERE repo_id = ?1 AND number = ?2 AND comment_count < ?4 RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(c.issue_number)
+            // As everywhere: reviews without a text don't.
+            .bind(kind == "comment" || !c.body.is_empty())
+            .bind(crate::issues::MAX_COMMENTS)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((issue_id,)) = issue else { continue };
+            sqlx::query(
+                "INSERT INTO comments (issue_id, author_id, original_author, kind, body, created_at, updated_at, commit_id)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(issue_id)
+            .bind(first(500, &c.author))
+            .bind(kind)
+            .bind(cut(&c.body, MAX_TEXT))
+            .bind(c.created_at)
+            .bind(c.updated_at.max(c.created_at))
+            .bind(c.commit_id.as_deref().and_then(commit_id))
+            .execute(&mut *tx)
+            .await?;
         }
-        Ok(inserted)
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Adds a release (its tag must have been imported). `None` if the
-    /// repository already has one for the tag.
+    /// repository already has one for the tag, or there can't be such a tag.
     pub async fn import_release(&self, repo_id: i64, r: &ImportedRelease) -> Result<Option<Release>> {
+        if r.tag.len() > 250 || !keel_git::valid_ref_name(&format!("refs/tags/{}", r.tag)) {
+            return Ok(None);
+        }
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO releases (repo_id, tag, title, notes, draft, prerelease, original_author, created_at, published_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING RETURNING id",
@@ -638,16 +690,15 @@ mod tests {
         .unwrap();
         let labels = core.labels(repo.id).await.unwrap();
         assert_eq!(labels.iter().find(|l| l.name == "bug").unwrap().color, "blue", "updated");
-        core.import_milestone(repo.id, &ImportedMilestone {
+        let milestone = ImportedMilestone {
             title: "v1".into(),
             description: String::new(),
             due_on: None,
             closed: false,
             created_at: 1,
             closed_at: None,
-        })
-        .await
-        .unwrap();
+        };
+        assert!(core.import_milestones(repo.id, &[milestone]).await.unwrap());
         let issue = ImportedIssue {
             number: 7,
             title: "Crash".into(),
@@ -672,8 +723,9 @@ mod tests {
             updated_at: 150,
             commit_id: None,
         };
-        assert!(core.import_comment(repo.id, &comment).await.unwrap());
-        assert!(!core.import_comment(repo.id, &ImportedComment { issue_number: 99, ..comment }).await.unwrap());
+        let approved = ImportedComment { kind: "approved".into(), body: String::new(), ..comment.clone() };
+        let elsewhere = ImportedComment { issue_number: 99, ..comment.clone() };
+        core.import_comments(repo.id, &[comment.clone(), elsewhere, approved]).await.unwrap();
 
         let found = core.issue(repo.id, 7).await.unwrap().unwrap();
         assert_eq!((found.state.as_str(), found.author, found.comment_count), ("closed", None, 1));
@@ -681,6 +733,11 @@ mod tests {
         assert_eq!(core.labels_of(&[found.id]).await.unwrap()[&found.id].len(), 1);
         let comments = core.comments(found.id).await.unwrap();
         assert_eq!(comments[0].original_author.as_deref(), Some("https://github.com/hubot"));
+        assert_eq!(comments.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["comment", "approved"]);
+        // No more than people can write here.
+        core.import_comments(repo.id, &vec![comment; 2_600]).await.unwrap();
+        assert_eq!(core.issue(repo.id, 7).await.unwrap().unwrap().comment_count, crate::issues::MAX_COMMENTS);
+        assert_eq!(core.comments(found.id).await.unwrap().len() as i64, crate::issues::MAX_COMMENTS + 1);
         // New issues continue after the imported numbers.
         assert_eq!(core.create_issue(repo.id, &ada, "Next", "").await.unwrap().number, 8);
 
@@ -695,8 +752,12 @@ mod tests {
             published_at: Some(300),
         };
         let r = core.import_release(repo.id, &release).await.unwrap().unwrap();
-        assert_eq!(r.author.as_deref(), Some("octocat"));
+        assert_eq!((r.author, r.imported_author.as_deref()), (None, Some("https://github.com/octocat")));
         assert!(core.import_release(repo.id, &release).await.unwrap().is_none());
+        for tag in ["", "a b", "../x", &"v".repeat(300)] {
+            let odd = ImportedRelease { tag: tag.into(), ..release.clone() };
+            assert!(core.import_release(repo.id, &odd).await.unwrap().is_none(), "{tag}");
+        }
     }
 
     /// What another server sends has the limits of what people enter here.
@@ -711,7 +772,8 @@ mod tests {
         let labels: Vec<ImportedLabel> = (0..crate::labels::MAX_LABELS + 50)
             .map(|n| ImportedLabel { name: format!("label {n}"), color: "e4e669".into(), description: long.clone() })
             .collect();
-        core.import_labels(repo.id, &labels).await.unwrap();
+        assert!(core.import_labels(repo.id, &labels[..500]).await.unwrap());
+        assert!(!core.import_labels(repo.id, &labels).await.unwrap(), "no room for more");
         let kept = core.labels(repo.id).await.unwrap();
         assert_eq!(kept.len() as i64, crate::labels::MAX_LABELS);
         assert_eq!(kept.iter().find(|l| l.name == "label 0").unwrap().description.len(), 200);
@@ -723,7 +785,7 @@ mod tests {
             created_at: 1,
             closed_at: None,
         };
-        core.import_milestone(repo.id, &milestone).await.unwrap();
+        core.import_milestones(repo.id, &[milestone]).await.unwrap();
         let issue = ImportedIssue {
             number: 1,
             title: long.clone(),

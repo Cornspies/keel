@@ -7,7 +7,6 @@
 //! there are limits.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::sync::{Condvar, Mutex};
 
 use git2::{ObjectType, Oid, Tree};
@@ -379,40 +378,6 @@ impl GitRepo {
             out.push(pair);
         }
     }
-
-    /// The contents of the files in the folder `new` that aren't the same in
-    /// `old`, each once. `None` if there's so much to compare that all in
-    /// `new` are found sooner.
-    pub(crate) fn changed_blobs(&self, old: Oid, new: Oid) -> Result<Option<HashSet<Oid>>> {
-        let (mut seen, mut found) = (HashSet::new(), HashSet::new());
-        let mut read = 0;
-        let mut next = vec![[Some(old), Some(new)]];
-        while let Some(sides) = next.pop() {
-            // The same two again, elsewhere, bring nothing new.
-            if sides[0] == sides[1] || !seen.insert(sides) {
-                continue;
-            }
-            let mut size = 0;
-            for id in sides.into_iter().flatten() {
-                size += self.folder_size(id)?;
-            }
-            read += size.max(SMALLEST);
-            if read > WHOLE_COMMIT.read {
-                return Ok(None);
-            }
-            let _room = Room::for_bytes(size);
-            for pair in self.different(sides, usize::MAX, |_| true)?.0 {
-                match pair.new {
-                    Some(item) if item.is_file() => {
-                        found.insert(item.id);
-                    }
-                    Some(item) if item.kind() == EntryKind::Dir => next.push([pair.old.map(|i| i.id), Some(item.id)]),
-                    _ => {}
-                }
-            }
-        }
-        Ok(Some(found))
-    }
 }
 
 #[cfg(test)]
@@ -521,10 +486,6 @@ pub(crate) mod tests {
         let (first, size) = repo.way(root, "b/c/none/file").unwrap();
         let sizes = ["", "b", "b/c"].map(|p| repo.folder(repo.item_at(root, p).unwrap().unwrap().id).unwrap().size);
         assert_eq!((first, size), (None, sizes.iter().sum()));
-
-        // `z` only became executable: its content is among them as well.
-        let new = repo.changed_blobs(repo.root(one).unwrap(), repo.root(two).unwrap()).unwrap().unwrap();
-        assert_eq!(new, ["a", "a-b/c", "b/c/d/e", "b/c/new", "z"].map(|p| item(p).unwrap().id).into());
     }
 
     #[test]
@@ -533,7 +494,7 @@ pub(crate) mod tests {
         let repo = s.open();
         // Ten billion files, twice.
         let (one, two) = (endless(&repo, 10, 10, "one"), endless(&repo, 10, 10, "two"));
-        let (old, new) = (repo.root(one).unwrap(), repo.root(two).unwrap());
+        let new = repo.root(two).unwrap();
         let started = std::time::Instant::now();
         let mut files = 0;
         assert!(!repo.each_file(new, WHOLE_COMMIT, |_, _| files += 1).unwrap());
@@ -546,8 +507,6 @@ pub(crate) mod tests {
             let (first, complete) = first_differences(&repo, None, two, limits);
             assert!(!complete && (9_000..40_000).contains(&first.len()), "{} with {limits:?}", first.len());
         }
-        // Only the few folders there are.
-        assert_eq!(repo.changed_blobs(old, new).unwrap().unwrap().len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
     }
 

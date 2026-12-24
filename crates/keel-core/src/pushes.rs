@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use keel_git::{GitRepo, Oid, RefChange, Refs};
 
 use crate::protection::{BranchRule, MAX_VERIFY, check_update, rule_for, unverified_message, verified_tips};
 use crate::repos::Staging;
-use crate::{Access, Config, Core, GitTarget, MailConfig, Result, invalid};
+use crate::{Access, Config, Core, GitTarget, MailConfig, Reservation, Result, invalid};
 
 /// Most branches and tags one push may change. Each costs a push next to
 /// nothing (70 bytes, and nothing to send if it points at something that's
@@ -119,9 +120,40 @@ pub struct Receiving {
     notes: Staging,
     /// All refs before the push, if git can't run keel's hooks.
     before: Option<Refs>,
+    /// For what it sends, in the storage of whoever owns the repository.
+    room: Arc<Reservation>,
+    /// The most bytes that git takes.
+    limit: u64,
+}
+
+/// Holds room for what a push sends, as it comes: git's own limit is what
+/// there was when it started, and others may be pushing as well.
+pub struct PushRoom {
+    core: Core,
+    room: Arc<Reservation>,
+    limit: u64,
+    bytes: u64,
+}
+
+impl PushRoom {
+    /// Before git gets `bytes` more. After an error, which says why, it must
+    /// not get anything any more.
+    pub async fn more(&mut self, bytes: usize) -> Result<()> {
+        self.bytes += bytes as u64;
+        if self.bytes > self.limit {
+            // git stops here by itself, and says so.
+            return Ok(());
+        }
+        self.core.hold_storage(&self.room, self.bytes).await
+    }
 }
 
 impl Receiving {
+    /// For whoever hands git what the push sends.
+    pub fn room(&self, core: &Core) -> PushRoom {
+        PushRoom { core: core.clone(), room: self.room.clone(), limit: self.limit, bytes: 0 }
+    }
+
     /// What the push changed in the repository at `path`, git having ended:
     /// `None` for nothing. Of other refs than branches and tags (notes,
     /// say), only that there were some.
@@ -166,12 +198,20 @@ impl Receiving {
 }
 
 impl Core {
-    /// Prepares receiving a push to `target` from `pusher`: the environment
-    /// `git receive-pack` needs, for its limits and keel's hooks.
-    pub(crate) async fn receive_push(&self, target: &GitTarget, pusher: &Pusher) -> Result<(Vec<(String, String)>, Receiving)> {
+    /// Prepares receiving a push to `target` from `pusher`, with `room` for
+    /// it: the environment `git receive-pack` needs, for its limits and
+    /// keel's hooks.
+    pub(crate) async fn receive_push(
+        &self,
+        target: &GitTarget,
+        pusher: &Pusher,
+        room: Reservation,
+    ) -> Result<(Vec<(String, String)>, Receiving)> {
         let id = target.repo.id;
-        let room = self.storage_room(target.repo.owner_id).await?;
-        let mut env = self.receive_config(room);
+        let left = self.storage_room(target.repo.owner_id, self.config.max_push_bytes).await?;
+        // Git takes 0 for unlimited, so it's at least 1.
+        let limit = left.map_or(self.config.max_push_bytes, |left| self.config.max_push_bytes.min(left).max(1));
+        let mut env = self.receive_config(limit);
         let notes = Staging::new(&self.config).map_err(anyhow::Error::from)?;
         let mut before = None;
         if let Some(program) = &self.config.program
@@ -208,18 +248,13 @@ impl Core {
                     .map_err(anyhow::Error::from)??,
             );
         }
-        Ok((env, Receiving { pusher: pusher.user(), notes, before }))
+        Ok((env, Receiving { pusher: pusher.user(), notes, before, room: Arc::new(room), limit }))
     }
 
     /// Settings for `git receive-pack`, as `-c key=value` options in the
-    /// environment (git 2.31+): the size limit, clamped to the storage
-    /// that's left (`room`), and keel's hooks instead of the repository's.
-    fn receive_config(&self, room: Option<u64>) -> Vec<(String, String)> {
-        // Git treats `receive.maxInputSize = 0` as unlimited, so keep at least 1.
-        let limit = match room {
-            Some(r) => self.config.max_push_bytes.min(r).max(1),
-            None => self.config.max_push_bytes,
-        };
+    /// environment (git 2.31+): the most bytes a push may send, and keel's
+    /// hooks instead of the repository's.
+    fn receive_config(&self, limit: u64) -> Vec<(String, String)> {
         let hooks = self.config.hooks_dir().to_string_lossy().into_owned();
         let config = [("receive.maxInputSize", limit.to_string()), ("core.hooksPath", hooks)];
         let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), config.len().to_string())];
@@ -233,7 +268,7 @@ impl Core {
     /// Handles what a push to `target` changed, if anything, once git has
     /// ended. That it ended with an error doesn't mean that nothing did.
     pub async fn after_receive(&self, target: &GitTarget, push: Receiving) -> Result<()> {
-        let (id, path, pusher) = (target.repo.id, self.target_path(target), push.pusher);
+        let (id, path, pusher, room) = (target.repo.id, self.target_path(target), push.pusher, push.room.clone());
         let (changes, problem) = tokio::task::spawn_blocking(move || (push.changes(&path), push.problem()))
             .await
             .map_err(anyhow::Error::from)?;
@@ -242,18 +277,14 @@ impl Core {
         }
         match changes? {
             Some(changes) if target.wiki => {
-                self.after_wiki_push(&target.repo, pusher, changes).await;
+                self.after_wiki_push(&target.repo, pusher, changes, room).await;
                 Ok(())
             }
-            Some(changes) => self.after_push(id, pusher, changes).await,
+            Some(changes) => self.after_arrival(id, pusher, changes, Some(room)).await,
             None => {
                 // What it sent may be there still, taking space.
                 let core = self.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = core.measure_repo(id).await {
-                        tracing::warn!(repo = id, "measuring disk usage failed: {e}");
-                    }
-                });
+                tokio::spawn(async move { core.count_arrived(id, Some(&room)).await });
                 Ok(())
             }
         }
@@ -833,7 +864,8 @@ mod tests {
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
         let target = GitTarget { repo, wiki: false };
-        let (env, _) = core.receive_push(&target, &Pusher::DeployKey(7)).await.unwrap();
+        let room = core.reserve_storage(ada.id, 1).await.unwrap();
+        let (env, _) = core.receive_push(&target, &Pusher::DeployKey(7), room).await.unwrap();
         let get = |env: &[(String, String)], name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         assert_eq!(get(&env, REPO_ENV), Some(target.repo.id.to_string()));
         assert_eq!(get(&env, PUSHER_ENV).as_deref(), Some("deploy 7"));
@@ -847,11 +879,63 @@ mod tests {
         };
         assert_eq!(settings(&env)["core.hooksPath"], hooks);
         assert_eq!(settings(&env)["receive.maxInputSize"], (4_u64 << 30).to_string());
-        // At most what's left of the storage, but never 0: that's no limit.
-        std::sync::Arc::make_mut(&mut core.config).max_push_bytes = 10_000;
-        assert_eq!(settings(&core.receive_config(None))["receive.maxInputSize"], "10000");
-        assert_eq!(settings(&core.receive_config(Some(5_000)))["receive.maxInputSize"], "5000");
-        assert_eq!(settings(&core.receive_config(Some(0)))["receive.maxInputSize"], "1");
+        // At most what's left of the owner's storage.
+        let config = std::sync::Arc::make_mut(&mut core.config);
+        (config.max_push_bytes, config.quota_bytes) = (10_000, Some(1 << 20));
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let target = GitTarget { repo: core.create_repo(&bob, "engine", "", false).await.unwrap(), wiki: false };
+        let limit = async || {
+            let session = core.git_session(&target, Some(&Pusher::Password(bob.id))).await.unwrap().unwrap();
+            let push = session.push.unwrap();
+            assert_eq!(settings(&session.env)["receive.maxInputSize"], push.limit.to_string());
+            push.limit
+        };
+        assert_eq!(limit().await, 10_000);
+        let left = core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap();
+        let other = core.reserve_storage(bob.id, left - 5_000).await.unwrap();
+        assert_eq!(limit().await, 4_999, "and the byte the push started with");
+        // But never 0: that's no limit.
+        assert!(core.hold_storage(&other, left - 1).await.is_ok());
+        assert_eq!(limit().await, 1);
+        assert!(core.hold_storage(&other, left).await.is_ok());
+        assert!(core.git_session(&target, Some(&Pusher::Password(bob.id))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pushes_at_once_share_the_storage() {
+        let (mut core, _dir) = with_hooks().await;
+        core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let (target, first) = repo_with_commit(&core, &bob, "engine").await;
+        events(&core, bob.id, 1).await;
+        std::sync::Arc::make_mut(&mut core.config).quota_bytes = Some(1 << 20);
+        let left = core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap();
+        let start = async || core.git_session(&target, Some(&Pusher::Password(bob.id))).await.unwrap().unwrap();
+        let [one, two] = [start().await, start().await];
+        let mut rooms = [&one, &two].map(|session| session.push.as_ref().unwrap().room(&core));
+        // Each alone would fit.
+        let most = left as usize * 3 / 4;
+        rooms[0].more(most).await.unwrap();
+        let e = rooms[1].more(most).await.unwrap_err();
+        assert!(matches!(&e, crate::Error::Invalid(m) if m.contains("bob is out of storage")), "{e:?}");
+        // Beyond what git was told to take at most, it says so itself.
+        assert!(rooms[1].more(1 << 20).await.is_ok());
+
+        // One that sent nothing, in the end, has nothing.
+        core.after_receive(&target, two.push.unwrap()).await.unwrap();
+        let answer = receive(&one, &request(&[("refs/heads/topic", None, Some(first))])).await;
+        assert!(answer.contains("ok refs/heads/topic"), "{answer}");
+        core.after_receive(&target, one.push.unwrap()).await.unwrap();
+        drop(rooms);
+        events(&core, bob.id, 2).await;
+        let all = async || core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap() >= left - (64 << 10);
+        for _ in 0..100 {
+            if all().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(all().await);
     }
 
     #[test]

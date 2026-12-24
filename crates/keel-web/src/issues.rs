@@ -59,7 +59,7 @@ impl IssueRow {
             title: i.title.clone(),
             // Only shown as the icon.
             state: if i.is_draft && i.is_open() { "draft".into() } else { i.state.clone() },
-            author: author_name(&i.author, &i.original_author),
+            author: person(&i.author, &i.original_author).name,
             opened: relative_time(i.created_at),
             opened_full: datetime(i.created_at),
             comments: i.comment_count,
@@ -73,27 +73,27 @@ impl IssueRow {
 /// were imported (no account here; their profile where it came from), or a
 /// deleted account ("ghost").
 pub(crate) struct Person {
+    /// `name@host` for someone elsewhere: accounts here can have the same
+    /// name.
     pub name: String,
     pub url: String,
     pub avatar: String,
+    pub elsewhere: bool,
 }
 
 pub(crate) fn person(author: &Option<String>, original: &Option<String>) -> Person {
+    let here = |name: &str| Person { url: format!("/{name}"), avatar: format!("/avatars/{name}"), name: name.into(), elsewhere: false };
     match (author, original) {
-        (Some(name), _) => Person { url: format!("/{name}"), avatar: format!("/avatars/{name}"), name: name.clone() },
+        (Some(name), _) => here(name),
         (None, Some(profile)) => {
-            let name = profile.trim_end_matches('/').rsplit('/').next().unwrap_or("ghost").to_owned();
+            let name = profile.trim_end_matches('/').rsplit('/').next().unwrap_or("ghost");
             let host = profile.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or_default();
-            // A pattern for the name there, never a local account's picture.
-            let avatar = format!("/avatars/{}", encode_path(&format!("{name}@{host}")));
-            Person { name, url: profile.clone(), avatar }
+            let name = format!("{name}@{host}");
+            // The picture is a pattern for that name.
+            Person { avatar: format!("/avatars/{}", encode_path(&name)), name, url: profile.clone(), elsewhere: true }
         }
-        (None, None) => Person { name: "ghost".into(), url: "/ghost".into(), avatar: "/avatars/ghost".into() },
+        (None, None) => here("ghost"),
     }
-}
-
-fn author_name(author: &Option<String>, original: &Option<String>) -> String {
-    person(author, original).name
 }
 
 pub(crate) fn issue_url(repo: &Repo, issue: &Issue) -> String {
@@ -221,11 +221,7 @@ pub(crate) struct TimelineItem {
     pub id: i64,
     /// `description` or a comment kind (see [`keel_core::Comment`]).
     pub kind: String,
-    pub author: String,
-    pub author_url: String,
-    pub avatar_url: String,
-    /// Written where the repository was imported from.
-    pub imported: bool,
+    pub author: Person,
     pub when: String,
     pub when_full: String,
     /// For comments and reviews.
@@ -272,9 +268,7 @@ pub(crate) struct Conversation {
     pub state: String,
     /// An open pull request that is still a draft.
     pub draft: bool,
-    pub author: String,
-    /// Their profile (or, if imported, where they are elsewhere).
-    pub author_url: String,
+    pub author: Person,
     pub opened: String,
     pub comment_count: i64,
     pub timeline: Vec<TimelineItem>,
@@ -378,16 +372,12 @@ pub(crate) async fn conversation(
         },
     };
 
-    let who = person(&issue.author, &issue.original_author);
     let mut timeline = vec![TimelineItem {
         gap: None,
         here: false,
         id: 0,
         kind: "description".into(),
-        author: author_name(&issue.author, &issue.original_author),
-        author_url: who.url,
-        avatar_url: who.avatar,
-        imported: issue.original_author.is_some(),
+        author: person(&issue.author, &issue.original_author),
         when: relative_time(issue.created_at),
         when_full: datetime(issue.created_at),
         body: bodies.of(0),
@@ -439,7 +429,6 @@ pub(crate) async fn conversation(
         }
         let mine = viewer.is_some_and(|v| c.author_id == Some(v.id));
         let editable = c.is_editable() && (mine || writer);
-        let who = person(&c.author, &c.original_author);
         let text = |key: &str| board.as_ref().and_then(|b| b[key].as_str()).unwrap_or_default().to_owned();
         let board_url = board.as_ref().map(|b| {
             let number = b["number"].as_i64().unwrap_or_default();
@@ -460,10 +449,7 @@ pub(crate) async fn conversation(
                 .map(|id| (id.chars().take(10).collect(), format!("/{}/{}/commit/{id}", repo.owner, repo.name))),
             outdated: review && outdated(c.commit_id.as_ref()),
             by_nobody: c.author.is_none() && c.original_author.is_none(),
-            author: who.name,
-            author_url: who.url,
-            avatar_url: who.avatar,
-            imported: c.original_author.is_some(),
+            author: person(&c.author, &c.original_author),
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
             body: if c.text_left_out { Body::LEFT_OUT } else { bodies.of(c.id) },
@@ -595,8 +581,7 @@ pub(crate) async fn conversation(
         title: issue.title.clone(),
         state: issue.state.clone(),
         draft: issue.is_draft && issue.is_open(),
-        author: author_name(&issue.author, &issue.original_author),
-        author_url: person(&issue.author, &issue.original_author).url,
+        author: person(&issue.author, &issue.original_author),
         opened: relative_time(issue.created_at),
         comment_count: issue.comment_count,
         timeline,
@@ -649,8 +634,7 @@ pub(crate) async fn conversation_head(
         title: issue.title.clone(),
         state: issue.state.clone(),
         draft: issue.is_draft && issue.is_open(),
-        author: author_name(&issue.author, &issue.original_author),
-        author_url: person(&issue.author, &issue.original_author).url,
+        author: person(&issue.author, &issue.original_author),
         opened: relative_time(issue.created_at),
         comment_count: issue.comment_count,
         timeline: Vec::new(),

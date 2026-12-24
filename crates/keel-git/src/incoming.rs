@@ -2,11 +2,14 @@
 //! fetches, commits copied from a fork) goes into a quarantine first, and
 //! moves in once everything is there and is known to be fine.
 
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use git2::{ObjectType, Oid};
 
+use crate::lfs::each_object;
 use crate::read::short;
 use crate::trees::MAX_FOLDER;
 use crate::{Error, GitRepo, Result};
@@ -49,6 +52,12 @@ impl Incoming {
         Self::create(repo, &format!("{UNIQUE_PREFIX}{}-{number}.git", std::process::id()), others)
     }
 
+    /// Stops borrowing objects, once git has all it needed them for: what's
+    /// in there is only what came in then.
+    pub(crate) fn stop_borrowing(&self) -> Result<()> {
+        Ok(std::fs::remove_file(self.0.join("objects/info/alternates"))?)
+    }
+
     /// The object files that came in (paths in `objects`) and their sizes,
     /// in the order they move: loose objects first, and pack indexes last,
     /// as git looks for packs by their index.
@@ -71,6 +80,26 @@ impl Incoming {
         }
         found.sort_by_key(|(path, _)| (path.starts_with("pack"), path.extension().is_some_and(|e| e == "idx")));
         Ok(found)
+    }
+
+    /// The size of all that's there so far, also of what is still being
+    /// written.
+    pub(crate) fn bytes(&self) -> u64 {
+        let (mut files, mut bytes) = (HashSet::new(), 0);
+        let mut folders = vec![self.0.join("objects")];
+        while let Some(dir) = folders.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match entry.metadata() {
+                    Ok(m) if m.is_dir() => folders.push(entry.path()),
+                    // When it's complete, git gives a file its final name
+                    // before it takes the other one away.
+                    Ok(m) if files.insert(m.ino()) => bytes += m.len(),
+                    // Or it was removed or renamed meanwhile.
+                    _ => {}
+                }
+            }
+        }
+        bytes
     }
 
     /// Moves `objects` (see [`objects`](Self::objects)) into the
@@ -106,43 +135,32 @@ const MAX_COMMIT: usize = 4 << 20;
 /// their ids too). Fails with [`Error::Refused`] if a repository may not
 /// have it though git has nothing against it.
 pub fn check_objects(objects: &Path) -> Result<()> {
+    each_object(&objects_in(objects)?, check_object)
+}
+
+/// The objects in the folder `objects`, and those it says it borrows (git's
+/// own quarantine for a push doesn't).
+pub(crate) fn objects_in(objects: &Path) -> Result<git2::Odb<'static>> {
     crate::read::configure_libgit2();
     let odb = git2::Odb::new()?;
     odb.add_disk_alternate(&objects.to_string_lossy())?;
-    let check = |id: Oid| {
-        let (size, kind) = odb.read_header(id)?;
-        let (what, takes, most) = match kind {
-            ObjectType::Commit => ("commit", "takes", MAX_COMMIT),
-            ObjectType::Tag => ("tag", "takes", MAX_COMMIT),
-            ObjectType::Tree => ("folder", "has too many files: listing them takes", MAX_FOLDER),
-            _ => return Ok(()),
-        };
-        if size <= most {
-            return Ok(());
-        }
-        let these = if kind == ObjectType::Tree { "such lists" } else { "commits and tags" };
-        let (has, most) = (size.div_ceil(1 << 20), most >> 20);
-        Err(Error::Refused(format!("the {what} {} {takes} {has} MiB, and {these} can have at most {most} MiB", short(id))))
-    };
-    let mut checked = Ok(());
-    let listed = odb.foreach(|id| {
-        checked = check(*id);
-        checked.is_ok()
-    });
-    // Stopping early is an error as well.
-    checked?;
-    Ok(listed?)
+    Ok(odb)
 }
 
-/// Bytes of the packs git is writing into the repository at `path`.
-pub(crate) fn incoming_bytes(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path.join("objects/pack")) else { return 0 };
-    entries
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp_pack_"))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+/// [`check_objects`] for one of them.
+pub(crate) fn check_object(id: Oid, size: usize, kind: ObjectType) -> Result<()> {
+    let (what, takes, most) = match kind {
+        ObjectType::Commit => ("commit", "takes", MAX_COMMIT),
+        ObjectType::Tag => ("tag", "takes", MAX_COMMIT),
+        ObjectType::Tree => ("folder", "has too many files: listing them takes", MAX_FOLDER),
+        _ => return Ok(()),
+    };
+    if size <= most {
+        return Ok(());
+    }
+    let these = if kind == ObjectType::Tree { "such lists" } else { "commits and tags" };
+    let (has, most) = (size.div_ceil(1 << 20), most >> 20);
+    Err(Error::Refused(format!("the {what} {} {takes} {has} MiB, and {these} can have at most {most} MiB", short(id))))
 }
 
 /// What those with a [unique](Incoming::unique) name are called: this, a
@@ -155,25 +173,39 @@ pub(crate) const UNIQUE_PREFIX: &str = "incoming-";
 /// Changes no refs: until one points at it, what was copied is only kept
 /// for some time (see [`repack_if_due`](crate::repack_if_due)).
 ///
-/// Fails, having changed nothing, if it's more than `max_bytes` or takes
-/// longer than `limit`. Returns how much space it takes.
+/// Fails, having changed nothing, once `fits` says that it's too much, or
+/// if it takes longer than `limit`. Returns how much space it takes.
 ///
 /// git packs the objects as they are stored in `from`, where they were
 /// checked when they arrived: nothing is unpacked and checked again, as a
 /// fetch would, which takes any amount of memory for files that compress
 /// well.
-pub fn copy_commits(from: &Path, into: &Path, tip: Oid, known: &[Oid], max_bytes: Option<u64>, limit: Duration) -> Result<u64> {
+pub fn copy_commits(
+    from: &Path,
+    into: &Path,
+    tip: Oid,
+    known: &[Oid],
+    limit: Duration,
+    fits: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
     let mut have: Vec<Oid> = GitRepo::open(into)?.refs_snapshot()?.into_values().chain(known.iter().copied()).collect();
     have.sort_unstable();
     have.dedup();
-    let bytes = copy_objects(from, into, &[tip], &have, max_bytes, limit)?;
+    let bytes = copy_objects(from, into, &[tip], &have, limit, fits)?;
     GitRepo::open(into)?.repo.find_commit(tip)?;
     Ok(bytes)
 }
 
 /// [`copy_commits`], for any objects `wanted` (commits or folders) except
 /// for what's part of the commits `have`.
-pub(crate) fn copy_objects(from: &Path, into: &Path, wanted: &[Oid], have: &[Oid], max_bytes: Option<u64>, limit: Duration) -> Result<u64> {
+pub(crate) fn copy_objects(
+    from: &Path,
+    into: &Path,
+    wanted: &[Oid],
+    have: &[Oid],
+    limit: Duration,
+    mut fits: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
     let incoming = Incoming::unique(into, &[from])?;
     let mut revs = String::new();
     for id in wanted {
@@ -182,7 +214,6 @@ pub(crate) fn copy_objects(from: &Path, into: &Path, wanted: &[Oid], have: &[Oid
     for id in have {
         revs.push_str(&format!("^{id}\n"));
     }
-    let too_large = |max: u64| Error::TooLarge(format!("they take more than {} MiB", max >> 20));
     let mut cmd = crate::command();
     cmd.arg("--git-dir").arg(&incoming.0);
     // Files that aren't in a pack yet are read whole, unless they are larger
@@ -191,10 +222,7 @@ pub(crate) fn copy_objects(from: &Path, into: &Path, wanted: &[Oid], have: &[Oid
     // As they are stored: without looking for new ways to compress them.
     cmd.args(["pack-objects", "--revs", "--quiet", "--non-empty", "--delta-base-offset", "--window=0", "--threads=1"])
         .arg(incoming.0.join("objects/pack/pack"));
-    let out = crate::run_watched(&mut cmd, revs.into_bytes(), limit, 64 * 1024, 64 * 1024, || match max_bytes {
-        Some(max) if incoming_bytes(&incoming.0) > max => Err(too_large(max)),
-        _ => Ok(()),
-    })?;
+    let out = crate::run_watched(&mut cmd, revs.into_bytes(), limit, 64 * 1024, 64 * 1024, || fits(incoming.bytes()))?;
     if !out.status.success() {
         return Err(Error::Other(format!("git pack-objects: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
@@ -202,11 +230,7 @@ pub(crate) fn copy_objects(from: &Path, into: &Path, wanted: &[Oid], have: &[Oid
     // As file systems do, which give each file whole blocks: many small
     // copies take more than their contents.
     let bytes = objects.iter().map(|(_, len)| len.next_multiple_of(4096)).sum::<u64>();
-    if let Some(max) = max_bytes
-        && bytes > max
-    {
-        return Err(too_large(max));
-    }
+    fits(bytes)?;
     incoming.move_objects(into, &objects)?;
     Ok(bytes)
 }
@@ -217,6 +241,11 @@ mod tests {
     use crate::read::tests::Scratch;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    /// For what may be `max` bytes.
+    fn at_most(max: u64) -> impl FnMut(u64) -> Result<()> {
+        move |bytes| if bytes <= max { Ok(()) } else { Err(Error::TooLarge(format!("they take more than {max} bytes"))) }
+    }
 
     #[test]
     fn large_commits() {
@@ -311,12 +340,12 @@ mod tests {
 
         let known = |id: Oid| GitRepo::open(&base).unwrap().repo.find_commit(id).is_ok();
         let quarantines = || std::fs::read_dir(&base).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(UNIQUE_PREFIX)).count();
-        let err = copy_commits(&fork, &base, second, &[], Some(100), MINUTE).unwrap_err();
+        let err = copy_commits(&fork, &base, second, &[], MINUTE, at_most(100)).unwrap_err();
         assert!(matches!(&err, Error::TooLarge(_)), "{err}");
         assert!(!known(first) && !known(second) && quarantines() == 0);
 
         let refs = GitRepo::open(&base).unwrap().refs_snapshot().unwrap();
-        let bytes = copy_commits(&fork, &base, second, &[], Some(1 << 20), MINUTE).unwrap();
+        let bytes = copy_commits(&fork, &base, second, &[], MINUTE, at_most(1 << 20)).unwrap();
         assert!([2, 3].map(|files| files * 4096).contains(&bytes), "{bytes}: a pack, its index, and maybe the reverse one");
         assert!(known(first) && known(second) && quarantines() == 0);
         assert_eq!(GitRepo::open(&base).unwrap().refs_snapshot().unwrap(), refs);
@@ -331,18 +360,34 @@ mod tests {
         assert!((300..bytes).contains(&taken()), "{} of {bytes}, which counts whole files", taken());
 
         // What's known isn't copied again, and nor is what's on a branch.
-        assert_eq!(copy_commits(&fork, &base, first, &[second], None, MINUTE).unwrap(), 0);
+        assert_eq!(copy_commits(&fork, &base, first, &[second], MINUTE, |_| Ok(())).unwrap(), 0);
         s.git(&["checkout", "-q", "topic"]);
         s.write("dir/b.txt", "short\n");
         let third = s.commit("third");
         push(&fork, "topic");
-        let bytes = copy_commits(&fork, &base, third, &[second], None, MINUTE).unwrap();
+        let bytes = copy_commits(&fork, &base, third, &[second], MINUTE, |_| Ok(())).unwrap();
         assert!((1..=3 * 4096).contains(&bytes), "{bytes}");
         push(&base, "topic");
-        assert_eq!(copy_commits(&fork, &base, third, &[], None, MINUTE).unwrap(), 0);
+        assert_eq!(copy_commits(&fork, &base, third, &[], MINUTE, |_| Ok(())).unwrap(), 0);
         assert_eq!(taken(), 0, "it's on a branch now");
-        assert!(copy_commits(&fork, &base, Oid::from_str(&"12".repeat(20)).unwrap(), &[], None, MINUTE).is_err());
+        assert!(copy_commits(&fork, &base, Oid::from_str(&"12".repeat(20)).unwrap(), &[], MINUTE, |_| Ok(())).is_err());
         assert_eq!(quarantines(), 0);
+    }
+
+    #[test]
+    fn whatever_arrives_counts() {
+        let s = Scratch::new();
+        s.write("a.txt", "a\n");
+        s.commit("base");
+        let incoming = Incoming::unique(&s.dir.path().join(".git"), &[]).unwrap();
+        let borrowed = incoming.bytes();
+        assert!((10..100).contains(&borrowed), "{borrowed}: only the note of where it borrows from");
+        let objects = incoming.0.join("objects");
+        std::fs::create_dir(objects.join("ab")).unwrap();
+        for (i, name) in ["pack/tmp_pack_AbC123", "pack/pack-12.pack.temp", "tmp_pack_12.idx", "ab/cd.temp"].iter().enumerate() {
+            std::fs::write(objects.join(name), vec![0; 1000 << i]).unwrap();
+        }
+        assert_eq!(incoming.bytes(), borrowed + 15_000);
     }
 
     /// Files that compress to next to nothing are copied without being
@@ -363,7 +408,7 @@ mod tests {
         }
         let tip = s.commit("large");
         s.git(&["push", "-q", fork.to_str().unwrap(), "main"]);
-        let bytes = copy_commits(&fork, &base, tip, &[], Some(1 << 20), MINUTE).unwrap();
+        let bytes = copy_commits(&fork, &base, tip, &[], MINUTE, at_most(1 << 20)).unwrap();
         assert!(bytes < 500_000, "{bytes}");
         assert!(GitRepo::open(&base).unwrap().repo.find_commit(tip).is_ok());
     }

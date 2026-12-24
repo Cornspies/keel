@@ -159,7 +159,7 @@ pub fn start(core: Core) {
 }
 
 /// The error and its causes, e.g. "error sending request: dns error: ...".
-fn describe(e: &dyn std::error::Error) -> String {
+pub fn describe(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {

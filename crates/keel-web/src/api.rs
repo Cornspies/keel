@@ -2315,8 +2315,9 @@ async fn upload_asset(
     let (r, _) = writable(&caller).await?;
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
     let stream = futures_util::StreamExt::map(body.into_data_stream(), |c| c.map_err(|e| e.to_string()));
-    let room = state.core.storage_room(r.owner_id).await?;
-    let (mut tmp, size) = crate::releases::receive_upload(&state, room, Box::pin(stream))
+    let announced = crate::announced(&headers).filter(|size| *size <= state.core.config.lfs_max_bytes);
+    let room = state.core.reserve_file(r.owner_id, announced).await?;
+    let (mut tmp, size) = crate::releases::receive_upload(&state, &room, Box::pin(stream))
         .await?
         .map_err(|msg| error(StatusCode::PAYLOAD_TOO_LARGE, msg))?;
     // Receiving a large file takes a while. Meanwhile the release or the
@@ -2324,8 +2325,7 @@ async fn upload_asset(
     let caller = Caller::of(&headers, &state).await?;
     let user = caller.writer()?;
     let (r, rel) = writable(&caller).await?;
-    state.core.check_repo_storage(r.id, size).await?;
-    state.core.add_release_asset(&rel, user, &q.name, content_type, tmp.path(), size).await?;
+    state.core.add_release_asset(&rel, user, &q.name, content_type, tmp.path(), size, room).await?;
     tmp.persist();
     let rel_json = state.core.release_json(&r, &rel).await?;
     let asset = rel_json["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == q.name.trim()).cloned());

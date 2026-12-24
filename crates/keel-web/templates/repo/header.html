@@ -47,10 +47,10 @@
   {% if let Some(t) = repo.template %}<p class="muted small forked-from">generated from <a href="/{{ t }}">{{ t }}</a></p>{% endif %}
   {% if let Some(m) = repo.mirror %}
   <div class="muted small forked-from mirror-line">
-    <span>mirror of <a href="{{ m.url }}" rel="nofollow noopener noreferrer" class="mono">{{ m.url }}</a> · {{ m.status }}{% if m.failed %} · <span class="overdue">last sync failed</span>{% endif %}</span>
+    <span>mirror of <a href="{{ m.url }}" rel="nofollow noopener noreferrer" class="mono">{{ m.url }}</a> · {{ m.status }}{% if m.failed %} · <span class="overdue">last sync failed</span>{% else if m.lfs_missing > 0 %} · {{ m.lfs_missing }} Git LFS {% if m.lfs_missing == 1 %}file{% else %}files{% endif %} missing{% endif %}</span>
     {% if repo.can_write %}<form method="post" action="/{{ repo.owner }}/{{ repo.name }}/mirror/sync" class="inline"><button class="linkish">Sync now</button></form>{% endif %}
   </div>
-  {% if let Some(e) = m.error %}<p class="flash flash-error small">Last sync failed: {{ e }}</p>{% endif %}
+  {% if let Some(e) = m.error %}<p class="flash {% if m.failed %}flash-error small">Last sync failed: {% else %}flash-warn small">{% endif %}{{ e }}</p>{% endif %}
   {% endif %}
   {% if let Some(i) = repo.import %}
   {% if i.running %}

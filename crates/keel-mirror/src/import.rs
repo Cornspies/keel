@@ -1,30 +1,44 @@
 //! Imports repositories from GitHub and Gitea: the API client, and turning
 //! what it returns into what `keel_core::imports` stores.
+//!
+//! A source can have far more issues and comments than fit in memory, so
+//! they are read and stored page by page. What's needed in another order
+//! than it comes in is put aside in a file until then.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::marker::PhantomData;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures_util::StreamExt;
 use keel_core::{
-    Core, ImportService, ImportedComment, ImportedIssue, ImportedLabel, ImportedMilestone, ImportedPull, ImportedRelease,
+    Core, Import, ImportService, ImportedComment, ImportedIssue, ImportedLabel, ImportedMilestone, ImportedPull,
+    ImportedRelease, MirrorRemote, Release, Repo, User, file_bytes, sentence,
 };
-use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 
-use crate::lfs;
+use crate::json::{List, flag, number, text, time};
+use crate::{Clock, DELETED, TempFile, ask, lfs, message, read_capped, save, why};
 
-/// Items asked for per page (Gitea's usual maximum).
-const PER_PAGE: usize = 50;
-/// A runaway pagination stops here.
-const MAX_PAGES: usize = 4000;
-/// Most bytes one response of the source's API may have (a page of 50
-/// items is well under 1 MiB).
+/// The most pages read of a list.
+const MAX_PAGES: u64 = 4000;
+/// The most items on one: more than anybody is asked for.
+const MAX_ITEMS: usize = 300;
+/// Most bytes one response of the source's API may have. (A page of GitHub's
+/// takes some MiB if there are long texts on it.)
 const MAX_ANSWER: usize = 32 << 20;
-/// Most bytes of all API responses of one import together, so a source
-/// can't make keel hold more than this.
-const MAX_ANSWERS: u64 = 512 << 20;
+/// Most bytes of all API responses of one import together.
+const MAX_ANSWERS: u64 = 2 << 30;
+/// Most bytes of texts that one import stores.
+const MAX_TEXTS: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
+/// What each issue, comment or release counts as besides its text.
+const EACH: usize = 200;
 
-/// The source's API.
+// ---------------------------------------------------------------------------
+// The source's API
+// ---------------------------------------------------------------------------
+
 struct Api<'a> {
     client: &'a reqwest::Client,
     service: ImportService,
@@ -36,245 +50,576 @@ struct Api<'a> {
     read: AtomicU64,
 }
 
+/// Why the API didn't give what it was asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Trouble {
+    /// There's no such thing, or it's switched off for the repository.
+    NotThere,
+    /// This can't be read. Something else may be.
+    This(String),
+    /// Nothing can be read any more.
+    All(String),
+}
+
+struct Answer<T> {
+    content: T,
+    /// The headers that say whether a list has more pages.
+    link: Option<String>,
+    total: Option<u64>,
+}
+
+/// Where the reading of a list is.
+struct Pages<T> {
+    /// What it's called: `/issues`.
+    name: String,
+    /// The address of its pages, but for the number.
+    address: String,
+    /// The address of the next one; `None` after the last.
+    next: Option<String>,
+    /// How many pages and items have been read.
+    pages: u64,
+    items: u64,
+    of: PhantomData<fn() -> T>,
+}
+
 impl Api<'_> {
-    fn request(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
+    /// A request for `url`, which `accept`s that kind of content.
+    fn request(&self, url: &str, accept: &str) -> Result<reqwest::RequestBuilder, String> {
         let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
         lfs::check_url(&parsed, &self.outbound)?;
-        let mut req = self.client.get(parsed.clone()).header("User-Agent", "keel");
-        req = match self.service {
-            ImportService::GitHub => req.header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28"),
-            ImportService::Gitea => req.header("Accept", "application/json"),
-        };
+        let mut req = self.client.get(parsed.clone()).header("Accept", accept);
+        if self.service == ImportService::GitHub {
+            req = req.header("X-GitHub-Api-Version", "2022-11-28");
+        }
         // The token only goes to the source itself, not to URLs it sends
         // (e.g. for files).
-        let ours = reqwest::Url::parse(&self.base).is_ok_and(|base| lfs::same_origin(&base, &parsed))
-            || (self.service == ImportService::GitHub && parsed.scheme() == "https" && parsed.host_str() == Some("api.github.com"));
-        if !self.token.is_empty() && ours {
-            let auth = match self.service {
-                ImportService::GitHub => format!("Bearer {}", self.token),
-                ImportService::Gitea => format!("token {}", self.token),
+        if !self.token.is_empty() && self.is_ours(&parsed) {
+            let scheme = match self.service {
+                ImportService::GitHub => "Bearer",
+                ImportService::Gitea => "token",
             };
-            req = req.header("Authorization", auth);
+            req = req.header("Authorization", format!("{scheme} {}", self.token));
         }
         Ok(req)
     }
 
-    async fn get(&self, path: &str, page: Option<usize>) -> Result<Value, String> {
-        let mut url = format!("{}{path}", self.base);
-        if let Some(page) = page {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            url.push_str(&format!("{sep}per_page={PER_PAGE}&limit={PER_PAGE}&page={page}"));
-        }
-        let res = self.request(&url)?.send().await.map_err(|e| format!("{} didn't answer: {e}", self.service.name()))?;
-        let status = res.status();
-        let rate_limited = res.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0");
-        match status.as_u16() {
-            200..=299 => {
-                let name = self.service.name();
-                let body = crate::read_capped(res, MAX_ANSWER).await.map_err(|e| format!("{name}'s answer for {path} couldn't be read: {e}"))?;
-                let read = self.read.fetch_add(body.len() as u64, Ordering::Relaxed) + body.len() as u64;
-                if read > MAX_ANSWERS {
-                    return Err(format!(
-                        "{name} sent more than {} MiB of issues, pull requests, comments and releases, more than keel imports.",
-                        MAX_ANSWERS >> 20
-                    ));
-                }
-                serde_json::from_slice(&body).map_err(|e| format!("{name} sent something unexpected: {e}"))
+    /// Whether `url` is on the server that the API is on.
+    fn is_ours(&self, url: &reqwest::Url) -> bool {
+        reqwest::Url::parse(&self.base).is_ok_and(|base| lfs::same_origin(&base, url))
+    }
+
+    /// Reads `url`, which messages call `name`.
+    async fn get<T: DeserializeOwned + Send + 'static>(&self, url: &str, name: &str) -> Result<Answer<T>, Trouble> {
+        let service = self.service.name();
+        let accept = match self.service {
+            ImportService::GitHub => "application/vnd.github+json",
+            ImportService::Gitea => "application/json",
+        };
+        let res = self.request(url, accept).map_err(Trouble::This)?.send().await;
+        let res = res.map_err(|e| Trouble::All(format!("{service} didn't answer: {}.", why(e))))?;
+        let status = res.status().as_u16();
+        let header = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let limited = status == 429 || header("x-ratelimit-remaining").as_deref() == Some("0") || header("retry-after").is_some();
+        match status {
+            200..=299 => {}
+            401 if self.token.is_empty() => return Err(Trouble::All(format!("{service} needs an access token for this."))),
+            401 => return Err(Trouble::All("The access token was refused.".into())),
+            403 | 429 if limited => {
+                let hint = if self.token.is_empty() { ", or with an access token" } else { "" };
+                return Err(Trouble::All(format!("{service}'s rate limit was reached; try again later{hint}.")));
             }
-            401 => Err("The access token was refused.".into()),
-            403 | 429 if rate_limited || status.as_u16() == 429 => Err(format!(
-                "{}'s rate limit was reached; try again later, or with an access token.",
-                self.service.name()
-            )),
-            404 => Err(format!(
-                "{} doesn't know {path}; for a private repository, give an access token that can read it.",
-                self.service.name()
-            )),
-            code => Err(format!("{} answered {code} for {path}.", self.service.name())),
+            404 | 410 => return Err(Trouble::NotThere),
+            _ => return Err(Trouble::This(format!("{service} answered {status} for {name}."))),
+        }
+        let (link, total) = (header("link"), header("x-total-count").and_then(|n| n.parse().ok()));
+        let body = read_capped(res, MAX_ANSWER)
+            .await
+            .map_err(|e| Trouble::This(format!("{service}'s answer for {name} couldn't be read: {e}.")))?;
+        let read = self.read.fetch_add(body.len() as u64, Ordering::Relaxed) + body.len() as u64;
+        if read > MAX_ANSWERS {
+            return Err(Trouble::All(format!("{service} sent more than {} MiB, more than keel reads for an import.", MAX_ANSWERS >> 20)));
+        }
+        let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice(&body));
+        match parsed.await {
+            Ok(Ok(content)) => Ok(Answer { content, link, total }),
+            Ok(Err(e)) => {
+                let e: String = e.to_string().chars().take(200).collect();
+                Err(Trouble::This(format!("{service} sent something unexpected for {name}: {e}.")))
+            }
+            Err(e) => Err(Trouble::This(e.to_string())),
         }
     }
 
-    /// Every item of a paginated list, converted by `keep` page by page, so
-    /// a whole list of the API's (large) items is never held at once.
-    async fn all<T>(&self, path: &str, keep: impl FnMut(Value) -> Option<T>) -> Result<Vec<T>, String> {
-        let mut keep = keep;
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let items = match self.get(path, Some(page)).await? {
-                Value::Array(items) => items,
-                _ => return Err(format!("{} sent something unexpected for {path}.", self.service.name())),
-            };
-            if items.is_empty() {
-                break;
-            }
-            out.extend(items.into_iter().filter_map(&mut keep));
+    /// The list at `path` (which can have a query), to be read from its
+    /// beginning.
+    fn pages<T>(&self, path: &str) -> Pages<T> {
+        // The most that each gives.
+        let count = match self.service {
+            ImportService::GitHub => "per_page=100",
+            ImportService::Gitea => "limit=50",
+        };
+        let and = if path.contains('?') { '&' } else { '?' };
+        let address = format!("{}{path}{and}{count}", self.base);
+        Pages {
+            name: path.split('?').next().unwrap_or_default().to_owned(),
+            next: Some(format!("{address}&page=1")),
+            address,
+            pages: 0,
+            items: 0,
+            of: PhantomData,
         }
-        Ok(out)
     }
+
+    /// The next page of a list; `None` after the last.
+    async fn next<T: DeserializeOwned + Send + 'static>(&self, list: &mut Pages<T>) -> Result<Option<Vec<T>>, Trouble> {
+        let Some(url) = list.next.take() else { return Ok(None) };
+        let service = self.service.name();
+        if list.pages == MAX_PAGES {
+            return Err(Trouble::This(format!("{service} has more of {} than keel imports.", list.name)));
+        }
+        let answer = self.get::<List<T, MAX_ITEMS>>(&url, &list.name).await?;
+        let List { items, cut } = answer.content;
+        if cut {
+            return Err(Trouble::This(format!("{service} sent more of {} at once than it was asked for.", list.name)));
+        }
+        list.pages += 1;
+        list.items += items.len() as u64;
+        let linked = answer.link.as_deref().map(next_link);
+        let more = match (linked, answer.total) {
+            _ if items.is_empty() => false,
+            (Some(next), _) => next.is_some(),
+            // It leaves the header out if everything is on one page.
+            (None, _) if self.service == ImportService::GitHub => false,
+            (None, Some(total)) => list.items < total,
+            (None, None) => true,
+        };
+        if more {
+            // GitHub's long lists can only be read by its links. Those of
+            // others lead where their configuration says, which can be wrong.
+            let link = linked.flatten().filter(|_| self.service == ImportService::GitHub);
+            let link = link.filter(|url| reqwest::Url::parse(url).is_ok_and(|url| self.is_ours(&url)));
+            list.next = Some(link.map_or_else(|| format!("{}&page={}", list.address, list.pages + 1), str::to_owned));
+        }
+        Ok(Some(items))
+    }
+}
+
+/// The address of the next page in a `Link` header, such as
+/// `<https://…?page=2>; rel="next", <https://…?page=9>; rel="last"`.
+fn next_link(header: &str) -> Option<&str> {
+    let mut rest = header;
+    while let Some((_, link)) = rest.split_once('<') {
+        let (url, after) = link.split_once('>')?;
+        let about = after.split('<').next().unwrap_or_default();
+        if about.split([';', ',']).any(|p| matches!(p.trim(), r#"rel="next""# | "rel=next")) {
+            return Some(url);
+        }
+        rest = after;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
 // From the APIs' JSON (GitHub's and Gitea's are alike)
 // ---------------------------------------------------------------------------
 
-fn text(v: &Value) -> String {
-    v.as_str().unwrap_or_default().to_owned()
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Person {
+    #[serde(deserialize_with = "text")]
+    login: String,
+    #[serde(deserialize_with = "text")]
+    html_url: String,
 }
 
-/// Unix time of an RFC 3339 timestamp.
-fn time(v: &Value) -> Option<i64> {
-    let s = v.as_str()?;
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
-        .filter(|t| *t > 0)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Label {
+    #[serde(deserialize_with = "text")]
+    name: String,
+    #[serde(deserialize_with = "text")]
+    color: String,
+    #[serde(deserialize_with = "text")]
+    description: String,
 }
 
-/// A user's profile on the source.
-fn author(user: &Value, web: &str) -> String {
-    // It's shown as a link: only an http(s) URL, normalized as browsers
-    // would read it.
-    let profile = user["html_url"]
-        .as_str()
-        .and_then(|u| reqwest::Url::parse(u).ok())
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
-    match profile {
-        Some(url) => url.to_string(),
-        None => format!("{web}/{}", user["login"].as_str().filter(|l| !l.is_empty()).unwrap_or("ghost")),
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Milestone {
+    #[serde(deserialize_with = "text")]
+    title: String,
+    #[serde(deserialize_with = "text")]
+    description: String,
+    #[serde(deserialize_with = "text")]
+    state: String,
+    #[serde(deserialize_with = "time")]
+    due_on: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    created_at: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    closed_at: Option<i64>,
+}
+
+/// A label that an issue has.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Named {
+    #[serde(deserialize_with = "text")]
+    name: String,
+}
+
+/// The milestone that it has.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Titled {
+    #[serde(deserialize_with = "text")]
+    title: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Branch {
+    #[serde(rename = "ref", deserialize_with = "text")]
+    name: String,
+    #[serde(deserialize_with = "text")]
+    sha: String,
+}
+
+/// An issue or a pull request.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Conversation {
+    #[serde(deserialize_with = "number")]
+    number: Option<i64>,
+    #[serde(deserialize_with = "text")]
+    title: String,
+    #[serde(deserialize_with = "text")]
+    body: String,
+    #[serde(deserialize_with = "text")]
+    state: String,
+    user: Option<Person>,
+    #[serde(deserialize_with = "time")]
+    created_at: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    updated_at: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    closed_at: Option<i64>,
+    labels: List<Named, 100>,
+    milestone: Option<Titled>,
+    /// In the list of issues: it's a pull request.
+    pull_request: Option<IsPull>,
+    // In the list of pull requests.
+    base: Option<Branch>,
+    head: Option<Branch>,
+    #[serde(deserialize_with = "text")]
+    merge_commit_sha: String,
+    #[serde(deserialize_with = "time")]
+    merged_at: Option<i64>,
+    #[serde(deserialize_with = "flag")]
+    draft: bool,
+}
+
+/// What the list of issues says about a pull request.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct IsPull {
+    #[serde(deserialize_with = "time")]
+    merged_at: Option<i64>,
+    #[serde(deserialize_with = "flag")]
+    draft: bool,
+}
+
+/// A comment or a review.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Remark {
+    #[serde(deserialize_with = "text")]
+    issue_url: String,
+    #[serde(deserialize_with = "text")]
+    pull_request_url: String,
+    #[serde(deserialize_with = "text")]
+    body: String,
+    user: Option<Person>,
+    #[serde(deserialize_with = "time")]
+    created_at: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    updated_at: Option<i64>,
+    // Comments on lines (GitHub).
+    #[serde(deserialize_with = "text")]
+    path: String,
+    #[serde(deserialize_with = "number")]
+    line: Option<i64>,
+    #[serde(deserialize_with = "number")]
+    original_line: Option<i64>,
+    #[serde(deserialize_with = "text")]
+    diff_hunk: String,
+    // Reviews.
+    #[serde(deserialize_with = "text")]
+    state: String,
+    #[serde(deserialize_with = "time")]
+    submitted_at: Option<i64>,
+    #[serde(deserialize_with = "text")]
+    commit_id: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Published {
+    #[serde(deserialize_with = "text")]
+    tag_name: String,
+    #[serde(deserialize_with = "text")]
+    name: String,
+    #[serde(deserialize_with = "text")]
+    body: String,
+    #[serde(deserialize_with = "flag")]
+    draft: bool,
+    #[serde(deserialize_with = "flag")]
+    prerelease: bool,
+    author: Option<Person>,
+    #[serde(deserialize_with = "time")]
+    created_at: Option<i64>,
+    #[serde(deserialize_with = "time")]
+    published_at: Option<i64>,
+    assets: List<Asset, 1000>,
+}
+
+/// A release's file.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Asset {
+    #[serde(deserialize_with = "text")]
+    name: String,
+    #[serde(deserialize_with = "number")]
+    size: Option<i64>,
+    #[serde(deserialize_with = "text")]
+    content_type: String,
+    #[serde(deserialize_with = "text")]
+    url: String,
+    #[serde(deserialize_with = "text")]
+    browser_download_url: String,
+}
+
+/// The profile of `user` on the source, whose pages are at `web`. Its host
+/// is always the source's: an address elsewhere could be anybody's, also
+/// that of somebody here.
+fn author(user: Option<Person>, web: &str) -> String {
+    let user = user.unwrap_or_default();
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_owned));
+    if let Ok(profile) = reqwest::Url::parse(&user.html_url)
+        && matches!(profile.scheme(), "http" | "https")
+        && profile.host_str().is_some_and(|there| host(web).as_deref() == Some(there))
+        && (2..=200).contains(&profile.path().len())
+    {
+        return format!("{web}{}", profile.path());
+    }
+    let usual = |c: char| c.is_ascii_alphanumeric() || "-_.[]".contains(c);
+    let login = Some(user.login).filter(|l| (1..=100).contains(&l.len()) && l.chars().all(usual));
+    format!("{web}/{}", login.as_deref().unwrap_or("ghost"))
+}
+
+impl From<Label> for ImportedLabel {
+    fn from(l: Label) -> Self {
+        Self { name: l.name, color: l.color, description: l.description }
     }
 }
 
-fn label(v: &Value) -> ImportedLabel {
-    ImportedLabel { name: text(&v["name"]), color: text(&v["color"]), description: text(&v["description"]) }
-}
-
-fn milestone(v: &Value) -> ImportedMilestone {
-    ImportedMilestone {
-        title: text(&v["title"]),
-        description: text(&v["description"]),
-        due_on: time(&v["due_on"]),
-        closed: v["state"] == "closed",
-        created_at: time(&v["created_at"]).unwrap_or_default(),
-        closed_at: time(&v["closed_at"]),
-    }
-}
-
-/// An issue or pull request; `pulls` has the pull requests' details.
-fn issue(v: &Value, pulls: &HashMap<i64, Value>, web: &str) -> Option<ImportedIssue> {
-    let number = v["number"].as_i64()?;
-    let is_pull = !v["pull_request"].is_null() || pulls.contains_key(&number) && v.get("head").is_some();
-    let pull = is_pull.then(|| {
-        let p = pulls.get(&number).unwrap_or(v);
-        ImportedPull {
-            base_ref: text(&p["base"]["ref"]),
-            head_ref: text(&p["head"]["ref"]),
-            head_commit: p["head"]["sha"].as_str().map(str::to_owned),
-            merge_commit: p["merge_commit_sha"].as_str().filter(|_| !p["merged_at"].is_null()).map(str::to_owned),
-            merged_at: time(&p["merged_at"]),
-            draft: p["draft"].as_bool().unwrap_or(false),
+impl From<Milestone> for ImportedMilestone {
+    fn from(m: Milestone) -> Self {
+        Self {
+            title: m.title,
+            description: m.description,
+            due_on: m.due_on,
+            closed: m.state == "closed",
+            created_at: m.created_at.unwrap_or_default(),
+            closed_at: m.closed_at,
         }
-    });
-    let merged = pull.as_ref().is_some_and(|p| p.merged_at.is_some());
-    Some(ImportedIssue {
-        number,
-        title: text(&v["title"]),
-        body: text(&v["body"]),
-        author: author(&v["user"], web),
-        state: if merged { "merged".into() } else { text(&v["state"]) },
-        created_at: time(&v["created_at"]).unwrap_or_default(),
-        updated_at: time(&v["updated_at"]).unwrap_or_default(),
-        closed_at: time(&v["closed_at"]),
-        labels: v["labels"].as_array().map(|ls| ls.iter().map(|l| text(&l["name"])).collect()).unwrap_or_default(),
-        milestone: v["milestone"]["title"].as_str().map(str::to_owned),
-        pull,
-    })
+    }
 }
 
-/// The fields of a pull request (from the list) that [`issue`] reads: the
-/// list's entries are large, with both repositories in full.
-fn slim_pull(p: &Value) -> Value {
-    let labels: Vec<Value> = p["labels"].as_array().into_iter().flatten().map(|l| serde_json::json!({ "name": l["name"] })).collect();
-    serde_json::json!({
-        "number": p["number"], "title": p["title"], "body": p["body"], "state": p["state"],
-        "user": { "login": p["user"]["login"], "html_url": p["user"]["html_url"] },
-        "created_at": p["created_at"], "updated_at": p["updated_at"], "closed_at": p["closed_at"],
-        "merged_at": p["merged_at"], "merge_commit_sha": p["merge_commit_sha"], "draft": p["draft"],
-        "base": { "ref": p["base"]["ref"] },
-        "head": { "ref": p["head"]["ref"], "sha": p["head"]["sha"] },
-        "labels": labels,
-        "milestone": { "title": p["milestone"]["title"] },
-    })
+fn some(text: String) -> Option<String> {
+    Some(text).filter(|text| !text.is_empty())
+}
+
+impl Conversation {
+    /// `listed`: it's from the list of pull requests.
+    fn into_issue(self, listed: bool, web: &str) -> Option<ImportedIssue> {
+        let number = self.number.filter(|n| (1..=i64::from(i32::MAX)).contains(n))?;
+        let is_pull = listed || self.pull_request.is_some();
+        let pull = is_pull.then(|| {
+            let (base, head) = (self.base.unwrap_or_default(), self.head.unwrap_or_default());
+            let elsewhere = self.pull_request.unwrap_or_default();
+            let merged_at = self.merged_at.or(elsewhere.merged_at);
+            ImportedPull {
+                base_ref: base.name,
+                head_ref: head.name,
+                head_commit: some(head.sha),
+                merge_commit: merged_at.and(some(self.merge_commit_sha)),
+                merged_at,
+                draft: self.draft || elsewhere.draft,
+            }
+        });
+        let merged = pull.as_ref().is_some_and(|p| p.merged_at.is_some());
+        Some(ImportedIssue {
+            number,
+            title: self.title,
+            body: self.body,
+            author: author(self.user, web),
+            state: if merged { "merged".into() } else { self.state },
+            created_at: self.created_at.unwrap_or_default(),
+            updated_at: self.updated_at.unwrap_or_default(),
+            closed_at: self.closed_at,
+            labels: self.labels.items.into_iter().map(|l| l.name).collect(),
+            milestone: self.milestone.and_then(|m| some(m.title)),
+            pull,
+        })
+    }
 }
 
 /// The number at the end of an issue or pull request URL.
-fn number_in(url: &Value) -> Option<i64> {
-    url.as_str()?.trim_end_matches('/').rsplit('/').next()?.parse().ok()
+fn number_in(url: &str) -> Option<i64> {
+    url.trim_end_matches('/').rsplit('/').next()?.parse().ok()
 }
 
-fn comment(v: &Value, web: &str) -> Option<ImportedComment> {
-    let number = number_in(&v["issue_url"]).or_else(|| number_in(&v["pull_request_url"]))?;
-    let created_at = time(&v["created_at"]).unwrap_or_default();
-    Some(ImportedComment {
-        issue_number: number,
-        kind: "comment".into(),
-        body: text(&v["body"]),
-        author: author(&v["user"], web),
-        created_at,
-        updated_at: time(&v["updated_at"]).unwrap_or(created_at),
-        commit_id: None,
-    })
+impl Remark {
+    fn into_comment(self, web: &str) -> Option<ImportedComment> {
+        let issue_number = number_in(&self.issue_url).or_else(|| number_in(&self.pull_request_url))?;
+        let created_at = self.created_at.unwrap_or_default();
+        Some(ImportedComment {
+            issue_number,
+            kind: "comment".into(),
+            body: self.body,
+            author: author(self.user, web),
+            created_at,
+            updated_at: self.updated_at.unwrap_or(created_at),
+            commit_id: None,
+        })
+    }
+
+    /// A comment on a line of a pull request's diff (GitHub), as a comment
+    /// quoting the line.
+    fn into_line_comment(mut self, web: &str) -> Option<ImportedComment> {
+        let hunk: Vec<&str> = self.diff_hunk.lines().collect();
+        let quoted = hunk[hunk.len().saturating_sub(4)..].join("\n");
+        // Longer than any in it.
+        let mut fence = "```".to_owned();
+        while quoted.contains(&fence) {
+            fence.push('`');
+        }
+        let line = self.line.or(self.original_line).map(|n| format!(" line {n}")).unwrap_or_default();
+        self.body = format!("**`{}`**{line}:\n\n{fence}diff\n{quoted}\n{fence}\n\n{}", self.path, self.body);
+        self.into_comment(web)
+    }
+
+    /// A review of pull request `number`, unless it's empty or unfinished.
+    fn into_review(self, number: i64, web: &str) -> Option<ImportedComment> {
+        let kind = match self.state.as_str() {
+            "APPROVED" => "approved",
+            "CHANGES_REQUESTED" | "REQUEST_CHANGES" => "changes_requested",
+            "COMMENTED" | "COMMENT" if !self.body.trim().is_empty() => "comment",
+            _ => return None,
+        };
+        let at = self.submitted_at.unwrap_or_default();
+        Some(ImportedComment {
+            issue_number: number,
+            kind: kind.into(),
+            body: self.body,
+            author: author(self.user, web),
+            created_at: at,
+            updated_at: at,
+            commit_id: some(self.commit_id),
+        })
+    }
 }
 
-/// A comment on a line of a pull request's diff (GitHub), as a comment
-/// quoting the line.
-fn line_comment(v: &Value, web: &str) -> Option<ImportedComment> {
-    let mut c = comment(&serde_json::json!({
-        "pull_request_url": v["pull_request_url"],
-        "created_at": v["created_at"],
-        "updated_at": v["updated_at"],
-        "user": v["user"],
-    }), web)?;
-    let hunk: Vec<&str> = v["diff_hunk"].as_str().unwrap_or_default().lines().collect();
-    let context = hunk[hunk.len().saturating_sub(4)..].join("\n");
-    let line = v["line"].as_i64().or_else(|| v["original_line"].as_i64());
-    let place = match line {
-        Some(n) => format!("**`{}`** line {n}:", text(&v["path"])),
-        None => format!("**`{}`**:", text(&v["path"])),
-    };
-    c.body = format!("{place}\n\n```diff\n{context}\n```\n\n{}", text(&v["body"]));
-    Some(c)
+impl Published {
+    fn into_release(self, web: &str) -> (ImportedRelease, Vec<Asset>) {
+        let release = ImportedRelease {
+            tag: self.tag_name,
+            title: self.name,
+            notes: self.body,
+            draft: self.draft,
+            prerelease: self.prerelease,
+            author: author(self.author, web),
+            created_at: self.created_at.unwrap_or_default(),
+            published_at: self.published_at,
+        };
+        (release, self.assets.items)
+    }
 }
 
-/// A review, unless it's empty or unfinished.
-fn review(v: &Value, number: i64, web: &str) -> Option<ImportedComment> {
-    let kind = match v["state"].as_str()? {
-        "APPROVED" => "approved",
-        "CHANGES_REQUESTED" | "REQUEST_CHANGES" => "changes_requested",
-        "COMMENTED" | "COMMENT" if !text(&v["body"]).trim().is_empty() => "comment",
-        _ => return None,
-    };
-    let at = time(&v["submitted_at"]).unwrap_or_default();
-    Some(ImportedComment {
-        issue_number: number,
-        kind: kind.into(),
-        body: text(&v["body"]),
-        author: author(&v["user"], web),
-        created_at: at,
-        updated_at: at,
-        commit_id: v["commit_id"].as_str().map(str::to_owned),
-    })
+// ---------------------------------------------------------------------------
+// Things put aside
+// ---------------------------------------------------------------------------
+
+/// Things in a file, which are taken out in another order than they were put
+/// in.
+struct Aside<T> {
+    file: Arc<std::fs::File>,
+    /// Where each one is: what they are ordered by, the offset, the length.
+    places: Vec<(i64, u64, usize)>,
+    end: u64,
+    /// How many were taken out.
+    taken: usize,
+    of: PhantomData<fn(T) -> T>,
 }
 
-fn release(v: &Value, web: &str) -> ImportedRelease {
-    ImportedRelease {
-        tag: text(&v["tag_name"]),
-        title: text(&v["name"]),
-        notes: text(&v["body"]),
-        draft: v["draft"].as_bool().unwrap_or(false),
-        prerelease: v["prerelease"].as_bool().unwrap_or(false),
-        author: author(&v["author"], web),
-        created_at: time(&v["created_at"]).unwrap_or_default(),
-        published_at: time(&v["published_at"]),
+impl<T: Serialize + DeserializeOwned + Send + 'static> Aside<T> {
+    async fn new(core: &Core) -> std::io::Result<Self> {
+        // (Without its name, the file stays as long as it's open.)
+        let (_, file) = TempFile::create(&core.lfs_tmp_dir(), "import").await?;
+        Ok(Self { file: Arc::new(file.into_std().await), places: Vec::new(), end: 0, taken: 0, of: PhantomData })
+    }
+
+    /// Puts things in, each with what they are ordered by.
+    async fn put(&mut self, things: Vec<(i64, T)>) -> std::io::Result<()> {
+        let (file, start) = (self.file.clone(), self.end);
+        let write = move || -> std::io::Result<_> {
+            let (mut bytes, mut places) = (Vec::new(), Vec::new());
+            for (key, thing) in &things {
+                let from = bytes.len();
+                serde_json::to_writer(&mut bytes, thing)?;
+                places.push((*key, start + from as u64, bytes.len() - from));
+            }
+            file.write_all_at(&bytes, start)?;
+            Ok((places, bytes.len() as u64))
+        };
+        let (mut places, bytes) = tokio::task::spawn_blocking(write).await??;
+        self.places.append(&mut places);
+        self.end += bytes;
+        Ok(())
+    }
+
+    /// Puts them in order (equal ones in that in which they were put in), for
+    /// [`take`](Self::take).
+    async fn in_order(mut self) -> std::io::Result<Self> {
+        let sort = move || {
+            self.places.sort_by_key(|(key, ..)| *key);
+            self
+        };
+        Ok(tokio::task::spawn_blocking(sort).await?)
+    }
+
+    /// Takes out some more of them; none after the last.
+    async fn take(&mut self) -> std::io::Result<Vec<T>> {
+        let (mut some, mut bytes) = (Vec::new(), 0);
+        for place in &self.places[self.taken..] {
+            bytes += place.2;
+            if some.len() == 100 || (bytes > 4 << 20 && !some.is_empty()) {
+                break;
+            }
+            some.push(*place);
+        }
+        self.taken += some.len();
+        let file = self.file.clone();
+        let read = move || -> std::io::Result<Vec<T>> {
+            let read_one = |(_, offset, length): (i64, u64, usize)| {
+                let mut bytes = vec![0; length];
+                file.read_exact_at(&mut bytes, offset)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            };
+            some.into_iter().map(read_one).collect()
+        };
+        tokio::task::spawn_blocking(read).await?
     }
 }
 
@@ -282,291 +627,433 @@ fn release(v: &Value, web: &str) -> ImportedRelease {
 // The import
 // ---------------------------------------------------------------------------
 
-fn message(e: keel_core::Error) -> String {
-    match e {
-        keel_core::Error::Invalid(m) => m,
-        e => e.to_string(),
-    }
-}
-
 /// Runs the import into `repo_id`, recording how it went.
-pub async fn run(core: &Core, client: &reqwest::Client, repo_id: i64) {
-    let outcome = import(core, client, repo_id).await;
-    let error = match &outcome {
-        Ok(warnings) if warnings.is_empty() => None,
-        Ok(warnings) => Some(format!("Imported, but: {}", warnings.join(" "))),
-        Err(e) => Some(e.clone()),
-    };
+pub(crate) async fn run(core: &Core, client: &reqwest::Client, repo_id: i64) {
+    let error = import(core, client, repo_id, Clock::start()).await;
     if let Err(e) = core.finish_import(repo_id, error.as_deref()).await {
         tracing::warn!(repo = repo_id, "recording an import: {e}");
     }
 }
 
-/// Imports; returns problems that didn't stop it.
-async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<Vec<String>, String> {
-    // Fails, which ends the import, once the repository is deleted.
-    let progress = |p: String| async move {
-        match core.set_import_progress(repo_id, &p).await {
-            Err(e @ keel_core::Error::Invalid(_)) => Err(message(e)),
+/// Imports what was asked for. Returns what went wrong, if something did.
+async fn import(core: &Core, client: &reqwest::Client, repo_id: i64, clock: Clock) -> Option<String> {
+    match Importing::start(core, client, repo_id, clock).await {
+        Ok(importing) => importing.run().await,
+        Err(Stopped(why)) => Some(why),
+    }
+}
+
+/// Why an import ended before it had everything.
+struct Stopped(String);
+
+impl From<keel_core::Error> for Stopped {
+    fn from(e: keel_core::Error) -> Self {
+        Self(message(e))
+    }
+}
+
+impl From<std::io::Error> for Stopped {
+    fn from(e: std::io::Error) -> Self {
+        Self(message(keel_core::Error::Internal(e.into())))
+    }
+}
+
+/// Problems that don't end the import.
+#[derive(Default)]
+struct Problems {
+    first: Vec<String>,
+    others: usize,
+}
+
+impl Problems {
+    fn note(&mut self, problem: String) {
+        if self.first.len() < 10 {
+            self.first.push(problem);
+        } else {
+            self.others += 1;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = self.first.join(" ");
+        if self.others > 0 {
+            text.push_str(&format!(" And {} more like that.", self.others));
+        }
+        text
+    }
+}
+
+/// An import under way.
+struct Importing<'a> {
+    core: &'a Core,
+    api: Api<'a>,
+    import: Import,
+    repo: Repo,
+    /// Where git finds the repository.
+    remote: MirrorRemote,
+    /// Where the source's pages are: `https://github.com`.
+    web: String,
+    clock: Clock,
+    /// What it's doing.
+    doing: String,
+    problems: Problems,
+    /// What has been kept, in bytes.
+    kept: usize,
+}
+
+impl<'a> Importing<'a> {
+    async fn start(core: &'a Core, client: &'a reqwest::Client, repo_id: i64, clock: Clock) -> Result<Self, Stopped> {
+        let import = core.import(repo_id).await?.ok_or_else(|| Stopped(DELETED.into()))?;
+        let repo = core.repo_by_id(repo_id).await?.ok_or_else(|| Stopped(DELETED.into()))?;
+        let source = keel_core::import_source(&import.url)?;
+        let api = Api {
+            client,
+            service: source.service,
+            base: source.api_url,
+            token: core.import_token(repo_id).await?,
+            outbound: core.config.outbound(),
+            read: AtomicU64::new(0),
+        };
+        Ok(Self {
+            core,
+            api,
+            import,
+            repo,
+            remote: core.import_remote(repo_id, &source.git_url).await?,
+            web: source.url.split('/').take(3).collect::<Vec<_>>().join("/"),
+            clock,
+            doing: String::new(),
+            problems: Problems::default(),
+            kept: 0,
+        })
+    }
+
+    async fn run(mut self) -> Option<String> {
+        let wanted = match self.git().await {
+            Ok(wanted) => wanted,
+            Err(Stopped(why)) => return Some(why),
+        };
+        let done = self.everything_else(&wanted).await;
+        let problems = self.problems.text();
+        match done {
+            Err(Stopped(why)) if why == DELETED => Some(why),
+            Err(Stopped(why)) => Some(format!("{why} What had arrived by then was kept. {problems}").trim_end().to_owned()),
+            Ok(()) if problems.is_empty() => None,
+            Ok(()) => Some(format!("Imported, but: {problems}")),
+        }
+    }
+
+    /// Says what comes next. An error once the repository is deleted.
+    async fn progress(&mut self, doing: String) -> Result<(), Stopped> {
+        self.doing = doing;
+        match self.core.set_import_progress(self.repo.id, &self.doing).await {
+            Err(e @ keel_core::Error::Invalid(_)) => Err(e.into()),
             Err(e) => {
-                tracing::warn!(repo = repo_id, "import progress: {e}");
+                tracing::warn!(repo = self.repo.id, "import progress: {e}");
                 Ok(())
             }
             Ok(()) => Ok(()),
         }
-    };
-    let import = core.import(repo_id).await.map_err(message)?.ok_or("The import is gone.")?;
-    let repo = core.repo_by_id(repo_id).await.map_err(message)?.ok_or("The repository is gone.")?;
-    let source = keel_core::import_source(&import.url).map_err(message)?;
-    let web = source.url.split('/').take(3).collect::<Vec<_>>().join("/");
-    let remote = core.import_remote(repo_id, &source.git_url).await.map_err(message)?;
-    let mut warnings = Vec::new();
-
-    progress("Fetching the git repository".into()).await?;
-    let wanted = core.import_git(repo_id, &remote).await.map_err(|e| format!("Fetching the repository failed: {}", message(e)))?;
-    if !wanted.is_empty() {
-        progress(format!("Downloading {} Git LFS files", wanted.len())).await?;
-        let (missing, problem) = lfs::download(core, client, repo_id, &remote, &wanted).await;
-        if let Some(p) = problem {
-            warnings.push(format!("{} Git LFS files couldn't be downloaded ({p}).", missing.len()));
-        }
-    }
-    if import.with_wiki {
-        progress("Fetching the wiki".into()).await?;
-        if let Err(e) = core.import_wiki(&repo, &remote).await {
-            warnings.push(format!("The wiki couldn't be imported: {}.", message(e)));
-        }
     }
 
-    let api = Api {
-        client,
-        service: source.service,
-        base: source.api_url.clone(),
-        token: core.import_token(repo_id).await.map_err(message)?,
-        outbound: core.config.outbound(),
-        read: AtomicU64::new(0),
-    };
-    if import.with_issues {
-        progress("Labels and milestones".into()).await?;
-        let labels: Vec<ImportedLabel> = api.all("/labels", |v| Some(label(&v))).await?;
-        core.import_labels(repo_id, &labels).await.map_err(message)?;
-        for m in api.all("/milestones?state=all", |v| Some(milestone(&v))).await? {
-            core.import_milestone(repo_id, &m).await.map_err(message)?;
+    fn in_time(&self) -> Result<(), Stopped> {
+        if !self.clock.is_up() {
+            return Ok(());
         }
+        Err(Stopped(format!("The import took too long, so it was stopped at “{}”.", self.doing)))
+    }
 
-        progress("Pull requests".into()).await?;
-        let pulls: HashMap<i64, Value> =
-            api.all("/pulls?state=all", |p| Some((p["number"].as_i64()?, slim_pull(&p)))).await?.into_iter().collect();
-        progress("Issues".into()).await?;
-        let mut issues: Vec<ImportedIssue> =
-            api.all("/issues?state=all&sort=created&direction=asc", |v| issue(&v, &pulls, &web)).await?;
-        // Pull requests that the issue list left out.
-        let listed: HashSet<i64> = issues.iter().map(|i| i.number).collect();
-        issues.extend(pulls.iter().filter(|(n, _)| !listed.contains(n)).filter_map(|(_, p)| issue(p, &pulls, &web)));
-        let total = issues.len();
-        for (n, i) in issues.iter().enumerate() {
-            if n % 50 == 0 {
-                progress(format!("Issues and pull requests: {n} of {total}")).await?;
-            }
-            core.import_issue(repo_id, i).await.map_err(message)?;
+    /// Counts texts that are kept.
+    fn keep(&mut self, texts: &[&str]) -> Result<(), Stopped> {
+        self.kept += EACH + texts.iter().map(|t| t.len()).sum::<usize>();
+        if self.kept <= MAX_TEXTS {
+            return Ok(());
         }
+        let source = self.api.service.name();
+        Err(Stopped(format!("{source} has more than {} MiB of texts, more than keel imports.", MAX_TEXTS >> 20)))
+    }
 
-        progress("Comments".into()).await?;
-        let mut comments: Vec<ImportedComment> = api.all("/issues/comments", |c| comment(&c, &web)).await?;
-        let mut numbers: Vec<i64> = pulls.keys().copied().collect();
-        numbers.sort_unstable();
-        for (n, number) in numbers.iter().enumerate() {
-            if n % 20 == 0 {
-                progress(format!("Reviews: {n} of {} pull requests", numbers.len())).await?;
+    /// The next page of a list. If it can't be read, that's noted, and the
+    /// list ends.
+    async fn next<T: DeserializeOwned + Send + 'static>(&mut self, list: &mut Pages<T>) -> Result<Option<Vec<T>>, Stopped> {
+        if list.next.is_some() {
+            self.in_time()?;
+        }
+        match self.api.next(list).await {
+            Ok(items) => Ok(items),
+            Err(Trouble::NotThere) => Ok(None),
+            Err(Trouble::This(why)) => {
+                self.problems.note(why);
+                Ok(None)
             }
-            match api.all(&format!("/pulls/{number}/reviews"), |r| review(&r, *number, &web)).await {
-                Ok(reviews) => comments.extend(reviews),
-                Err(e) => {
-                    warnings.push(format!("Reviews of #{number} couldn't be read: {e}"));
-                    break;
+            Err(Trouble::All(why)) => Err(Stopped(why)),
+        }
+    }
+
+    /// Fetches the commits, and the wiki. Returns the Git LFS files that the
+    /// commits need.
+    async fn git(&mut self) -> Result<Vec<(String, u64)>, Stopped> {
+        self.progress("Fetching the git repository".into()).await?;
+        let wanted = self.core.import_git(self.repo.id, &self.remote, self.import.with_issues).await;
+        let wanted = wanted.map_err(|e| Stopped(format!("Fetching the repository failed: {}", message(e))))?;
+        if self.import.with_wiki {
+            self.progress("Fetching the wiki".into()).await?;
+            if let Err(e) = self.core.import_wiki(&self.repo, &self.remote).await {
+                self.problems.note(format!("The wiki couldn't be imported: {}.", message(e).trim_end_matches('.')));
+            }
+        }
+        Ok(wanted)
+    }
+
+    /// What was asked for besides the commits, which need the Git LFS files
+    /// `wanted`.
+    async fn everything_else(&mut self, wanted: &[(String, u64)]) -> Result<(), Stopped> {
+        let (issues, releases) = (self.import.with_issues, self.import.with_releases);
+        let (mut comments, mut published) = (Aside::new(self.core).await?, Aside::new(self.core).await?);
+        let read = if issues || releases { self.read(&mut comments, &mut published).await } else { Ok(()) };
+        // Whatever ended that, what has come is kept.
+        if issues {
+            self.store_comments(comments).await?;
+        }
+        let large_files = self.large_files(wanted).await;
+        if releases {
+            self.store_releases(published, read.is_ok()).await?;
+        }
+        read.and(large_files)
+    }
+
+    async fn large_files(&mut self, wanted: &[(String, u64)]) -> Result<(), Stopped> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        self.progress(format!("Downloading {} Git LFS files", wanted.len())).await?;
+        let got = lfs::download(self.core, self.api.client, self.repo.id, &self.remote, wanted, &self.clock).await;
+        if let Some(problem) = got.problem {
+            self.problems.note(sentence(problem.trim_end_matches('.')));
+        }
+        if got.unfinished { self.in_time() } else { Ok(()) }
+    }
+
+    /// Reads the source's lists. Issues and pull requests are stored right
+    /// away, and the others put aside.
+    async fn read(
+        &mut self,
+        comments: &mut Aside<ImportedComment>,
+        published: &mut Aside<(ImportedRelease, Vec<Asset>)>,
+    ) -> Result<(), Stopped> {
+        self.in_time()?;
+        // If it's not there, nothing in it would be.
+        match self.api.get::<IgnoredAny>(&self.api.base, "the repository").await {
+            Ok(_) => {}
+            Err(Trouble::NotThere) => {
+                let source = self.api.service.name();
+                return Err(Stopped(format!(
+                    "{source} doesn't know the repository; if it's private, give an access token that can read it."
+                )));
+            }
+            Err(Trouble::This(why) | Trouble::All(why)) => return Err(Stopped(why)),
+        }
+        let mut pulls = Vec::new();
+        if self.import.with_issues {
+            self.labels_and_milestones().await?;
+            pulls = self.issues().await?;
+            self.progress("Comments".into()).await?;
+            self.comments("/issues/comments", comments, Remark::into_comment).await?;
+            if self.api.service == ImportService::GitHub {
+                self.comments("/pulls/comments", comments, Remark::into_line_comment).await?;
+            }
+        }
+        if self.import.with_releases {
+            self.progress("Releases".into()).await?;
+            let mut list = self.api.pages::<Published>("/releases");
+            // The newest come first.
+            let mut place = 0;
+            while let Some(page) = self.next(&mut list).await? {
+                let mut releases = Vec::new();
+                for item in page {
+                    let (release, files) = item.into_release(&self.web);
+                    self.keep(&[&release.title, &release.notes])?;
+                    for file in &files {
+                        self.keep(&[&file.name, &file.url, &file.browser_download_url])?;
+                    }
+                    place -= 1;
+                    releases.push((place, (release, files)));
                 }
+                published.put(releases).await?;
             }
         }
-        if source.service == ImportService::GitHub {
-            match api.all("/pulls/comments", |c| line_comment(&c, &web)).await {
-                Ok(lines) => comments.extend(lines),
-                Err(e) => warnings.push(format!("Comments on lines of pull requests couldn't be read: {e}")),
+        // Last, as each pull request takes a request, and there may not be
+        // as many left.
+        for (n, number) in pulls.iter().enumerate() {
+            if n % 20 == 0 {
+                self.progress(format!("Reviews: {n} of {} pull requests", pulls.len())).await?;
             }
+            self.comments(&format!("/pulls/{number}/reviews"), comments, |r, web| r.into_review(*number, web)).await?;
         }
-        // In the order they were written, which is how they're shown.
-        comments.sort_by_key(|c| c.created_at);
-        for c in &comments {
-            core.import_comment(repo_id, c).await.map_err(message)?;
-        }
-        core.finish_imported_pulls(repo_id).await.map_err(message)?;
+        Ok(())
     }
 
-    if import.with_releases {
-        progress("Releases".into()).await?;
-        let uploader = match import.created_by {
-            Some(id) => core.user_by_id(id).await.map_err(message)?,
+    async fn labels_and_milestones(&mut self) -> Result<(), Stopped> {
+        self.progress("Labels and milestones".into()).await?;
+        let mut list = self.api.pages::<Label>("/labels");
+        while let Some(page) = self.next(&mut list).await? {
+            let labels: Vec<ImportedLabel> = page.into_iter().map(Into::into).collect();
+            if !self.core.import_labels(self.repo.id, &labels).await? {
+                self.problems.note("There are more labels than a repository can have here.".into());
+                break;
+            }
+        }
+        let mut list = self.api.pages::<Milestone>("/milestones?state=all");
+        while let Some(page) = self.next(&mut list).await? {
+            let milestones: Vec<ImportedMilestone> = page.into_iter().map(Into::into).collect();
+            if !self.core.import_milestones(self.repo.id, &milestones).await? {
+                self.problems.note("There are more milestones than a repository can have here.".into());
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Imports pull requests, then issues. Returns the numbers of the pull
+    /// requests.
+    async fn issues(&mut self) -> Result<Vec<i64>, Stopped> {
+        self.progress("Pull requests".into()).await?;
+        // The oldest first, so that new ones don't move the others from one
+        // page to the next meanwhile.
+        let (oldest_pulls, oldest_issues) = match self.api.service {
+            ImportService::GitHub => ("/pulls?state=all&sort=created&direction=asc", "/issues?state=all&sort=created&direction=asc"),
+            ImportService::Gitea => ("/pulls?state=all&sort=oldest", "/issues?state=all&type=issues"),
+        };
+        let mut pulls = HashSet::new();
+        for (path, are_pulls) in [(oldest_pulls, true), (oldest_issues, false)] {
+            let mut list = self.api.pages::<Conversation>(path);
+            while let Some(page) = self.next(&mut list).await? {
+                for item in page {
+                    let Some(issue) = item.into_issue(are_pulls, &self.web) else { continue };
+                    // GitHub's list of issues has the pull requests, too.
+                    if !are_pulls && pulls.contains(&issue.number) {
+                        continue;
+                    }
+                    self.keep(&[&issue.title, &issue.body])?;
+                    self.core.import_issue(self.repo.id, &issue).await?;
+                    if issue.pull.is_some() {
+                        pulls.insert(issue.number);
+                    }
+                }
+                let what = if are_pulls { "Pull requests" } else { "Issues" };
+                self.progress(format!("{what}: {}", list.items)).await?;
+            }
+        }
+        let mut pulls: Vec<i64> = pulls.into_iter().collect();
+        pulls.sort_unstable();
+        Ok(pulls)
+    }
+
+    /// Puts the comments in the list at `path` aside.
+    async fn comments(
+        &mut self,
+        path: &str,
+        aside: &mut Aside<ImportedComment>,
+        convert: impl Fn(Remark, &str) -> Option<ImportedComment>,
+    ) -> Result<(), Stopped> {
+        let mut list = self.api.pages::<Remark>(path);
+        while let Some(page) = self.next(&mut list).await? {
+            let comments: Vec<_> =
+                page.into_iter().filter_map(|c| convert(c, &self.web)).map(|c| (c.created_at, c)).collect();
+            for (_, comment) in &comments {
+                self.keep(&[&comment.body])?;
+            }
+            aside.put(comments).await?;
+        }
+        Ok(())
+    }
+
+    /// Stores comments in the order they were written in, which is how
+    /// they're shown.
+    async fn store_comments(&mut self, aside: Aside<ImportedComment>) -> Result<(), Stopped> {
+        let mut aside = aside.in_order().await?;
+        for part in 0.. {
+            if part % 10 == 0 {
+                self.progress(format!("Storing comments: {} of {}", aside.taken, aside.places.len())).await?;
+            }
+            let comments = aside.take().await?;
+            if comments.is_empty() {
+                break;
+            }
+            self.core.import_comments(self.repo.id, &comments).await?;
+        }
+        self.core.finish_imported_pulls(self.repo.id).await?;
+        Ok(())
+    }
+
+    /// Stores releases, and if `files`, downloads what belongs to them.
+    async fn store_releases(&mut self, aside: Aside<(ImportedRelease, Vec<Asset>)>, files: bool) -> Result<(), Stopped> {
+        self.progress("Releases".into()).await?;
+        let mut aside = aside.in_order().await?;
+        let uploader = match self.import.created_by.filter(|_| files) {
+            Some(id) => self.core.user_by_id(id).await?,
             None => None,
         };
-        let mut releases = api.all("/releases", Some).await?;
-        releases.reverse(); // oldest first
-        for v in &releases {
-            let Some(r) = core.import_release(repo_id, &release(v, &web)).await.map_err(message)? else { continue };
-            let (Some(uploader), Some(assets)) = (&uploader, v["assets"].as_array()) else { continue };
-            for a in assets {
-                let name = text(&a["name"]);
-                progress(format!("Release {}: {name}", r.tag)).await?;
-                if let Err(e) = asset(core, &api, &r, uploader, a).await {
-                    warnings.push(format!("{} of {} couldn't be downloaded: {e}", name, r.tag));
+        let mut ended = Ok(());
+        loop {
+            let releases = aside.take().await?;
+            if releases.is_empty() {
+                return ended;
+            }
+            for (release, assets) in releases {
+                let Some(release) = self.core.import_release(self.repo.id, &release).await? else { continue };
+                let Some(uploader) = &uploader else { continue };
+                for asset in &assets {
+                    // The releases themselves are quick to store.
+                    if ended.is_ok() {
+                        self.progress(format!("Release {}: {}", release.tag, asset.name)).await?;
+                        ended = self.in_time();
+                    }
+                    if ended.is_ok()
+                        && let Err(e) = self.download(&release, uploader, asset).await
+                    {
+                        let name: String = asset.name.chars().take(100).collect();
+                        self.problems.note(format!("{name} of {} couldn't be downloaded: {}.", release.tag, e.trim_end_matches('.')));
+                    }
                 }
             }
         }
     }
-    Ok(warnings)
-}
 
-/// Downloads a release file and attaches it.
-async fn asset(core: &Core, api: &Api<'_>, release: &keel_core::Release, uploader: &keel_core::User, a: &Value) -> Result<(), String> {
-    let max = core.config.lfs_max_bytes;
-    if let Some(size) = a["size"].as_u64() {
-        if size > max {
-            return Err("it's bigger than this server allows".into());
+    /// Downloads a release's file and attaches it.
+    async fn download(&self, release: &Release, uploader: &User, asset: &Asset) -> Result<(), String> {
+        let max = self.core.config.lfs_max_bytes;
+        let size = asset.size.and_then(|size| u64::try_from(size).ok());
+        let too_big = || "it's bigger than this server allows".to_owned();
+        if size.is_some_and(|size| size > max) {
+            return Err(too_big());
         }
-        core.check_repo_storage(release.repo_id, size).await.map_err(message)?;
-    }
-    // GitHub serves private repositories' files through the API.
-    let (url, binary) = match (api.service, a["url"].as_str()) {
-        (ImportService::GitHub, Some(u)) => (u.to_owned(), true),
-        _ => (text(&a["browser_download_url"]), false),
-    };
-    let mut req = api.request(&url)?;
-    if binary {
-        req = req.header("Accept", "application/octet-stream");
-    }
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("the server answered {}", res.status().as_u16()));
-    }
-    let dir = core.config.data_dir.join("releases");
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-    let tmp_guard = crate::TempFile::new(dir.join(format!("upload-import-{}-{}", release.id, a["id"].as_i64().unwrap_or_default())));
-    let tmp = tmp_guard.path().to_path_buf();
-    let written: Result<u64, String> = async {
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-        let mut size = 0u64;
-        let mut stream = res.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            size += chunk.len() as u64;
-            if size > max {
-                return Err("it's bigger than this server allows".into());
+        let owner = self.core.owner_of(release.repo_id).await.map_err(message)?;
+        let room = self.core.reserve_file(owner, size).await.map_err(message)?;
+        // GitHub gives a private repository's files to those with a token,
+        // through the API, where there's a limit on requests. The others
+        // have no need for that.
+        let url = if self.api.service == ImportService::GitHub && !self.api.token.is_empty() && !asset.url.is_empty() {
+            &asset.url
+        } else {
+            &asset.browser_download_url
+        };
+        let res = ask(self.api.request(url, "application/octet-stream")?, size.unwrap_or(max)).await?;
+        let releases = self.core.config.data_dir.join("releases");
+        let (tmp, mut file) = TempFile::create(&releases, "upload-import").await.map_err(|e| e.to_string())?;
+        let size = save(res, &mut file, |_, so_far| {
+            if so_far > max {
+                return Err(too_big());
             }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        }
-        file.sync_all().await.map_err(|e| e.to_string())?;
-        Ok(size)
+            room.hold(file_bytes(so_far)).map_err(|most| format!("it's larger than the {} MiB of storage left", most >> 20))
+        })
+        .await?;
+        let added = self.core.add_release_asset(release, uploader, &asset.name, &asset.content_type, &tmp.0, size, room).await;
+        added.map_err(message)?;
+        self.clock.stored(size);
+        Ok(())
     }
-    .await;
-    let result = match written {
-        Ok(size) => {
-            let content_type = a["content_type"].as_str().unwrap_or("application/octet-stream");
-            core.add_release_asset(release, uploader, &text(&a["name"]), content_type, &tmp, size).await.map(|_| ()).map_err(message)
-        }
-        Err(e) => Err(e),
-    };
-    let _ = tokio::fs::remove_file(&tmp).await;
-    result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    const WEB: &str = "https://github.com";
-
-    #[test]
-    fn token_only_to_the_source() {
-        let client = reqwest::Client::new();
-        let api = |service, base: &str| Api {
-            client: &client,
-            service,
-            base: base.into(),
-            token: "t0ken".into(),
-            outbound: Default::default(),
-            read: AtomicU64::new(0),
-        };
-        let auth = |api: &Api, url: &str| api.request(url).unwrap().build().unwrap().headers().contains_key("Authorization");
-        let gitea = api(ImportService::Gitea, "https://gitea.example/api/v1/repos/octo/engine");
-        assert!(auth(&gitea, "https://gitea.example/api/v1/repos/octo/engine/issues"));
-        assert!(auth(&gitea, "https://gitea.example/attachments/1"));
-        assert!(!auth(&gitea, "https://evil.example/attachments/1"));
-        assert!(!auth(&gitea, "http://gitea.example/attachments/1"));
-        let github = api(ImportService::GitHub, "https://api.github.com/repos/octo/engine");
-        assert!(auth(&github, "https://api.github.com/repos/octo/engine/releases/assets/1"));
-        assert!(!auth(&github, "https://objects.example/x"));
-    }
-
-    #[test]
-    fn github_json() {
-        let pr = json!({
-            "number": 5, "title": "Speed up", "body": null, "state": "closed",
-            "user": { "login": "octocat", "html_url": "https://github.com/octocat" },
-            "created_at": "2024-01-02T03:04:05Z", "updated_at": "2024-01-03T00:00:00Z", "closed_at": "2024-01-03T00:00:00Z",
-            "merged_at": "2024-01-03T00:00:00Z", "merge_commit_sha": "abc",
-            "base": { "ref": "main" }, "head": { "ref": "fast", "sha": "def" },
-            "labels": [{ "name": "perf" }], "milestone": { "title": "v1" },
-        });
-        let as_issue = json!({
-            "number": 5, "title": "Speed up", "body": null, "state": "closed", "pull_request": {},
-            "user": pr["user"], "created_at": pr["created_at"], "updated_at": pr["updated_at"], "closed_at": pr["closed_at"],
-            "labels": pr["labels"], "milestone": pr["milestone"],
-        });
-        // Keeping only those fields of the pull request gives the same result.
-        let full = issue(&as_issue, &HashMap::from([(5, pr.clone())]), WEB).unwrap();
-        let pulls = HashMap::from([(5, slim_pull(&pr))]);
-        let i = issue(&as_issue, &pulls, WEB).unwrap();
-        assert_eq!(i, full);
-        let unlisted = issue(&pulls[&5], &pulls, WEB).unwrap();
-        assert_eq!((unlisted.labels.clone(), unlisted.milestone.clone()), (vec!["perf".to_owned()], Some("v1".into())));
-        assert!(unlisted.pull.is_some());
-        assert_eq!((i.state.as_str(), i.created_at, i.body.as_str()), ("merged", 1704164645, ""));
-        assert_eq!(i.author, "https://github.com/octocat");
-        let p = i.pull.unwrap();
-        assert_eq!((p.base_ref.as_str(), p.head_ref.as_str(), p.merge_commit.as_deref()), ("main", "fast", Some("abc")));
-        assert_eq!((i.labels, i.milestone), (vec!["perf".to_owned()], Some("v1".into())));
-
-        let plain = json!({ "number": 6, "title": "Bug", "state": "open", "user": null, "created_at": "2024-01-04T00:00:00+02:00" });
-        let i = issue(&plain, &HashMap::new(), WEB).unwrap();
-        assert!(i.pull.is_none());
-        assert_eq!((i.author.as_str(), i.created_at), ("https://github.com/ghost", 1704319200));
-
-        let c = comment(&json!({ "issue_url": "https://api.github.com/repos/a/b/issues/6", "body": "Me too",
-            "user": { "login": "hubot" }, "created_at": "2024-01-05T00:00:00Z" }), WEB).unwrap();
-        assert_eq!((c.issue_number, c.author.as_str()), (6, "https://github.com/hubot"));
-        let r = review(&json!({ "state": "APPROVED", "body": "", "user": { "login": "a" }, "commit_id": "def",
-            "submitted_at": "2024-01-05T00:00:00Z" }), 5, WEB).unwrap();
-        assert_eq!((r.kind.as_str(), r.commit_id.as_deref()), ("approved", Some("def")));
-        assert!(review(&json!({ "state": "COMMENTED", "body": "" }), 5, WEB).is_none());
-        assert!(review(&json!({ "state": "PENDING", "body": "x" }), 5, WEB).is_none());
-        let l = line_comment(&json!({ "pull_request_url": "https://api.github.com/repos/a/b/pulls/5", "path": "src/a.rs",
-            "line": 3, "diff_hunk": "@@ -1,3 +1,3 @@\n a\n-b\n+c", "body": "Why?", "user": { "login": "a" },
-            "created_at": "2024-01-05T00:00:00Z" }), WEB).unwrap();
-        assert_eq!(l.issue_number, 5);
-        assert!(l.body.starts_with("**`src/a.rs`** line 3:\n\n```diff\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n```\n\nWhy?"), "{}", l.body);
-    }
-
-    #[test]
-    fn gitea_json() {
-        // Gitea: colors without "#", pull request comments by their page.
-        assert_eq!(label(&json!({ "name": "bug", "color": "ee0701", "description": "x" })).color, "ee0701");
-        let c = comment(&json!({ "issue_url": "", "pull_request_url": "https://codeberg.org/a/b/pulls/9", "body": "ok",
-            "user": { "login": "ada", "html_url": "https://codeberg.org/ada" }, "created_at": "2024-01-05T00:00:00Z" }),
-            "https://codeberg.org").unwrap();
-        assert_eq!((c.issue_number, c.author.as_str()), (9, "https://codeberg.org/ada"));
-        let r = review(&json!({ "state": "REQUEST_CHANGES", "body": "No", "user": { "login": "ada" },
-            "submitted_at": "2024-01-05T00:00:00Z" }), 9, "https://codeberg.org").unwrap();
-        assert_eq!(r.kind, "changes_requested");
-        let m = milestone(&json!({ "title": "v1", "state": "closed", "due_on": null, "closed_at": "2024-01-05T00:00:00Z" }));
-        assert!(m.closed && m.due_on.is_none() && m.closed_at.is_some());
-    }
-}
+mod tests;

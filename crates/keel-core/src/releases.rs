@@ -8,7 +8,7 @@ use keel_git::RefChange;
 
 use crate::activity::Activity;
 use crate::issues::shown_text;
-use crate::{Core, Error, Repo, Result, User, invalid, now};
+use crate::{Core, Error, Repo, Reservation, Result, User, file_bytes, invalid, now};
 
 const MAX_ASSETS: i64 = 100;
 
@@ -23,8 +23,8 @@ pub struct Release {
     pub draft: bool,
     pub prerelease: bool,
     pub author: Option<String>,
-    /// For a release imported from elsewhere (with no account here): the
-    /// author's profile there, which `author` is the last part of.
+    /// For a release imported from elsewhere, whose author has no account
+    /// here: their profile there.
     pub imported_author: Option<String>,
     pub created_at: i64,
     pub published_at: Option<i64>,
@@ -62,10 +62,7 @@ macro_rules! release_select {
             "SELECT r.id, r.repo_id, r.tag, r.target, r.title, ",
             shown_text!("r.notes"),
             " AS notes, r.draft, r.prerelease,
-            -- Imported releases: the last part of the author's profile URL.
-            COALESCE(u.username, replace(r.original_author, rtrim(r.original_author, replace(r.original_author, '/', '')), ''))
-              AS author,
-            CASE WHEN u.username IS NULL THEN r.original_author END AS imported_author,
+            u.username AS author, CASE WHEN u.username IS NULL THEN r.original_author END AS imported_author,
             r.created_at, r.published_at
          FROM releases r LEFT JOIN users u ON u.id = r.author_id "
         )
@@ -296,7 +293,9 @@ impl Core {
         .await?)
     }
 
-    /// Attaches the file at `tmp` (moved into the store) as `name`.
+    /// Attaches the file at `tmp` (moved into the store) as `name`. `room`
+    /// was reserved for it (its [`file_bytes`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_release_asset(
         &self,
         release: &Release,
@@ -305,6 +304,7 @@ impl Core {
         content_type: &str,
         tmp: &Path,
         size: u64,
+        room: Reservation,
     ) -> Result<ReleaseAsset> {
         let name = name.trim();
         validate_asset_name(name)?;
@@ -313,8 +313,9 @@ impl Core {
         } else {
             content_type
         };
-        // Counted and checked in the transaction that adds it, so that
-        // concurrent uploads can't go past the limits together.
+        let room = self.for_owner_now(release.repo_id, room, file_bytes(size)).await?;
+        // Counted in the transaction that adds it, so that concurrent
+        // uploads can't go past the limit together.
         let mut tx = self.write_tx().await?;
         // Not deleted while the file was being sent?
         let (exists, count): (bool, i64) = sqlx::query_as(
@@ -329,7 +330,6 @@ impl Core {
         if count >= MAX_ASSETS {
             return invalid(format!("A release can have at most {MAX_ASSETS} files."));
         }
-        self.check_repo_storage_in(&mut tx, release.repo_id, size).await?;
         let inserted = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO release_assets (release_id, name, size, content_type, uploader_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
@@ -359,6 +359,7 @@ impl Core {
             let _ = tokio::fs::rename(&path, tmp).await;
             return Err(e.into());
         }
+        room.stored();
         self.release_asset(release.id, name).await?.ok_or(Error::NotFound)
     }
 
@@ -442,6 +443,12 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    /// Adds the `size` bytes at `tmp`, with room for them.
+    async fn add(core: &Core, release: &Release, by: &User, name: &str, tmp: &Path, size: u64) -> Result<ReleaseAsset> {
+        let room = core.reserve_storage(by.id, file_bytes(size)).await?;
+        core.add_release_asset(release, by, name, "application/gzip", tmp, size, room).await
+    }
+
     #[tokio::test]
     async fn releases_and_files() {
         let (core, dir) = Core::for_tests().await;
@@ -485,11 +492,11 @@ mod tests {
         // Files.
         let tmp = dir.path().join("upload");
         std::fs::write(&tmp, "binary").unwrap();
-        let asset = core.add_release_asset(&one, &ada, "engine.tar.gz", "application/gzip", &tmp, 6).await.unwrap();
+        let asset = add(&core, &one, &ada, "engine.tar.gz", &tmp, 6).await.unwrap();
         assert_eq!(std::fs::read(core.release_asset_path(asset.id)).unwrap(), b"binary");
         std::fs::write(&tmp, "again").unwrap();
-        assert!(core.add_release_asset(&one, &ada, "engine.tar.gz", "", &tmp, 5).await.is_err(), "same name");
-        assert!(core.add_release_asset(&one, &ada, "../x", "", &tmp, 5).await.is_err());
+        assert!(add(&core, &one, &ada, "engine.tar.gz", &tmp, 5).await.is_err(), "same name");
+        assert!(add(&core, &one, &ada, "../x", &tmp, 5).await.is_err());
         core.count_download(asset.id).await.unwrap();
         assert_eq!(core.release_assets(one.id).await.unwrap()[0].downloads, 1);
 
@@ -499,13 +506,13 @@ mod tests {
         assert!(!core.release_asset_path(asset.id).exists());
         let tmp2 = dir.path().join("upload2");
         std::fs::write(&tmp2, "x").unwrap();
-        let a2 = core.add_release_asset(&old, &ada, "x.bin", "", &tmp2, 1).await.unwrap();
+        let a2 = add(&core, &old, &ada, "x.bin", &tmp2, 1).await.unwrap();
         core.delete_repo(&repo).await.unwrap();
         // They're removed in the background; pruning finds what wasn't.
         core.prune_release_assets().await.unwrap();
         assert!(!core.release_asset_path(a2.id).exists());
         std::fs::write(&tmp2, "x").unwrap();
-        assert!(matches!(core.add_release_asset(&old, &ada, "y.bin", "", &tmp2, 1).await, Err(Error::NotFound)), "the release is gone");
+        assert!(matches!(add(&core, &old, &ada, "y.bin", &tmp2, 1).await, Err(Error::NotFound)), "the release is gone");
         assert!(tmp2.exists());
     }
 
@@ -535,7 +542,7 @@ mod tests {
             for release in [&kept, &gone] {
                 let tmp = dir.path().join(format!("upload-{i}"));
                 std::fs::write(&tmp, format!("{} {i}", release.tag)).unwrap();
-                let asset = core.add_release_asset(release, &ada, &format!("f{i}"), "", &tmp, 1).await.unwrap();
+                let asset = add(&core, release, &ada, &format!("f{i}"), &tmp, 1).await.unwrap();
                 if release.id == gone.id {
                     core.delete_release_asset(release, asset.id).await.unwrap();
                     deleted = asset.id;
@@ -581,7 +588,7 @@ mod tests {
             let release = core.create_release(&repo, user, "v1", "main", "", "", true, false).await.unwrap();
             let tmp = dir.path().join(name);
             std::fs::write(&tmp, name).unwrap();
-            let asset = core.add_release_asset(&release, user, "x.bin", "", &tmp, 1).await.unwrap();
+            let asset = add(&core, &release, user, "x.bin", &tmp, 1).await.unwrap();
             assets.push((release, asset));
         }
         let [(a_release, a_asset), (_, b_asset)] = &assets[..] else { unreachable!() };

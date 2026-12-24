@@ -1,9 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use keel_git::Repacked;
 
 use crate::labels::insert_default_labels;
-use crate::{Core, Error, Result, User, invalid, now, validate_repo_name};
+use crate::{Core, Error, Reservation, Result, User, invalid, now, validate_repo_name};
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Repo {
@@ -130,21 +131,22 @@ impl Core {
         if owner.id == source.owner_id {
             return invalid("A repository can't be forked into the account that owns it.");
         }
-        self.check_storage(owner.id, self.repo_storage(source.id).await?).await?;
-        self.insert_repo(owner, name, &source.description, source.is_private, Some(source)).await
+        let room = self.reserve_storage(owner.id, self.repo_storage(source.id, false).await?).await?;
+        self.insert_repo(owner, name, &source.description, source.is_private, Some((source, room))).await
     }
 
-    /// Makes a repository, empty or a fork of `fork_of`, in a task of its
-    /// own: copying a large repository takes a while, and a caller that
-    /// stops waiting (a request whose client went away) mustn't leave it
-    /// half made. It's made completely, or nothing of it is left.
+    /// Makes a repository, empty or a fork of another (with the room for
+    /// it), in a task of its own: copying a large repository takes a while,
+    /// and a caller that stops waiting (a request whose client went away)
+    /// mustn't leave it half made. It's made completely, or nothing of it is
+    /// left.
     async fn insert_repo(
         &self,
         owner: &User,
         name: &str,
         description: &str,
         is_private: bool,
-        fork_of: Option<&Repo>,
+        fork_of: Option<(&Repo, Reservation)>,
     ) -> Result<Repo> {
         let name = name.trim();
         validate_repo_name(name)?;
@@ -153,9 +155,9 @@ impl Core {
             return invalid("Descriptions can be at most 500 characters.");
         }
         // The row is added only once the repository is complete; until then
-        // the reservation holds the name and a place under the limit, so
-        // that a second request for either is refused before it copies.
-        let Some(reservation) = Reservation::new(&self.creating, owner.id, name) else {
+        // this holds the name and a place under the limit, so that a second
+        // request for either is refused before it copies.
+        let Some(name_taken) = NameTaken::new(&self.creating, owner.id, name) else {
             return invalid(format!("{} already has a repository named “{name}”.", owner.username));
         };
         // Counted before the rows: one finished meanwhile is counted at
@@ -164,10 +166,14 @@ impl Core {
         self.check_repo_limit_with(&self.db, owner, others).await?;
         let core = self.clone();
         let (owner, name, description) = (owner.clone(), name.to_owned(), description.to_owned());
-        let fork_of = fork_of.cloned();
+        let (fork_of, room) = fork_of.map(|(repo, room)| (repo.clone(), room)).unzip();
         tokio::spawn(async move {
-            let _reservation = reservation;
-            core.make_repo(&owner, &name, &description, is_private, fork_of.as_ref()).await
+            let _name_taken = name_taken;
+            let repo = core.make_repo(&owner, &name, &description, is_private, fork_of.as_ref()).await?;
+            if let Some(room) = room {
+                room.stored();
+            }
+            Ok(repo)
         })
         .await
         .map_err(anyhow::Error::from)?
@@ -218,23 +224,23 @@ impl Core {
         // that if this task is dropped (at shutdown), the directory is
         // removed after git stops writing to it, not before.
         let (staging, made) = tokio::task::spawn_blocking(move || {
-            let made = (|| -> Result<Vec<String>> {
-                let Some(source) = source else {
-                    keel_git::create_bare(&target, "main")?;
-                    return Ok(Vec::new());
-                };
-                keel_git::fork(&source, &target)?;
-                if !parent_has_lfs {
-                    return Ok(Vec::new());
+            let made = (|| -> Result<(Vec<String>, u64)> {
+                let mut lfs_oids = Vec::new();
+                match source {
+                    None => keel_git::create_bare(&target, "main")?,
+                    Some(source) => keel_git::fork(&source, &target)?,
                 }
-                let pointers = keel_git::GitRepo::open(&target)?.lfs_pointers_in_objects()?;
-                Ok(pointers.into_iter().map(|(oid, _)| oid).collect())
+                if parent_has_lfs {
+                    let pointers = keel_git::GitRepo::open(&target)?.lfs_pointers_in_objects()?;
+                    lfs_oids.extend(pointers.into_iter().map(|(oid, _)| oid));
+                }
+                Ok((lfs_oids, crate::quotas::dir_size(&target)))
             })();
             (staging, made)
         })
         .await
         .map_err(anyhow::Error::from)?;
-        let lfs_oids = made?;
+        let (lfs_oids, bytes) = made?;
 
         let mut tx = self.write_tx().await?;
         // Others may have been made while this one was.
@@ -250,8 +256,8 @@ impl Core {
         }
         let now = now();
         let inserted = sqlx::query_as::<_, (i64,)>(
-            "INSERT INTO repositories (owner_id, name, description, is_private, created_at, updated_at, forked_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) RETURNING id",
+            "INSERT INTO repositories (owner_id, name, description, is_private, created_at, updated_at, forked_from, disk_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7) RETURNING id",
         )
         .bind(owner.id)
         .bind(name)
@@ -259,6 +265,7 @@ impl Core {
         .bind(is_private)
         .bind(now)
         .bind(fork_of.map(|r| r.id))
+        .bind(bytes as i64)
         .fetch_one(&mut *tx)
         .await;
         let (id,) = match inserted {
@@ -443,6 +450,18 @@ impl Core {
     /// webhooks and notifies subscribers. Without `changes` (branches and
     /// tags), all but the webhooks and the activity feed.
     pub async fn after_push(&self, repo_id: i64, pusher: Option<i64>, changes: Vec<keel_git::RefChange>) -> Result<()> {
+        self.after_arrival(repo_id, pusher, changes, None).await
+    }
+
+    /// [`after_push`](Self::after_push), once something came that `room`
+    /// was held for: until the repository is measured again.
+    pub(crate) async fn after_arrival(
+        &self,
+        repo_id: i64,
+        pusher: Option<i64>,
+        changes: Vec<keel_git::RefChange>,
+        room: Option<Arc<Reservation>>,
+    ) -> Result<()> {
         let updated = sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1")
             .bind(repo_id)
             .bind(now())
@@ -462,9 +481,7 @@ impl Core {
             if let Ok(Err(e)) = maintenance {
                 tracing::warn!(repo = repo_id, "maintenance failed: {e}");
             }
-            if let Err(e) = core.measure_repo(repo_id).await {
-                tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
-            }
+            core.count_arrived(repo_id, room.as_deref()).await;
             let branches: Vec<String> =
                 changes.iter().filter_map(|c| c.name.strip_prefix("refs/heads/")).map(str::to_owned).collect();
             let known = !changes.is_empty();
@@ -511,10 +528,8 @@ impl Core {
         if is_repo && let Err(e) = self.recount_copies(repo_id, packed).await {
             tracing::warn!(repo = repo_id, "measuring the commits of pull requests failed: {e}");
         }
-        if packed != Repacked::Nothing
-            && let Err(e) = self.measure_repo(repo_id).await
-        {
-            tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
+        if packed != Repacked::Nothing {
+            self.count_arrived(repo_id, None).await;
         }
     }
 
@@ -779,16 +794,16 @@ impl Creating {
 }
 
 /// A name in [`Creating`], given back when dropped.
-struct Reservation {
-    creating: std::sync::Arc<Creating>,
+struct NameTaken {
+    creating: Arc<Creating>,
     owner_id: i64,
     name: String,
 }
 
-impl Reservation {
+impl NameTaken {
     /// `None` when `name` is already being made for `owner_id`. Names
     /// compare as the database's `NOCASE` does.
-    fn new(creating: &std::sync::Arc<Creating>, owner_id: i64, name: &str) -> Option<Self> {
+    fn new(creating: &Arc<Creating>, owner_id: i64, name: &str) -> Option<Self> {
         let mut names = creating.0.lock().unwrap_or_else(|e| e.into_inner());
         let names = names.entry(owner_id).or_default();
         if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
@@ -799,7 +814,7 @@ impl Reservation {
     }
 }
 
-impl Drop for Reservation {
+impl Drop for NameTaken {
     fn drop(&mut self) {
         let mut all = self.creating.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(names) = all.get_mut(&self.owner_id) {
@@ -1383,7 +1398,8 @@ mod tests {
         let tmp = dir.path().join("upload");
         std::fs::write(&tmp, "content").unwrap();
         let oid = "a".repeat(64);
-        assert!(matches!(core.lfs_store(old.id, &tmp, &oid, 7).await, Err(Error::NotFound)));
+        let room = core.reserve_storage(ada.id, 7).await.unwrap();
+        assert!(matches!(core.lfs_store(old.id, &tmp, &oid, 7, room).await, Err(Error::NotFound)));
         assert_eq!(core.lfs_usage(new.id).await.unwrap(), (0, 0));
         assert!(matches!(core.set_import_progress(old.id, "Issues").await, Err(Error::Invalid(_))));
         core.ensure_wiki(old.id).await.unwrap();

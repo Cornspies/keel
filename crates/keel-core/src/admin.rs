@@ -262,6 +262,7 @@ impl Core {
         if !disabled {
             // Its mirrors sync again.
             self.mirror_wakeup.notify_one();
+            self.push_wakeup.notify_one();
         }
         Ok(())
     }

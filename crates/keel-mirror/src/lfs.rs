@@ -1,21 +1,27 @@
 //! A Git LFS client (batch API, basic transfers), for mirrors.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures_util::StreamExt;
-use keel_core::{Core, MirrorRemote};
+use keel_core::{Core, MirrorRemote, file_bytes};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+
+use crate::json::{List, pairs, text};
+use crate::{Clock, DELETED, IDLE, TempFile, ask, message, read_capped, save, time_for, why};
 
 const LFS_JSON: &str = "application/vnd.git-lfs+json";
 /// Objects per batch request.
 const BATCH: usize = 100;
 /// Most bytes a batch response may have (for 100 objects, which take a few
 /// KiB each at most).
-const MAX_BATCH_ANSWER: usize = 16 << 20;
+const MAX_BATCH_ANSWER: usize = 8 << 20;
+/// After as many requests in a row that a server doesn't answer as it
+/// should, nothing more is asked of it.
+const MAX_REFUSED: usize = 3;
+/// How long a server may take to store a file once it has all of it.
+const STORING: Duration = Duration::from_secs(300);
 
 /// Where the LFS server of the repository at `url` is, by the convention
 /// LFS clients use.
@@ -26,38 +32,50 @@ pub fn endpoint(url: &str) -> String {
 
 pub(crate) use keel_hooks::check_url;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct BatchResponse {
-    #[serde(default)]
-    objects: Vec<BatchObject>,
+    objects: List<BatchObject, BATCH>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct BatchObject {
+    #[serde(deserialize_with = "text")]
     oid: String,
-    #[serde(default)]
     actions: Option<Actions>,
-    #[serde(default)]
-    error: Option<ObjectError>,
+    error: Option<ServerError>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Actions {
     download: Option<Action>,
     upload: Option<Action>,
     verify: Option<Action>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Action {
+    #[serde(deserialize_with = "text")]
     href: String,
-    #[serde(default)]
-    header: HashMap<String, String>,
+    #[serde(deserialize_with = "pairs")]
+    header: Vec<(String, String)>,
 }
 
-#[derive(Deserialize)]
-struct ObjectError {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ServerError {
+    #[serde(deserialize_with = "text")]
     message: String,
+}
+
+impl ServerError {
+    /// What the server said, if it isn't too much.
+    fn short(&self) -> String {
+        self.message.chars().take(300).collect()
+    }
 }
 
 /// Whether two URLs have the same scheme, host and port, so credentials for
@@ -113,22 +131,17 @@ async fn batch(client: &reqwest::Client, core: &Core, remote: &MirrorRemote, ope
     if !remote.username.is_empty() || !remote.password.is_empty() {
         req = req.basic_auth(&remote.username, Some(&remote.password));
     }
-    let res = req.send().await.map_err(|e| format!("batch request failed: {e}"))?;
+    let res = req.send().await.map_err(|e| format!("batch request failed: {}", why(e)))?;
     let status = res.status();
-    let text = crate::read_capped(res, MAX_BATCH_ANSWER).await.map_err(|e| format!("the batch response couldn't be read: {e}"))?;
+    let answer = read_capped(res, MAX_BATCH_ANSWER).await.map_err(|e| format!("the batch response couldn't be read: {e}"))?;
     if !status.is_success() {
-        let msg = serde_json::from_slice::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v["message"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| status.to_string());
-        return Err(format!("the server said: {msg}"));
+        let said = serde_json::from_slice::<ServerError>(&answer).unwrap_or_default().short();
+        return Err(format!("the server said: {}", if said.is_empty() { status.to_string() } else { said }));
     }
-    serde_json::from_slice::<BatchResponse>(&text)
-        .map(|r| r.objects)
+    serde_json::from_slice::<BatchResponse>(&answer)
+        .map(|r| r.objects.items)
         .map_err(|_| "the server's batch response isn't valid".to_owned())
 }
-
-const DELETED: &str = "the repository was deleted";
 
 /// Whether the repository was deleted, so that nothing more needs to be
 /// downloaded for it.
@@ -136,146 +149,208 @@ async fn gone(core: &Core, repo_id: i64) -> bool {
     matches!(core.repo_by_id(repo_id).await, Ok(None))
 }
 
-/// Downloads `wanted` objects into the store for `repo_id`. Returns those
-/// still missing, and the first problem.
-pub async fn download(
+/// How downloading files went.
+#[derive(Default)]
+pub(crate) struct Downloaded {
+    /// The ones still missing, in the order in which to try them next: first
+    /// those that weren't tried now.
+    pub missing: Vec<(String, u64)>,
+    /// What went wrong, if something did, as a part of a sentence.
+    pub problem: Option<String>,
+    /// The time was up before all of them were tried.
+    pub unfinished: bool,
+}
+
+/// Why a file wasn't downloaded.
+enum Refused {
+    /// Something is wrong with it, or getting it.
+    This(String),
+    /// There's no room for it.
+    NoRoom(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::This(why)
+    }
+}
+
+/// Downloads `wanted` objects into the store for `repo_id`, until the clock
+/// is up.
+pub(crate) async fn download(
     core: &Core,
     client: &reqwest::Client,
     repo_id: i64,
     remote: &MirrorRemote,
     wanted: &[(String, u64)],
-) -> (Vec<(String, u64)>, Option<String>) {
-    let mut missing = Vec::new();
-    let mut problem: Option<String> = None;
-    let note = |p: String, problem: &mut Option<String>| {
-        problem.get_or_insert(p);
-    };
-    for chunk in wanted.chunks(BATCH) {
-        if gone(core, repo_id).await {
-            return (wanted.to_vec(), Some(DELETED.into()));
+    clock: &Clock,
+) -> Downloaded {
+    let (mut failed, mut problem) = (Vec::new(), None);
+    let (mut tried, mut refused, mut unfinished) = (0, 0, false);
+    'files: for chunk in wanted.chunks(BATCH) {
+        if clock.is_up() {
+            unfinished = true;
+            break;
         }
         let objects = match batch(client, core, remote, "download", chunk).await {
-            Ok(o) => o,
+            Ok(objects) => objects,
             Err(e) => {
-                missing.extend_from_slice(chunk);
-                note(e, &mut problem);
+                problem.get_or_insert(e);
+                failed.extend_from_slice(chunk);
+                tried += chunk.len();
+                refused += 1;
+                if refused == MAX_REFUSED {
+                    break;
+                }
                 continue;
             }
         };
+        refused = 0;
         for (oid, size) in chunk {
-            let found = objects.iter().find(|o| &o.oid == oid);
-            let result = match found {
-                Some(BatchObject { error: Some(e), .. }) => Err(format!("{oid}: {}", e.message)),
+            if clock.is_up() {
+                unfinished = true;
+                break 'files;
+            }
+            if gone(core, repo_id).await {
+                problem = Some(DELETED.into());
+                break 'files;
+            }
+            tried += 1;
+            let result = match objects.iter().find(|o| &o.oid == oid) {
+                Some(BatchObject { error: Some(e), .. }) => Err(Refused::This(format!("{oid}: {}", e.short()))),
                 Some(BatchObject { actions: Some(Actions { download: Some(a), .. }), .. }) => {
                     fetch(core, client, repo_id, remote, a, oid, *size).await
                 }
-                _ => Err(format!("the server didn't offer {oid}")),
+                _ => Err(Refused::This(format!("the server didn't offer {oid}"))),
             };
-            if let Err(e) = result {
-                missing.push((oid.clone(), *size));
-                note(e, &mut problem);
+            match result {
+                Ok(()) => clock.stored(*size),
+                Err(Refused::This(e)) => {
+                    failed.push((oid.clone(), *size));
+                    problem.get_or_insert(e);
+                }
+                // Asking for the others would most likely be in vain; the
+                // next time, they come first.
+                Err(Refused::NoRoom(e)) => {
+                    failed.push((oid.clone(), *size));
+                    problem = Some(e);
+                    break 'files;
+                }
             }
         }
     }
-    if let Some(p) = problem.as_mut()
-        && missing.len() > 1
-    {
-        *p = format!("{} files couldn't be downloaded; first: {p}", missing.len());
-    }
-    (missing, problem)
+    let untried = &wanted[tried..];
+    // (Those that there was no time for aren't a problem.)
+    let count = failed.len() + if unfinished { 0 } else { untried.len() };
+    let problem = problem.map(|p| match count {
+        _ if p == DELETED => p,
+        1 => format!("a Git LFS file couldn't be downloaded: {p}"),
+        _ => format!("{count} Git LFS files couldn't be downloaded; first: {p}"),
+    });
+    let missing = untried.iter().cloned().chain(failed).collect();
+    Downloaded { missing, problem, unfinished }
 }
 
 /// Downloads one object, checking its size and content as it streams in.
-async fn fetch(core: &Core, client: &reqwest::Client, repo_id: i64, remote: &MirrorRemote, action: &Action, oid: &str, size: u64) -> Result<(), String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+async fn fetch(core: &Core, client: &reqwest::Client, repo_id: i64, remote: &MirrorRemote, action: &Action, oid: &str, size: u64) -> Result<(), Refused> {
     let max = core.config.lfs_max_bytes;
     if size > max {
-        return Err(format!("{oid} is larger than this server's limit of {} MiB", max >> 20));
+        return Err(Refused::This(format!("{oid} is larger than this server's limit of {} MiB", max >> 20)));
     }
-    if gone(core, repo_id).await {
-        return Err(DELETED.into());
+    let room = core.reserve_repo_storage(repo_id, file_bytes(size)).await.map_err(|e| Refused::NoRoom(message(e)))?;
+    let failed = |e: String| format!("{oid}: {e}");
+    let res = ask(request(client, core, reqwest::Method::GET, remote, action)?, size).await.map_err(failed)?;
+    let (tmp, mut file) = TempFile::create(&core.lfs_tmp_dir(), "mirror").await.map_err(|e| failed(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let got = save(res, &mut file, |part, so_far| {
+        hasher.update(part);
+        if so_far > size { Err("it's larger than announced".into()) } else { Ok(()) }
+    })
+    .await
+    .map_err(failed)?;
+    if hex::encode(hasher.finalize()) != oid {
+        return Err(Refused::This(format!("{oid} arrived with different content")));
     }
-    core.check_repo_storage(repo_id, size).await.map_err(|e| e.to_string())?;
-    let res = request(client, core, reqwest::Method::GET, remote, action)?
-        .send()
-        .await
-        .map_err(|e| format!("downloading {oid}: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("downloading {oid}: {}", res.status()));
-    }
-    let tmp_dir = core.lfs_tmp_dir();
-    tokio::fs::create_dir_all(&tmp_dir).await.map_err(|e| e.to_string())?;
-    let tmp_guard = crate::TempFile::new(tmp_dir.join(format!("mirror-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
-    let tmp = tmp_guard.path().to_path_buf();
-    let result = async {
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-        let (mut hasher, mut got) = (Sha256::new(), 0u64);
-        let mut stream = res.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("downloading {oid}: {e}"))?;
-            got += chunk.len() as u64;
-            // The announced size was checked against the limit.
-            if got > size {
-                return Err(format!("{oid} is larger than announced"));
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        }
-        file.sync_all().await.map_err(|e| e.to_string())?;
-        if hex::encode(hasher.finalize()) != oid {
-            return Err(format!("{oid} arrived with different content"));
-        }
-        core.lfs_store(repo_id, &tmp, oid, got).await.map_err(|e| e.to_string())?;
-        core.metrics().lfs_transfer("mirror_download", got);
-        Ok(())
-    }
-    .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    drop(tmp_guard);
-    result
+    core.lfs_store(repo_id, &tmp.0, oid, got, room).await.map_err(message)?;
+    core.metrics().lfs_transfer("mirror_download", got);
+    Ok(())
 }
 
-/// Uploads stored `files` to the remote's LFS server (skipping those it
-/// has).
-pub async fn upload(core: &Core, client: &reqwest::Client, remote: &MirrorRemote, files: &[(String, u64)]) -> Result<(), String> {
+/// Uploads stored `files` to the LFS server of the push mirror `id`, which
+/// is at `remote` (skipping those it has), until the clock is up. Returns
+/// whether it has all of them now.
+pub(crate) async fn upload(
+    core: &Core,
+    client: &reqwest::Client,
+    id: i64,
+    remote: &MirrorRemote,
+    files: &[(String, u64)],
+    clock: &Clock,
+) -> Result<bool, String> {
     for chunk in files.chunks(BATCH) {
-        let objects = batch(client, core, remote, "upload", chunk).await?;
-        for obj in objects {
-            if let Some(e) = obj.error {
-                return Err(format!("{}: {}", obj.oid, e.message));
+        if clock.is_up() {
+            return Ok(false);
+        }
+        for object in batch(client, core, remote, "upload", chunk).await? {
+            if clock.is_up() {
+                return Ok(false);
             }
-            let Some(actions) = obj.actions else { continue }; // the server has it already
-            let Some((_, size)) = chunk.iter().find(|(oid, _)| *oid == obj.oid) else { continue };
+            let Some((oid, size)) = chunk.iter().find(|(oid, _)| *oid == object.oid) else { continue };
+            if let Some(e) = object.error {
+                return Err(format!("{oid}: {}", e.short()));
+            }
+            let Some(actions) = object.actions else { continue }; // the server has it already
+            if core.push_mirror_remote(id).await.map_err(message)?.as_ref() != Some(remote) {
+                return Err("the mirror was removed or changed meanwhile".into());
+            }
             if let Some(up) = &actions.upload {
-                let file = tokio::fs::File::open(core.lfs_path(&obj.oid)).await.map_err(|e| e.to_string())?;
-                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-                let res = request(client, core, reqwest::Method::PUT, remote, up)?
-                    .header("Content-Type", "application/octet-stream")
-                    .header("Content-Length", size.to_string())
-                    .body(body)
-                    .send()
-                    .await
-                    .map_err(|e| format!("uploading {}: {e}", obj.oid))?;
-                if !res.status().is_success() {
-                    return Err(format!("uploading {}: {}", obj.oid, res.status()));
-                }
+                send(core, client, remote, up, oid, *size).await.map_err(|e| format!("uploading {oid}: {e}"))?;
                 core.metrics().lfs_transfer("mirror_upload", *size);
             }
             if let Some(verify) = &actions.verify {
                 let res = request(client, core, reqwest::Method::POST, remote, verify)?
                     .header("Content-Type", LFS_JSON)
                     .header("Accept", LFS_JSON)
-                    .body(json!({ "oid": obj.oid, "size": size }).to_string())
+                    .body(json!({ "oid": oid, "size": size }).to_string())
                     .send()
                     .await
-                    .map_err(|e| format!("verifying {}: {e}", obj.oid))?;
+                    .map_err(|e| format!("verifying {oid}: {}", why(e)))?;
                 if !res.status().is_success() {
-                    return Err(format!("verifying {}: {}", obj.oid, res.status()));
+                    return Err(format!("verifying {oid}: the server answered {}", res.status()));
                 }
             }
+            clock.stored(*size);
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Sends one object. The request only ends once the server answers, which is
+/// after all of it was sent, so it's watched meanwhile.
+async fn send(core: &Core, client: &reqwest::Client, remote: &MirrorRemote, action: &Action, oid: &str, size: u64) -> Result<(), String> {
+    let file = tokio::fs::File::open(core.lfs_path(oid)).await.map_err(|e| e.to_string())?;
+    // Told of each part that the connection takes, and dropped after the last.
+    let (taken, mut watched) = tokio::sync::watch::channel(());
+    let body = tokio_util::io::ReaderStream::with_capacity(file, 64 << 10).inspect(move |_| taken.send_replace(()));
+    let request = request(client, core, reqwest::Method::PUT, remote, action)?
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", size.to_string())
+        .body(reqwest::Body::wrap_stream(body))
+        .timeout(time_for(size));
+    let stands_still = async {
+        while let Ok(more) = tokio::time::timeout(IDLE, watched.changed()).await {
+            if more.is_err() {
+                tokio::time::sleep(STORING).await;
+                return "the server didn't answer";
+            }
+        }
+        "the server stopped taking it"
+    };
+    let res = tokio::select! {
+        res = request.send() => res.map_err(why)?,
+        problem = stands_still => return Err(problem.into()),
+    };
+    if res.status().is_success() { Ok(()) } else { Err(format!("the server answered {}", res.status())) }
 }
 
 #[cfg(test)]

@@ -743,9 +743,7 @@ pub(crate) struct InlineCtx {
 
 pub(crate) struct InlineView {
     pub id: i64,
-    pub author: String,
-    pub author_url: String,
-    pub avatar_url: String,
+    pub author: crate::issues::Person,
     pub when: String,
     pub when_full: String,
     pub body: Body,
@@ -904,12 +902,9 @@ impl Threads<'_> {
         } else {
             None
         };
-        let who = crate::issues::person(&c.author, &c.original_author);
         InlineView {
             id: c.id,
-            author: who.name,
-            author_url: who.url,
-            avatar_url: who.avatar,
+            author: crate::issues::person(&c.author, &c.original_author),
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
             body: if c.text_left_out { Body::LEFT_OUT } else { self.bodies.of(c.id) },
