@@ -24,10 +24,12 @@ const DEFAULT_LABELS: &[(&str, &str, &str)] = &[
 ];
 
 const MAX_ASSIGNEES: usize = 10;
+const TOO_MANY_ASSIGNEES: &str = "At most 10 people can be assigned.";
 /// Labels a repository can have.
 pub(crate) const MAX_LABELS: i64 = 1_000;
 /// And an issue, as on GitHub.
 pub(crate) const MAX_ISSUE_LABELS: usize = 100;
+const TOO_MANY_LABELS: &str = "An issue can have at most 100 labels.";
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct Label {
@@ -191,11 +193,31 @@ impl Core {
         Ok(out)
     }
 
+    /// The ids of the labels with these names, for
+    /// [`set_issue_labels`](Self::set_issue_labels).
+    pub async fn label_ids(&self, repo_id: i64, names: &[String]) -> Result<Vec<i64>> {
+        if names.len() > MAX_ISSUE_LABELS {
+            return invalid(TOO_MANY_LABELS);
+        }
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels = self.labels(repo_id).await?;
+        let ids: HashMap<String, i64> = labels.into_iter().map(|l| (l.name.to_ascii_lowercase(), l.id)).collect();
+        names
+            .iter()
+            .map(|name| match ids.get(&name.to_ascii_lowercase()) {
+                Some(id) => Ok(*id),
+                None => invalid(format!("No label named “{name}”")),
+            })
+            .collect()
+    }
+
     /// Sets the labels of an issue to `label_ids` (ignoring ids of other
     /// repositories) and records what changed in the timeline.
     pub async fn set_issue_labels(&self, issue: &Issue, actor: &User, label_ids: &[i64]) -> Result<()> {
         if label_ids.len() > MAX_ISSUE_LABELS {
-            return invalid(format!("An issue can have at most {MAX_ISSUE_LABELS} labels."));
+            return invalid(TOO_MANY_LABELS);
         }
         let available = self.labels(issue.repo_id).await?;
         let current: Vec<i64> = self
@@ -286,12 +308,28 @@ impl Core {
         Ok(out)
     }
 
+    /// The ids of the accounts with these names, for
+    /// [`set_assignees`](Self::set_assignees).
+    pub async fn assignee_ids(&self, names: &[String]) -> Result<Vec<i64>> {
+        if names.len() > MAX_ASSIGNEES {
+            return invalid(TOO_MANY_ASSIGNEES);
+        }
+        let mut ids = Vec::with_capacity(names.len());
+        for name in names {
+            match self.user_by_name(name).await? {
+                Some(user) => ids.push(user.id),
+                None => return invalid(format!("No user named “{name}”")),
+            }
+        }
+        Ok(ids)
+    }
+
     /// Sets who is assigned to an issue. Only people with write access can
     /// be assigned; others in `user_ids` are ignored.
     pub async fn set_assignees(&self, repo: &Repo, issue: &Issue, actor: &User, user_ids: &[i64]) -> Result<()> {
         let candidates = self.assignee_choices(repo, issue).await?;
         if user_ids.len() > MAX_ASSIGNEES {
-            return invalid(format!("At most {MAX_ASSIGNEES} people can be assigned."));
+            return invalid(TOO_MANY_ASSIGNEES);
         }
         let current = self.assignees_of(&[issue.id]).await?.remove(&issue.id).unwrap_or_default();
         let mut tx = self.write_tx().await?;

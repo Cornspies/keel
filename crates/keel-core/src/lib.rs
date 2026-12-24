@@ -38,6 +38,7 @@ mod issue_templates;
 mod issues;
 mod labels;
 mod lfs;
+mod limited;
 mod mail;
 mod metrics;
 mod names;
@@ -84,7 +85,7 @@ pub use config::{Config, MailConfig, Network, OidcConfig, SshConfig};
 pub use conversation::{Entry, Gap, ThreadPlace, Timeline};
 pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
-pub use issues::{Comment, Issue, IssueCounts, IssueFilter};
+pub use issues::{Comment, Issue, IssueCounts, IssueFilter, validate_issue};
 pub use labels::{LABEL_COLORS, Label};
 pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
 pub use metrics::Metrics;
@@ -105,8 +106,8 @@ pub use profiles::{MAX_BIO, Profile, day_of};
 pub use releases::{Release, ReleaseAction, ReleaseAsset};
 pub use pulls::{PullRequest, private_into_public, pull_ref, related};
 pub use repos::{
-    ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, RepoChange, RepoHeaderStats,
-    Stargazer, StateFilter, Transferred, parse_topics,
+    ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, IssuesFound, MAX_PINS, MAX_TOPICS, Repo, RepoChange,
+    RepoHeaderStats, Stargazer, StateFilter, Transferred, parse_topics,
 };
 pub use reviews::{InlineAnchor, ReviewState, Verdict, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};
@@ -137,6 +138,9 @@ pub enum Error {
     /// State changed since the caller read it (HTTP 409 Conflict).
     #[error("{0}")]
     Conflict(String),
+    /// There's no room for this now, but there will be soon.
+    #[error("{0}")]
+    Busy(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -250,6 +254,8 @@ pub struct Core {
     storage: Arc<quotas::Storage>,
     /// See [`mirrors::RemoteTurns`].
     remote_turns: Arc<mirrors::RemoteTurns>,
+    /// Searches that read the texts of issues, a few at a time.
+    text_searches: Arc<tokio::sync::Semaphore>,
     /// See [`Core::hooks_problem`].
     hooks_problem: Option<Arc<str>>,
 }
@@ -450,6 +456,7 @@ impl Core {
             creating: Arc::default(),
             storage: Arc::default(),
             remote_turns: Arc::default(),
+            text_searches: Arc::new(tokio::sync::Semaphore::new(repos::text_searches_at_once())),
             hooks_problem: None,
         }
     }

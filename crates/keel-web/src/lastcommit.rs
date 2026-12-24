@@ -118,7 +118,7 @@ pub async fn all(state: &AppState, repo: &Repo, commit: Oid, path: &str) -> AppR
     if let Some(found) = state.last_commits.get(&key) {
         return Ok(found);
     }
-    let job = job(state, repo, key, false).ok_or(AppError::Busy)?;
+    let job = job(state, repo, key, false).ok_or_else(AppError::busy)?;
     job.await.map_err(|()| AppError::Internal(anyhow::anyhow!("computing last commits failed")))
 }
 
@@ -306,7 +306,7 @@ mod tests {
         }
         assert!(job(&state, &repo, key(HARD_MAX_JOBS), false).is_none());
         assert!(job(&state, &repo, key(0), true).is_some(), "it's among those waiting");
-        assert!(matches!(all(&state, &repo, tip, "more").await, Err(AppError::Busy)));
+        assert!(matches!(all(&state, &repo, tip, "more").await, Err(AppError::Busy(_))));
         drop(busy);
         all(&state, &repo, tip, "7").await.unwrap();
     }

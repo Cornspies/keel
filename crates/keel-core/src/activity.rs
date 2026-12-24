@@ -129,6 +129,10 @@ impl Core {
         }
 
         let event = if issue.is_pull { "pull_request" } else { "issues" };
+        let hooks = self.hooks_wanting(repo.id, event).await?;
+        if hooks.is_empty() {
+            return Ok(());
+        }
         let (name, extra) = match &action {
             IssueAction::Opened => ("opened", None),
             IssueAction::Closed | IssueAction::Merged => ("closed", None),
@@ -164,7 +168,7 @@ impl Core {
         if let Some((key, value)) = extra {
             payload[key] = value;
         }
-        self.enqueue_webhooks(repo.id, event, name, &payload).await
+        self.enqueue_for(&hooks, event, name, &payload).await
     }
 
     async fn record_comment(&self, issue_id: i64, comment_id: i64) -> Result<()> {
@@ -183,16 +187,23 @@ impl Core {
             self.add_event(repo.id, comment.author_id, "comment", target, data).await?;
         }
 
+        let event = match comment.kind.as_str() {
+            "inline" => "pull_request_review_comment",
+            "approved" | "changes_requested" => "pull_request_review",
+            _ => "issue_comment",
+        };
+        let hooks = self.hooks_wanting(repo.id, event).await?;
+        if hooks.is_empty() {
+            return Ok(());
+        }
         let sender = self.sender_json(comment.author_id).await?;
         let comment_json = self.comment_json(&repo, &issue, &comment);
-        let (event, action, payload) = match comment.kind.as_str() {
+        let (action, mut payload) = match comment.kind.as_str() {
             "inline" => (
-                "pull_request_review_comment",
                 "created",
                 json!({ "action": "created", "comment": comment_json, "pull_request": self.pull_json(&repo, &issue, None).await? }),
             ),
             "approved" | "changes_requested" => (
-                "pull_request_review",
                 "submitted",
                 json!({
                     "action": "submitted",
@@ -208,21 +219,19 @@ impl Core {
                 }),
             ),
             _ => (
-                "issue_comment",
                 "created",
                 json!({ "action": "created", "comment": comment_json, "issue": self.issue_json(&repo, &issue).await? }),
             ),
         };
-        let mut payload = payload;
         payload["repository"] = self.repo_json(&repo);
         payload["sender"] = sender;
-        self.enqueue_webhooks(repo.id, event, action, &payload).await
+        self.enqueue_for(&hooks, event, action, &payload).await
     }
 
     async fn record_status(&self, repo_id: i64, status: CommitStatus, actor: i64) -> Result<()> {
         let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
-        let wanted = self.hooks_for_repo(repo_id).await?.iter().any(|h| h.active && h.wants("status"));
-        if !wanted {
+        let hooks = self.hooks_wanting(repo_id, "status").await?;
+        if hooks.is_empty() {
             return Ok(());
         }
         let sha = status.sha.clone();
@@ -241,7 +250,7 @@ impl Core {
         payload["branches"] = branches.iter().map(|b| json!({ "name": b, "commit": { "sha": status.sha } })).collect();
         payload["repository"] = self.repo_json(&repo);
         payload["sender"] = self.sender_json(Some(actor)).await?;
-        self.enqueue_webhooks(repo_id, "status", "", &payload).await
+        self.enqueue_for(&hooks, "status", "", &payload).await
     }
 
     async fn record_release(&self, release: Release, actor: i64, action: ReleaseAction) -> Result<()> {
@@ -249,6 +258,10 @@ impl Core {
         if action == ReleaseAction::Published {
             let target = EventTarget { release_id: Some(release.id), ..EventTarget::default() };
             self.add_event(repo.id, Some(actor), "release", target, json!({})).await?;
+        }
+        let hooks = self.hooks_wanting(repo.id, "release").await?;
+        if hooks.is_empty() {
+            return Ok(());
         }
         let name = match action {
             ReleaseAction::Published => "published",
@@ -261,14 +274,14 @@ impl Core {
             "repository": self.repo_json(&repo),
             "sender": self.sender_json(Some(actor)).await?,
         });
-        self.enqueue_webhooks(repo.id, "release", name, &payload).await
+        self.enqueue_for(&hooks, "release", name, &payload).await
     }
 
     async fn record_push(&self, repo_id: i64, pusher: Option<i64>, mut changes: Vec<RefChange>) -> Result<()> {
         let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
-        let hooks = self.hooks_for_repo(repo_id).await?;
+        let hooks = self.hooks_wanting(repo_id, "push").await?;
         let count = changes.len();
-        let deliveries = if hooks.iter().any(|h| h.active && h.wants("push")) { count.min(PUSH_DELIVERIES) } else { 0 };
+        let deliveries = if hooks.is_empty() { 0 } else { count.min(PUSH_DELIVERIES) };
         // Pushes by people go in the activity feed (not mirror syncs).
         let entries = match pusher {
             Some(_) if count > PUSH_EVENTS => PUSH_EVENTS_OF_MORE,

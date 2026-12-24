@@ -150,14 +150,14 @@ impl Core {
     /// Accounts (not organizations) whose name or email contains `query`,
     /// newest first, and whether there are more.
     pub async fn admin_users(&self, query: &str, offset: i64, limit: i64) -> Result<(Vec<AdminUser>, bool)> {
-        let pattern = format!("%{}%", query.trim().replace(['%', '_', '\\'], ""));
+        let text = query.trim().to_ascii_lowercase();
         let users: Vec<User> = sqlx::query_as(concat!(
             "SELECT ",
             user_columns!(),
-            " FROM users WHERE kind = 'user' AND (username LIKE ?1 OR email LIKE ?1)
+            " FROM users WHERE kind = 'user' AND (instr(lower(username), ?1) OR instr(lower(email), ?1))
              ORDER BY id DESC LIMIT ?2 OFFSET ?3"
         ))
-        .bind(&pattern)
+        .bind(&text)
         .bind(limit + 1)
         .bind(offset)
         .fetch_all(&self.db)
@@ -180,7 +180,7 @@ impl Core {
     /// All repositories whose `owner/name` contains `query`, most recently
     /// pushed first, and whether there are more.
     pub async fn admin_repos(&self, query: &str, offset: i64, limit: i64) -> Result<(Vec<Repo>, bool)> {
-        let pattern = format!("%{}%", query.trim().replace(['%', '_', '\\'], ""));
+        let text = query.trim().to_ascii_lowercase();
         let mut repos: Vec<Repo> = sqlx::query_as(
             "SELECT r.id, r.owner_id, u.username AS owner, r.name, r.description,
                 r.is_private, r.created_at, r.updated_at, r.forked_from,
@@ -188,9 +188,9 @@ impl Core {
                   AS topic_names,
                 r.star_count AS stars, r.is_template, r.template_id, r.archived_at
              FROM repositories r JOIN users u ON u.id = r.owner_id
-             WHERE u.username || '/' || r.name LIKE ?1 ORDER BY r.updated_at DESC, r.id DESC LIMIT ?2 OFFSET ?3",
+             WHERE instr(lower(u.username || '/' || r.name), ?1) ORDER BY r.updated_at DESC, r.id DESC LIMIT ?2 OFFSET ?3",
         )
-        .bind(&pattern)
+        .bind(&text)
         .bind(limit + 1)
         .bind(offset)
         .fetch_all(&self.db)

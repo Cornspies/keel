@@ -108,6 +108,12 @@ impl Core {
         Ok(state.bind(repo_id).fetch_optional(&self.db).await?.unwrap_or_default())
     }
 
+    /// Forgets what the search index holds: nothing, as it's new.
+    pub async fn forget_search_states(&self) -> Result<()> {
+        sqlx::query("DELETE FROM search_index_state").execute(&self.db).await?;
+        Ok(())
+    }
+
     pub async fn set_search_state(&self, repo_id: i64, commit: &str, text_bytes: u64) -> Result<()> {
         sqlx::query(
             "INSERT INTO search_index_state (repo_id, commit_id, text_bytes, indexed_at) VALUES (?1, ?2, ?3, ?4)

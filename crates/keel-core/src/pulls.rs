@@ -197,7 +197,7 @@ impl Core {
         head_ref: &str,
         draft: bool,
     ) -> Result<Issue> {
-        crate::issues::validate(title, body)?;
+        crate::issues::validate_issue(title, body)?;
         if !related(repo, head_repo) || self.access(head_repo, Some(author)).await? == Access::None {
             return Err(Error::NotFound);
         }

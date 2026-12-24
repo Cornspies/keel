@@ -28,7 +28,8 @@ use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term, doc};
 /// Queries need at least one trigram.
 pub const MIN_QUERY_CHARS: usize = 3;
 const MAX_QUERY_TRIGRAMS: usize = 64;
-const MAX_CANDIDATE_LIMIT: usize = 1000;
+/// Files that one search is given to look at.
+pub const MAX_CANDIDATES: usize = 1000;
 const TOKENIZER: &str = "trigram";
 /// One indexing thread with a modest buffer: indexing is incremental and
 /// rare, so memory matters more than throughput.
@@ -225,15 +226,16 @@ impl SearchIndex {
 
     /// Files in `repos` that contain every trigram of `query`.
     pub fn candidates(&self, query: &str, repos: &[u64], limit: usize) -> anyhow::Result<Vec<Candidate>> {
-        self.candidates_with(&trigrams(query), repos, limit)
+        Ok(self.candidates_with(&trigrams(query), repos, limit)?.0)
     }
 
-    /// Files in `repos` that contain every one of `grams`.
-    pub fn candidates_with(&self, grams: &BTreeSet<String>, repos: &[u64], limit: usize) -> anyhow::Result<Vec<Candidate>> {
+    /// Files in `repos` that contain every one of `grams`, the best `limit`
+    /// (at most [`MAX_CANDIDATES`]) of them, and whether there are more.
+    pub fn candidates_with(&self, grams: &BTreeSet<String>, repos: &[u64], limit: usize) -> anyhow::Result<(Vec<Candidate>, bool)> {
         if grams.is_empty() || repos.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
-        let limit = limit.min(MAX_CANDIDATE_LIMIT);
+        let limit = limit.min(MAX_CANDIDATES);
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = grams
             .iter()
             .take(MAX_QUERY_TRIGRAMS)
@@ -247,8 +249,11 @@ impl SearchIndex {
         let query = BooleanQuery::new(clauses);
 
         let searcher = self.reader.searcher();
-        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
-        top.into_iter()
+        let mut top = searcher.search(&query, &TopDocs::with_limit(limit + 1).order_by_score())?;
+        let more = top.len() > limit;
+        top.truncate(limit);
+        let found: anyhow::Result<Vec<_>> = top
+            .into_iter()
             .map(|(_, address)| {
                 let doc: TantivyDocument = searcher.doc(address)?;
                 let text = |field| doc.get_first(field).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
@@ -258,7 +263,8 @@ impl SearchIndex {
                     blob: text(self.f.blob),
                 })
             })
-            .collect()
+            .collect();
+        Ok((found?, more))
     }
 
     /// Number of indexed files.
@@ -327,6 +333,8 @@ mod tests {
         assert_eq!(paths(&index, "readme", &[1]), ["README.md"], "paths are indexed");
         assert!(paths(&index, "nothing like this", &[1, 2]).is_empty());
         assert!(paths(&index, "fn", &[1, 2]).is_empty(), "too short");
+        let found = |limit| index.candidates_with(&trigrams("main"), &[1, 2], limit).map(|(files, more)| (files.len(), more)).unwrap();
+        assert_eq!([found(1), found(2), found(3)], [(1, true), (2, false), (2, false)]);
 
         // Updating a file replaces it; deleting removes it.
         index.update(1, &["README.md".into()], [file("src/main.rs", "fn start() {}")]).unwrap();

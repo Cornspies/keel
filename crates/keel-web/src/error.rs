@@ -15,12 +15,19 @@ pub enum AppError {
     TooLarge(String),
     Conflict(String),
     /// There's no room for this now, but there will be soon.
-    Busy,
+    Busy(String),
     Internal(anyhow::Error),
 }
 
 /// After how many seconds to try again what the server was too busy for.
 pub const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
+
+impl AppError {
+    /// Many others are given large pages.
+    pub fn busy() -> Self {
+        Self::Busy("The server is busy with many large pages. Try again in a few seconds.".into())
+    }
+}
 
 impl From<keel_core::Error> for AppError {
     fn from(e: keel_core::Error) -> Self {
@@ -28,6 +35,7 @@ impl From<keel_core::Error> for AppError {
             keel_core::Error::NotFound => Self::NotFound,
             keel_core::Error::Invalid(msg) => Self::BadRequest(msg),
             keel_core::Error::Conflict(msg) => Self::Conflict(msg),
+            keel_core::Error::Busy(msg) => Self::Busy(msg),
             keel_core::Error::Internal(e) => Self::Internal(e),
         }
     }
@@ -85,11 +93,7 @@ impl IntoResponse for AppError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad request", msg.as_str()),
             Self::TooLarge(msg) => (StatusCode::UNPROCESSABLE_ENTITY, "Too large to show", msg.as_str()),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg.as_str()),
-            Self::Busy => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Busy",
-                "The server is busy with many large pages. Try again in a few seconds.",
-            ),
+            Self::Busy(msg) => (StatusCode::SERVICE_UNAVAILABLE, "Busy", msg.as_str()),
             Self::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 (
@@ -110,7 +114,7 @@ impl IntoResponse for AppError {
             Ok(html) => (status, Html(html)).into_response(),
             Err(_) => (status, title.to_owned()).into_response(),
         };
-        if matches!(self, Self::Busy) {
+        if matches!(self, Self::Busy(_)) {
             response.headers_mut().insert(header::RETRY_AFTER, RETRY_AFTER);
         }
         response

@@ -155,7 +155,7 @@ const WENT_WRONG: &str = "Something went wrong here; the server's log says what.
 /// `e` for the repository's page.
 fn message(e: keel_core::Error) -> String {
     match e {
-        keel_core::Error::Invalid(m) | keel_core::Error::Conflict(m) => m,
+        keel_core::Error::Invalid(m) | keel_core::Error::Conflict(m) | keel_core::Error::Busy(m) => m,
         keel_core::Error::NotFound => DELETED.into(),
         keel_core::Error::Internal(e) => {
             tracing::error!("mirrors and imports: {e:#}");

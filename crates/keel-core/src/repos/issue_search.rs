@@ -11,15 +11,20 @@
 //! (also `-asc`, `updated-…`, `comments-…`), and words to find in titles
 //! and bodies. `@me` is the viewer. Values with spaces go in quotes.
 
-use serde_json::json;
+use std::time::Duration;
 
-use crate::{Core, Issue, Result, User, invalid};
+use serde_json::json;
+use sqlx::{AssertSqlSafe, SqliteConnection};
+
+use crate::{Core, Error, Issue, Result, User, invalid};
 
 /// Most words, and most labels, one search can have: each becomes a
 /// condition checked for every issue, and anyone can search.
 const MAX_TERMS: usize = 10;
 /// Longest search, in characters.
 const MAX_SEARCH_CHARS: usize = 256;
+/// How long a search may take, and before that wait for its turn.
+const SEARCH_TIME: Duration = Duration::from_secs(5);
 
 /// How results are ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -220,66 +225,124 @@ pub struct IssueHit {
     pub repo_name: String,
 }
 
-// Parameters: ?1 repository or NULL, ?2/?3 the viewer (see `visible_to!`),
-// ?4 pull requests (NULL: both), ?5 state, ?6 author, ?7 assignee, ?8
-// review requested, ?9 involves (user ids; -2 for unknown names), ?10
-// milestone title, ?11 labels and ?12 excluded labels (JSON arrays), ?13
-// no label, ?14 no assignee, ?15 no milestone, ?16 owner id, ?17 words
-// (JSON array of LIKE patterns), ?18 drafts (NULL: either), ?19 the id of
-// a board the issue must be on (NULL: any).
-macro_rules! issue_search_where {
-    () => {
-        concat!(
-            "FROM issues i JOIN repositories r ON r.id = i.repo_id JOIN users ru ON ru.id = r.owner_id
-             LEFT JOIN users u ON u.id = i.author_id
-             WHERE (?1 IS NULL OR i.repo_id = ?1)
-               AND (?4 IS NULL OR i.is_pull = ?4)
-               AND (?5 IS NULL
-                    OR (?5 = 'open' AND i.state = 'open')
-                    OR (?5 = 'closed' AND i.state != 'open')
-                    OR (?5 = 'merged' AND i.state = 'merged')
-                    OR (?5 = 'unmerged' AND i.state = 'closed'))
-               AND (?6 IS NULL OR i.author_id = ?6)
-               AND (?7 IS NULL OR EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.user_id = ?7))
-               AND (?8 IS NULL OR EXISTS (SELECT 1 FROM review_requests rr WHERE rr.issue_id = i.id AND rr.user_id = ?8))
-               AND (?9 IS NULL OR i.author_id = ?9
-                    OR EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.user_id = ?9)
-                    OR EXISTS (SELECT 1 FROM review_requests rr WHERE rr.issue_id = i.id AND rr.user_id = ?9)
-                    OR EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND c.author_id = ?9))
-               AND (?10 IS NULL OR EXISTS (SELECT 1 FROM milestones m WHERE m.id = i.milestone_id AND m.title = ?10))
-               AND NOT EXISTS (SELECT 1 FROM json_each(?11) j WHERE NOT EXISTS (
-                    SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id
-                    WHERE il.issue_id = i.id AND lower(l.name) = lower(j.value)))
-               AND NOT EXISTS (SELECT 1 FROM json_each(?12) j JOIN labels l ON lower(l.name) = lower(j.value)
-                    JOIN issue_labels il ON il.label_id = l.id WHERE il.issue_id = i.id)
-               AND (NOT ?13 OR NOT EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id))
-               AND (NOT ?14 OR NOT EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id))
-               AND (NOT ?15 OR i.milestone_id IS NULL)
-               AND (?16 IS NULL OR r.owner_id = ?16)
-               AND (?18 IS NULL OR EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft = ?18))
-               AND (?19 IS NULL OR EXISTS (SELECT 1 FROM project_cards pc WHERE pc.issue_id = i.id AND pc.project_id = ?19))
-               AND NOT EXISTS (SELECT 1 FROM json_each(?17) j
-                    WHERE i.title NOT LIKE j.value ESCAPE '\\' AND i.body NOT LIKE j.value ESCAPE '\\')
-               AND ",
-            visible_to!()
-        )
-    };
+/// What a search found: a page of it, and how much there is.
+#[derive(Clone, Debug, Default)]
+pub struct IssuesFound {
+    pub hits: Vec<IssueHit>,
+    pub total: i64,
+    /// How many there would be with `is:open` instead of the state asked
+    /// for, and with `is:closed`.
+    pub open: i64,
+    pub closed: i64,
 }
 
-macro_rules! issue_search_page {
-    ($order:literal) => {
-        concat!(
-            "SELECT i.id, i.repo_id, i.number, i.author_id, u.username AS author, i.title, i.body,
-                i.is_pull, i.state, i.comment_count, i.created_at, i.updated_at, i.closed_at, i.original_author,
-                i.is_pull AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft) AS is_draft,
-                ru.username AS repo_owner, r.name AS repo_name ",
-            issue_search_where!(),
-            " ORDER BY ",
-            $order,
-            " LIMIT ?20 OFFSET ?21"
-        )
-    };
+/// How many searches for words run at once: they read every text, which
+/// anyone can ask for, and leave the other half of the processors and of
+/// the connections to everybody else.
+pub(crate) fn text_searches_at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(8)
 }
+
+// The parameters of a search. SQL that names one is only in the statement
+// if the search has a value for it.
+// ?1 the repository, ?2/?3 the viewer (see `visible_to!`), ?4 pull requests,
+// ?5 author, ?6 assignee, ?7 review requested, ?8 involves, ?9 milestone
+// title, ?10 labels and ?11 excluded labels (JSON arrays), ?12 owner, ?13
+// words (a JSON array, in lower case), ?14 drafts, ?15 the board the issue
+// must be on, ?16 limit, ?17 offset.
+
+/// Issues (`v`) that have every word. `LIKE` would take far longer for some
+/// texts and words: it starts over at every letter, for a pattern's length.
+const WITH_WORDS: &str = "SELECT v.id, v.state, v.sorted_by FROM visible v JOIN issues i ON i.id = v.id
+    WHERE NOT EXISTS (SELECT 1 FROM json_each(?13) j
+        WHERE NOT instr(lower(i.title), j.value) AND NOT instr(lower(i.body), j.value))";
+
+impl IssueQuery {
+    /// The statement for this search, in one repository or in all: put
+    /// together from the texts below only, so nothing that visitors write
+    /// is ever in it.
+    fn sql(&self, in_repo: bool) -> String {
+        let conditions = [
+            (true, visible_to!()),
+            (in_repo, "i.repo_id = ?1"),
+            (self.pulls.is_some(), "i.is_pull = ?4"),
+            (self.author.is_some(), "i.author_id = ?5"),
+            (self.assignee.is_some(), "i.id IN (SELECT issue_id FROM issue_assignees WHERE user_id = ?6)"),
+            (self.review_requested.is_some(), "i.id IN (SELECT issue_id FROM review_requests WHERE user_id = ?7)"),
+            (
+                self.involves.is_some(),
+                "i.id IN (SELECT id FROM issues WHERE author_id = ?8
+                    UNION SELECT issue_id FROM issue_assignees WHERE user_id = ?8
+                    UNION SELECT issue_id FROM review_requests WHERE user_id = ?8
+                    UNION SELECT issue_id FROM comments WHERE author_id = ?8)",
+            ),
+            (self.milestone.is_some(), "i.milestone_id IN (SELECT id FROM milestones WHERE title = ?9)"),
+            (
+                !self.labels.is_empty(),
+                "NOT EXISTS (SELECT 1 FROM json_each(?10) j WHERE NOT EXISTS (
+                    SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id
+                    WHERE il.issue_id = i.id AND l.name = j.value))",
+            ),
+            (
+                !self.not_labels.is_empty(),
+                "NOT EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id
+                    WHERE il.issue_id = i.id AND l.name IN (SELECT value FROM json_each(?11)))",
+            ),
+            (self.no_label, "NOT EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id)"),
+            (self.no_assignee, "NOT EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id)"),
+            (self.no_milestone, "i.milestone_id IS NULL"),
+            (self.owner.is_some(), "r.owner_id = ?12"),
+            (
+                self.draft.is_some(),
+                "EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft = ?14)",
+            ),
+            (self.project.is_some(), "i.id IN (SELECT issue_id FROM project_cards WHERE project_id = ?15)"),
+        ];
+        let conditions: Vec<&str> = conditions.into_iter().filter(|(asked, _)| *asked).map(|(_, sql)| sql).collect();
+        let (sorted_by, order) = match self.sort {
+            IssueSort::CreatedDesc => ("i.created_at", "sorted_by DESC, id DESC"),
+            IssueSort::CreatedAsc => ("i.created_at", "sorted_by, id"),
+            IssueSort::UpdatedDesc => ("i.updated_at", "sorted_by DESC, id DESC"),
+            IssueSort::UpdatedAsc => ("i.updated_at", "sorted_by, id"),
+            IssueSort::CommentsDesc => ("i.comment_count", "sorted_by DESC, id DESC"),
+            IssueSort::CommentsAsc => ("i.comment_count", "sorted_by, id"),
+        };
+        let state = match self.state {
+            None => "true",
+            Some(StateFilter::Open) => "state = 'open'",
+            Some(StateFilter::Closed) => "state != 'open'",
+            Some(StateFilter::Merged) => "state = 'merged'",
+            Some(StateFilter::Unmerged) => "state = 'closed'",
+        };
+        // The texts last: they take the longest, and nobody's search should
+        // look at those of issues that they can't read.
+        let found = if self.text.is_empty() { "SELECT * FROM visible" } else { WITH_WORDS };
+        // Looks through all issues once, for the page and for the counts.
+        format!(
+            "WITH visible AS MATERIALIZED (
+                SELECT i.id, i.state, {sorted_by} AS sorted_by FROM issues i JOIN repositories r ON r.id = i.repo_id
+                WHERE {conditions}
+             ), found AS MATERIALIZED ({found})
+             SELECT COUNT(*) FILTER (WHERE {state}),
+                COUNT(*) FILTER (WHERE state = 'open'),
+                COUNT(*) FILTER (WHERE state != 'open'),
+                (SELECT json_group_array(id ORDER BY {order}) FROM
+                    (SELECT id, sorted_by FROM found WHERE {state} ORDER BY {order} LIMIT ?16 OFFSET ?17))
+             FROM found",
+            conditions = conditions.join(" AND "),
+        )
+    }
+}
+
+/// The issues whose ids are in the JSON array `?1`, in its order.
+const HITS: &str = "SELECT i.id, i.repo_id, i.number, i.author_id, u.username AS author, i.title, i.body,
+        i.is_pull, i.state, i.comment_count, i.created_at, i.updated_at, i.closed_at, i.original_author,
+        i.is_pull AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft) AS is_draft,
+        ru.username AS repo_owner, r.name AS repo_name
+     FROM json_each(?1) j CROSS JOIN issues i ON i.id = j.value
+     JOIN repositories r ON r.id = i.repo_id JOIN users ru ON ru.id = r.owner_id
+     LEFT JOIN users u ON u.id = i.author_id
+     ORDER BY j.key";
 
 /// The values bound to an issue search.
 struct Bound {
@@ -287,14 +350,44 @@ struct Bound {
     viewer: i64,
     admin: bool,
     pulls: Option<bool>,
-    state: Option<&'static str>,
-    users: [Option<i64>; 4],
+    author: Option<i64>,
+    assignee: Option<i64>,
+    review_requested: Option<i64>,
+    involves: Option<i64>,
     milestone: Option<String>,
     labels: String,
     not_labels: String,
     owner: Option<i64>,
     text: String,
+    draft: Option<bool>,
     project: Option<i64>,
+    limit: i64,
+    offset: i64,
+}
+
+async fn find(db: &mut SqliteConnection, sql: String, b: Bound) -> sqlx::Result<IssuesFound> {
+    let (total, open, closed, ids): (i64, i64, i64, String) = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(b.repo)
+        .bind(b.viewer)
+        .bind(b.admin)
+        .bind(b.pulls)
+        .bind(b.author)
+        .bind(b.assignee)
+        .bind(b.review_requested)
+        .bind(b.involves)
+        .bind(b.milestone)
+        .bind(b.labels)
+        .bind(b.not_labels)
+        .bind(b.owner)
+        .bind(b.text)
+        .bind(b.draft)
+        .bind(b.project)
+        .bind(b.limit)
+        .bind(b.offset)
+        .fetch_one(&mut *db)
+        .await?;
+    let hits = sqlx::query_as(HITS).bind(ids).fetch_all(db).await?;
+    Ok(IssuesFound { hits, total, open, closed })
 }
 
 /// Unknown names match nobody.
@@ -332,7 +425,7 @@ impl Core {
     }
 
     /// Searches issues and pull requests `viewer` can read, in `repo_id`
-    /// (or everywhere). Returns a page of them and how many there are.
+    /// (or everywhere): `limit` of them after the first `offset`.
     pub async fn search_issues(
         &self,
         viewer: Option<&User>,
@@ -340,7 +433,19 @@ impl Core {
         q: &IssueQuery,
         offset: i64,
         limit: i64,
-    ) -> Result<(Vec<IssueHit>, i64)> {
+    ) -> Result<IssuesFound> {
+        self.search_issues_within(SEARCH_TIME, viewer, repo_id, q, offset, limit).await
+    }
+
+    async fn search_issues_within(
+        &self,
+        time: Duration,
+        viewer: Option<&User>,
+        repo_id: Option<i64>,
+        q: &IssueQuery,
+        offset: i64,
+        limit: i64,
+    ) -> Result<IssuesFound> {
         q.check()?;
         let repo = match (repo_id, &q.repo) {
             (Some(id), _) => Some(id),
@@ -350,68 +455,50 @@ impl Core {
             }
             (None, None) => None,
         };
-        let like = |w: &String| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        let b = Bound {
+        let bound = Bound {
             repo,
             viewer: viewer.map_or(-1, |u| u.id),
             admin: viewer.is_some_and(|u| u.is_admin),
             pulls: q.pulls,
-            state: q.state.map(|s| match s {
-                StateFilter::Open => "open",
-                StateFilter::Closed => "closed",
-                StateFilter::Merged => "merged",
-                StateFilter::Unmerged => "unmerged",
-            }),
-            users: [
-                self.user_id_for(&q.author).await?,
-                self.user_id_for(&q.assignee).await?,
-                self.user_id_for(&q.review_requested).await?,
-                self.user_id_for(&q.involves).await?,
-            ],
+            author: self.user_id_for(&q.author).await?,
+            assignee: self.user_id_for(&q.assignee).await?,
+            review_requested: self.user_id_for(&q.review_requested).await?,
+            involves: self.user_id_for(&q.involves).await?,
             milestone: q.milestone.clone(),
             labels: json!(q.labels).to_string(),
             not_labels: json!(q.not_labels).to_string(),
             owner: self.user_id_for(&q.owner).await?,
-            text: json!(q.text.iter().map(like).collect::<Vec<_>>()).to_string(),
+            text: json!(q.text.iter().map(|w| w.to_ascii_lowercase()).collect::<Vec<_>>()).to_string(),
+            draft: q.draft,
             project: self.project_id_for(viewer, &q.project).await?,
+            limit,
+            offset,
         };
-        macro_rules! bind_all {
-            ($query:expr) => {
-                $query
-                    .bind(b.repo)
-                    .bind(b.viewer)
-                    .bind(b.admin)
-                    .bind(b.pulls)
-                    .bind(b.state)
-                    .bind(b.users[0])
-                    .bind(b.users[1])
-                    .bind(b.users[2])
-                    .bind(b.users[3])
-                    .bind(&b.milestone)
-                    .bind(&b.labels)
-                    .bind(&b.not_labels)
-                    .bind(q.no_label)
-                    .bind(q.no_assignee)
-                    .bind(q.no_milestone)
-                    .bind(b.owner)
-                    .bind(&b.text)
-                    .bind(q.draft)
-                    .bind(b.project)
-            };
-        }
-        let sql = match q.sort {
-            IssueSort::CreatedDesc => issue_search_page!("i.created_at DESC, i.id DESC"),
-            IssueSort::CreatedAsc => issue_search_page!("i.created_at, i.id"),
-            IssueSort::UpdatedDesc => issue_search_page!("i.updated_at DESC, i.id DESC"),
-            IssueSort::UpdatedAsc => issue_search_page!("i.updated_at, i.id"),
-            IssueSort::CommentsDesc => issue_search_page!("i.comment_count DESC, i.id DESC"),
-            IssueSort::CommentsAsc => issue_search_page!("i.comment_count, i.id"),
+        let sql = q.sql(repo.is_some());
+        let turn = if q.text.is_empty() {
+            None
+        } else {
+            let turn = self.text_searches.clone().acquire_owned();
+            match tokio::time::timeout(time, turn).await {
+                Ok(Ok(turn)) => Some(turn),
+                _ => return Err(Error::Busy("Many people are searching at the moment. Try again in a few seconds.".into())),
+            }
         };
-        let hits = bind_all!(sqlx::query_as::<_, IssueHit>(sql)).bind(limit).bind(offset).fetch_all(&self.db).await?;
-        let (total,): (i64,) = bind_all!(sqlx::query_as(concat!("SELECT COUNT(*) ", issue_search_where!())))
-            .fetch_one(&self.db)
+        let found = self
+            .within(time, |db| {
+                Box::pin(async move {
+                    let _turn = turn;
+                    find(db, sql, bound).await
+                })
+            })
             .await?;
-        Ok((hits, total))
+        match found {
+            Some(found) => Ok(found),
+            None => invalid(
+                "This search takes too long. Add something that leaves fewer issues to look through, \
+                 like repo:owner/name, user:name, author:name or label:name.",
+            ),
+        }
     }
 }
 
@@ -455,8 +542,8 @@ mod tests {
 
         async fn find_in(core: &Core, q: &str, viewer: Option<&User>) -> (Vec<String>, i64) {
             let q = IssueQuery::parse(q, viewer.map(|v| v.username.as_str()));
-            let (hits, total) = core.search_issues(viewer, None, &q, 0, 10).await.unwrap();
-            (hits.into_iter().map(|h| h.issue.title).collect(), total)
+            let found = core.search_issues(viewer, None, &q, 0, 10).await.unwrap();
+            (found.hits.into_iter().map(|h| h.issue.title).collect(), found.total)
         }
         assert_eq!(find_in(&core, "crash", None).await, (vec!["Crash on start".into()], 1), "private repositories are hidden");
         assert_eq!(find_in(&core, "crash", Some(&ada)).await.1, 2);
@@ -476,8 +563,66 @@ mod tests {
             assert!(err.to_string().contains("at most 256 characters"), "{err}");
         }
         assert_eq!(find_in(&core, &"crash ".repeat(10), None).await.1, 1, "ten words are fine");
+        // Whatever state is asked for, both are counted.
+        let q = IssueQuery::parse("is:closed user:ada", None);
+        let found = core.search_issues(Some(&ada), None, &q, 0, 10).await.unwrap();
+        assert_eq!((found.hits.len(), found.total, found.open, found.closed), (1, 1, 2, 1));
+        // The page is in order and the totals are the same on each.
+        let q = IssueQuery::parse("sort:created-asc", None);
+        let found = core.search_issues(Some(&ada), None, &q, 1, 1).await.unwrap();
+        assert_eq!((found.hits[0].issue.id, found.total, found.open, found.closed), (slow.id, 3, 2, 1));
+        let beyond = core.search_issues(Some(&ada), None, &q, 10, 5).await.unwrap();
+        assert_eq!((beyond.hits.len(), beyond.total), (0, 3));
         let q = IssueQuery::parse("", None);
-        let (hits, total) = core.search_issues(Some(&ada), Some(secret.id), &q, 0, 10).await.unwrap();
-        assert_eq!((hits[0].issue.id, total, hits[0].repo_name.as_str()), (hidden.id, 1, "secret"));
+        let found = core.search_issues(Some(&ada), Some(secret.id), &q, 0, 10).await.unwrap();
+        assert_eq!((found.hits[0].issue.id, found.total, found.hits[0].repo_name.as_str()), (hidden.id, 1, "secret"));
+    }
+    /// Every part of the statement at once, in every order and state.
+    #[tokio::test]
+    async fn everything_asked_for() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.create_issue(repo.id, &ada, "Crash", "").await.unwrap();
+        for sort in IssueSort::ALL {
+            for state in ["", "is:open", "is:closed", "is:merged", "is:unmerged"] {
+                let q = format!(
+                    "crash {state} is:pr draft:true label:bug -label:docs author:ada assignee:ada review-requested:ada \
+                     involves:ada milestone:v1 no:label no:assignee no:milestone user:ada project:ada/engine/1 sort:{}",
+                    sort.as_str()
+                );
+                let q = IssueQuery { repo: Some("ada/engine".into()), ..IssueQuery::parse(&q, None) };
+                let found = core.search_issues(Some(&ada), None, &q, 0, 10).await.unwrap();
+                assert_eq!((found.hits.len(), found.total, found.open, found.closed), (0, 0, 0, 0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn searches_have_their_time_and_their_turn() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1000)
+             INSERT INTO issues (repo_id, number, author_id, title, created_at, updated_at) SELECT ?1, i, ?2, 'Crash', 1, 1 FROM n",
+        )
+        .bind(repo.id)
+        .bind(ada.id)
+        .execute(&core.db)
+        .await
+        .unwrap();
+        let find = async |q: &str, time| core.search_issues_within(time, None, None, &IssueQuery::parse(q, None), 0, 10).await;
+        for q in ["crash", "is:open"] {
+            assert_eq!(find(q, SEARCH_TIME).await.unwrap().total, 1000);
+            let err = find(q, Duration::ZERO).await.unwrap_err();
+            assert!(matches!(&err, Error::Invalid(why) if why.contains("takes too long")), "{err}");
+        }
+        // When many search for words, others wait a while; the rest doesn't.
+        let all = core.text_searches.clone().acquire_many_owned(text_searches_at_once() as u32).await.unwrap();
+        assert!(matches!(find("crash", Duration::from_millis(50)).await, Err(Error::Busy(_))));
+        assert_eq!(find("is:open", SEARCH_TIME).await.unwrap().total, 1000);
+        drop(all);
+        assert_eq!(find("crash", SEARCH_TIME).await.unwrap().total, 1000);
     }
 }

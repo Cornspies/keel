@@ -132,7 +132,7 @@ pub(crate) async fn history(
         None
     } else {
         let turn = tokio::time::timeout(HISTORY_WAIT, state.history_slots.clone().acquire_owned()).await;
-        Some(turn.map_err(|_| AppError::Busy)?.map_err(|e| AppError::Internal(e.into()))?)
+        Some(turn.map_err(|_| AppError::busy())?.map_err(|e| AppError::Internal(e.into()))?)
     };
     with_git(state, repo, move |g| {
         let _turn = turn;

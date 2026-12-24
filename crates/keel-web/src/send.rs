@@ -142,7 +142,7 @@ fn html_within(page: &impl Template, more: Arc<Semaphore>) -> AppResult {
     let mut parts = Parts::new(more);
     match page.render_into(&mut parts) {
         Ok(()) => Ok(parts.response("text/html; charset=utf-8")),
-        Err(_) if parts.refused => Err(AppError::Busy),
+        Err(_) if parts.refused => Err(AppError::busy()),
         Err(e) => Err(e.into()),
     }
 }
@@ -152,7 +152,7 @@ pub fn json(value: &impl serde::Serialize) -> AppResult {
     let mut parts = Parts::new(MORE_PARTS.clone());
     match serde_json::to_writer(&mut parts, value) {
         Ok(()) => Ok(parts.response("application/json")),
-        Err(_) if parts.refused => Err(AppError::Busy),
+        Err(_) if parts.refused => Err(AppError::busy()),
         Err(e) => Err(AppError::Internal(e.into())),
     }
 }
@@ -197,12 +197,12 @@ mod tests {
         let parts = size.div_ceil(PART);
         assert_eq!(parts, FREE_PARTS + 9);
         let more = Arc::new(Semaphore::new(8));
-        assert!(matches!(html_within(&large, more.clone()), Err(AppError::Busy)));
+        assert!(matches!(html_within(&large, more.clone()), Err(AppError::Busy(_))));
         assert_eq!(more.available_permits(), 8, "given back");
         let more = Arc::new(Semaphore::new(9 + 5));
         let mut first = html_within(&large, more.clone()).unwrap().into_body();
         assert_eq!(more.available_permits(), 5);
-        assert!(matches!(html_within(&large, more.clone()), Err(AppError::Busy)));
+        assert!(matches!(html_within(&large, more.clone()), Err(AppError::Busy(_))));
         // A common page doesn't need any.
         html_within(&Lines { lines: 50_000 }, more.clone()).unwrap();
         // Each part makes room once it's sent.

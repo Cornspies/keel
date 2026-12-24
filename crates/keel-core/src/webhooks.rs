@@ -386,9 +386,10 @@ impl Core {
         Ok(hook)
     }
 
-    /// Hooks that get a repository's events: its own and its
-    /// organization's.
-    pub(crate) async fn hooks_for_repo(&self, repo_id: i64) -> Result<Vec<Webhook>> {
+    /// The active hooks that want `event` when it happens in a repository:
+    /// its own and its organization's. Asked before anything is put
+    /// together for them, as most repositories have none.
+    pub(crate) async fn hooks_wanting(&self, repo_id: i64, event: &str) -> Result<Vec<Webhook>> {
         let hooks: Vec<Webhook> = sqlx::query_as(
             "SELECT * FROM webhooks WHERE repo_id = ?1
                 OR org_id = (SELECT owner_id FROM repositories WHERE id = ?1)
@@ -397,7 +398,7 @@ impl Core {
         .bind(repo_id)
         .fetch_all(&self.db)
         .await?;
-        hooks.into_iter().map(|h| self.reveal_hook(h)).collect()
+        hooks.into_iter().filter(|h| h.active && h.wants(event)).map(|h| self.reveal_hook(h)).collect()
     }
 
     pub async fn webhook(&self, owner: HookOwner, id: i64) -> Result<Option<Webhook>> {
@@ -522,7 +523,7 @@ impl Core {
     /// Queues `payload` for every active hook of the repository (or its
     /// organization) that wants `event`.
     pub(crate) async fn enqueue_webhooks(&self, repo_id: i64, event: &str, action: &str, payload: &serde_json::Value) -> Result<()> {
-        let hooks = self.hooks_for_repo(repo_id).await?;
+        let hooks = self.hooks_wanting(repo_id, event).await?;
         self.enqueue_for(&hooks, event, action, payload).await
     }
 

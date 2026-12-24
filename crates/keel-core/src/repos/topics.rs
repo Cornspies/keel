@@ -82,13 +82,13 @@ pub struct ExploreQuery {
     pub archived: bool,
 }
 
-// Explore's filter. `?1`: text pattern, `?2`, `?3`: the viewer (see
+// Explore's filter. `?1`: text in lower case, `?2`, `?3`: the viewer (see
 // `visible_to!`), `?4`: topic or '', `?7`: whether to include archived
 // repositories.
 macro_rules! explore_where {
     () => {
         concat!(
-            "WHERE (?1 = '%%' OR u.username || '/' || r.name LIKE ?1 ESCAPE '\\' OR r.description LIKE ?1 ESCAPE '\\')
+            "WHERE (?1 = '' OR instr(lower(u.username || '/' || r.name), ?1) OR instr(lower(r.description), ?1))
                AND (?4 = '' OR EXISTS (SELECT 1 FROM repo_topics t WHERE t.topic = ?4 AND t.repo_id = r.id))
                AND (?7 OR r.archived_at IS NULL)
                AND ",
@@ -106,12 +106,11 @@ macro_rules! explore_page {
 impl Core {
     /// Repositories `viewer` can read matching `q`, and how many match.
     pub async fn explore(&self, viewer: Option<&User>, q: &ExploreQuery, offset: i64, limit: i64) -> Result<(Vec<Repo>, i64)> {
-        // Anyone can search; a pattern is matched against every repository.
+        // Anyone can search, and it's compared with every repository.
         if q.text.chars().count() > 256 || q.topic.as_ref().is_some_and(|t| t.chars().count() > 256) {
             return invalid("Searches are at most 256 characters.");
         }
-        let escaped = q.text.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        let text = q.text.trim().to_ascii_lowercase();
         let topic = q.topic.as_deref().unwrap_or_default();
         let (viewer_id, admin) = (viewer.map_or(-1, |u| u.id), viewer.is_some_and(|u| u.is_admin));
         let sql = match q.sort {
@@ -124,7 +123,7 @@ impl Core {
             ExploreSort::Name => explore_page!("lower(r.name), lower(u.username), r.id"),
         };
         let repos = sqlx::query_as(sql)
-            .bind(&pattern)
+            .bind(&text)
             .bind(viewer_id)
             .bind(admin)
             .bind(topic)
@@ -137,7 +136,7 @@ impl Core {
             "SELECT COUNT(*) FROM repositories r JOIN users u ON u.id = r.owner_id ",
             explore_where!()
         ))
-        .bind(&pattern)
+        .bind(&text)
         .bind(viewer_id)
         .bind(admin)
         .bind(topic)

@@ -71,12 +71,8 @@ async fn results(
     let page = page.clamp(1, 100_000);
     let repo_id = repo.map(|r| r.id);
     let offset = page.saturating_sub(1).saturating_mul(PER_PAGE);
-    let (hits, total) = state.core.search_issues(viewer, repo_id, &parsed, offset, PER_PAGE).await?;
-    let count = |s: StateFilter| {
-        let q = IssueQuery { state: Some(s), ..parsed.clone() };
-        async move { Ok::<_, keel_core::Error>(state.core.search_issues(viewer, repo_id, &q, 0, 0).await?.1) }
-    };
-    let (open_count, closed_count) = (count(StateFilter::Open).await?, count(StateFilter::Closed).await?);
+    let found = state.core.search_issues(viewer, repo_id, &parsed, offset, PER_PAGE).await?;
+    let hits = found.hits;
 
     let ids: Vec<i64> = hits.iter().map(|h| h.issue.id).collect();
     let mut labels = state.core.labels_of(&ids).await?;
@@ -102,12 +98,12 @@ async fn results(
         open_url: search_url(base, &with_state(q, Some("is:open")), None),
         closed_url: search_url(base, &with_state(q, Some("is:closed")), None),
         newer_url: (page > 1).then(|| search_url(base, q, Some(page - 1))),
-        older_url: (page.saturating_mul(PER_PAGE) < total).then(|| search_url(base, q, Some(page + 1))),
+        older_url: (page.saturating_mul(PER_PAGE) < found.total).then(|| search_url(base, q, Some(page + 1))),
         q: q.to_owned(),
         rows,
-        total,
-        open_count,
-        closed_count,
+        total: found.total,
+        open_count: found.open,
+        closed_count: found.closed,
     })
 }
 

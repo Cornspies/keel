@@ -3,11 +3,11 @@
 {% else if let Some(p) = problem %}
 <p class="flash">{{ p }}</p>
 {% else if searched %}
-  {% if results.is_empty() %}
-  <p class="empty">No code matches “{{ q }}”.</p>
+  {% if found.files.is_empty() %}
+  <p class="empty">{% if found.partial %}“{{ q }}” wasn’t found, but too many files may have it to look at all of them. Try something longer or less common.{% else %}No code matches “{{ q }}”.{% endif %}</p>
   {% else %}
-  <p class="muted">{% if truncated %}Showing the first {{ results.len() }} files{% else %}{{ results.len() }} {% if results.len() == 1 %}file{% else %}files{% endif %}{% endif %} matching “{{ q }}” {{ scope }}.</p>
-  {% for r in results %}
+  <p class="muted">{% if found.more %}Showing the first {{ found.files.len() }} files{% else %}{{ found.files.len() }} {% if found.files.len() == 1 %}file{% else %}files{% endif %}{% endif %} matching “{{ q }}” {{ scope }}.{% if found.partial && !found.more %} There may be others: too many files may have it to look at all of them.{% endif %}</p>
+  {% for r in found.files %}
   <div class="box search-result">
     <div class="box-head file-head">
       <a class="muted" href="{{ r.repo_url }}">{{ r.repo }}</a><span class="muted">›</span><a class="mono" href="{{ r.url }}">{{ r.path }}</a>

@@ -1031,7 +1031,7 @@ mod tests {
         // `project:` in issue search; the board is for members.
         let search = |viewer: &User, q: &str| {
             let (core, viewer, q) = (core.clone(), viewer.clone(), crate::IssueQuery::parse(q, None));
-            async move { core.search_issues(Some(&viewer), None, &q, 0, 10).await.unwrap().1 }
+            async move { core.search_issues(Some(&viewer), None, &q, 0, 10).await.unwrap().total }
         };
         assert_eq!(search(&bob, "project:acme/1").await, 2);
         assert_eq!(search(&bob, "project:acme/1 is:open in tool").await, 1);

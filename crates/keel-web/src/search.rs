@@ -13,7 +13,7 @@ use askama::Template;
 use axum::extract::{Path, Query, State};
 use keel_core::{Repo, RepoEvent};
 use keel_git::{FileRef, GitRepo, MAX_FILES, Oid};
-use keel_search::{FileDoc, MIN_QUERY_CHARS, SearchIndex};
+use keel_search::{FileDoc, MAX_CANDIDATES, MIN_QUERY_CHARS, SearchIndex};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -28,7 +28,6 @@ const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Files are read and indexed so many at a time, or fewer if they're large.
 const BATCH_FILES: usize = 256;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CANDIDATES: usize = 400;
 const MAX_RESULTS: usize = 50;
 const LINES_PER_FILE: usize = 3;
 /// A branch differing from the indexed commit in more files than this is
@@ -63,22 +62,10 @@ pub fn start_indexer(state: AppState) {
     let Some(index) = state.search.clone() else { return };
     let mut events = state.core.subscribe();
     tokio::spawn(async move {
-        // An empty index (e.g. deleted directory) means nothing is indexed,
-        // whatever the database says.
-        let rebuild = index.is_empty();
-        match state.core.all_repo_ids().await {
-            Ok(ids) => {
-                for id in ids {
-                    if let Err(e) = index_repo(&state, &index, id, rebuild).await {
-                        tracing::warn!(repo = id, "indexing failed: {e:?}");
-                    }
-                }
-            }
-            Err(e) => tracing::error!("listing repositories for indexing: {e}"),
-        }
+        catch_up(&state, &index).await;
         loop {
             let result = match events.recv().await {
-                Ok(RepoEvent::Pushed { repo_id }) => index_repo(&state, &index, repo_id, false).await,
+                Ok(RepoEvent::Pushed { repo_id }) => index_repo(&state, &index, repo_id).await,
                 Ok(RepoEvent::Deleted { repo_id }) => {
                     let index = index.clone();
                     tokio::task::spawn_blocking(move || index.delete_repo(repo_id as u64))
@@ -88,13 +75,7 @@ pub fn start_indexer(state: AppState) {
                 }
                 Err(RecvError::Lagged(missed)) => {
                     tracing::warn!(missed, "search indexer lagged; rescanning repositories");
-                    if let Ok(ids) = state.core.all_repo_ids().await {
-                        for id in ids {
-                            if let Err(e) = index_repo(&state, &index, id, false).await {
-                                tracing::warn!(repo = id, "rescanning failed: {e:?}");
-                            }
-                        }
-                    }
+                    index_all(&state, &index).await;
                     continue;
                 }
                 Err(RecvError::Closed) => return,
@@ -104,6 +85,34 @@ pub fn start_indexer(state: AppState) {
             }
         }
     });
+}
+
+/// Indexes what changed while keel didn't run, or everything.
+async fn catch_up(state: &AppState, index: &Arc<SearchIndex>) {
+    // An empty index (its folder was deleted, or a backup restored, which
+    // has none) means that nothing is indexed, whatever the database says.
+    // It has to forget that at once: if keel stops before every repository
+    // is indexed again, the next start goes on with the others.
+    if index.is_empty()
+        && let Err(e) = state.core.forget_search_states().await
+    {
+        tracing::error!("building a new search index: {e}");
+    }
+    index_all(state, index).await;
+}
+
+/// Indexes the repositories that changed since they were last indexed.
+async fn index_all(state: &AppState, index: &Arc<SearchIndex>) {
+    match state.core.all_repo_ids().await {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(e) = index_repo(state, index, id).await {
+                    tracing::warn!(repo = id, "indexing failed: {e:?}");
+                }
+            }
+        }
+        Err(e) => tracing::error!("listing repositories for indexing: {e}"),
+    }
 }
 
 /// What to do to index a commit.
@@ -138,14 +147,11 @@ fn too_large(head: Oid) -> String {
     format!("{head} is too large")
 }
 
-async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64, rebuild: bool) -> AppResult<()> {
+async fn index_repo(state: &AppState, index: &Arc<SearchIndex>, repo_id: i64) -> AppResult<()> {
     let Some(repo) = state.core.repo_by_id(repo_id).await? else {
         return Ok(());
     };
-    let mut known = state.core.search_state(repo_id).await?;
-    if rebuild {
-        known.commit_id.clear();
-    }
+    let known = state.core.search_state(repo_id).await?;
     let allowed = allowed_text(known.disk_bytes.max(0) as u64);
     let started = std::time::Instant::now();
     let planned = with_git(state, &repo, move |g| {
@@ -294,6 +300,15 @@ impl Text {
         }
     }
 
+    /// Whether a line of `text` may have the needle: far faster than
+    /// looking at each of them, and most files offered by the index don't.
+    fn may_be_in(&self, text: &str) -> bool {
+        match &self.caseless {
+            Some(re) => re.is_match(text),
+            None => true,
+        }
+    }
+
     /// Byte ranges where the needle occurs in `line`, ignoring case.
     fn find(&self, line: &str) -> Vec<(usize, usize)> {
         if self.needle.is_empty() {
@@ -386,6 +401,14 @@ impl Matcher {
         }
     }
 
+    /// Whether a line of `text` may match.
+    fn may_be_in(&self, text: &str) -> bool {
+        match self {
+            Self::Text(t) => t.may_be_in(text),
+            Self::Regex(_) => true,
+        }
+    }
+
     /// Trigrams every matching file contains; empty if the index can't
     /// help.
     fn grams(&self) -> BTreeSet<String> {
@@ -466,7 +489,8 @@ fn scan(
                 let text = String::from_utf8_lossy(&data);
                 let mut lines = Vec::new();
                 let mut total = 0usize;
-                for (i, line) in text.lines().enumerate() {
+                let to_read = if matcher.may_be_in(&text) { &*text } else { "" };
+                for (i, line) in to_read.lines().enumerate() {
                     let ranges = matcher.find(line);
                     if ranges.is_empty() {
                         continue;
@@ -497,14 +521,24 @@ fn scan(
     false
 }
 
+/// What a search found.
+#[derive(Default)]
+struct Found {
+    files: Vec<FileResult>,
+    /// There are more than these.
+    more: bool,
+    /// Not every file that may match was looked at.
+    partial: bool,
+}
+
 /// Runs a query over the default branches of `repos`, using the index.
-async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> AppResult<(Vec<FileResult>, bool)> {
+async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> AppResult<Found> {
     let Some(index) = state.search.clone() else {
-        return Ok((Vec::new(), false));
+        return Ok(Found::default());
     };
     let ids: Vec<u64> = repos.iter().map(|r| r.id as u64).collect();
     let grams = matcher.grams();
-    let candidates = tokio::task::spawn_blocking(move || index.candidates_with(&grams, &ids, MAX_CANDIDATES))
+    let (candidates, mut partial) = tokio::task::spawn_blocking(move || index.candidates_with(&grams, &ids, MAX_CANDIDATES))
         .await?
         .map_err(AppError::Internal)?;
 
@@ -528,7 +562,7 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
         .collect();
     repos.sort_by(|a, b| a.0.cmp(&b.0));
     if repos.is_empty() {
-        return Ok((Vec::new(), false)); // nothing to read: no turn to wait for
+        return Ok(Found { partial, ..Found::default() }); // nothing to read: no turn to wait for
     }
     // Reading the candidates (up to MAX_SCAN_BYTES) is costly, and anyone
     // can search public repositories: only a few searches read at a time.
@@ -540,33 +574,37 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
     let mut remaining_budget = MAX_SCAN_BYTES;
     for (full_name, repo, mut files) in repos {
         let wanted = (MAX_RESULTS + 1).saturating_sub(results.len());
-        if wanted == 0 || remaining_budget == 0 {
+        if wanted == 0 {
             break;
         }
         files.sort();
         let (m, cancelled, turn) = (matcher.clone(), cancel.flag(), turn.clone());
         let base = format!("/{full_name}");
-        let (found, left) = with_git(state, &repo, move |g: &GitRepo| {
+        let (found, left, stopped) = with_git(state, &repo, move |g: &GitRepo| {
             let _turn = turn; // held until the scan is done
             let rev = encode_path(&g.default_branch()?.unwrap_or_default());
             let t = Target { repo: full_name, base, rev };
             let (mut out, mut budget) = (Vec::new(), remaining_budget);
-            scan(g, &m, files, &t, wanted, &mut budget, &cancelled, &mut out);
-            Ok((out, budget))
+            let stopped = scan(g, &m, files, &t, wanted, &mut budget, &cancelled, &mut out);
+            Ok((out, budget, stopped))
         })
         .await?;
         remaining_budget = left;
         results.extend(found);
+        if stopped {
+            partial = true;
+            break;
+        }
     }
-    let truncated = results.len() > MAX_RESULTS;
+    let more = results.len() > MAX_RESULTS;
     results.truncate(MAX_RESULTS);
-    Ok((results, truncated))
+    Ok(Found { files: results, more, partial })
 }
 
 /// Searches one revision of a repository: files unchanged since the
 /// indexed commit come from the index, the rest (all of them, for a
 /// regular expression without literal text or without an index) is read.
-async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: String) -> AppResult<Option<(Vec<FileResult>, bool)>> {
+async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: String) -> AppResult<Option<Found>> {
     let indexed = match &state.search {
         Some(_) => Oid::from_str(&state.core.search_state(repo.id).await?.commit_id).ok(),
         None => None,
@@ -577,7 +615,8 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
     let target_rev = encode_path(&rev);
     let planned = with_git(state, repo, move |g: &GitRepo| {
         let Some(tip) = g.resolve_rev(&rev) else { return Ok(None) };
-        // Files to read, and whether the index covers the rest.
+        // Files to read, and whether there are more that may match; without
+        // the index, all of them.
         let plan = match (&index, indexed) {
             (Some(index), Some(base)) if !grams.is_empty() => {
                 let changes = if base == tip { Some(Default::default()) } else { g.changed_files(base, tip, MAX_DIFF_FILES).ok().flatten() };
@@ -585,15 +624,15 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
                     Some(c) => {
                         let skip: std::collections::HashSet<&str> =
                             c.changed.iter().map(|f| f.path.as_str()).chain(c.deleted.iter().map(String::as_str)).collect();
-                        let mut files: Vec<(String, Oid)> = index
-                            .candidates_with(&grams, &[repo_id], MAX_CANDIDATES)?
+                        let (candidates, more) = index.candidates_with(&grams, &[repo_id], MAX_CANDIDATES)?;
+                        let mut files: Vec<(String, Oid)> = candidates
                             .into_iter()
                             .filter(|c| !skip.contains(c.path.as_str()))
                             .filter_map(|c| Some((c.path, Oid::from_str(&c.blob).ok()?)))
                             .collect();
                         files.extend(c.changed.into_iter().map(|f| (f.path, f.id)));
                         files.sort();
-                        Some(files)
+                        Some((files, more))
                     }
                     None => None,
                 }
@@ -604,8 +643,10 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
     })
     .await?;
     let Some((tip, plan)) = planned else { return Ok(None) };
-    if plan.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(Some((Vec::new(), false))); // nothing to read: no turn to wait for
+    if let Some((files, more)) = &plan
+        && files.is_empty()
+    {
+        return Ok(Some(Found { partial: *more, ..Found::default() })); // nothing to read: no turn to wait for
     }
     // Reading files (up to MAX_SCAN_BYTES, and every one without the index)
     // is costly, and anyone can ask for it in a public repository: only a
@@ -617,17 +658,19 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
     let t = Target { repo: format!("{}/{}", repo.owner, repo.name), base: format!("/{}/{}", repo.owner, repo.name), rev: target_rev };
     with_git(state, repo, move |g: &GitRepo| {
         let _turn = turn; // held until the scan is done
-        let (files, all) = match plan {
-            Some(files) => (files, true),
+        let (files, others) = match plan {
+            Some(plan) => plan,
             None => {
                 let (files, all) = g.files(tip, MAX_SCAN_FILES)?;
-                (files.into_iter().map(|f| (f.path, f.id)).collect(), all)
+                (files.into_iter().map(|f| (f.path, f.id)).collect(), !all)
             }
         };
         let mut out = Vec::new();
         let mut budget = MAX_SCAN_BYTES;
-        let stopped = scan(g, &m, files, &t, MAX_RESULTS, &mut budget, &cancelled, &mut out);
-        Ok(Some((out, stopped || !all)))
+        let stopped = scan(g, &m, files, &t, MAX_RESULTS + 1, &mut budget, &cancelled, &mut out);
+        let more = out.len() > MAX_RESULTS;
+        out.truncate(MAX_RESULTS);
+        Ok(Some(Found { files: out, more, partial: stopped || others }))
     })
     .await
 }
@@ -650,8 +693,7 @@ struct SearchPage {
     q: String,
     regex: bool,
     problem: Option<String>,
-    results: Vec<FileResult>,
-    truncated: bool,
+    found: Found,
     searched: bool,
     enabled: bool,
     scope: String,
@@ -671,12 +713,12 @@ pub async fn global(State(state): State<AppState>, Viewer(viewer): Viewer, Query
         ));
     }
     let searched = matcher.is_some() && problem.is_none();
-    let (results, truncated) = match (&matcher, searched) {
+    let found = match (&matcher, searched) {
         (Some(Ok(m)), true) => {
             let repos = state.core.visible_repos(viewer.as_ref()).await?;
             run_search(&state, m, repos).await?
         }
-        _ => (Vec::new(), false),
+        _ => Found::default(),
     };
     let title = if q.is_empty() { "Search".to_owned() } else { format!("{q} · Search") };
     html(SearchPage {
@@ -685,8 +727,7 @@ pub async fn global(State(state): State<AppState>, Viewer(viewer): Viewer, Query
         q,
         regex,
         problem,
-        results,
-        truncated,
+        found,
         searched,
         scope: "on default branches".into(),
     })
@@ -700,8 +741,7 @@ struct RepoSearchPage {
     q: String,
     regex: bool,
     problem: Option<String>,
-    results: Vec<FileResult>,
-    truncated: bool,
+    found: Found,
     searched: bool,
     enabled: bool,
     scope: String,
@@ -728,15 +768,15 @@ pub async fn in_repo(
     .await?;
     let matcher = if q.is_empty() { None } else { Some(Matcher::parse(&q, regex)) };
     let mut problem = matcher.as_ref().and_then(|m| m.as_ref().err().cloned());
-    let (results, truncated) = match &matcher {
+    let found = match &matcher {
         Some(Ok(m)) => match search_rev(&state, m, &repo, rev.clone()).await? {
             Some(found) => found,
             None => {
                 problem = Some(format!("There's no branch, tag or commit “{rev}”."));
-                (Vec::new(), false)
+                Found::default()
             }
         },
-        _ => (Vec::new(), false),
+        _ => Found::default(),
     };
     let searched = matcher.is_some() && problem.is_none();
     html(RepoSearchPage {
@@ -748,8 +788,7 @@ pub async fn in_repo(
         q,
         regex,
         problem,
-        results,
-        truncated,
+        found,
         searched,
         branches,
         rev,
@@ -777,6 +816,10 @@ mod tests {
         assert_eq!(find_all("İstanbul", "stan"), [(2, 6)]);
         assert_eq!(find_all("İabcẞ", "ABC"), [(2, 5)]);
         assert_eq!(highlight("İabcẞ", &find_all("İabcẞ", "ABC")), "İ<mark>abc</mark>ẞ");
+        // Whole files are looked at first.
+        for (text, has) in [("a\nmy NEEDLE\n", true), ("a need\nle", false), ("300 \u{212A}needle", true), ("", false)] {
+            assert_eq!(Text::new("Needle").may_be_in(text), has, "{text}");
+        }
     }
 
     #[test]
@@ -921,7 +964,7 @@ mod tests {
             let rev = search_rev(&state, &m, &repo, "main".into());
             assert_eq!(abandon(&state.scan_slots, rev).await, (0, 1), "the scan holds the slot until it's done");
             // In all repositories, through the index.
-            index_repo(&state, state.search.as_ref().unwrap(), repo.id, true).await.unwrap();
+            index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
             let all = run_search(&state, &m, vec![repo.clone()]);
             assert_eq!(abandon(&state.scan_slots, all).await, (0, 1), "the scan holds the slot until it's done");
         });
@@ -934,7 +977,7 @@ mod tests {
         let index = state.search.as_ref().unwrap();
         // The commit it has, how much text it was given, and what it finds.
         let indexed = async || {
-            index_repo(&state, index, repo.id, false).await.unwrap();
+            index_repo(&state, index, repo.id).await.unwrap();
             let known = state.core.search_state(repo.id).await.unwrap();
             let mut found: Vec<String> = index.candidates("needle", &[repo.id as u64], 10).unwrap().into_iter().map(|c| c.path).collect();
             found.sort();
@@ -970,23 +1013,86 @@ mod tests {
         // Searching such a branch looks at as many files as there's time for.
         let many = crate::tests::endless(&path, 6, "needle");
         let m = Matcher::parse("needle", false).unwrap();
-        let (found, stopped) = search_rev(&state, &m, &repo, many.to_string()).await.unwrap().unwrap();
-        assert_eq!((found.len(), stopped), (MAX_RESULTS, true));
+        let found = search_rev(&state, &m, &repo, many.to_string()).await.unwrap().unwrap();
+        assert_eq!((found.files.len(), found.more), (MAX_RESULTS, true));
     }
 
     #[tokio::test]
     async fn searches_without_candidates_wait_for_no_slot() {
         let (state, repo, _dir) = scratch_state("search-none", &[("a.txt", "needle\n")]).await;
-        index_repo(&state, state.search.as_ref().unwrap(), repo.id, true).await.unwrap();
+        index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
         let m = Matcher::parse("haystack", false).unwrap();
         // Every slot taken by long scans: a search the index says has nothing
         // to read doesn't wait for them.
         state.scan_slots.forget_permits(usize::MAX);
         let mut rev = Box::pin(search_rev(&state, &m, &repo, "main".into()));
         let found = until_waiting(&state.scan_slots, &mut rev).await.expect("waited for a slot").unwrap();
-        assert_eq!(found.map(|(results, more)| (results.len(), more)), Some((0, false)));
+        assert_eq!(found.map(|f| (f.files.len(), f.more, f.partial)), Some((0, false, false)));
         let mut all = Box::pin(run_search(&state, &m, vec![repo.clone()]));
-        let (results, more) = until_waiting(&state.scan_slots, &mut all).await.expect("waited for a slot").unwrap();
-        assert_eq!((results.len(), more), (0, false));
+        let found = until_waiting(&state.scan_slots, &mut all).await.expect("waited for a slot").unwrap();
+        assert_eq!((found.files.len(), found.more, found.partial), (0, false, false));
+    }
+
+    /// Commits `files` to the default branch, on top of what's there;
+    /// `None` deletes one.
+    fn commit(state: &AppState, repo: &Repo, files: &[(String, Option<String>)]) -> Oid {
+        let changes: Vec<_> = files.iter().map(|(path, text)| (path.as_str(), text.as_ref().map(|t| t.as_bytes()))).collect();
+        let git = GitRepo::open(&state.core.repo_path(repo)).unwrap();
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        git.commit_files("main", git.resolve_rev("main"), &changes, "change", &who).unwrap()
+    }
+
+    /// More files have the parts of what's looked for than a search looks
+    /// at, so it can't say that there's nothing.
+    #[tokio::test]
+    async fn searches_that_did_not_look_everywhere() {
+        let (state, repo, _dir) = scratch_state("search-partial", &[("a.txt", "needle\n")]).await;
+        let m = Matcher::parse("abcd", false).unwrap();
+        let both = async || {
+            index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
+            let rev = search_rev(&state, &m, &repo, "main".into()).await.unwrap().unwrap();
+            let all = run_search(&state, &m, vec![repo.clone()]).await.unwrap();
+            [rev, all].map(|f| (f.files.len(), f.more, f.partial))
+        };
+        // Only the longest has it: the index offers that one last.
+        let long = ("long".to_owned(), Some(format!("abcd {}", "and more ".repeat(500))));
+        let others = (0..MAX_CANDIDATES).map(|i| (format!("f{i}"), Some(format!("abc bcd {i}"))));
+        let mut files: Vec<_> = others.chain([long]).collect();
+        commit(&state, &repo, &files);
+        assert_eq!(both().await, [(0, false, true); 2]);
+        // With one less, all of them are looked at.
+        files[0].1 = None;
+        commit(&state, &repo, &files[..1]);
+        assert_eq!(both().await, [(1, false, false); 2]);
+    }
+
+    /// keel stops while it builds a new index, as after a restored backup.
+    #[tokio::test]
+    async fn a_new_index_that_was_not_finished() {
+        let (state, repo, _dir) = scratch_state("search-again", &[("a.txt", "needle\n")]).await;
+        let index = state.search.clone().unwrap();
+        let ada = state.core.user_by_id(repo.owner_id).await.unwrap().unwrap();
+        let other = state.core.create_repo(&ada, "other", "", false).await.unwrap();
+        commit(&state, &other, &[("b.txt".into(), Some("needle\n".into()))]);
+        let found = || {
+            let files = index.candidates("needle", &[repo.id as u64, other.id as u64], 10).unwrap();
+            files.into_iter().map(|c| c.path).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ")
+        };
+        catch_up(&state, &index).await;
+        assert_eq!(found(), "a.txt b.txt");
+        // Only the first of them is back when keel starts again.
+        index.delete_repo(repo.id as u64).unwrap();
+        index.delete_repo(other.id as u64).unwrap();
+        assert!(index.is_empty());
+        state.core.forget_search_states().await.unwrap();
+        index_repo(&state, &index, repo.id).await.unwrap();
+        assert_eq!(found(), "a.txt");
+        catch_up(&state, &index).await;
+        assert_eq!(found(), "a.txt b.txt");
+        // Gone altogether, though the database has notes of it.
+        index.delete_repo(repo.id as u64).unwrap();
+        index.delete_repo(other.id as u64).unwrap();
+        catch_up(&state, &index).await;
+        assert_eq!(found(), "a.txt b.txt");
     }
 }

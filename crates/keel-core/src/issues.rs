@@ -168,7 +168,8 @@ macro_rules! comment_select {
 }
 pub(crate) use comment_select;
 
-pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
+/// Whether an issue or pull request can have this title and text.
+pub fn validate_issue(title: &str, body: &str) -> Result<()> {
     if title.trim().is_empty() || title.len() > MAX_TITLE {
         return invalid(format!("Titles are 1–{MAX_TITLE} characters."));
     }
@@ -220,7 +221,7 @@ pub(crate) async fn insert_issue(
     body: &str,
     is_pull: bool,
 ) -> Result<(i64, i64)> {
-    validate(title, body)?;
+    validate_issue(title, body)?;
     ensure_unarchived(&mut *conn, repo_id).await?;
     let now = now();
     Ok(sqlx::query_as(
@@ -260,7 +261,19 @@ pub(crate) async fn insert_comment(
     .bind(now())
     .fetch_one(&mut *conn)
     .await?;
-    touch(conn, issue_id).await?;
+    // As `touch` counts. Counting them all again takes long where a loop
+    // adds entries to a long timeline, and nobody else can write meanwhile.
+    let counts = match kind {
+        "comment" | "inline" => true,
+        "approved" | "changes_requested" => !body.trim_end().is_empty(),
+        _ => false,
+    };
+    sqlx::query("UPDATE issues SET updated_at = ?2, comment_count = comment_count + ?3 WHERE id = ?1")
+        .bind(issue_id)
+        .bind(now())
+        .bind(counts)
+        .execute(conn)
+        .await?;
     Ok(id)
 }
 
@@ -485,7 +498,7 @@ impl Core {
     }
 
     pub async fn edit_issue(&self, issue: &Issue, actor: &User, title: &str, body: &str) -> Result<()> {
-        validate(title, body)?;
+        validate_issue(title, body)?;
         ensure_issue_unarchived(&self.db, issue.id).await?;
         sqlx::query("UPDATE issues SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1")
             .bind(issue.id)

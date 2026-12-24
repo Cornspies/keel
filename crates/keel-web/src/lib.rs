@@ -1003,6 +1003,12 @@ pub(crate) mod tests {
             self.send(req.header(header::CONTENT_TYPE, "multipart/form-data; boundary=x").body(body)).await
         }
 
+        /// A request to the API with a token.
+        pub(crate) async fn api(&mut self, method: Method, path: &str, token: &str, body: &serde_json::Value) -> Answer {
+            let req = self.client.request(method, format!("{}/api/v1{path}", self.base_url)).bearer_auth(token);
+            self.send(req.body(body.to_string())).await
+        }
+
         async fn send(&mut self, req: reqwest::RequestBuilder) -> Answer {
             let cookies: Vec<String> = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
             let from = if self.on.starts_with('/') { format!("{}{}", self.base_url, self.on) } else { self.on.clone() };

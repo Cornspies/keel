@@ -765,6 +765,9 @@ check "read-only tokens read them" is "$(api_status "$RO" GET /repos/ada/secret)
 check "but can't write" contains "$(api "$RO" POST /repos/ada/engine/issues -d '{"title":"x"}')" "read-only"
 check "create an issue" is "$(api_status "$RW" POST /repos/ada/engine/issues -d '{"title":"From the API","body":"Hi","labels":["bug"]}')" 201
 AI=$(api "$RW" GET "/repos/ada/engine/issues?labels=bug" | field '[0]["number"]')
+check "an unknown label is refused" contains "$(api "$RW" POST /repos/ada/engine/issues -d '{"title":"From nowhere","labels":["nope"]}')" "No label named “nope”"
+check "so is an unknown state, among other changes" is "$(api_status "$RW" PATCH "/repos/ada/engine/issues/$AI" -d '{"title":"From nowhere","labels":[],"state":"gone"}')" 422
+check "and nothing of it was made" is "$(curl -s "$API/search/issues?q=nowhere+repo:ada/engine" | field '["total_count"]')" 0
 check "list issues by label" is "$(api "$RW" GET "/repos/ada/engine/issues?labels=bug" | field '[0]["title"]')" "From the API"
 check "comment on it" is "$(api_status "$RW" POST "/repos/ada/engine/issues/$AI/comments" -d '{"body":"Via curl"}')" 201
 check "comments are listed" is "$(curl -s "$API/repos/ada/engine/issues/$AI/comments" | field '[0]["body"]')" "Via curl"
@@ -1325,6 +1328,8 @@ check "delete your reaction" is "$(api_status "$RW" DELETE "/repos/ada/engine/is
 echo "== issue search"
 check "search a repository's issues" contains "$(curl -s "$B/ada/engine/issues?q=hook")" "Hook me"
 check "with qualifiers" contains "$(curl -s "$B/ada/engine/issues?q=is:open+author:bob+hook")" "Hook me"
+check "whatever the case" contains "$(curl -s "$B/ada/engine/issues?q=HOOK")" "Hook me"
+check "and the state, which is counted" contains "$(curl -s "$B/ada/engine/issues?q=is:closed+hook+author:bob" | tr -d '\n')" "1 Open.*0 Closed.*Nothing matches"
 check "that narrow it down" contains "$(curl -s "$B/ada/engine/issues?q=author:ada+hook")" "Nothing matches"
 check "across repositories" contains "$(curl -s "$B/issues?q=is:issue+hook")" 'issue-repo" href="/ada/engine"'
 check "your issues" contains "$(curl -s -b "$T/bob" "$B/issues")" "Hook me"

@@ -138,6 +138,7 @@ impl From<keel_core::Error> for ApiError {
             keel_core::Error::NotFound => not_found_error(),
             keel_core::Error::Invalid(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             keel_core::Error::Conflict(msg) => error(StatusCode::CONFLICT, msg),
+            keel_core::Error::Busy(msg) => error(StatusCode::SERVICE_UNAVAILABLE, msg),
             keel_core::Error::Internal(e) => AppError::Internal(e).into(),
         }
     }
@@ -150,7 +151,7 @@ impl From<AppError> for ApiError {
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
             AppError::BadRequest(msg) | AppError::TooLarge(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
-            AppError::Busy => error(StatusCode::SERVICE_UNAVAILABLE, "The server is busy, try again in a few seconds"),
+            AppError::Busy(msg) => error(StatusCode::SERVICE_UNAVAILABLE, msg),
             AppError::Internal(e) => {
                 tracing::error!("api: {e:#}");
                 error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
@@ -1621,35 +1622,50 @@ fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option
     Option::<i64>::deserialize(d).map(Some)
 }
 
-async fn apply_triage(state: &AppState, r: &Repo, issue: &Issue, user: &User, access: Access, t: Triage) -> ApiResult<()> {
-    if access < Access::Write {
-        return Ok(());
-    }
-    if let Some(names) = t.labels {
-        let all = state.core.labels(r.id).await?;
-        let mut ids = Vec::new();
-        for n in &names {
-            match all.iter().find(|l| l.name.eq_ignore_ascii_case(n)) {
-                Some(l) => ids.push(l.id),
-                None => return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("No label named “{n}”"))),
-            }
+/// A [`Triage`] with everything looked up: what isn't there is refused
+/// before anything is changed.
+#[derive(Default)]
+struct Known {
+    labels: Option<Vec<i64>>,
+    assignees: Option<Vec<i64>>,
+    milestone: Option<Option<i64>>,
+}
+
+impl Triage {
+    async fn look_up(self, state: &AppState, r: &Repo, access: Access) -> ApiResult<Known> {
+        if access < Access::Write {
+            return Ok(Known::default());
         }
-        state.core.set_issue_labels(issue, user, &ids).await?;
-    }
-    if let Some(names) = t.assignees {
-        let mut ids = Vec::new();
-        for n in &names {
-            match state.core.user_by_name(n).await? {
-                Some(u) => ids.push(u.id),
-                None => return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("No user named “{n}”"))),
-            }
+        let labels = match self.labels {
+            Some(names) => Some(state.core.label_ids(r.id, &names).await?),
+            None => None,
+        };
+        let assignees = match self.assignees {
+            Some(names) => Some(state.core.assignee_ids(&names).await?),
+            None => None,
+        };
+        if let Some(Some(m)) = self.milestone
+            && state.core.milestone(r.id, m).await?.is_none()
+        {
+            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "That milestone doesn't exist."));
         }
-        state.core.set_assignees(r, issue, user, &ids).await?;
+        Ok(Known { labels, assignees, milestone: self.milestone })
     }
-    if let Some(m) = t.milestone {
-        state.core.set_issue_milestone(issue, user, m).await?;
+}
+
+impl Known {
+    async fn apply(self, state: &AppState, r: &Repo, issue: &Issue, user: &User) -> ApiResult<()> {
+        if let Some(ids) = self.labels {
+            state.core.set_issue_labels(issue, user, &ids).await?;
+        }
+        if let Some(ids) = self.assignees {
+            state.core.set_assignees(r, issue, user, &ids).await?;
+        }
+        if let Some(m) = self.milestone {
+            state.core.set_issue_milestone(issue, user, m).await?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1669,8 +1685,9 @@ async fn create_issue(
 ) -> ApiResult {
     let user = caller.writer()?;
     let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
+    let triage = body.triage.look_up(&state, &r, access).await?;
     let i = state.core.create_issue(r.id, user, &body.title, &body.body).await?;
-    apply_triage(&state, &r, &i, user, access, body.triage).await?;
+    triage.apply(&state, &r, &i, user).await?;
     Ok((StatusCode::CREATED, Json(state.core.issue_json(&r, &i).await?)).into_response())
 }
 
@@ -1697,20 +1714,30 @@ async fn update_issue(
     if (body.title.is_some() || body.body.is_some() || body.state.is_some()) && !may_edit {
         return Err(error(StatusCode::FORBIDDEN, "Only the author and people with write access can change this"));
     }
-    if body.title.is_some() || body.body.is_some() {
-        let title = body.title.as_deref().unwrap_or(&i.title);
-        let text = body.body.as_deref().unwrap_or(&i.body);
-        state.core.edit_issue(&i, user, title, text).await?;
-    }
-    match body.state.as_deref() {
-        None => {}
-        Some("open") => state.core.set_issue_open(&i, user, true).await?,
-        Some("closed") => state.core.set_issue_open(&i, user, false).await?,
+    // All of it is checked first, so that a refusal means nothing changed.
+    let open = match body.state.as_deref() {
+        None => None,
+        Some("open") => Some(true),
+        Some("closed") => Some(false),
         Some(other) => {
             return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown state “{other}”: use open or closed")));
         }
+    };
+    let text = (body.title.is_some() || body.body.is_some())
+        .then(|| (body.title.as_deref().unwrap_or(&i.title), body.body.as_deref().unwrap_or(&i.body)));
+    if let Some((title, body)) = text {
+        keel_core::validate_issue(title, body)?;
     }
-    apply_triage(&state, &r, &i, user, access, body.triage).await?;
+    let triage = body.triage.look_up(&state, &r, access).await?;
+    // Only this can still be refused: not everybody can reopen a pull
+    // request.
+    if let Some(open) = open {
+        state.core.set_issue_open(&i, user, open).await?;
+    }
+    if let Some((title, body)) = text {
+        state.core.edit_issue(&i, user, title, body).await?;
+    }
+    triage.apply(&state, &r, &i, user).await?;
     let i = find_issue(&state, &r, number).await?;
     Ok(Json(if i.is_pull {
         state.core.pull_json(&r, &i, caller.user.as_ref()).await?
@@ -1784,10 +1811,10 @@ async fn search_issues(State(state): State<AppState>, caller: Caller, Q(s): Q<Is
         q.sort = keel_core::IssueSort::parse(&format!("{sort}-{order}"))
             .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY, "sort is created, updated or comments; order asc or desc"))?;
     }
-    let (hits, total) = state.core.search_issues(viewer, None, &q, s.paging.offset(), s.paging.per_page()).await?;
+    let found = state.core.search_issues(viewer, None, &q, s.paging.offset(), s.paging.per_page()).await?;
     let mut repos: std::collections::HashMap<i64, Repo> = Default::default();
-    let mut items = Vec::with_capacity(hits.len());
-    for h in &hits {
+    let mut items = Vec::with_capacity(found.hits.len());
+    for h in &found.hits {
         if !repos.contains_key(&h.issue.repo_id)
             && let Some(r) = state.core.repo_by_id(h.issue.repo_id).await?
         {
@@ -1799,7 +1826,7 @@ async fn search_issues(State(state): State<AppState>, caller: Caller, Q(s): Q<Is
             items.push(v);
         }
     }
-    Ok(Json(json!({ "total_count": total, "incomplete_results": false, "items": items })))
+    Ok(Json(json!({ "total_count": found.total, "incomplete_results": false, "items": items })))
 }
 
 // ---------------------------------------------------------------------------
@@ -2348,6 +2375,8 @@ async fn delete_asset(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::Method;
+
     use super::*;
 
     #[test]
@@ -2361,5 +2390,54 @@ mod tests {
         assert!(!more);
         let p2 = Paging { page: Some(-5), per_page: Some(0) };
         assert_eq!((p2.page(), p2.per_page(), p2.offset()), (1, 1, 0));
+    }
+
+    /// An answer that says no means that nothing happened.
+    #[tokio::test]
+    async fn refused_changes_leave_issues_alone() {
+        let site = crate::tests::Site::start("api-issues", |_| {}).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let (_, token) = core.create_token(ada.id, "t", true, false, false, None).await.unwrap();
+        let api = async |method, path: &str, body: &Value| site.browser().api(method, path, &token, body).await;
+
+        let wrong = [
+            (json!({ "labels": ["bug", "nope"] }), "No label named “nope”"),
+            (json!({ "labels": vec!["bug"; 101] }), "at most 100 labels"),
+            (json!({ "assignees": ["ada", "nobody"] }), "No user named “nobody”"),
+            (json!({ "assignees": vec!["ada"; 11] }), "At most 10 people"),
+            (json!({ "milestone": 99 }), "That milestone doesn't exist."),
+            (json!({ "title": " " }), "Titles are"),
+        ];
+        for (part, why) in &wrong {
+            let mut body = json!({ "title": "Crash", "body": "It does." });
+            body.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+            let answer = api(Method::POST, "/repos/ada/x/issues", &body).await;
+            assert!(answer.status == 422 && answer.text.contains(why), "{}: {}", answer.status, answer.text);
+        }
+        assert!(core.issue(repo.id, 1).await.unwrap().is_none());
+
+        let body = json!({ "title": "Crash", "labels": ["BUG", "question"], "assignees": ["ada"] });
+        assert_eq!(api(Method::POST, "/repos/ada/x/issues", &body).await.status, 201);
+        let now = async || {
+            let issue = core.issue(repo.id, 1).await.unwrap().unwrap();
+            let labels: Vec<String> = core.labels_of(&[issue.id]).await.unwrap()[&issue.id].iter().map(|l| l.name.clone()).collect();
+            (issue.title, issue.state, labels.join(" "), core.timeline(issue.id, None).await.unwrap().entries.len())
+        };
+        let before = now().await;
+        assert_eq!((before.0.as_str(), before.1.as_str(), before.2.as_str()), ("Crash", "open", "bug question"));
+        for (part, why) in wrong.iter().chain(&[(json!({ "state": "gone" }), "Unknown state “gone”")]) {
+            let mut body = json!({ "title": "Other", "body": "Other", "state": "closed", "labels": [], "assignees": [] });
+            body.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+            let answer = api(Method::PATCH, "/repos/ada/x/issues/1", &body).await;
+            assert!(answer.status == 422 && answer.text.contains(why), "{}: {}", answer.status, answer.text);
+            assert_eq!(now().await, before);
+        }
+
+        let body = json!({ "title": "Fixed", "state": "closed", "labels": ["enhancement"], "assignees": [] });
+        assert_eq!(api(Method::PATCH, "/repos/ada/x/issues/1", &body).await.status, 200);
+        let after = now().await;
+        assert_eq!((after.0.as_str(), after.1.as_str(), after.2.as_str()), ("Fixed", "closed", "enhancement"));
     }
 }
