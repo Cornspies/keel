@@ -23,6 +23,13 @@
 {% endif %}
 {% endif %}
 
+<h2>Commits</h2>
+<p class="muted">Merging or editing files here makes commits with an address that everybody who can read the repository sees, for good.</p>
+<form method="post" action="/settings/account/commits" class="form">
+  <label class="check"><input type="checkbox" name="show"{% if show_email %} checked{% endif %}> Use my email address <span class="hint">{% if mail_enabled && !verified %}Once it’s verified. {% endif %}Otherwise <span class="mono">{{ given_email }}</span>, which you can also use for your own commits.</span></label>
+  <button class="btn">Save</button>
+</form>
+
 <h2>Password</h2>
 {% if let Some(e) = password_error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 {% if !page.has_password %}<p class="muted">Your account has no password yet. {% if let Some(name) = page.sso_name %}You can set one for ten minutes after signing in: <a href="/login/oidc?confirm=1">sign in with {{ name }} again</a>.{% else %}<a href="/password/forgot">Choose one</a> with a link by email.{% endif %}</p>{% endif %}

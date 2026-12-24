@@ -427,7 +427,7 @@ async fn header(state: &AppState, repo: &Repo, viewer: Option<&User>, l: &Loaded
     let behind = l.tips.as_ref().and_then(|t| t.behind.as_ref());
     Ok(PullHeader {
         base_ref: l.pull.base_ref.clone(),
-        head_label: l.pull.head_label(&l.issue),
+        head_label: l.pull.head_label_for(&l.issue, head_visible),
         head_url: l
             .pull
             .head_repo

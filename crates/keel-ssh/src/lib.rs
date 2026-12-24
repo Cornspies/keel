@@ -852,6 +852,15 @@ impl ExecSession {
         }
     }
 
+    /// The key this connection signed in with.
+    fn signed_in_with(&self) -> Option<Pusher> {
+        match (&self.user, &self.fingerprint, &self.deploy_key) {
+            (Some(user), Some(fingerprint), _) => Some(Pusher::SshKey(user.id, fingerprint.clone())),
+            (None, _, Some(key)) => Some(Pusher::DeployKey(key.id)),
+            _ => None,
+        }
+    }
+
     /// Whose share of connections and git slots this connection uses.
     fn account(&self) -> Option<Account> {
         match (&self.user, &self.deploy_key) {
@@ -862,10 +871,10 @@ impl ExecSession {
     }
 
     async fn lfs_authenticate(&self, channel: ChannelId, (owner, name, upload): (String, String, bool), handle: &Handle) -> anyhow::Result<()> {
-        if self.user.is_none() && self.deploy_key.is_none() {
+        let Some(with) = self.signed_in_with() else {
             Connection::fail(handle, channel, "keel: authentication required").await;
             return Ok(());
-        }
+        };
         let repo = self.core.repo_or_redirect(&owner, &name).await?;
         let access = match &repo {
             Some(r) => self.access(r, false).await?,
@@ -883,11 +892,7 @@ impl ExecSession {
                 return Ok(());
             }
         };
-        let token = match (&self.user, &self.deploy_key) {
-            (Some(user), _) => self.core.lfs_token(user, &repo, upload),
-            (None, Some(key)) => self.core.lfs_deploy_token(key, upload),
-            (None, None) => unreachable!("checked above"),
-        };
+        let token = self.core.lfs_token(&with, &repo, upload).await?;
         let answer = serde_json::json!({
             "href": format!("{}/{}/{}.git/info/lfs", self.core.config.base_url, repo.owner, repo.name),
             "header": { "Authorization": format!("Bearer {token}") },
@@ -1012,11 +1017,9 @@ impl ExecSession {
         let kind = if service.is_write() { "receive-pack" } else { "upload-pack" };
         self.core.metrics().git_operation(kind, "ssh");
 
-        let pusher = match (&self.user, &self.fingerprint, &self.deploy_key) {
-            _ if !service.is_write() => None,
-            (Some(user), Some(fingerprint), _) => Some(Pusher::SshKey(user.id, fingerprint.clone())),
-            (None, _, Some(key)) => Some(Pusher::DeployKey(key.id)),
-            _ => anyhow::bail!("a push from nobody"),
+        let pusher = match service.is_write() {
+            true => Some(self.signed_in_with().context("a push from nobody")?),
+            false => None,
         };
         let session = match self.core.git_session(&target, pusher.as_ref()).await {
             Ok(Some(session)) => session,

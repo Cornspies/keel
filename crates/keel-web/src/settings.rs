@@ -29,6 +29,9 @@ struct AccountPage {
     email: String,
     verified: bool,
     mail_enabled: bool,
+    /// Commits made here carry `email`, not `given_email`.
+    show_email: bool,
+    given_email: String,
     email_error: Option<String>,
     password_error: Option<String>,
     notice: Option<&'static str>,
@@ -45,6 +48,8 @@ fn account_page(
         email: user.email.clone(),
         verified: user.email_verified,
         mail_enabled: state.core.mail_enabled(),
+        show_email: user.show_email,
+        given_email: state.core.given_email(&user),
         page: Page::new(state, Some(user), "Account settings"),
         nav: "account",
         email_error,
@@ -75,6 +80,7 @@ pub async fn account(
              or try again later.",
         ),
         Some("password") => Some("Your password was changed. Other sessions were signed out."),
+        Some("commits") => Some("Saved."),
         _ => None,
     };
     account_page(&state, user, None, None, notice)
@@ -107,6 +113,17 @@ pub async fn change_email(
         Err(keel_core::Error::Invalid(msg)) => account_page(&state, user, Some(msg), None, None),
         Err(e) => Err(e.into()),
     }
+}
+
+#[derive(Deserialize)]
+pub struct CommitsForm {
+    /// There if commits may carry their address.
+    show: Option<String>,
+}
+
+pub async fn commits(State(state): State<AppState>, SignedIn(user): SignedIn, Form(f): Form<CommitsForm>) -> AppResult {
+    state.core.set_show_email(user.id, f.show.is_some()).await?;
+    Ok(Redirect::to("/settings/account?saved=commits").into_response())
 }
 
 #[derive(Deserialize)]
@@ -472,4 +489,27 @@ pub async fn delete_token(
 ) -> AppResult {
     state.core.delete_token(user.id, id).await?;
     Ok(Redirect::to("/settings/tokens").into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::Site;
+
+    /// Nobody's address is in commits made here unless they want that.
+    #[tokio::test]
+    async fn address_in_commits() {
+        let site = Site::start("address-in-commits", |_| {}).await;
+        let mut browser = site.signed_in("bob", 0).await;
+        browser.on = "/settings/account".into();
+        let bob = site.user("bob").await;
+        let given = site.state.core.given_email(&bob);
+        assert_eq!((given.as_str(), site.state.core.commit_email(&bob)), ("2+bob@users.noreply.127.0.0.1", given.clone()));
+        browser.get("/settings/account").await.has(&[&given, r#"name="show">"#]);
+        let saved = browser.post("/settings/account/commits", &[("show", "on")]).await;
+        assert_eq!(saved.to(), "/settings/account?saved=commits");
+        browser.get(saved.to()).await.has(&["Saved.", r#"name="show" checked>"#]);
+        assert_eq!(site.state.core.commit_email(&site.user("bob").await), "bob@example.com");
+        browser.post("/settings/account/commits", &[]).await;
+        assert_eq!(site.state.core.commit_email(&site.user("bob").await), given);
+    }
 }

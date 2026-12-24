@@ -81,7 +81,7 @@ impl Core {
                     ELSE 0 END) AS n
              FROM events e JOIN repositories r ON r.id = e.repo_id
              WHERE e.actor_id = ?3 AND e.created_at >= ?4 AND ",
-            readable!(),
+            readable!("r"),
             " GROUP BY day HAVING n > 0 ORDER BY day"
         ))
         .bind(viewer.map_or(-1, |v| v.id))

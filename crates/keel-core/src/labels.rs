@@ -234,17 +234,34 @@ impl Core {
 
     /// People who can be assigned: everyone with write access.
     pub async fn assignable_users(&self, repo: &Repo) -> Result<Vec<User>> {
+        self.writers_and(repo, None, None).await
+    }
+
+    /// Who can be ticked as assigned to an issue: people with write access,
+    /// and those who were assigned before they lost it.
+    pub async fn assignee_choices(&self, repo: &Repo, issue: &Issue) -> Result<Vec<User>> {
+        self.writers_and(repo, Some(issue.id), None).await
+    }
+
+    /// People with write access to `repo`, those assigned to the issue
+    /// `assigned`, and those asked to review the pull request `asked`.
+    pub(crate) async fn writers_and(&self, repo: &Repo, assigned: Option<i64>, asked: Option<i64>) -> Result<Vec<User>> {
         Ok(sqlx::query_as(concat!(
             "SELECT ",
             user_columns!(),
             " FROM users WHERE kind = 'user' AND (
-                id = ?2
-                OR id IN (SELECT user_id FROM collaborators WHERE repo_id = ?1 AND role != 'read')
-                OR id IN (SELECT user_id FROM org_members WHERE org_id = ?2))
+                disabled_at IS NULL AND (
+                    id = ?2
+                    OR id IN (SELECT user_id FROM collaborators WHERE repo_id = ?1 AND role != 'read')
+                    OR id IN (SELECT user_id FROM org_members WHERE org_id = ?2))
+                OR id IN (SELECT user_id FROM issue_assignees WHERE issue_id = ?3)
+                OR id IN (SELECT user_id FROM review_requests WHERE issue_id = ?4))
              ORDER BY username"
         ))
         .bind(repo.id)
         .bind(repo.owner_id)
+        .bind(assigned)
+        .bind(asked)
         .fetch_all(&self.db)
         .await?)
     }
@@ -272,7 +289,7 @@ impl Core {
     /// Sets who is assigned to an issue. Only people with write access can
     /// be assigned; others in `user_ids` are ignored.
     pub async fn set_assignees(&self, repo: &Repo, issue: &Issue, actor: &User, user_ids: &[i64]) -> Result<()> {
-        let candidates = self.assignable_users(repo).await?;
+        let candidates = self.assignee_choices(repo, issue).await?;
         if user_ids.len() > MAX_ASSIGNEES {
             return invalid(format!("At most {MAX_ASSIGNEES} people can be assigned."));
         }
@@ -346,6 +363,26 @@ mod tests {
         assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["bob"]);
         core.set_assignees(&repo, &issue, &ada, &[ada.id]).await.unwrap();
         assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["ada"]);
+        // Those who lose write access stay assigned until they're taken
+        // off, but can't be assigned again.
+        let choices = async || core.assignee_choices(&repo, &issue).await.unwrap().into_iter().map(|u| u.username).collect::<Vec<_>>();
+        core.set_assignees(&repo, &issue, &ada, &[ada.id, bob.id]).await.unwrap();
+        core.set_collaborator(&repo, "bob", crate::Access::Read).await.unwrap();
+        assert_eq!(choices().await, ["ada", "bob"]);
+        core.set_assignees(&repo, &issue, &ada, &[ada.id, bob.id]).await.unwrap();
+        assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["ada", "bob"]);
+        for _ in 0..2 {
+            core.set_assignees(&repo, &issue, &ada, &[]).await.unwrap();
+            assert!(core.assignees_of(&[issue.id]).await.unwrap().is_empty());
+            assert_eq!(choices().await, ["ada"]);
+            core.set_assignees(&repo, &issue, &ada, &[bob.id]).await.unwrap();
+        }
+        // Nor can those whose account is disabled.
+        core.set_collaborator(&repo, "bob", crate::Access::Write).await.unwrap();
+        assert_eq!(choices().await, ["ada", "bob"]);
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        assert_eq!(choices().await, ["ada"]);
+        core.set_disabled(&ada, &bob, false).await.unwrap();
 
         let events: Vec<(String, String)> = core
             .comments(issue.id)
@@ -360,6 +397,9 @@ mod tests {
             ("unlabeled".into(), "bug".into()),
             ("assigned".into(), "bob".into()),
             ("assigned".into(), "ada".into()),
+            ("unassigned".into(), "bob".into()),
+            ("assigned".into(), "bob".into()),
+            ("unassigned".into(), "ada".into()),
             ("unassigned".into(), "bob".into()),
         ]);
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 0, "events aren't comments");

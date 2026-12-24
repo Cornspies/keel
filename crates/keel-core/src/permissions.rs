@@ -9,6 +9,8 @@
 
 use crate::{Core, Error, Repo, Result, User, invalid, now, validate_username};
 
+const LAST_OWNER: &str = "An organization needs at least one owner (whose account isn’t disabled).";
+
 /// What a viewer may do with a repository. Ordered: each level includes the
 /// ones below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -250,7 +252,7 @@ impl Core {
         };
         let mut tx = self.write_tx().await?;
         if role == OrgRole::Member && self.is_last_owner_in(&mut *tx, org.id, user.id).await? {
-            return invalid("An organization needs at least one owner.");
+            return invalid(LAST_OWNER);
         }
         sqlx::query(
             "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -270,7 +272,7 @@ impl Core {
     pub async fn remove_org_member(&self, org: &User, user_id: i64) -> Result<()> {
         let mut tx = self.write_tx().await?;
         if self.is_last_owner_in(&mut *tx, org.id, user_id).await? {
-            return invalid("An organization needs at least one owner.");
+            return invalid(LAST_OWNER);
         }
         sqlx::query("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2")
             .bind(org.id)
@@ -285,16 +287,34 @@ impl Core {
         Ok(())
     }
 
+    /// Whether an organization would be without an owner without `user_id`.
+    /// Those whose accounts are disabled can't manage it.
     async fn is_last_owner_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, org_id: i64, user_id: i64) -> Result<bool> {
-        let (owners, is_owner): (i64, bool) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(MAX(user_id = ?2), 0) FROM org_members
-             WHERE org_id = ?1 AND role = 'owner'",
+        let (is_last,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = ?1 AND user_id = ?2 AND role = 'owner')
+                AND NOT EXISTS (SELECT 1 FROM org_members m JOIN users u ON u.id = m.user_id
+                                WHERE m.org_id = ?1 AND m.user_id != ?2 AND m.role = 'owner' AND u.disabled_at IS NULL)",
         )
         .bind(org_id)
         .bind(user_id)
         .fetch_one(db)
         .await?;
-        Ok(is_owner && owners == 1)
+        Ok(is_last)
+    }
+
+    /// Organizations that nobody can manage, except site administrators:
+    /// the accounts of their owners are disabled. At most `limit`.
+    pub async fn orgs_without_owner(&self, limit: i64) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT o.username FROM users o WHERE o.kind = 'org'
+               AND NOT EXISTS (SELECT 1 FROM org_members m JOIN users u ON u.id = m.user_id
+                               WHERE m.org_id = o.id AND m.role = 'owner' AND u.disabled_at IS NULL)
+             ORDER BY o.username LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 
     /// Deletes an organization. Its repositories must be deleted first.
@@ -390,6 +410,17 @@ mod tests {
         core.set_org_member(&org, "bob", OrgRole::Owner).await.unwrap();
         core.set_org_member(&org, "ada", OrgRole::Member).await.unwrap();
         assert_eq!(core.org_members(org.id).await.unwrap()[0].0.username, "bob");
+        // One whose account is disabled doesn't count.
+        core.set_org_member(&org, "eve", OrgRole::Owner).await.unwrap();
+        core.set_disabled(&root, &eve, true).await.unwrap();
+        assert!(core.remove_org_member(&org, bob.id).await.is_err());
+        assert!(core.set_org_member(&org, "bob", OrgRole::Member).await.is_err());
+        assert!(core.delete_user(&root, &bob).await.unwrap_err().to_string().contains("only owner"));
+        assert!(core.orgs_without_owner(10).await.unwrap().is_empty());
+        core.set_disabled(&root, &bob, true).await.unwrap();
+        assert_eq!(core.orgs_without_owner(10).await.unwrap(), ["acme"]);
+        core.set_disabled(&root, &bob, false).await.unwrap();
+        core.remove_org_member(&org, eve.id).await.unwrap();
 
         assert!(core.delete_org(&org).await.is_err(), "has repositories");
         core.delete_repo(&tool).await.unwrap();

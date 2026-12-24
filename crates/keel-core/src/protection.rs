@@ -321,8 +321,8 @@ impl Core {
         rule: Option<BranchRule>,
         preloaded_statuses: Option<&[crate::CommitStatus]>,
     ) -> Result<MergeCheck> {
-        let reviews: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT c.author_id, u.username, c.kind, c.commit_id FROM comments c JOIN users u ON u.id = c.author_id
+        let reviews: Vec<(i64, String, String, Option<String>, bool)> = sqlx::query_as(
+            "SELECT c.author_id, u.username, c.kind, c.commit_id, c.limited FROM comments c JOIN users u ON u.id = c.author_id
              WHERE c.id IN (SELECT MAX(id) FROM comments
                             WHERE issue_id = ?1 AND kind IN ('approved', 'changes_requested')
                             GROUP BY author_id)
@@ -356,11 +356,12 @@ impl Core {
                 .collect()
         };
         let mut check = MergeCheck { rule, approvals: 0, changes_requested: Vec::new(), checks };
-        for (user_id, name, kind, commit) in reviews {
+        for (user_id, name, kind, commit, limited) in reviews {
             if dismiss_stale && commit.as_deref() != head {
                 continue;
             }
-            let Some(user) = self.user_by_id(user_id).await?.filter(|u| !u.disabled) else { continue };
+            let Some(mut user) = self.user_by_id(user_id).await?.filter(|u| !u.disabled) else { continue };
+            user.is_admin &= !limited;
             if issue.is_author(&user) || self.access(repo, Some(&user)).await? < Access::Write {
                 continue;
             }
@@ -633,6 +634,18 @@ mod tests {
         assert_eq!(check.blocked().unwrap(), "bob requested changes.");
         review(bob.clone(), Verdict::Approved, "c1").await;
         assert_eq!(core.merge_check(&repo, &issue, &pull, Some("c1")).await.unwrap().blocked(), None);
+        // An administrator can write everywhere, but not with an access
+        // token that isn't for administering the site.
+        core.set_site_admin(&eve, true).await.unwrap();
+        let (_, token) = core.create_token(eve.id, "ci", true, false, false, None).await.unwrap();
+        let (limited, _) = core.authenticate_token(&token).await.unwrap().unwrap();
+        assert!(!limited.is_admin);
+        review(limited, Verdict::ChangesRequested, "c1").await;
+        assert_eq!(core.merge_check(&repo, &issue, &pull, Some("c1")).await.unwrap().blocked(), None);
+        let admin = core.user_by_id(eve.id).await.unwrap().unwrap();
+        review(admin, Verdict::ChangesRequested, "c1").await;
+        assert_eq!(core.merge_check(&repo, &issue, &pull, Some("c1")).await.unwrap().blocked().unwrap(), "eve requested changes.");
+        core.set_site_admin(&eve, false).await.unwrap();
         // A new push makes the approval stale, unless that's turned off.
         assert!(core.merge_check(&repo, &issue, &pull, Some("c2")).await.unwrap().blocked().is_some());
         core.save_branch_rule(repo.id, &BranchRule { dismiss_stale: false, ..r.clone() }).await.unwrap();

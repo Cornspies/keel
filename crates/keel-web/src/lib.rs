@@ -50,6 +50,7 @@ mod system;
 mod settings;
 mod signatures;
 mod statuses;
+mod stored;
 mod texts;
 mod theme;
 mod twofactor;
@@ -359,6 +360,7 @@ pub fn router(state: AppState) -> Router {
         .route("/avatars/{name}", get(profile::avatar))
         .route("/settings/account", get(settings::account))
         .route("/settings/account/email", post(settings::change_email))
+        .route("/settings/account/commits", post(settings::commits))
         .route("/settings/account/password", post(settings::change_password))
         .route("/settings/account/verify", post(settings::send_verification))
         .route("/settings/notifications", get(settings::notifications).post(settings::save_notifications))
@@ -762,13 +764,13 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
             .entry(header::STRICT_TRANSPORT_SECURITY)
             .or_insert(HeaderValue::from_static("max-age=31536000"));
     }
+    // Whatever doesn't say otherwise may be for the viewer only: a cache in
+    // front of keel must not give it to others.
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
     // Pages say which links may be loaded ahead of a click (`assets`).
     let is_html = headers.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
-    if is_html {
-        headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
-        if let Ok(rules) = HeaderValue::from_str(&format!("\"{}\"", state.assets.rules_url)) {
-            headers.insert("speculation-rules", rules);
-        }
+    if is_html && let Ok(rules) = HeaderValue::from_str(&format!("\"{}\"", state.assets.rules_url)) {
+        headers.insert("speculation-rules", rules);
     }
     res
 }
@@ -1001,6 +1003,20 @@ pub(crate) mod tests {
                 };
             }
             Answer { status, headers, text: res.text().await.unwrap() }
+        }
+    }
+
+    /// Nothing that a page's address leads to is kept by a cache in front of
+    /// keel unless it says so.
+    #[tokio::test]
+    async fn caches() {
+        let site = Site::start("caches", |_| {}).await;
+        let ada = site.user("ada").await;
+        site.state.core.create_repo(&ada, "x", "", true).await.unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        for path in ["/", "/ada/x", "/ada/x/settings", "/nobody", "/settings", "/robots.txt"] {
+            let cached = browser.get(path).await.headers.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap().to_owned());
+            assert!(cached.as_ref().is_some_and(|c| c.starts_with("private")), "{path}: {cached:?}");
         }
     }
 

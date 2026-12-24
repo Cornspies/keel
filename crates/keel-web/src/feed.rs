@@ -93,8 +93,8 @@ pub(crate) fn view(e: &Event) -> EventView {
             ("release", format!("{who} released {} in {repo_link}", link(&url, title)))
         }
         "fork" => {
-            let parent = d["parent"].as_str().unwrap_or_default();
-            ("create", format!("{who} forked {} to {repo_link}", link(&format!("/{parent}"), parent)))
+            let parent = e.parent.as_ref().map_or_else(|| "a repository".into(), |parent| link(&format!("/{parent}"), parent));
+            ("create", format!("{who} forked {parent} to {repo_link}"))
         }
         "wiki" => {
             let pages = d["pages"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -111,7 +111,10 @@ pub(crate) fn view(e: &Event) -> EventView {
                     let action = p["action"].as_str().unwrap_or("edited");
                     format!("{who} {} wiki page {page} in {repo_link}", escape(action))
                 }
-                _ => format!("{who} updated {count} {} in {repo_link}", link(&format!("{base}/wiki"), "wiki pages")),
+                _ => {
+                    let what = if count == 1 { "wiki page" } else { "wiki pages" };
+                    format!("{who} updated {count} {} in {repo_link}", link(&format!("{base}/wiki"), what))
+                }
             };
             ("wiki", html)
         }
@@ -136,7 +139,7 @@ pub(crate) fn view(e: &Event) -> EventView {
         when_full: datetime(e.created_at),
         more_commits: (count - commits.len() as i64).max(0),
         commits,
-        excerpt: d["excerpt"].as_str().unwrap_or_default().to_owned(),
+        excerpt: e.excerpt.clone().unwrap_or_default(),
         id: e.id,
         actor,
     }
@@ -159,6 +162,8 @@ mod tests {
             is_pull: Some(true),
             release_tag: Some("v1.0".into()),
             release_title: Some(String::new()),
+            excerpt: None,
+            parent: None,
             data: data.into(),
             created_at: 0,
         }
@@ -182,5 +187,11 @@ mod tests {
         assert!(wiki.html.contains("updated 2 <a href=\"/ada/engine/wiki\">wiki pages</a>"), "{}", wiki.html);
         let wiki = view(&event("wiki", r#"{"count": 40, "pages": [{"name": "A", "action": "edited"}, {"name": "B", "action": "edited"}]}"#));
         assert!(wiki.html.contains("updated 40 <a"), "{}", wiki.html);
+        let wiki = view(&event("wiki", r#"{"count": 1}"#));
+        assert!(wiki.html.contains(">wiki page</a>"), "{}", wiki.html);
+        let mut fork = event("fork", "{}");
+        assert!(view(&fork).html.contains("forked a repository to <a href=\"/ada/engine\">ada/engine</a>"));
+        fork.parent = Some("eve/engine".into());
+        assert!(view(&fork).html.contains("forked <a href=\"/eve/engine\">eve/engine</a> to <a"));
     }
 }

@@ -6,8 +6,9 @@ use std::time::Duration;
 use keel_core::{Config, Core, Mail, MailConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// Accepts every message and keeps its DATA. Rejects mail to `bad@…`
-/// permanently, and mail to `spam@…` once it has the message. Queues mail
+/// Accepts every message and keeps its DATA. Says that there's no
+/// `bad@…`, refuses mail to `later@…` as if keel had sent too much, and
+/// mail to `spam@…` once it has the message. Queues mail
 /// to `slow@…` but answers only when the client speaks again, so after it
 /// gave up waiting. After queueing mail to `late@…`, `hangup@…` or
 /// `grumpy@…`, it answers QUIT late, hangs up instead, or answers with an
@@ -38,7 +39,9 @@ async fn smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
                     let reply: &[u8] = if upper.starts_with("EHLO") || upper.starts_with("HELO") {
                         b"250 test\r\n"
                     } else if upper.starts_with("RCPT") && upper.contains("BAD@") {
-                        b"550 no such user\r\n"
+                        b"550 5.1.1 no such user\r\n"
+                    } else if upper.starts_with("RCPT") && upper.contains("LATER@") {
+                        b"550 5.7.1 daily limit reached\r\n"
                     } else if upper.starts_with("DATA") {
                         write.write_all(b"354 go ahead\r\n").await.unwrap();
                         let mut data = String::new();
@@ -93,15 +96,22 @@ async fn sends_queued_mail() {
     let core = Core::open(config).await.unwrap();
     let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
     let bad = core.register("bad", "bad@example.com", "password1").await.unwrap();
-    keel_mail::start(core.clone()).unwrap();
+    let later = core.register("later", "later@example.com", "password1").await.unwrap();
+    // From before keel was started, when the server refused everything.
     assert!(core.send_verification(&ada).await.unwrap());
+    let waiting = core.claim_mail(1).await.unwrap().remove(0);
+    core.finish_mail(&waiting, Err("535 5.7.8 wrong password".into()), false).await.unwrap();
+    keel_mail::start(core.clone()).unwrap();
     assert!(core.send_verification(&bad).await.unwrap());
+    assert!(core.send_verification(&later).await.unwrap());
 
+    let mut stats = core.site_stats().await.unwrap();
     for _ in 0..100 {
-        if !received.lock().unwrap().is_empty() && core.next_mail_due().await.unwrap().is_none() {
+        if !received.lock().unwrap().is_empty() && stats.failed_mail == 1 && stats.mail_error.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+        stats = core.site_stats().await.unwrap();
     }
     let all = received.lock().unwrap().clone();
     assert_eq!(all.len(), 1, "{all:?}");
@@ -112,8 +122,13 @@ async fn sends_queued_mail() {
     assert!(message.contains("Auto-Submitted: auto-generated"));
     assert!(message.contains("@git.example.com>"), "Message-ID uses the site's host");
     assert!(message.contains("https://git.example.com/email/verify#token="));
-    // The rejected address was given up on rather than retried.
-    assert_eq!(core.next_mail_due().await.unwrap(), None);
+    // The address that doesn't exist was given up on. What the server
+    // refused for another reason is tried again.
+    assert_eq!((stats.pending_mail, stats.failed_mail), (1, 1));
+    assert_eq!(stats.mail_error.as_deref(), Some("permanent error (550): 5.7.1 daily limit reached"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let due = core.next_mail_due().await.unwrap().unwrap();
+    assert!((now + 30..=now + 60).contains(&due), "{due} at {now}");
 }
 
 /// Giving up on a message (the worker's timeout drops the send) mustn't
@@ -139,6 +154,7 @@ async fn timed_out_send_does_not_shift_replies() {
         body: "Hi.\n".into(),
         thread: None,
         attempts: 0,
+        expires_at: None,
     };
 
     // Give up once the server has the whole message, while it holds back
@@ -162,7 +178,7 @@ async fn timed_out_send_does_not_shift_replies() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let res = mailer.send(&core, &mail("spam@example.com")).await;
-    assert!(matches!(&res, Err((e, true)) if e.contains("554")), "{res:?}");
+    assert!(matches!(&res, Err((e, false)) if e.contains("554")), "{res:?}");
 }
 
 /// The answer to the end of DATA decides. Once the server has queued the
@@ -187,6 +203,7 @@ async fn quit_does_not_decide_a_sent_message() {
         body: "Hi.\n".into(),
         thread: None,
         attempts: 0,
+        expires_at: None,
     };
 
     for to in ["late@example.com", "hangup@example.com", "grumpy@example.com"] {
@@ -213,6 +230,7 @@ async fn insists_on_starttls_and_login() {
         body: "Hi.\n".into(),
         thread: None,
         attempts: 0,
+        expires_at: None,
     };
     for (url, why) in [
         (format!("smtp://127.0.0.1:{port}?tls=required"), "STARTTLS"),

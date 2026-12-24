@@ -432,7 +432,9 @@ pub(crate) async fn conversation(
         let board = matches!(c.kind.as_str(), "added_to_project" | "moved_columns_in_project" | "removed_from_project")
             .then(|| serde_json::from_str::<serde_json::Value>(&c.body).unwrap_or_default());
         let board_org = board.as_ref().and_then(|b| b["org"].as_str().map(str::to_owned));
-        if board_org.is_some() && org_boards < Access::Read {
+        // (Those of an organization that had the repository before were kept.)
+        let its_org = |name: &String| org.as_ref().is_some_and(|org| org.username == *name) && org_boards >= Access::Read;
+        if board_org.as_ref().is_some_and(|name| !its_org(name)) {
             continue;
         }
         let mine = viewer.is_some_and(|v| c.author_id == Some(v.id));
@@ -495,7 +497,7 @@ pub(crate) async fn conversation(
                 .collect(),
             state
                 .core
-                .assignable_users(repo)
+                .assignee_choices(repo, issue)
                 .await?
                 .into_iter()
                 .map(|u| {
@@ -527,7 +529,7 @@ pub(crate) async fn conversation(
     let reviewer_choices = if can_request_review {
         state
             .core
-            .reviewer_candidates(repo, issue)
+            .reviewer_choices(repo, issue)
             .await?
             .into_iter()
             .map(|u| {

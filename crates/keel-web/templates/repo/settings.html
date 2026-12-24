@@ -2,35 +2,37 @@
 {% block content %}
 {% include "repo/header.html" %}
 <div class="narrow-left">
+  {% if let Some(text) = moved %}<p class="flash">{{ text }}</p>{% endif %}
   <h2>General</h2>
-  {% if let Some(e) = errors.general %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some((e, _)) = refused.general %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings" class="form">
-    <label>Description <input name="description" value="{{ repo.description }}"></label>
-    <label>Topics <input name="topics" value="{{ repo.topics|join(" ") }}" placeholder="e.g. rust web cli" autocomplete="off"> <span class="hint">Space-separated lowercase words with hyphens.</span></label>
-    <label class="check"><input type="checkbox" name="private" {% if repo.is_private %}checked{% endif %}> Private <span class="hint">Visible to collaborators only.</span></label>
-    <label class="check"><input type="checkbox" name="template" {% if repo.is_template %}checked{% endif %}> Template repository <span class="hint">Others can generate new repositories from its files and labels.</span></label>
+    <label>Description <input name="description" value="{{ general.description }}"></label>
+    <label>Topics <input name="topics" value="{{ general.topics }}" placeholder="e.g. rust web cli" autocomplete="off"> <span class="hint">Space-separated lowercase words with hyphens.</span></label>
+    <label class="check"><input type="checkbox" name="private" {% if general.private.is_some() %}checked{% endif %}> Private <span class="hint">Visible to collaborators only.{% if repo.is_private %} Once it’s public, removed commits can still be opened by their id.{% endif %}</span></label>
+    <label class="check"><input type="checkbox" name="template" {% if general.template.is_some() %}checked{% endif %}> Template repository <span class="hint">Others can generate new repositories from its files and labels.</span></label>
     <button class="btn btn-primary">Save</button>
   </form>
 
   <h3>Name</h3>
-  {% if let Some(e) = errors.rename %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some((e, _)) = refused.rename %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/rename" class="form form-inline">
-    <input name="name" value="{{ repo.name }}" aria-label="Repository name" required>
+    <input name="name" value="{{ new_name }}" aria-label="Repository name" required>
     <button class="btn">Rename</button>
   </form>
   <p class="hint">Old links and clone URLs redirect until reused.</p>
 
-  {% if let Some(m) = mirror %}
+  {% if let Some((m, has_password)) = mirror %}
   <h2 id="mirror">Mirror</h2>
-  <p class="muted">Syncs branches and tags {% for (secs, label) in intervals %}{% if *secs == m.interval_secs %}{{ label }}{% endif %}{% endfor %} (read-only).</p>
-  {% if let Some(e) = errors.mirror %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  <p class="muted">Syncs branches and tags {{ every }} (read-only).</p>
+  {% if let Some((e, _)) = refused.mirror %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/mirror" class="form">
     <label>Clone URL <input name="url" value="{{ m.url }}" required></label>
     <div class="form-row">
       <label>Username <input name="username" value="{{ m.username }}" autocomplete="off"></label>
-      <label>Password or token <input name="password" type="password" autocomplete="new-password" placeholder="{% if m.has_password %}(unchanged){% endif %}"></label>
+      <label>Password or token <input name="password" type="password" autocomplete="new-password" placeholder="{% if *has_password %}(unchanged){% endif %}"></label>
     </div>
-    <label>Sync <select name="interval">{% for (secs, label) in intervals %}<option value="{{ secs }}"{% if *secs == m.interval_secs %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    {% if *has_password %}<p class="hint">Enter it again when you change the URL.</p>{% endif %}
+    <label>Sync <select name="interval">{% for (secs, label) in intervals %}<option value="{{ secs }}"{% if *secs == m.interval %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
     <button class="btn btn-primary">Save</button>
   </form>
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/mirror/stop" class="form">
@@ -56,11 +58,11 @@
     {% endfor %}
   </ul>
   {% endif %}
-  {% if let Some(e) = errors.push_mirror %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some((e, _)) = refused.push_mirror %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/push-mirrors" class="form">
-    <label>Repository URL <input name="url" placeholder="https://github.com/team/project.git" required></label>
+    <label>Repository URL <input name="url" value="{{ new_push_mirror.url }}" placeholder="https://github.com/team/project.git" required></label>
     <div class="form-row">
-      <label>Username <input name="username" autocomplete="off"></label>
+      <label>Username <input name="username" value="{{ new_push_mirror.username }}" autocomplete="off"></label>
       <label>Password or token <input name="password" type="password" autocomplete="new-password"></label>
     </div>
     <button class="btn">Add push mirror</button>
@@ -106,13 +108,13 @@
     {% endfor %}
   </ul>
   {% endif %}
-  {% if let Some(e) = errors.collaborator %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some((e, _)) = refused.collaborator %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/collaborators" class="form form-inline">
-    <input name="username" placeholder="Username" aria-label="Username" required>
+    <input name="username" value="{{ collaborator.username }}" placeholder="Username" aria-label="Username" required>
     <select name="role" aria-label="Role">
-      <option value="read">Read</option>
-      <option value="write" selected>Write</option>
-      <option value="admin">Admin</option>
+      <option value="read"{% if collaborator.role == "read" %} selected{% endif %}>Read</option>
+      <option value="write"{% if collaborator.role == "write" %} selected{% endif %}>Write</option>
+      <option value="admin"{% if collaborator.role == "admin" %} selected{% endif %}>Admin</option>
     </select>
     <button class="btn">Add or update</button>
   </form>
@@ -138,10 +140,11 @@
   <div class="box danger-zone">
     <h3>Transfer</h3>
     <p>Move <strong>{{ repo.owner }}/{{ repo.name }}</strong> to {% if transfer_targets.is_empty() %}your account or an organization you belong to (none available).{% else %}your account or an organization you belong to (old URL redirects).{% endif %}</p>
-    {% if let Some(e) = errors.transfer %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+    {% if let Some((e, _)) = refused.transfer %}<p class="flash flash-error">{{ e }}</p>{% endif %}
     {% if !transfer_targets.is_empty() %}
+    {% if let Some(user) = page.viewer %}{% if !user.is_admin %}<p class="hint">In an organization that you don’t own, it loses its deploy keys, webhooks, push mirrors, and collaborators.</p>{% endif %}{% endif %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/transfer" class="form">
-      <label>New owner <select name="new_owner">{% for t in transfer_targets %}<option>{{ t }}</option>{% endfor %}</select></label>
+      <label>New owner <select name="new_owner">{% for t in transfer_targets %}<option{% if let Some((_, f)) = refused.transfer %}{% if f.new_owner == *t %} selected{% endif %}{% endif %}>{{ t }}</option>{% endfor %}</select></label>
       <label><span>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm</span> <input name="confirm" autocomplete="off" required></label>
       <button class="btn btn-danger">Transfer this repository</button>
     </form>
@@ -150,7 +153,7 @@
   <div class="box danger-zone">
     <h3>Delete</h3>
     <p>Permanently deletes <strong>{{ repo.owner }}/{{ repo.name }}</strong> and all history.</p>
-    {% if let Some(e) = errors.delete %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+    {% if let Some(e) = refused.delete %}<p class="flash flash-error">{{ e }}</p>{% endif %}
     <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/delete" class="form">
       <label><span>Type <span class="mono">{{ repo.owner }}/{{ repo.name }}</span> to confirm</span> <input name="confirm" autocomplete="off" required></label>
       <button class="btn btn-danger">Delete this repository</button>

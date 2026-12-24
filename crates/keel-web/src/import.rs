@@ -77,7 +77,7 @@ pub async fn create(State(state): State<AppState>, SignedIn(user): SignedIn, For
         let private = f.private.is_some();
         let repo = state.core.create_import(&owner, &user, &name, &f.description, private, &source, &f.token, options).await?;
         state.core.set_watching(user.id, repo.id, true).await?;
-        state.core.repo_created_event(repo.id, &user, None).await?;
+        state.core.repo_created_event(&repo, &user).await?;
         Ok::<_, keel_core::Error>(repo)
     };
     match created.await {

@@ -309,17 +309,15 @@ pub(crate) async fn load(
 
     let (mut people, mut people_total) = (Vec::new(), 0);
     if let Some(a) = state.core.repo_activity(repo).await? {
-        people_total = a.people.len();
-        let top = a.top(CONTRIBUTORS_SHOWN);
-        let emails: Vec<String> = top.iter().map(|c| c.email.to_lowercase()).collect();
-        let accounts = state.core.commit_authors(&emails.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        people = top
-            .iter()
-            .zip(&emails)
-            .map(|(c, e)| PersonView {
+        let found = state.core.contributors(&a, CONTRIBUTORS_SHOWN).await?;
+        people_total = found.total;
+        people = found
+            .top
+            .into_iter()
+            .map(|(c, username)| PersonView {
                 initial: c.name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_else(|| "?".into()),
                 name: c.name.clone(),
-                username: accounts.get(e).cloned(),
+                username,
                 commits: c.commits,
             })
             .collect();

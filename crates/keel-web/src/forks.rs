@@ -75,10 +75,7 @@ pub async fn create(
     let forked = async {
         let fork = state.core.fork_repo(&repo, &target, &f.name).await?;
         state.core.set_watching(user.id, fork.id, true).await?;
-        // Everyone who can read the fork reads this in the feed, so a
-        // private parent isn't named in it.
-        let parent = (!repo.is_private).then(|| format!("{}/{}", repo.owner, repo.name));
-        state.core.repo_created_event(fork.id, &user, parent.as_deref()).await?;
+        state.core.repo_created_event(&fork, &user).await?;
         Ok::<_, keel_core::Error>(fork)
     };
     match forked.await {

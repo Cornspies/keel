@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use keel_core::{Access, Repo, User};
+use keel_core::{Access, Repo, RepoChange, User};
 use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeEntry};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
@@ -238,7 +238,7 @@ impl RepoView {
         default_rev: &str,
     ) -> AppResult<Self> {
         let cfg = &state.core.config;
-        let stats = state.core.repo_header_stats(repo.id, viewer.map(|v| v.id)).await?;
+        let stats = state.core.repo_header_stats(repo.id, viewer).await?;
         let parent = match repo.forked_from {
             // A parent that's private (now) stays unnamed to those who
             // can't see it.
@@ -1071,36 +1071,22 @@ pub async fn raw(
     if let Some((oid, _)) = pointer
         && let Some(db_size) = state.core.lfs_object(repo.id, &oid).await?
     {
-        let etag = format!("\"{oid}\"");
-        let cache = if repo.is_private { "private, no-cache" } else { "public, no-cache" };
-        let mut res = if headers
-            .get(header::IF_NONE_MATCH)
-            .is_some_and(|v| v.as_bytes() == etag.as_bytes())
-        {
-            StatusCode::NOT_MODIFIED.into_response()
-        } else {
-            let content_type = match extension(&r.path).as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                "pdf" => "application/pdf",
-                _ => "application/octet-stream",
-            };
-            crate::lfs::serve_object(&state, &oid, db_size, content_type).await
+        let content_type = match extension(&r.path).as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "pdf" => "application/pdf",
+            _ => "application/octet-stream",
         };
-        let h = res.headers_mut();
-        h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        let mut res = crate::stored::send(crate::lfs::object(&state, &repo, &oid, db_size, content_type), &headers).await?;
         if download {
-            h.insert(header::CONTENT_DISPOSITION, attachment(&r.path));
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, attachment(&r.path));
         }
         return Ok(res);
     }
     let etag = format!("\"{}\"", file.id);
-    let cache = match (repo.is_private, r.rev.len() == 40) {
+    let cache = match (repo.is_private, r.rev == r.commit.to_string()) {
         // A full commit hash pins the content forever.
         (false, true) => "public, max-age=31536000, immutable",
         (false, false) => "public, no-cache",
@@ -1456,12 +1442,21 @@ pub async fn refs(
 struct SettingsPage {
     page: Page,
     repo: RepoView,
-    errors: SettingsErrors,
+    refused: Refused,
+    general: SettingsForm,
+    new_name: String,
+    collaborator: CollaboratorForm,
+    new_push_mirror: PushMirrorForm,
+    /// What came along when it was moved here a moment ago.
+    moved: Option<String>,
     collaborators: Vec<(i64, String, &'static str)>,
     owned_by_org: bool,
     /// Accounts the repository can be moved to: you and your organizations.
     transfer_targets: Vec<String>,
-    mirror: Option<keel_core::Mirror>,
+    /// The form of a mirror, and whether it has a password.
+    mirror: Option<(MirrorForm, bool)>,
+    /// How often it syncs.
+    every: &'static str,
     intervals: &'static [(i64, &'static str)],
     /// Git LFS files and their total size, if any.
     lfs: Option<(i64, String)>,
@@ -1477,16 +1472,17 @@ pub(crate) struct PushMirrorView {
     pub error: Option<String>,
 }
 
-/// An error message for one of the settings page's forms.
+/// One of the settings page's forms that couldn't be saved: why, and what
+/// was typed there.
 #[derive(Default)]
-pub(crate) struct SettingsErrors {
-    pub general: Option<String>,
-    pub rename: Option<String>,
-    pub collaborator: Option<String>,
-    pub transfer: Option<String>,
-    pub delete: Option<String>,
-    pub mirror: Option<String>,
-    pub push_mirror: Option<String>,
+struct Refused {
+    general: Option<(String, SettingsForm)>,
+    rename: Option<(String, RenameForm)>,
+    collaborator: Option<(String, CollaboratorForm)>,
+    transfer: Option<(String, TransferForm)>,
+    delete: Option<String>,
+    mirror: Option<(String, MirrorForm)>,
+    push_mirror: Option<(String, PushMirrorForm)>,
 }
 
 /// The repository, if `user` may administer it.
@@ -1504,7 +1500,11 @@ pub(crate) async fn load_for_admin(state: &AppState, user: &User, owner: &str, n
     Ok(repo)
 }
 
-async fn settings_page(state: &AppState, user: User, repo: &Repo, errors: SettingsErrors) -> AppResult {
+async fn settings_page(state: &AppState, user: User, repo: &Repo, refused: Refused) -> AppResult {
+    settings_page_with(state, user, repo, refused, None).await
+}
+
+async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: Refused, moved: Option<String>) -> AppResult {
     let default_branch = with_git(state, repo, |g| Ok(g.default_branch()?.unwrap_or_default())).await?;
     let collaborators = state
         .core
@@ -1517,14 +1517,36 @@ async fn settings_page(state: &AppState, user: User, repo: &Repo, errors: Settin
     let mut transfer_targets = vec![user.username.clone()];
     transfer_targets.extend(state.core.orgs_of(user.id).await?.into_iter().map(|(o, _)| o.username));
     transfer_targets.retain(|t| *t != repo.owner);
+    let mirror = state.core.mirror(repo.id).await?;
+    let every = keel_core::MIRROR_INTERVALS.iter().find(|(secs, _)| mirror.as_ref().is_some_and(|m| m.interval_secs == *secs));
     html(SettingsPage {
         repo: RepoView::new(state, repo, Access::Admin, Some(&user), "settings", &default_branch).await?,
         page: Page::new(state, Some(user), format!("Settings · {}/{}", repo.owner, repo.name)),
-        errors,
+        general: match &refused.general {
+            Some((_, form)) => form.clone(),
+            None => SettingsForm {
+                description: repo.description.clone(),
+                topics: repo.topics().collect::<Vec<_>>().join(" "),
+                private: repo.is_private.then(String::new),
+                template: repo.is_template.then(String::new),
+            },
+        },
+        new_name: refused.rename.as_ref().map_or_else(|| repo.name.clone(), |(_, form)| form.name.clone()),
+        collaborator: refused
+            .collaborator
+            .as_ref()
+            .map_or_else(|| CollaboratorForm { username: String::new(), role: "write".into() }, |(_, form)| form.clone()),
+        new_push_mirror: refused.push_mirror.as_ref().map(|(_, form)| form.clone()).unwrap_or_default(),
+        mirror: mirror.map(|m| {
+            let stored = MirrorForm { url: m.url, username: m.username, password: String::new(), interval: m.interval_secs };
+            (refused.mirror.as_ref().map_or(stored, |(_, form)| form.clone()), m.has_password)
+        }),
+        every: every.map_or("", |(_, label)| label),
+        refused,
+        moved,
         collaborators,
         owned_by_org,
         transfer_targets,
-        mirror: state.core.mirror(repo.id).await?,
         intervals: keel_core::MIRROR_INTERVALS,
         lfs: match state.core.lfs_usage(repo.id).await? {
             (0, _) => None,
@@ -1560,7 +1582,7 @@ async fn settings_page(state: &AppState, user: User, repo: &Repo, errors: Settin
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CollaboratorForm {
     username: String,
     role: String,
@@ -1576,7 +1598,7 @@ pub async fn set_collaborator(
     match state.core.set_collaborator(&repo, &f.username, role).await {
         Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
-            settings_page(&state, user, &repo, SettingsErrors { collaborator: Some(msg), ..Default::default() }).await
+            settings_page(&state, user, &repo, Refused { collaborator: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1602,16 +1624,52 @@ pub async fn remove_collaborator(
     Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response())
 }
 
+#[derive(Deserialize)]
+pub struct SettingsQuery {
+    /// After moving it: `1`, or `passwords` if its mirrors lost theirs.
+    moved: Option<String>,
+}
+
 pub async fn settings(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
+    Query(q): Query<SettingsQuery>,
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
-    settings_page(&state, user, &repo, SettingsErrors::default()).await
+    let moved = match q.moved.as_deref() {
+        Some(how) => came_along(&state, &repo, how == "passwords").await?,
+        None => None,
+    };
+    settings_page_with(&state, user, &repo, Refused::default(), moved).await
 }
 
-#[derive(Deserialize)]
+/// What a repository that was just moved brought to its new owner, and that
+/// its mirrors are `without_passwords` now; `None` if there's nothing to say.
+async fn came_along(state: &AppState, repo: &Repo, without_passwords: bool) -> AppResult<Option<String>> {
+    let hooks = keel_core::HookOwner::Repo(repo.id);
+    let brought: Vec<String> = [
+        (state.core.deploy_keys(repo.id).await?.len(), "deploy key"),
+        (state.core.webhooks_summary(hooks).await?.len(), "webhook"),
+        (state.core.push_mirrors(repo.id).await?.len(), "push mirror"),
+        (state.core.collaborators(repo.id).await?.len(), "collaborator"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+    .collect();
+    let mut text = String::new();
+    if !brought.is_empty() {
+        text = format!("These came along: {}. Remove what shouldn’t have access here.", brought.join(", "));
+    }
+    if without_passwords {
+        text += " The mirrors’ passwords weren’t yours, so they were removed: enter them again.";
+    }
+    Ok(Some(text).filter(|text| !text.is_empty()))
+}
+
+/// The repository's description, topics and switches.
+#[derive(Clone, Deserialize)]
 pub struct SettingsForm {
     #[serde(default)]
     description: String,
@@ -1629,15 +1687,19 @@ pub async fn update_settings(
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     let updated = async {
-        let topics = keel_core::parse_topics(&f.topics)?;
-        state.core.update_repo(repo.id, &f.description, f.private.is_some()).await?;
-        state.core.set_template(repo.id, f.template.is_some()).await?;
-        state.core.set_topics(repo.id, &topics).await
+        let change = RepoChange {
+            description: Some(&f.description),
+            is_private: Some(f.private.is_some()),
+            topics: Some(&keel_core::parse_topics(&f.topics)?),
+            is_template: Some(f.template.is_some()),
+            ..Default::default()
+        };
+        state.core.change_repo(repo.id, change, Some(user.id)).await
     };
     match updated.await {
-        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings", repo.owner, repo.name)).into_response()),
+        Ok(repo) => Ok(Redirect::to(&format!("/{}/{}/settings", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
-            settings_page(&state, user, &repo, SettingsErrors { general: Some(msg), ..Default::default() }).await
+            settings_page(&state, user, &repo, Refused { general: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1657,18 +1719,18 @@ pub async fn delete(
     let full = format!("{}/{}", repo.owner, repo.name);
     if f.confirm.trim() != full {
         let msg = format!("To delete, type “{full}” exactly.");
-        return settings_page(&state, user, &repo, SettingsErrors { delete: Some(msg), ..Default::default() }).await;
+        return settings_page(&state, user, &repo, Refused { delete: Some(msg), ..Default::default() }).await;
     }
     state.core.delete_repo(&repo).await?;
     Ok(Redirect::to(&format!("/{}", repo.owner)).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct MirrorForm {
     url: String,
     #[serde(default)]
     username: String,
-    /// Empty keeps the stored one.
+    /// Empty keeps the stored one, as long as the URL stays the same.
     #[serde(default)]
     password: String,
     interval: i64,
@@ -1685,7 +1747,7 @@ pub async fn update_mirror(
     match state.core.update_mirror(repo.id, &f.url, &f.username, password, f.interval).await {
         Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings#mirror", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
-            settings_page(&state, user, &repo, SettingsErrors { mirror: Some(msg), ..Default::default() }).await
+            settings_page(&state, user, &repo, Refused { mirror: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1724,7 +1786,7 @@ fn relative_time_future(ts: i64) -> String {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct PushMirrorForm {
     url: String,
     #[serde(default)]
@@ -1742,7 +1804,7 @@ pub async fn add_push_mirror(
     match state.core.add_push_mirror(repo.id, &f.url, &f.username, &f.password).await {
         Ok(_) => Ok(Redirect::to(&format!("/{}/{}/settings#push-mirrors", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
-            settings_page(&state, user, &repo, SettingsErrors { push_mirror: Some(msg), ..Default::default() }).await
+            settings_page(&state, user, &repo, Refused { push_mirror: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1794,7 +1856,7 @@ pub async fn rename(
     match state.core.rename_repo(&repo, &f.name).await {
         Ok(r) => Ok(Redirect::to(&format!("/{}/{}/settings", r.owner, r.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
-            settings_page(&state, user, &repo, SettingsErrors { rename: Some(msg), ..Default::default() }).await
+            settings_page(&state, user, &repo, Refused { rename: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1830,27 +1892,98 @@ pub async fn transfer(
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     let full = format!("{}/{}", repo.owner, repo.name);
-    let fail = |msg: String| SettingsErrors { transfer: Some(msg), ..Default::default() };
+    let fail = |msg: String, f| Refused { transfer: Some((msg, f)), ..Default::default() };
     if f.confirm.trim() != full {
-        return settings_page(&state, user, &repo, fail(format!("To transfer, type “{full}” exactly."))).await;
+        return settings_page(&state, user, &repo, fail(format!("To transfer, type “{full}” exactly."), f)).await;
     }
     let Some(target) = state.core.user_by_name(&f.new_owner).await? else {
-        return settings_page(&state, user, &repo, fail(format!("There's no account named “{}”.", f.new_owner))).await;
+        return settings_page(&state, user, &repo, fail(format!("There's no account named “{}”.", f.new_owner), f)).await;
     };
-    match state.core.transfer_repo(&repo, &user, &target).await {
-        Ok(r) => Ok(Redirect::to(&format!("/{}/{}", r.owner, r.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &repo, fail(msg)).await,
-        Err(e) => Err(e.into()),
+    let moved = match state.core.transfer_repo(&repo, &user, &target).await {
+        Ok(moved) => moved,
+        Err(keel_core::Error::Invalid(msg)) => return settings_page(&state, user, &repo, fail(msg, f)).await,
+        Err(e) => return Err(e.into()),
+    };
+    let repo = moved.repo;
+    let mut to = format!("/{}/{}", repo.owner, repo.name);
+    // Whoever may change it there should look through what came along.
+    if state.core.granted_access(&repo, Some(&user)).await? == Access::Admin
+        && came_along(&state, &repo, moved.without_passwords).await?.is_some()
+    {
+        to += if moved.without_passwords { "/settings?moved=passwords" } else { "/settings?moved=1" };
     }
+    Ok(Redirect::to(&to).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{git, scratch_state, text};
+    use crate::tests::{Site, git, scratch_state, text};
 
     fn x() -> Path<(String, String)> {
         Path(("ada".into(), "x".into()))
+    }
+
+    /// What's typed into a form stays there when it's refused.
+    #[tokio::test]
+    async fn refused_settings() {
+        let site = Site::start("refused-settings", |_| {}).await;
+        let core = &site.state.core;
+        let bob = site.user("bob").await;
+        let repo = core.create_repo(&bob, "tool", "", false).await.unwrap();
+        let mut browser = site.signed_in("bob", 0).await;
+        browser.on = "/bob/tool/settings".into();
+        let mut form = [("description", "A <tool>"), ("topics", "no_good"), ("private", "on"), ("template", "on")];
+        let page = browser.post("/bob/tool/settings", &form).await;
+        page.has(&["flash-error", r#"value="A &#60;tool&#62;""#, r#"value="no_good""#, r#"name="private" checked>"#, r#"name="template" checked>"#]);
+        let now = async || core.repo_by_id(repo.id).await.unwrap().unwrap();
+        assert_eq!((now().await.is_private, now().await.description.as_str()), (false, ""));
+        form[1].1 = "good";
+        assert_eq!(browser.post("/bob/tool/settings", &form).await.to(), "/bob/tool/settings");
+        assert_eq!((now().await.is_private, now().await.description.as_str()), (true, "A <tool>"));
+        let page = browser.get("/bob/tool/settings").await;
+        page.has(&[r#"value="good""#, r#"name="private" checked>"#, "can still be opened by their id"]);
+
+        browser.post("/bob/tool/rename", &[("name", "no good")]).await.has(&["flash-error", r#"value="no good""#]);
+        let form = [("username", "nobody"), ("role", "admin")];
+        browser.post("/bob/tool/collaborators", &form).await.has(&["flash-error", r#"value="nobody""#, r#"<option value="admin" selected>"#]);
+        let form = [("url", "nonsense"), ("username", "me"), ("password", "hunter22")];
+        let page = browser.post("/bob/tool/settings/push-mirrors", &form).await;
+        page.has(&["flash-error", r#"value="nonsense""#, r#"value="me""#]);
+        assert!(!page.text.contains("hunter22"));
+    }
+
+    /// Whoever moves a repository hears what came along.
+    #[tokio::test]
+    async fn moved_repositories() {
+        let site = Site::start("moved-repos", |_| {}).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        core.create_org(&bob, "bobs").await.unwrap();
+        let acme = core.create_org(&ada, "acme").await.unwrap();
+        core.set_org_member(&acme, "bob", keel_core::OrgRole::Member).await.unwrap();
+        let mut browser = site.signed_in("bob", 0).await;
+        browser.on = "/bob/one/settings".into();
+        for name in ["one", "two", "three"] {
+            let repo = core.create_repo(&bob, name, "", false).await.unwrap();
+            if name != "three" {
+                core.set_collaborator(&repo, "ada", Access::Read).await.unwrap();
+            }
+        }
+        let mut transfer = async |name: &str, to: &str| {
+            let confirm = format!("bob/{name}");
+            browser.post(&format!("/bob/{name}/transfer"), &[("new_owner", to), ("confirm", &confirm)]).await.to().to_owned()
+        };
+        assert_eq!(transfer("one", "bobs").await, "/bobs/one/settings?moved=1");
+        // Where bob is only a member, nothing comes along.
+        assert_eq!(transfer("two", "acme").await, "/acme/two");
+        let two = core.repo("acme", "two").await.unwrap().unwrap();
+        assert!(core.collaborators(two.id).await.unwrap().is_empty());
+        // Nor is there anything to say here.
+        assert_eq!(transfer("three", "bobs").await, "/bobs/three");
+        browser.get("/bobs/one/settings?moved=1").await.has(&["These came along: 1 collaborator."]);
+        browser.get("/bobs/one/settings?moved=passwords").await.has(&["1 collaborator.", "enter them again"]);
+        assert!(!browser.get("/bobs/three/settings?moved=1").await.text.contains("came along"));
     }
 
     #[tokio::test]

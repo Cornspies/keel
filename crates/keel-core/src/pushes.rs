@@ -57,7 +57,8 @@ const MADE: &str = "made";
 const PROBLEM: &str = "problem";
 
 /// Who pushes, and what they signed in with, which must still let them in
-/// when the push takes effect.
+/// when the push takes effect. (Or who uses Git LFS, see
+/// [`Core::lfs_token`].)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pusher {
     /// A person (by id), with their password.
@@ -89,7 +90,7 @@ impl Pusher {
         }
     }
 
-    fn to_env(&self) -> String {
+    pub(crate) fn to_env(&self) -> String {
         match self {
             Self::Password(user) => format!("password {user}"),
             Self::Token(user, token) => format!("token {user} {}", hex::encode(&token.0)),
@@ -98,7 +99,7 @@ impl Pusher {
         }
     }
 
-    fn from_env(text: &str) -> Option<Self> {
+    pub(crate) fn from_env(text: &str) -> Option<Self> {
         let mut parts = text.splitn(3, ' ');
         let (kind, id, with) = (parts.next()?, parts.next()?.parse().ok()?, parts.next());
         Some(match (kind, with) {

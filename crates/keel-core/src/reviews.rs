@@ -221,9 +221,13 @@ impl Core {
             ensure_room(&mut *tx, issue.id).await?;
         }
         let id = insert_comment(&mut tx, issue.id, Some(author.id), verdict.as_str(), body).await?;
-        sqlx::query("UPDATE comments SET commit_id = ?2 WHERE id = ?1")
+        // An administrator with an access token that isn't for that is
+        // anybody else here, also when the review is counted later.
+        sqlx::query("UPDATE comments SET commit_id = ?2, limited = (SELECT is_admin FROM users WHERE id = ?3) AND NOT ?4 WHERE id = ?1")
             .bind(id)
             .bind(head)
+            .bind(author.id)
+            .bind(author.is_admin)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM review_requests WHERE issue_id = ?1 AND user_id = ?2")
@@ -270,10 +274,10 @@ impl Core {
         .await?)
     }
 
-    /// Who can be asked to review: people with write access other than
-    /// the author.
-    pub async fn reviewer_candidates(&self, repo: &Repo, issue: &Issue) -> Result<Vec<User>> {
-        let mut users = self.assignable_users(repo).await?;
+    /// Who can be ticked as asked to review: people with write access other
+    /// than the author, and those who were asked before they lost it.
+    pub async fn reviewer_choices(&self, repo: &Repo, issue: &Issue) -> Result<Vec<User>> {
+        let mut users = self.writers_and(repo, None, Some(issue.id)).await?;
         users.retain(|u| !issue.is_author(u));
         Ok(users)
     }
@@ -287,7 +291,7 @@ impl Core {
         if user_ids.len() > MAX_REVIEWERS {
             return invalid(format!("At most {MAX_REVIEWERS} people can be asked to review."));
         }
-        let candidates = self.reviewer_candidates(repo, issue).await?;
+        let candidates = self.reviewer_choices(repo, issue).await?;
         let current: Vec<i64> = self.review_requests(issue.id).await?.into_iter().map(|(id, _)| id).collect();
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
@@ -502,7 +506,11 @@ mod tests {
         core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
         assert!(core.review_requests(pull.id).await.unwrap().is_empty());
         core.set_review_requests(&repo, &pull, &ada, &[bob.id]).await.unwrap();
+        // Also when they can't write any more.
+        core.set_collaborator(&repo, "bob", crate::Access::Read).await.unwrap();
+        assert_eq!(core.reviewer_choices(&repo, &pull).await.unwrap().len(), 1);
         core.set_review_requests(&repo, &pull, &ada, &[]).await.unwrap();
+        assert!(core.reviewer_choices(&repo, &pull).await.unwrap().is_empty());
         let kinds: Vec<String> = core.comments(pull.id).await.unwrap().into_iter().map(|c| c.kind).collect();
         assert!(kinds.ends_with(&["review_requested".into(), "approved".into(), "review_requested".into(), "review_request_removed".into()]));
     }

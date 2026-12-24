@@ -65,6 +65,17 @@ impl PullRequest {
         let owner = self.head_repo.as_deref().and_then(|r| r.split('/').next()).unwrap_or("unknown");
         format!("{owner}:{}", self.head_ref)
     }
+
+    /// The same for somebody who can't see the fork unless it's `visible`.
+    /// Then its owner is only named if that's the author, as it may have
+    /// been given to somebody else since.
+    pub fn head_label_for(&self, issue: &Issue, visible: bool) -> String {
+        let owner = self.head_repo.as_deref().and_then(|r| r.split('/').next());
+        if visible || !self.is_cross_repo(issue) || (owner.is_some() && owner == issue.author.as_deref()) {
+            return self.head_label(issue);
+        }
+        format!("unknown:{}", self.head_ref)
+    }
 }
 
 /// Where a pull request's head commit is kept.
@@ -671,7 +682,12 @@ impl Core {
         {
             return invalid(format!("{why} Squash and merge instead, which makes one new, signed commit."));
         }
-        let head_label = pull.head_label(issue);
+        // The commit stays, and everybody can read it.
+        let public = match pull.head_repo_id {
+            Some(id) => self.repo_by_id(id).await?.is_some_and(|head| !head.is_private),
+            None => false,
+        };
+        let head_label = pull.head_label_for(issue, public);
         let message = match style {
             MergeStyle::Merge => format!("Merge pull request #{number} from {head_label}\n\n{}", issue.title),
             MergeStyle::Squash => {
@@ -1389,6 +1405,8 @@ pub(crate) mod tests {
         assert!(verification(tip("feature").await.unwrap()).await.is_none(), "pushed unsigned");
 
         // Commits keel makes are signed with its key.
+        core.set_show_email(ada.id, true).await.unwrap();
+        let ada = core.user_by_id(ada.id).await.unwrap().unwrap();
         let write = crate::FileWrite { path: "c".into(), content: Some(b"c".to_vec()), from: None, new: true };
         let edit = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "Add c".into(), files: vec![write] };
         let (_, edited) = core.commit_file_edit(&repo, &ada, edit).await.unwrap();
@@ -1542,6 +1560,11 @@ pub(crate) mod tests {
         let anon_json = core.pull_json(&repo, &open, None).await.unwrap();
         assert!(anon_json["head"]["repo"].is_null(), "private now");
         assert_eq!(anon_json["head"]["label"], "unknown:topic", "private fork owner hidden");
+        // Everybody knows the author, but not whoever has the fork now.
+        assert_eq!(open_pull.head_label_for(&open, false), "bob:topic");
+        let given_away = PullRequest { head_repo: Some("eve/engine".into()), ..open_pull.clone() };
+        assert_eq!(given_away.head_label_for(&open, false), "unknown:topic");
+        assert_eq!(given_away.head_label_for(&open, true), "eve:topic");
         assert_eq!(core.pull_json(&repo, &open, Some(&bob)).await.unwrap()["head"]["repo"]["full_name"], "bob/engine");
         let eve_json = core.pull_json(&repo, &open, Some(&eve)).await.unwrap();
         assert!(eve_json["head"]["repo"].is_null(), "eve has no access to bob's private fork");

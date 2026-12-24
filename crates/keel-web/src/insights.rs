@@ -233,21 +233,20 @@ pub async fn contributors(
         let tip = |i: usize, n: i64| format!("{} in {}", plural(n, "commit", "commits"), buckets.describe(i));
         page.chart = bar_chart(&buckets.counts(a.days.iter()), tip, &labels, 120.0, "Commits over time");
         page.total = a.total();
-        page.people = a.people.len();
+        let found = state.core.contributors(&a, TOP).await?;
+        page.people = found.total;
         page.since = short_date(first);
         page.branch = a.branch.clone();
-        let top = a.top(TOP);
-        let emails: Vec<String> = top.iter().map(|c| c.email.to_lowercase()).collect();
-        let accounts = state.core.commit_authors(&emails.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        page.contributors = top
-            .iter()
+        page.contributors = found
+            .top
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| {
+            .map(|(i, (c, username))| {
                 let tip = |b: usize, n: i64| format!("{} in {}", plural(n, "commit", "commits"), buckets.describe(b));
                 ContributorView {
                     rank: i + 1,
                     name: c.name.clone(),
-                    username: accounts.get(&emails[i]).cloned(),
+                    username,
                     commits: c.commits,
                     share: format!("{:.1}%", c.commits as f64 * 100.0 / page.total.max(1) as f64),
                     chart: bar_chart(&buckets.counts(c.days.iter()), tip, &[], 36.0, &format!("Commits by {}", c.name)),

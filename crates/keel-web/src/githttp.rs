@@ -673,6 +673,14 @@ fn token_among(headers: &HeaderMap) -> Option<String> {
     [secret, login].into_iter().find(|s| looks_like_token(s))
 }
 
+/// What the user signed in with, whose HTTP Basic credentials are good.
+pub(crate) fn signed_in_with(headers: &HeaderMap, user: &User) -> Pusher {
+    match token_among(headers) {
+        Some(token) => Pusher::Token(user.id, TokenId::of(&token)),
+        None => Pusher::Password(user.id),
+    }
+}
+
 /// The user of HTTP Basic credentials (`None` without any), and whether
 /// they may write: a password, or a personal access token (recognised by
 /// its prefix, in either field, as some tools put it in the username),
@@ -734,10 +742,7 @@ async fn authorize(
     };
     let target = decide(state, user.as_ref(), can_write, owner, name, service).await?;
     let pusher = match user {
-        Some(user) if service.is_write() => Some(match token_among(headers) {
-            Some(token) => Pusher::Token(user.id, TokenId::of(&token)),
-            None => Pusher::Password(user.id),
-        }),
+        Some(user) if service.is_write() => Some(signed_in_with(headers, &user)),
         _ => None,
     };
     match state.core.git_session(&target, pusher.as_ref()).await {

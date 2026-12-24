@@ -105,7 +105,9 @@ impl Mailer {
         builder.body(mail.body.clone()).map_err(|e| e.to_string())
     }
 
-    /// Sends one message. `Err((reason, permanent))` on failure.
+    /// Sends one message. `Err((reason, permanent))` on failure: permanent
+    /// only if it's about the message, so that mail survives a day when the
+    /// server refuses keel itself.
     ///
     /// Each message gets a connection of its own, which closes when the send
     /// ends or is dropped: lettre's transport is built without its pool (no
@@ -120,8 +122,23 @@ impl Mailer {
             .send(message)
             .await
             .map(|_| ())
-            .map_err(|e| (e.to_string(), e.is_permanent()))
+            .map_err(|e| (e.to_string(), unknown_recipient(&e)))
     }
+}
+
+/// Whether the server's answer says that there's nobody at the address. It
+/// refuses with the same kind of answer (5yz) if keel's password is wrong,
+/// its address is blocked, or it has sent too much for today; only the
+/// status code before the text ([RFC 3463]) tells those apart, if there is
+/// one.
+///
+/// [RFC 3463]: https://www.rfc-editor.org/rfc/rfc3463
+fn unknown_recipient(e: &lettre::transport::smtp::Error) -> bool {
+    // No such mailbox, no such host, not an address, moved away, takes no
+    // mail (RFC 7505), disabled.
+    const CODES: [&str; 6] = ["5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10", "5.2.1"];
+    let text = std::error::Error::source(e).map(ToString::to_string).unwrap_or_default();
+    e.is_permanent() && text.split_whitespace().next().is_some_and(|code| CODES.contains(&code))
 }
 
 /// Starts the mail worker if mail is configured (needs a Tokio runtime).
@@ -136,9 +153,16 @@ pub fn start(core: Core) -> anyhow::Result<()> {
     tokio::spawn(async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, mailer.transport.test_connection()).await {
             Ok(Ok(true)) => tracing::info!("email: connected to the SMTP server"),
-            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {
-                tracing::warn!("email: can't reach the SMTP server yet; mail will wait in the outbox");
+            Ok(Err(e)) if e.status().is_some() => {
+                tracing::warn!("email: the SMTP server refuses keel: {e}. Mail waits for up to two days; check --smtp-url");
             }
+            Ok(Err(e)) => tracing::warn!("email: can't reach the SMTP server yet: {e}. Mail waits for up to two days"),
+            Ok(Ok(false)) | Err(_) => {
+                tracing::warn!("email: the SMTP server doesn't answer yet. Mail waits for up to two days");
+            }
+        }
+        if let Err(e) = core.retry_mail().await {
+            tracing::warn!("retrying the mail that waits: {e}");
         }
         let wakeup = core.mail_wakeup();
         let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();

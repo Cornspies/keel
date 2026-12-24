@@ -19,8 +19,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use keel_core::{
-    Access, BranchRule, Issue, IssueFilter, Repo, User, Verdict, Verification, json_time, label_json, looks_like_token,
-    rule_for,
+    Access, BranchRule, Issue, IssueFilter, Repo, RepoChange, User, Verdict, Verification, json_time, label_json,
+    looks_like_token, rule_for,
 };
 use keel_git::{CommitDetail, EntryKind, Oid};
 use serde::Deserialize;
@@ -710,7 +710,8 @@ async fn create_repo_in(state: &AppState, user: &User, owner: &User, body: NewRe
         }
         None => state.core.create_repo(owner, &body.name, &body.description, body.private).await?,
     };
-    state.core.repo_created_event(r.id, user, None).await?;
+    state.core.set_watching(user.id, r.id, true).await?;
+    state.core.repo_created_event(&r, user).await?;
     Ok((StatusCode::CREATED, Json(repo_value(state, &r).await?)).into_response())
 }
 
@@ -748,7 +749,8 @@ async fn generate(
     }
     let (all, private) = (body.include_all_branches, body.private);
     let r = state.core.generate_repo(&template, user, &target, &body.name, &body.description, private, all).await?;
-    state.core.repo_created_event(r.id, user, None).await?;
+    state.core.set_watching(user.id, r.id, true).await?;
+    state.core.repo_created_event(&r, user).await?;
     Ok((StatusCode::CREATED, Json(repo_value(&state, &r).await?)).into_response())
 }
 
@@ -865,22 +867,15 @@ async fn update_repo(
 ) -> ApiResult<Json<Value>> {
     let (r, access) = find_repo_for_admin(&state, &caller, &owner, &name).await?;
     need(&caller, &r, access, Access::Admin)?;
-    // Only if asked to: writing back what was read above could undo a
-    // change made in the meantime, such as making it private.
-    if body.description.is_some() || body.private.is_some() {
-        let description = body.description.unwrap_or_else(|| r.description.clone());
-        state.core.update_repo(r.id, &description, body.private.unwrap_or(r.is_private)).await?;
-    }
-    if let Some(t) = body.is_template {
-        state.core.set_template(r.id, t).await?;
-    }
-    if let Some(a) = body.archived {
-        state.core.set_archived(r.id, a, caller.user.as_ref().map(|u| u.id)).await?;
-    }
-    if let Some(name) = body.name.as_deref().filter(|n| *n != r.name) {
-        state.core.rename_repo(&r, name).await?;
-    }
-    let r = state.core.repo_by_id(r.id).await?.ok_or_else(not_found_error)?;
+    let change = RepoChange {
+        name: body.name.as_deref(),
+        description: body.description.as_deref(),
+        is_private: body.private,
+        is_template: body.is_template,
+        archived: body.archived,
+        topics: None,
+    };
+    let r = state.core.change_repo(r.id, change, caller.user.as_ref().map(|u| u.id)).await?;
     Ok(Json(repo_value(&state, &r).await?))
 }
 
@@ -973,7 +968,7 @@ async fn transfer(
         .user_by_name(&body.new_owner)
         .await?
         .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY, format!("No user or organization named “{}”", body.new_owner)))?;
-    let moved = state.core.transfer_repo(&r, user, &new_owner).await?;
+    let moved = state.core.transfer_repo(&r, user, &new_owner).await?.repo;
     Ok((StatusCode::ACCEPTED, Json(repo_value(&state, &moved).await?)).into_response())
 }
 

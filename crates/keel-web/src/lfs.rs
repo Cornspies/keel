@@ -14,15 +14,15 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use keel_core::{Access, LFS_TOKEN_SECS, LfsLock, Repo, User, valid_oid};
+use keel_core::{Access, LFS_TOKEN_SECS, LfsAccess, LfsLock, Pusher, Repo, User, valid_oid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
 
 use crate::AppState;
-use crate::githttp::{CredentialError, TWO_FACTOR, basic_credentials};
+use crate::githttp::{CredentialError, TWO_FACTOR, basic_credentials, signed_in_with};
+use crate::stored::{self, Stored};
 
 const LFS_JSON: &str = "application/vnd.git-lfs+json";
 const MAX_BATCH: usize = 1000;
@@ -47,6 +47,15 @@ fn internal(e: impl std::fmt::Display) -> Response {
     fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
 }
 
+/// How a client showed who they are.
+enum With {
+    Nothing,
+    /// HTTP Basic credentials.
+    Credentials(Pusher),
+    /// An LFS token: the header it came in, and when it expires.
+    LfsToken(String, i64),
+}
+
 /// Finds the repository and checks the client may read it (or, with
 /// `write`, upload to it). Like git over HTTP, anonymous clients get 401
 /// for what they can't see, so private names don't leak. The user is
@@ -54,43 +63,45 @@ fn internal(e: impl std::fmt::Display) -> Response {
 /// `git-lfs-authenticate`), so after a `write` check it means a deploy key.
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn authorize(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, write: bool) -> Result<(Repo, Option<User>), Response> {
+    admit(state, headers, owner, name, write).await.map(|(repo, user, _)| (repo, user))
+}
+
+/// [`authorize`], and how the client showed who they are.
+#[allow(clippy::result_large_err)]
+async fn admit(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, write: bool) -> Result<(Repo, Option<User>, With), Response> {
     let name = name.strip_suffix(".git").unwrap_or(name);
     let repo = state.core.repo_or_redirect(owner, name).await.map_err(internal)?;
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
-    if let (Some(token), Some(r)) = (bearer, &repo)
-        && let Some(key_writes) = state.core.check_lfs_deploy_token(token.trim(), r).await.map_err(internal)?
-    {
-        let repo = repo.expect("checked");
-        return match () {
-            _ if write && (!key_writes || repo.is_archived()) => {
-                Err(fail(StatusCode::FORBIDDEN, "This deploy key can't push to this repository"))
+    let (user, can_write, with) = match bearer {
+        Some(token) => {
+            let found = match &repo {
+                Some(repo) => state.core.check_lfs_token(token.trim(), repo).await.map_err(internal)?,
+                None => None,
+            };
+            let Some(LfsAccess { user, write, expires_at }) = found else {
+                return Err(fail(StatusCode::UNAUTHORIZED, "Authentication required"));
+            };
+            (user, write, With::LfsToken(format!("Bearer {}", token.trim()), expires_at))
+        }
+        None => match basic_credentials(state, headers).await {
+            Ok(Some((user, can_write))) => {
+                let with = With::Credentials(signed_in_with(headers, &user));
+                (Some(user), can_write, with)
             }
-            _ if write && state.core.is_mirror(repo.id).await.map_err(internal)? => {
-                Err(fail(StatusCode::FORBIDDEN, "This repository is a mirror"))
-            }
-            _ => Ok((repo, None)),
-        };
-    }
-    let (user, can_write) = match (bearer, &repo) {
-        (Some(token), Some(repo)) => match state.core.check_lfs_token(token.trim(), repo).await.map_err(internal)? {
-            Some((user, write)) => (Some(user), write),
-            None => return Err(fail(StatusCode::UNAUTHORIZED, "Authentication required")),
-        },
-        (Some(_), None) => return Err(fail(StatusCode::UNAUTHORIZED, "Authentication required")),
-        (None, _) => match basic_credentials(state, headers).await {
-            Ok(Some((user, can_write))) => (Some(user), can_write),
-            Ok(None) => (None, false),
+            Ok(None) => (None, false, With::Nothing),
             Err(CredentialError::Wrong) => return Err(fail(StatusCode::UNAUTHORIZED, "Wrong username or password")),
             Err(CredentialError::TwoFactor) => return Err(fail(StatusCode::FORBIDDEN, TWO_FACTOR)),
             Err(CredentialError::Locked(msg)) => return Err(fail(StatusCode::TOO_MANY_REQUESTS, &msg)),
             Err(CredentialError::Internal(e)) => return Err(internal(e)),
         },
     };
+    let deploy_key = user.is_none() && matches!(with, With::LfsToken(..));
     let needed = if write { Access::Write } else { Access::Read };
     let access = match &repo {
+        Some(r) if deploy_key => if can_write && !r.is_archived() { Access::Write } else { Access::Read },
         Some(r) => {
             let a = state.core.access(r, user.as_ref()).await.map_err(internal)?;
             if can_write { a } else { a.min(Access::Read) }
@@ -102,8 +113,9 @@ async fn authorize(state: &AppState, headers: &HeaderMap, owner: &str, name: &st
             if write && state.core.is_mirror(repo.id).await.map_err(internal)? {
                 return Err(fail(StatusCode::FORBIDDEN, "This repository is a mirror"));
             }
-            Ok((repo, user))
+            Ok((repo, user, with))
         }
+        Some(_) if deploy_key => Err(fail(StatusCode::FORBIDDEN, "This deploy key can't push to this repository")),
         _ if user.is_none() => Err(fail(StatusCode::UNAUTHORIZED, "Authentication required")),
         Some(_) if access == Access::Read => {
             Err(fail(StatusCode::FORBIDDEN, if can_write { "You can't push to this repository" } else { "This access token is read-only" }))
@@ -151,15 +163,20 @@ pub async fn batch(
     if req.objects.len() > MAX_BATCH {
         return fail(StatusCode::UNPROCESSABLE_ENTITY, "Too many objects in one request");
     }
-    let (repo, user) = match authorize(&state, &headers, &owner, &name, upload).await {
+    let (repo, _, with) = match admit(&state, &headers, &owner, &name, upload).await {
         Ok(r) => r,
         Err(res) => return res,
     };
     // Transfers are authorized with a token rather than the password again.
-    let auth = match &user {
-        Some(u) => Some(json!({ "Authorization": format!("Bearer {}", state.core.lfs_token(u, &repo, upload)) })),
-        // A deploy key's token (anonymous readers have no header).
-        None => headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(|v| json!({ "Authorization": v })),
+    // One that came with this request isn't renewed: whoever has it has to
+    // sign in again when it expires.
+    let (auth, expires_in) = match with {
+        With::Nothing => (None, LFS_TOKEN_SECS),
+        With::Credentials(with) => match state.core.lfs_token(&with, &repo, upload).await {
+            Ok(token) => (Some(json!({ "Authorization": format!("Bearer {token}") })), LFS_TOKEN_SECS),
+            Err(e) => return internal(e),
+        },
+        With::LfsToken(header, expires_at) => (Some(json!({ "Authorization": header })), (expires_at - crate::now()).max(1)),
     };
     let max = state.core.config.lfs_max_bytes;
     let mut room = if upload {
@@ -182,7 +199,7 @@ pub async fn batch(
             Ok(s) => s,
             Err(e) => return internal(e),
         };
-        let mut action = json!({ "href": object_url(&state, &repo, &o.oid), "expires_in": LFS_TOKEN_SECS });
+        let mut action = json!({ "href": object_url(&state, &repo, &o.oid), "expires_in": expires_in });
         if let Some(a) = &auth {
             action["header"] = a.clone();
         }
@@ -226,30 +243,17 @@ pub async fn download(
     match state.core.lfs_object(repo.id, &oid).await {
         Ok(Some(size)) => {
             state.core.metrics().lfs_transfer("download", size);
-            serve_object(&state, &oid, size, "application/octet-stream").await
+            let file = object(&state, &repo, &oid, size, "application/octet-stream");
+            stored::send(file, &headers).await.unwrap_or_else(internal)
         }
         Ok(None) => fail(StatusCode::NOT_FOUND, "Object does not exist"),
         Err(e) => internal(e),
     }
 }
 
-/// Streams a stored object.
-pub(crate) async fn serve_object(state: &AppState, oid: &str, size: u64, content_type: &str) -> Response {
-    let file = match tokio::fs::File::open(state.core.lfs_path(oid)).await {
-        Ok(f) => f,
-        Err(e) => return internal(e),
-    };
-    let mut res = Body::from_stream(ReaderStream::with_capacity(file, crate::repo::STREAM_CHUNK)).into_response();
-    let h = res.headers_mut();
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    if let Ok(v) = HeaderValue::from_str(content_type) {
-        h.insert(header::CONTENT_TYPE, v);
-    }
-    // Whatever someone uploaded, served from keel's origin: never run, or
-    // taken for another type than it's sent as.
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    res
+/// A stored object of `repo`, to send.
+pub(crate) fn object<'a>(state: &AppState, repo: &Repo, oid: &str, size: u64, content_type: &'a str) -> Stored<'a> {
+    Stored { path: state.core.lfs_path(oid), size, etag: format!("\"{oid}\""), private: repo.is_private, content_type }
 }
 
 /// `PUT …/info/lfs/objects/<oid>`: stores an upload if its content matches.

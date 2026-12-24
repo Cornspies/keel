@@ -99,13 +99,6 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(crate) fn origin_of(url: &str) -> Option<(String, String, u16)> {
-    let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    let port = parsed.port_or_known_default()?;
-    Some((parsed.scheme().to_owned(), host, port))
-}
-
 pub(crate) fn parse_mirror_url(url: &str) -> Result<MirrorUrl> {
     let url = url.trim();
     let bad = || invalid("Enter an http:// or https:// URL, like https://example.com/team/project.git.");
@@ -242,33 +235,23 @@ impl Core {
     }
 
     /// Changes where and how often a mirror syncs. `password` `None` keeps
-    /// the stored one unless the URL's origin changed or downgraded.
+    /// the stored one unless the URL changed: with another one, whoever may
+    /// change the mirror could read what else the password is good for.
     pub async fn update_mirror(&self, repo_id: i64, url: &str, username: &str, password: Option<&str>, interval_secs: i64) -> Result<()> {
         let parsed = parse_mirror_url(url)?;
         self.check_interval(interval_secs)?;
         self.check_mirror_host(&parsed).await?;
-        let existing: Option<(String,)> = sqlx::query_as("SELECT url FROM mirrors WHERE repo_id = ?1")
-            .bind(repo_id)
-            .fetch_optional(&self.db)
-            .await?;
-        let origin_changed = existing
-            .and_then(|(old_url,)| origin_of(&old_url))
-            .is_none_or(|old| origin_of(&parsed.url).is_none_or(|new| old != new));
         let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
-        let effective_password = match parsed.password.as_deref().or(password) {
-            Some(p) => Some(p),
-            None if origin_changed => Some(""),
-            None => None,
-        };
+        let password = parsed.password.as_deref().or(password);
         sqlx::query(
-            "UPDATE mirrors SET url = ?2, username = ?3, password = COALESCE(?4, password), interval_secs = ?5,
-                next_sync_at = MIN(next_sync_at, ?6 + ?5)
+            "UPDATE mirrors SET url = ?2, username = ?3, interval_secs = ?5, next_sync_at = MIN(next_sync_at, ?6 + ?5),
+                password = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN url = ?2 THEN password ELSE '' END
              WHERE repo_id = ?1",
         )
         .bind(repo_id)
         .bind(&parsed.url)
         .bind(username)
-        .bind(effective_password.map(|p| self.seal(Purpose::Mirror, p)).transpose()?)
+        .bind(password.map(|p| self.seal(Purpose::Mirror, p)).transpose()?)
         .bind(interval_secs)
         .bind(now())
         .execute(&self.db)
@@ -717,7 +700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin_change_clears_mirror_password_and_enforces_push_mirror_limit() {
+    async fn a_new_url_clears_mirror_password_and_enforces_push_mirror_limit() {
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let mirror = core
@@ -725,17 +708,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Same origin with password = None preserves credentials.
-        core.update_mirror(mirror.id, "https://93.184.216.34/org/b.git", "user", None, 3600)
-            .await
-            .unwrap();
-        assert_eq!(core.mirror_remote(mirror.id).await.unwrap().unwrap().password, "secret1");
-
-        // Downgrading https -> http with password = None clears the stored password.
-        core.update_mirror(mirror.id, "http://93.184.216.34/org/b.git", "user", None, 3600)
-            .await
-            .unwrap();
-        assert_eq!(core.mirror_remote(mirror.id).await.unwrap().unwrap().password, "");
+        // The password stays with the URL it was entered for, and isn't
+        // sent anywhere else: to another repository on that server, say.
+        let update = async |url, password| {
+            core.update_mirror(mirror.id, url, "user2", password, 86_400).await.unwrap();
+            core.mirror_remote(mirror.id).await.unwrap().unwrap().password
+        };
+        assert_eq!(update("https://93.184.216.34/org/a.git", None).await, "secret1");
+        for url in ["https://93.184.216.34/org/b.git", "http://93.184.216.34/org/a.git", "https://93.184.216.35/org/a.git"] {
+            assert_eq!(update("https://93.184.216.34/org/a.git", Some("secret1")).await, "secret1");
+            assert_eq!(update(url, None).await, "", "{url}");
+        }
 
         // Enforces MAX_PUSH_MIRRORS (10) per repository.
         let src = core.create_repo(&ada, "src", "", false).await.unwrap();

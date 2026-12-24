@@ -8,46 +8,6 @@ use crate::{Access, Core, Error, Repo, Result, User, now};
 
 impl Core {
     /// Marks `repo_id` as a template, or not.
-    pub async fn set_template(&self, repo_id: i64, is_template: bool) -> Result<()> {
-        sqlx::query("UPDATE repositories SET is_template = ?2 WHERE id = ?1")
-            .bind(repo_id)
-            .bind(is_template)
-            .execute(&self.db)
-            .await?;
-        Ok(())
-    }
-
-    /// Archives `repo_id` (makes it read-only: see
-    /// [`access`](Self::access)), or unarchives it, as `actor`; webhooks
-    /// hear of it.
-    pub async fn set_archived(&self, repo_id: i64, archived: bool, actor: Option<i64>) -> Result<()> {
-        let changed = sqlx::query(
-            "UPDATE repositories SET archived_at = CASE WHEN ?2 THEN COALESCE(archived_at, ?3) END
-             WHERE id = ?1 AND (archived_at IS NOT NULL) != ?2",
-        )
-        .bind(repo_id)
-        .bind(archived)
-        .bind(now())
-        .execute(&self.db)
-        .await?;
-        if changed.rows_affected() == 1
-            && let Some(repo) = self.repo_by_id(repo_id).await?
-        {
-            let action = if archived { "archived" } else { "unarchived" };
-            let payload = serde_json::json!({
-                "action": action,
-                "repository": self.repo_json(&repo),
-                "sender": self.sender_json(actor).await?,
-            });
-            self.enqueue_webhooks(repo_id, "repository", action, &payload).await?;
-            // While it was archived, its pull requests stayed as they were.
-            if !archived {
-                self.sync_pulls_soon(repo_id);
-            }
-        }
-        Ok(())
-    }
-
     /// Templates `viewer` can use, by name.
     pub async fn templates(&self, viewer: &User) -> Result<Vec<Repo>> {
         Ok(sqlx::query_as(concat!(

@@ -27,6 +27,8 @@ pub struct SiteStats {
     pub failed_webhooks: i64,
     pub pending_mail: i64,
     pub failed_mail: i64,
+    /// Why the last mail couldn't be sent.
+    pub mail_error: Option<String>,
 }
 
 /// An account as listed on the admin page.
@@ -121,6 +123,13 @@ impl Core {
         )
         .fetch_one(&self.db)
         .await?;
+        let mail_error: Option<(String,)> = sqlx::query_as(
+            "SELECT error FROM mail_outbox
+             WHERE error IS NOT NULL AND id > COALESCE((SELECT MAX(id) FROM mail_outbox WHERE status = 'sent'), 0)
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.db)
+        .await?;
         Ok(SiteStats {
             users,
             admins,
@@ -134,6 +143,7 @@ impl Core {
             failed_webhooks,
             pending_mail,
             failed_mail,
+            mail_error: mail_error.map(|(e,)| e),
         })
     }
 
@@ -331,8 +341,8 @@ impl Core {
         let (repos, sole_owner): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM repositories WHERE owner_id = ?1),
                     (SELECT COUNT(*) FROM org_members m WHERE m.user_id = ?1 AND m.role = 'owner'
-                       AND NOT EXISTS (SELECT 1 FROM org_members o WHERE o.org_id = m.org_id
-                                       AND o.role = 'owner' AND o.user_id != ?1))",
+                       AND NOT EXISTS (SELECT 1 FROM org_members o JOIN users u ON u.id = o.user_id WHERE o.org_id = m.org_id
+                                       AND o.role = 'owner' AND o.user_id != ?1 AND u.disabled_at IS NULL))",
         )
         .bind(user.id)
         .fetch_one(&mut *tx)

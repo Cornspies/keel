@@ -63,11 +63,13 @@ macro_rules! visible_to {
 
 mod issue_search;
 mod pins;
+mod settings;
 mod stars;
 mod templates;
 mod topics;
 pub use issue_search::{IssueHit, IssueQuery, IssueSort, StateFilter};
 pub use pins::MAX_PINS;
+pub use settings::{RepoChange, Transferred};
 pub use stars::Stargazer;
 pub use topics::{ExploreQuery, ExploreSort, MAX_TOPICS, parse_topics};
 
@@ -91,22 +93,23 @@ impl Core {
         self.config.repo_path(repo.id)
     }
 
-    pub async fn repo_header_stats(&self, repo_id: i64, viewer_id: Option<i64>) -> Result<RepoHeaderStats> {
-        Ok(sqlx::query_as(
+    pub async fn repo_header_stats(&self, repo_id: i64, viewer: Option<&User>) -> Result<RepoHeaderStats> {
+        Ok(sqlx::query_as(concat!(
             "SELECT
                 (SELECT COUNT(*) FROM issues WHERE repo_id = ?1 AND is_pull = 0 AND state = 'open') AS open_issues,
                 (SELECT COUNT(*) FROM issues WHERE repo_id = ?1 AND is_pull = 1 AND state = 'open') AS open_pulls,
                 (SELECT COUNT(*) FROM projects WHERE repo_id = ?1 AND closed_at IS NULL) AS open_projects,
                 (SELECT COUNT(*) FROM projects WHERE repo_id = ?1 AND closed_at IS NOT NULL) AS closed_projects,
                 (SELECT COUNT(*) FROM releases WHERE repo_id = ?1 AND draft = 0) AS releases,
-                (SELECT COUNT(*) FROM repositories WHERE forked_from = ?1) AS fork_count,
+                (SELECT COUNT(*) FROM repositories r WHERE r.forked_from = ?1 AND ", visible_to!(), ") AS fork_count,
                 (SELECT COUNT(*) FROM watches WHERE repo_id = ?1) AS watchers,
-                EXISTS (SELECT 1 FROM watches WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS watching,
-                EXISTS (SELECT 1 FROM stars WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS starred,
-                EXISTS (SELECT 1 FROM collaborators WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS collaborates",
-        )
+                EXISTS (SELECT 1 FROM watches WHERE user_id = ?2 AND repo_id = ?1) AS watching,
+                EXISTS (SELECT 1 FROM stars WHERE user_id = ?2 AND repo_id = ?1) AS starred,
+                EXISTS (SELECT 1 FROM collaborators WHERE user_id = ?2 AND repo_id = ?1) AS collaborates"
+        ))
         .bind(repo_id)
-        .bind(viewer_id)
+        .bind(viewer.map_or(-1, |v| v.id))
+        .bind(viewer.is_some_and(|v| v.is_admin))
         .fetch_one(&self.db)
         .await?)
     }
@@ -350,14 +353,6 @@ impl Core {
         .await?)
     }
 
-    pub async fn fork_count(&self, repo_id: i64) -> Result<i64> {
-        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories WHERE forked_from = ?1")
-            .bind(repo_id)
-            .fetch_one(&self.db)
-            .await?;
-        Ok(n)
-    }
-
     /// Looks up `owner/name` (case-insensitively).
     pub async fn repo(&self, owner: &str, name: &str) -> Result<Option<Repo>> {
         Ok(sqlx::query_as(concat!(
@@ -435,47 +430,6 @@ impl Core {
         .bind(limit)
         .fetch_all(&self.db)
         .await?)
-    }
-
-    pub async fn update_repo(&self, repo_id: i64, description: &str, is_private: bool) -> Result<()> {
-        let description = description.trim();
-        if description.chars().count() > 500 {
-            return invalid("Descriptions can be at most 500 characters.");
-        }
-        // Read in the transaction that writes, so that only the change that
-        // makes it private revokes mail.
-        let mut tx = self.write_tx().await?;
-        let row: Option<(bool, bool)> = sqlx::query_as(
-            "SELECT r.is_private, COALESCE((SELECT p.is_private FROM repositories p WHERE p.id = r.forked_from), 0)
-             FROM repositories r WHERE r.id = ?1",
-        )
-        .bind(repo_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((was_private, parent_private)) = row else {
-            return Err(Error::NotFound);
-        };
-        if parent_private && !is_private {
-            return invalid("Forks of private repositories stay private.");
-        }
-        sqlx::query("UPDATE repositories SET description = ?2, is_private = ?3 WHERE id = ?1")
-            .bind(repo_id)
-            .bind(description)
-            .bind(is_private)
-            .execute(&mut *tx)
-            .await?;
-        // Saving the settings of a private repository shuts nobody out;
-        // making it private shuts out those who could only read it while it
-        // was public.
-        if is_private && !was_private {
-            self.revoke_mail_for_lost_access(&mut *tx, None, Some(repo_id)).await?;
-        }
-        tx.commit().await?;
-        if is_private != was_private {
-            // Whose unread counts include its notifications changed.
-            self.unread_cache.invalidate_all();
-        }
-        Ok(())
     }
 
     /// The repository's branches and tags, to compare them later.
@@ -638,117 +592,6 @@ impl Core {
             Some((id,)) => self.repo_by_id(id).await,
             None => Ok(None),
         }
-    }
-
-    /// Renames a repository. The old name redirects to it.
-    pub async fn rename_repo(&self, repo: &Repo, new_name: &str) -> Result<Repo> {
-        let owner = self.user_by_id(repo.owner_id).await?.ok_or(Error::NotFound)?;
-        self.move_repo(repo, &owner, new_name).await
-    }
-
-    /// Moves a repository to `new_owner`: only the repository owner, an
-    /// owner of the owning organization, or a site administrator may transfer
-    /// it, to themselves or an organization they belong to. The old name
-    /// redirects to it.
-    pub async fn transfer_repo(&self, repo: &Repo, actor: &User, new_owner: &User) -> Result<Repo> {
-        let authorized = actor.is_admin
-            || repo.owner_id == actor.id
-            || matches!(self.org_role(repo.owner_id, actor.id).await?, Some(crate::OrgRole::Owner));
-        if !authorized {
-            return invalid("Only the repository's owner or an organization owner can transfer it.");
-        }
-        if new_owner.id == repo.owner_id {
-            return invalid(format!("{} already owns it.", new_owner.username));
-        }
-        if !self.can_create_repo_in(new_owner, actor).await? {
-            return invalid(format!("You can't move repositories to {}.", new_owner.username));
-        }
-        self.check_repo_limit(new_owner).await?;
-        self.check_storage(new_owner.id, self.repo_storage(repo.id).await?).await?;
-        self.move_repo(repo, new_owner, &repo.name).await
-    }
-
-    async fn move_repo(&self, repo: &Repo, owner: &User, name: &str) -> Result<Repo> {
-        let name = name.trim();
-        validate_repo_name(name)?;
-        if owner.id == repo.owner_id && name == repo.name {
-            return Ok(repo.clone());
-        }
-        let mut tx = self.write_tx().await?;
-        let moved = sqlx::query("UPDATE repositories SET owner_id = ?2, name = ?3 WHERE id = ?1")
-            .bind(repo.id)
-            .bind(owner.id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await;
-        match moved {
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                return invalid(format!("{} already has a repository named “{name}”.", owner.username));
-            }
-            r => r?,
-        };
-        if owner.id != repo.owner_id {
-            // Remove cards from the previous organization's boards, stale
-            // pins on the old owner's profile, and stored secrets so they
-            // do not transfer across ownership boundaries.
-            sqlx::query(
-                "DELETE FROM project_cards
-                 WHERE project_id IN (SELECT id FROM projects WHERE owner_id = ?1)
-                   AND issue_id IN (SELECT id FROM issues WHERE repo_id = ?2)",
-            )
-            .bind(repo.owner_id)
-            .bind(repo.id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM pinned_repos WHERE owner_id = ?1 AND repo_id = ?2")
-                .bind(repo.owner_id)
-                .bind(repo.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE webhooks SET secret = '' WHERE repo_id = ?1")
-                .bind(repo.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE mirrors SET username = '', password = '' WHERE repo_id = ?1")
-                .bind(repo.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE push_mirrors SET username = '', password = '' WHERE repo_id = ?1")
-                .bind(repo.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query("DELETE FROM repo_redirects WHERE owner_id = ?1 AND name = ?2")
-            .bind(owner.id)
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        // A change of case only needs no redirect (names ignore case).
-        if owner.id != repo.owner_id || !name.eq_ignore_ascii_case(&repo.name) {
-            sqlx::query(
-                "INSERT INTO repo_redirects (owner_id, name, repo_id, created_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (owner_id, name) DO UPDATE SET repo_id = excluded.repo_id, created_at = excluded.created_at",
-            )
-            .bind(repo.owner_id)
-            .bind(&repo.name)
-            .bind(repo.id)
-            .bind(now())
-            .execute(&mut *tx)
-            .await?;
-        }
-        if !owner.is_org() {
-            sqlx::query("INSERT OR IGNORE INTO watches (user_id, repo_id, created_at) VALUES (?1, ?2, ?3)")
-                .bind(owner.id)
-                .bind(repo.id)
-                .bind(now())
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        if owner.id != repo.owner_id {
-            self.unread_cache.invalidate_all();
-        }
-        self.repo_by_id(repo.id).await?.ok_or(Error::NotFound)
     }
 
     pub async fn delete_repo(&self, repo: &Repo) -> Result<()> {
@@ -1045,12 +888,12 @@ mod tests {
         assert!(core.create_repo(&ada, "toolong", &long_desc, false).await.is_err());
         assert!(core.update_repo(cased.id, &long_desc, false).await.is_err());
 
-        let moved = core.transfer_repo(&cased, &ada, &acme).await.unwrap();
+        let moved = core.transfer_repo(&cased, &ada, &acme).await.unwrap().repo;
         assert_eq!((moved.owner.as_str(), moved.name.as_str()), ("acme", "Turbine"));
         assert_eq!(core.repo_or_redirect("ada", "turbine").await.unwrap().unwrap().owner, "acme");
         assert_eq!(core.repo_or_redirect("ada", "engine").await.unwrap().unwrap().owner, "acme");
         assert!(core.pinned_repos(ada.id, Some(&ada)).await.unwrap().is_empty(), "old pin removed");
-        assert_eq!(core.webhooks(crate::HookOwner::Repo(moved.id)).await.unwrap()[0].secret, "", "webhook secret cleared");
+        assert_eq!(core.webhooks(crate::HookOwner::Repo(moved.id)).await.unwrap()[0].secret, "topsecret", "still signed");
 
         // A new repository takes the old name over.
         let fresh = core.create_repo(&ada, "engine", "", false).await.unwrap();
@@ -1106,7 +949,8 @@ mod tests {
         assert_eq!((fork.forked_from, fork.description.as_str()), (Some(engine.id), "Analytical"));
         assert!(core.repo_path(&fork).join("HEAD").exists());
         assert!(core.fork_repo(&engine, &bob, "engine").await.is_err(), "name taken");
-        assert_eq!(core.fork_count(engine.id).await.unwrap(), 1);
+        let forks = async |viewer| core.repo_header_stats(engine.id, viewer).await.unwrap().fork_count;
+        assert_eq!(forks(None).await, 1);
         assert_eq!(core.forks_of(engine.id, None).await.unwrap().len(), 1);
         assert_eq!(core.labels(fork.id).await.unwrap().len(), 6, "default labels");
 
@@ -1116,6 +960,13 @@ mod tests {
         assert!(core.forks_of(secret.id, Some(&eve)).await.unwrap().is_empty());
         assert!(core.update_repo(private_fork.id, "", false).await.is_err());
         core.update_repo(fork.id, "", true).await.unwrap();
+        assert_eq!((forks(None).await, forks(Some(&bob)).await), (0, 1), "only those the viewer can see");
+        // One of a repository that has been made private since can be
+        // changed as long as it isn't published.
+        core.update_repo(engine.id, "", true).await.unwrap();
+        let open = core.fork_repo(&engine, &eve, "open").await.unwrap();
+        core.update_repo(open.id, "Mine", false).await.unwrap();
+        assert!(core.update_repo(fork.id, "", false).await.is_err());
 
         // Deleting the parent detaches its forks.
         core.delete_repo(&engine).await.unwrap();

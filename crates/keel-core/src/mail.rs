@@ -18,8 +18,10 @@ use crate::{Core, Error, Issue, Repo, Result, User, invalid, now};
 /// starved behind bulk notification mail.
 const PRIORITY_TRANSACTIONAL: i64 = 10;
 
-/// Retry delays after each failed attempt; then the mail is given up.
-const RETRY_DELAYS: &[i64] = &[60, 300, 1800, 7200];
+/// How long to wait after each failed attempt; then the mail is given up,
+/// after two days: that's enough for somebody to notice that the server's
+/// password has expired, say.
+const RETRY_DELAYS: &[i64] = &[60, 300, 1800, 7200, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR, 6 * HOUR];
 const LEASE_SECS: i64 = 300;
 const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
@@ -39,6 +41,8 @@ const CAUSED_PER_HOUR: u32 = 200;
 const NOTIFIED_PER_HOUR: u32 = 30;
 /// Emails in an hour that somebody gets about changes to their account.
 const WARNED_PER_HOUR: u32 = 20;
+/// Longest answer of a mail server that's kept, in characters.
+const MAX_REASON: usize = 500;
 /// Longest comment quoted in a notification email.
 const MAX_QUOTE: usize = 4000;
 
@@ -65,6 +69,11 @@ impl Link {
             Self::Reset => HOUR,
             Self::Verify | Self::Invite => 7 * DAY,
         }
+    }
+
+    /// What the mail with it is about.
+    fn about(self) -> About<'static> {
+        About::Account { expires_at: Some(now() + self.ttl()) }
     }
 
     /// How long after the first few until the next one: never longer than
@@ -105,13 +114,19 @@ fn mailbox(email: &str) -> String {
     }
 }
 
-/// What a notification email is about.
-struct About<'a> {
-    repo_id: i64,
-    /// Who caused it: it isn't sent any more once their account is disabled.
-    actor_id: Option<i64>,
-    /// The conversation's Message-ID.
-    thread: &'a str,
+/// What an email is about.
+enum About<'a> {
+    Notification {
+        repo_id: i64,
+        /// Who caused it: it isn't sent any more once their account is
+        /// disabled.
+        actor_id: Option<i64>,
+        /// The conversation's Message-ID.
+        thread: &'a str,
+    },
+    /// The account itself: these go before notifications. If they have a
+    /// link, there's no use for them after it expires.
+    Account { expires_at: Option<i64> },
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -122,6 +137,8 @@ pub struct Mail {
     pub body: String,
     pub thread: Option<String>,
     pub attempts: i64,
+    /// There's no use for it after this, as the link in it doesn't work.
+    pub expires_at: Option<i64>,
 }
 
 /// Why someone gets a notification, for the email footer.
@@ -149,8 +166,7 @@ impl Core {
         rest.split(['/', ':']).next().filter(|h| !h.is_empty()).unwrap_or("keel").to_owned()
     }
 
-    /// Queues a message to `to` (dropped if mail isn't configured): a
-    /// notification `about` something, or one that goes before those. Once
+    /// Queues a message to `to` (dropped if mail isn't configured). Once
     /// it's committed, the worker hears of it with `mail_wakeup`.
     async fn insert_mail<'c>(
         &self,
@@ -158,25 +174,30 @@ impl Core {
         to: &User,
         subject: &str,
         body: &str,
-        about: Option<About<'_>>,
+        about: About<'_>,
     ) -> Result<()> {
         if !self.mail_enabled() || to.email.is_empty() {
             return Ok(());
         }
+        let (priority, repo_id, actor_id, thread, expires_at) = match about {
+            About::Notification { repo_id, actor_id, thread } => (0, Some(repo_id), actor_id, Some(thread), None),
+            About::Account { expires_at } => (PRIORITY_TRANSACTIONAL, None, None, None, expires_at),
+        };
         sqlx::query(
             "INSERT INTO mail_outbox (to_addr, subject, body, thread, priority, user_id, repo_id, actor_id, next_attempt_at,
-                created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
         )
         .bind(&to.email)
         .bind(subject)
         .bind(body)
-        .bind(about.as_ref().map(|a| a.thread))
-        .bind(if about.is_some() { 0 } else { PRIORITY_TRANSACTIONAL })
+        .bind(thread)
+        .bind(priority)
         .bind(to.id)
-        .bind(about.as_ref().map(|a| a.repo_id))
-        .bind(about.as_ref().and_then(|a| a.actor_id))
+        .bind(repo_id)
+        .bind(actor_id)
         .bind(now())
+        .bind(expires_at)
         .execute(db)
         .await?;
         Ok(())
@@ -201,7 +222,8 @@ impl Core {
         }
         let (site, base) = (&self.config.site_name, &self.config.base_url);
         let body = format!("Hi {},\n\n{what}\n\nIf this wasn't you, {otherwise}:\n\n{base}{path}\n", user.username);
-        match self.insert_mail(&self.db, user, &format!("[{site}] {subject}"), &body, None).await {
+        let about = About::Account { expires_at: None };
+        match self.insert_mail(&self.db, user, &format!("[{site}] {subject}"), &body, about).await {
             Ok(()) => self.mail_wakeup.notify_one(),
             Err(e) => tracing::warn!("telling {} about their account: {e}", user.username),
         }
@@ -264,19 +286,35 @@ impl Core {
         format!("<{}@{}>", crate::webhooks::new_guid(), self.mail_domain())
     }
 
+    /// Lets all waiting mail be sent at once: when keel starts, nobody else
+    /// is sending any, and perhaps the mail server's settings were wrong
+    /// until now.
+    pub async fn retry_mail(&self) -> Result<()> {
+        sqlx::query("UPDATE mail_outbox SET next_attempt_at = ?1 WHERE status = 'pending' AND next_attempt_at > ?1")
+            .bind(now())
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     pub async fn claim_mail(&self, limit: i64) -> Result<Vec<Mail>> {
         let now = now();
-        Ok(sqlx::query_as(
+        let claimed: Vec<Mail> = sqlx::query_as(
             "UPDATE mail_outbox SET next_attempt_at = ?1 + ?3
              WHERE id IN (SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= ?1
                           ORDER BY priority DESC, next_attempt_at ASC, id ASC LIMIT ?2)
-             RETURNING id, to_addr, subject, body, thread, attempts",
+             RETURNING id, to_addr, subject, body, thread, attempts, expires_at",
         )
         .bind(now)
         .bind(limit)
         .bind(LEASE_SECS)
         .fetch_all(&self.db)
-        .await?)
+        .await?;
+        let (late, mail): (Vec<_>, Vec<_>) = claimed.into_iter().partition(|m| m.expires_at.is_some_and(|t| t <= now));
+        for m in late {
+            self.finish_mail(&m, Err("the link in it expired before it could be sent".into()), true).await?;
+        }
+        Ok(mail)
     }
 
     pub async fn next_mail_due(&self) -> Result<Option<i64>> {
@@ -287,13 +325,13 @@ impl Core {
     }
 
     /// Records an attempt to send `mail`: `Ok` if the server accepted it.
-    /// A permanent failure (e.g. an invalid address) isn't retried.
+    /// A permanent failure (e.g. an unknown address) isn't retried.
     pub async fn finish_mail(&self, mail: &Mail, result: std::result::Result<(), String>, permanent: bool) -> Result<()> {
-        let retry = RETRY_DELAYS.get(mail.attempts as usize).filter(|_| !permanent);
+        let retry = RETRY_DELAYS.get(mail.attempts as usize).filter(|_| !permanent).map(|delay| now() + delay);
         let (status, next) = match (&result, retry) {
             (Ok(()), _) => ("sent", 0),
-            (Err(_), Some(delay)) => ("pending", now() + delay),
-            (Err(_), None) => ("failed", 0),
+            (Err(_), Some(at)) if mail.expires_at.is_none_or(|t| at < t) => ("pending", at),
+            (Err(_), _) => ("failed", 0),
         };
         sqlx::query(
             "UPDATE mail_outbox SET status = ?2, attempts = attempts + 1, next_attempt_at = ?3, error = ?4,
@@ -304,7 +342,7 @@ impl Core {
         .bind(mail.id)
         .bind(status)
         .bind(next)
-        .bind(result.err())
+        .bind(result.err().map(|e| e.chars().take(MAX_REASON).collect::<String>()))
         .bind(now())
         .execute(&self.db)
         .await?;
@@ -429,7 +467,7 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.insert_mail(&mut *tx, user, &format!("[{site}] Verify your email address"), &body, None).await?;
+        self.insert_mail(&mut *tx, user, &format!("[{site}] Verify your email address"), &body, Link::Verify.about()).await?;
         tx.commit().await?;
         self.mail_wakeup.notify_one();
         Ok(true)
@@ -509,7 +547,7 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.insert_mail(&mut *tx, &user, &format!("[{site}] Reset your password"), &body, None).await?;
+        self.insert_mail(&mut *tx, &user, &format!("[{site}] Reset your password"), &body, Link::Reset.about()).await?;
         tx.commit().await?;
         self.mail_wakeup.notify_one();
         Ok(())
@@ -542,7 +580,7 @@ impl Core {
             inviter = inviter.username,
             base = self.config.base_url,
         );
-        self.insert_mail(&mut *tx, &user, &format!("[{site}] You're invited"), &body, None).await?;
+        self.insert_mail(&mut *tx, &user, &format!("[{site}] You're invited"), &body, Link::Invite.about()).await?;
         tx.commit().await?;
         self.mail_wakeup.notify_one();
         Ok(user)
@@ -690,8 +728,8 @@ impl Core {
         );
         let subject = format!("[{full}] {} (#{})", issue.title, issue.number);
         let thread = format!("<{full}/{kind}/{}@{}>", issue.number, self.mail_domain());
-        let about = About { repo_id: repo.id, actor_id: actor.map(|a| a.id), thread: &thread };
-        self.insert_mail(&self.db, user, &subject, &body, Some(about)).await?;
+        let about = About::Notification { repo_id: repo.id, actor_id: actor.map(|a| a.id), thread: &thread };
+        self.insert_mail(&self.db, user, &subject, &body, about).await?;
         self.mail_wakeup.notify_one();
         Ok(())
     }
@@ -994,23 +1032,31 @@ mod tests {
     }
 
     /// Commits made here for somebody who didn't show that the address of
-    /// their account is theirs.
+    /// their account is theirs, or who doesn't want it seen.
     #[tokio::test]
     async fn commits_without_a_verified_address() {
         let (core, _dir) = mail_core().await;
-        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
-        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let user = async || core.user_by_name("ada").await.unwrap().unwrap();
+        assert!(!user().await.show_email, "nobody's address is published unasked");
+        let repo = core.create_repo(&user().await, "x", "", false).await.unwrap();
         let commit = async |user: &User, text: &str| {
             let file = crate::FileWrite { path: "a".into(), content: Some(text.into()), from: None, new: false };
             let edit = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "Change".into(), files: vec![file] };
             core.commit_file_edit(&repo, user, edit).await.unwrap().1
         };
-        let first = commit(&ada, "1").await;
-        sqlx::query("UPDATE users SET email_verified_at = 1 WHERE id = ?1").bind(ada.id).execute(&core.db).await.unwrap();
-        let second = commit(&core.user_by_id(ada.id).await.unwrap().unwrap(), "2").await;
+        sqlx::query("UPDATE users SET email_verified_at = 1").execute(&core.db).await.unwrap();
+        let hidden = commit(&user().await, "0").await;
+        core.set_show_email(user().await.id, true).await.unwrap();
+        sqlx::query("UPDATE users SET email_verified_at = NULL").execute(&core.db).await.unwrap();
+        let first = commit(&user().await, "1").await;
+        sqlx::query("UPDATE users SET email_verified_at = 1").execute(&core.db).await.unwrap();
+        let ada = user().await;
+        let second = commit(&ada, "2").await;
         let g = keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap();
-        let made_up = format!("{}+ada@users.noreply.localhost", ada.id);
-        for (id, email) in [(first, made_up.as_str()), (second, "ada@example.com")] {
+        let made_up = core.given_email(&ada);
+        assert_eq!(made_up, format!("{}+ada@users.noreply.localhost", ada.id));
+        for (id, email) in [(hidden, made_up.as_str()), (first, made_up.as_str()), (second, "ada@example.com")] {
             let c = g.commit_summary(id).unwrap();
             assert_eq!((c.author.name.as_str(), c.author.email.as_str()), ("ada", email));
             assert_eq!(core.commit_authors(&[email]).await.unwrap()[email], "ada");

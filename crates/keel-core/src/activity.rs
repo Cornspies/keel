@@ -178,9 +178,8 @@ impl Core {
         };
         self.notify(&issue, comment.author_id, activity, &comment.body, None).await?;
         if comment.kind != "inline" {
-            let excerpt: String = comment.body.chars().take(200).collect();
             let target = EventTarget { issue_id: Some(issue.id), ..EventTarget::default() };
-            let data = json!({ "kind": comment.kind, "comment_id": comment.id, "excerpt": excerpt });
+            let data = json!({ "kind": comment.kind, "comment_id": comment.id });
             self.add_event(repo.id, comment.author_id, "comment", target, data).await?;
         }
 

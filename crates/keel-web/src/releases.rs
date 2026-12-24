@@ -17,6 +17,7 @@ use crate::error::{AppResult, html};
 use crate::render::{datetime, human_size, relative_time};
 use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer, still_signed_in};
+use crate::stored::{self, Stored};
 use crate::texts::{Listed, Renderer};
 use crate::{AppError, AppState, Page};
 
@@ -180,6 +181,8 @@ pub async fn download(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name, rest)): Path<(String, String, String)>,
+    method: axum::http::Method,
+    headers: HeaderMap,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let (tag, file) = rest.rsplit_once('/').ok_or(AppError::NotFound)?;
@@ -190,18 +193,22 @@ pub async fn download(
         .filter(|r| access >= Access::Write || !r.draft)
         .ok_or(AppError::NotFound)?;
     let asset = state.core.release_asset(release.id, file).await?.ok_or(AppError::NotFound)?;
-    let f = tokio::fs::File::open(state.core.release_asset_path(asset.id)).await?;
-    state.core.count_download(asset.id).await?;
-    let mut res = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f, crate::repo::STREAM_CHUNK)).into_response();
-    let h = res.headers_mut();
+    let stored = Stored {
+        path: state.core.release_asset_path(asset.id),
+        size: asset.size as u64,
+        etag: format!("\"release-file-{}\"", asset.id),
+        private: repo.is_private || release.draft,
+        content_type: "application/octet-stream",
+    };
+    let mut res = stored::send(stored, &headers).await?;
+    if stored::begins(&method, &headers) {
+        state.core.count_download(asset.id).await?;
+    }
     // Never shown inline: user content mustn't run on our origin.
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(asset.size as u64));
     let disposition = format!("attachment; filename*=UTF-8''{}", encode_path(&asset.name).replace('/', "%2F"));
     if let Ok(v) = HeaderValue::from_str(&disposition) {
-        h.insert(header::CONTENT_DISPOSITION, v);
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
     Ok(res)
 }
 
@@ -496,3 +503,44 @@ pub async fn delete_asset(
     Ok(Redirect::to(&format!("{}/releases/{}/edit", base(&repo), release.id)).into_response())
 }
 
+#[cfg(test)]
+mod tests {
+    use axum::http::{Method, StatusCode};
+
+    use super::*;
+    use crate::tests::scratch_state;
+
+    /// A download that goes on where it stopped counts once, and no cache on
+    /// the way keeps a private file for others.
+    #[tokio::test]
+    async fn downloads() {
+        let (state, repo, dir) = scratch_state("downloads", &[("a", "a")]).await;
+        let core = &state.core;
+        let ada = core.user_by_name("ada").await.unwrap().unwrap();
+        let release = core.create_release(&repo, &ada, "v1", "main", "One", "", false, false).await.unwrap();
+        let upload = dir.0.join("upload");
+        std::fs::write(&upload, "0123456789").unwrap();
+        let asset = core.add_release_asset(&release, &ada, "app.zip", "application/zip", &upload, 10).await.unwrap();
+        let get = async |method: Method, asked: &[(header::HeaderName, &str)]| {
+            let headers = asked.iter().map(|(name, value)| (name.clone(), value.parse().unwrap())).collect();
+            let path = ("ada".into(), "x".into(), "v1/app.zip".into());
+            let res = download(State(state.clone()), Viewer(Some(ada.clone())), Path(path), method, headers).await.unwrap();
+            let cached = res.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            (status, cached, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let downloads = async || core.release_asset(release.id, "app.zip").await.unwrap().unwrap().downloads;
+        let etag = format!("\"release-file-{}\"", asset.id);
+        assert_eq!(get(Method::GET, &[]).await, (StatusCode::OK, "public, no-cache".into(), "0123456789".into()));
+        assert_eq!(downloads().await, 1);
+        let rest = [(header::RANGE, "bytes=4-"), (header::IF_RANGE, etag.as_str())];
+        assert_eq!(get(Method::GET, &rest).await, (StatusCode::PARTIAL_CONTENT, "public, no-cache".into(), "456789".into()));
+        assert_eq!(get(Method::GET, &[(header::IF_NONE_MATCH, &etag)]).await.0, StatusCode::NOT_MODIFIED);
+        assert_eq!(get(Method::HEAD, &[]).await.0, StatusCode::OK);
+        assert_eq!(downloads().await, 1);
+        core.update_repo(repo.id, "", true).await.unwrap();
+        assert_eq!(get(Method::GET, &[]).await.1, "private, no-cache");
+        assert_eq!(downloads().await, 2);
+    }
+}

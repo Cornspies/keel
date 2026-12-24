@@ -104,21 +104,6 @@ macro_rules! explore_page {
 }
 
 impl Core {
-    /// Replaces a repository's topics.
-    pub async fn set_topics(&self, repo_id: i64, topics: &[String]) -> Result<()> {
-        let mut tx = self.write_tx().await?;
-        sqlx::query("DELETE FROM repo_topics WHERE repo_id = ?1").bind(repo_id).execute(&mut *tx).await?;
-        for t in topics {
-            sqlx::query("INSERT OR IGNORE INTO repo_topics (repo_id, topic) VALUES (?1, ?2)")
-                .bind(repo_id)
-                .bind(t)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Repositories `viewer` can read matching `q`, and how many match.
     pub async fn explore(&self, viewer: Option<&User>, q: &ExploreQuery, offset: i64, limit: i64) -> Result<(Vec<Repo>, i64)> {
         // Anyone can search; a pattern is matched against every repository.

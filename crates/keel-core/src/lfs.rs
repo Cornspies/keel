@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use crate::{Core, Repo, Result, User, invalid, now, sign};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use crate::{Core, Error, Pusher, Repo, Result, User, invalid, now, sign};
 
 /// A file locked with `git lfs lock`.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -28,8 +31,21 @@ macro_rules! lock_select {
     };
 }
 
+/// Most files that can be locked in a repository.
+const MAX_LOCKS: i64 = 10_000;
+
 /// How long LFS tokens are valid.
 pub const LFS_TOKEN_SECS: i64 = 3600;
+
+/// What an LFS token gives.
+#[derive(Debug)]
+pub struct LfsAccess {
+    /// Whose access it is; `None` for a deploy key.
+    pub user: Option<User>,
+    /// Whether it allows uploads.
+    pub write: bool,
+    pub expires_at: i64,
+}
 
 /// Whether `oid` is a SHA-256 in lowercase hex, as LFS uses.
 pub fn valid_oid(oid: &str) -> bool {
@@ -182,8 +198,20 @@ impl Core {
     /// already, returns that lock as the error value.
     pub async fn create_lfs_lock(&self, repo_id: i64, user: &User, path: &str, ref_name: &str) -> Result<Result<LfsLock, LfsLock>> {
         let path = path.trim().trim_start_matches('/');
-        if path.is_empty() || path.len() > 1024 || path.chars().any(char::is_control) {
+        let good = |text: &str| text.len() <= 1024 && !text.chars().any(char::is_control);
+        if path.is_empty() || !good(path) {
             return invalid("Invalid path.");
+        }
+        if !good(ref_name) {
+            return invalid("Invalid ref.");
+        }
+        let (locks,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM lfs_locks WHERE repo_id = ?1 AND path != ?2")
+            .bind(repo_id)
+            .bind(path)
+            .fetch_one(&self.db)
+            .await?;
+        if locks >= MAX_LOCKS && self.lfs_locks(repo_id, Some(path), None, 0, 1).await?.is_empty() {
+            return invalid(format!("This repository has {MAX_LOCKS} locks, the most it can have: unlock files that nobody works on."));
         }
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO lfs_locks (repo_id, path, ref_name, owner_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -286,38 +314,53 @@ impl Core {
         Ok(removed)
     }
 
-    /// A token allowing `user` to download (or, with `write`, also upload)
-    /// the LFS objects of `repo` for an hour.
-    pub fn lfs_token(&self, user: &User, repo: &Repo, write: bool) -> String {
-        let payload = format!("lfs1.{}.{}.{}.{}", user.id, repo.id, u8::from(write), now() + LFS_TOKEN_SECS);
+    /// A token allowing whoever signed in as `with` to download (or, with
+    /// `write`, also upload) the LFS objects of `repo` for an hour, and as
+    /// long as what they signed in with works.
+    pub async fn lfs_token(&self, with: &Pusher, repo: &Repo, write: bool) -> Result<String> {
+        let proof = match with {
+            Pusher::Password(id) => {
+                let user = self.user_by_id(*id).await?.ok_or(Error::NotFound)?;
+                self.password_proof(&user)
+            }
+            // These are looked up.
+            Pusher::Token(..) | Pusher::SshKey(..) | Pusher::DeployKey(_) => String::new(),
+        };
+        let with = URL_SAFE_NO_PAD.encode(format!("{}\n{proof}", with.to_env()));
+        let payload = format!("lfs2.{with}.{}.{}.{}", repo.id, u8::from(write), now() + LFS_TOKEN_SECS);
         let mac = sign(&self.token_secret, payload.as_bytes());
-        format!("{payload}.{}", mac.trim_start_matches("sha256="))
+        Ok(format!("{payload}.{}", mac.trim_start_matches("sha256=")))
     }
 
-    /// Checks an LFS token for `repo`: its user, and whether it allows
-    /// uploads.
-    pub async fn check_lfs_token(&self, token: &str, repo: &Repo) -> Result<Option<(User, bool)>> {
-        let Some((user_id, write)) = self.lfs_token_claims(token, "lfs1", repo) else { return Ok(None) };
-        Ok(self.user_by_id(user_id).await?.filter(|u| !u.disabled).map(|u| (u, write)))
+    /// Changes with the user's password.
+    fn password_proof(&self, user: &User) -> String {
+        let proof = self.derived_secret(&format!("password {} {}", user.id, user.password_hash()));
+        proof.trim_start_matches("sha256=")[..32].to_owned()
     }
 
-    /// An LFS token for a deploy key (`git-lfs-authenticate` over SSH).
-    pub fn lfs_deploy_token(&self, key: &crate::DeployKey, write: bool) -> String {
-        let payload = format!("lfsk.{}.{}.{}.{}", key.id, key.repo_id, u8::from(write), now() + LFS_TOKEN_SECS);
-        let mac = sign(&self.token_secret, payload.as_bytes());
-        format!("{payload}.{}", mac.trim_start_matches("sha256="))
+    /// Checks an LFS token for `repo`.
+    pub async fn check_lfs_token(&self, token: &str, repo: &Repo) -> Result<Option<LfsAccess>> {
+        let Some((with, proof, write, expires_at)) = self.lfs_token_claims(token, repo) else { return Ok(None) };
+        let found = match &with {
+            Pusher::Password(id) => {
+                let user = self.user_by_id(*id).await?;
+                user.filter(|u| !u.disabled && !u.totp_enabled && self.password_proof(u) == proof).map(|u| (Some(u), true))
+            }
+            Pusher::Token(id, token) => {
+                let owner = self.token_owner(token).await?.filter(|(user, _)| user.id == *id);
+                owner.map(|(user, rights)| (Some(user), rights.write))
+            }
+            Pusher::SshKey(id, fingerprint) => {
+                self.ssh_key_owner(fingerprint).await?.filter(|user| user.id == *id).map(|user| (Some(user), true))
+            }
+            Pusher::DeployKey(id) => self.working_deploy_key(repo.id, *id).await?.map(|key| (None, key.can_write)),
+        };
+        Ok(found.map(|(user, may_write)| LfsAccess { user, write: write && may_write, expires_at }))
     }
 
-    /// Checks a deploy key's LFS token for `repo`: whether it allows
-    /// uploads (if the key still exists and still may).
-    pub async fn check_lfs_deploy_token(&self, token: &str, repo: &Repo) -> Result<Option<bool>> {
-        let Some((key_id, write)) = self.lfs_token_claims(token, "lfsk", repo) else { return Ok(None) };
-        Ok(self.working_deploy_key(repo.id, key_id).await?.map(|k| write && k.can_write))
-    }
-
-    /// The subject (user or key) and the write bit of a valid, unexpired
-    /// token of kind `tag` for `repo`.
-    fn lfs_token_claims(&self, token: &str, tag: &str, repo: &Repo) -> Option<(i64, bool)> {
+    /// Who a valid, unexpired token for `repo` is for (with the proof of
+    /// their password), whether it allows uploads, and until when it works.
+    fn lfs_token_claims(&self, token: &str, repo: &Repo) -> Option<(Pusher, String, bool, i64)> {
         let (payload, mac) = token.rsplit_once('.')?;
         let expected = sign(&self.token_secret, payload.as_bytes());
         let expected = expected.trim_start_matches("sha256=");
@@ -325,9 +368,12 @@ impl Core {
             return None;
         }
         let parts: Vec<&str> = payload.split('.').collect();
-        let [kind, subject, repo_id, write, expires] = parts[..] else { return None };
-        let (subject, repo_id, expires) = (subject.parse::<i64>().ok()?, repo_id.parse::<i64>().ok()?, expires.parse::<i64>().ok()?);
-        (kind == tag && repo_id == repo.id && expires >= now()).then_some((subject, write == "1"))
+        let ["lfs2", with, repo_id, write, expires] = parts[..] else { return None };
+        let with = String::from_utf8(URL_SAFE_NO_PAD.decode(with).ok()?).ok()?;
+        let (with, proof) = with.split_once('\n')?;
+        let expires: i64 = expires.parse().ok()?;
+        let good = repo_id.parse::<i64>().ok()? == repo.id && expires > now();
+        good.then_some((Pusher::from_env(with)?, proof.to_owned(), write == "1", expires))
     }
 
     /// A stable key for signing image proxy URLs (derived from the token
@@ -419,6 +465,7 @@ fn remove_empty_folders(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TokenId;
 
     #[test]
     fn pointers() {
@@ -458,24 +505,17 @@ mod tests {
         let fork = core.fork_repo(&repo, &bob, "engine").await.unwrap();
         assert_eq!(core.lfs_object(fork.id, &oid).await.unwrap(), Some(7));
 
-        let token = core.lfs_token(&ada, &repo, true);
-        let (user, write) = core.check_lfs_token(&token, &repo).await.unwrap().unwrap();
-        assert_eq!((user.id, write), (ada.id, true));
-        assert!(core.check_lfs_token(&token, &other).await.unwrap().is_none(), "other repository");
-        assert!(core.check_lfs_token(&token.replace("lfs1.1", "lfs1.2"), &repo).await.unwrap().is_none(), "forged");
-        assert!(core.check_lfs_token("nonsense", &repo).await.unwrap().is_none());
-        // Deploy keys get their own kind of token.
+        // Deploy keys get tokens, too.
         let key = core
             .add_deploy_key(&repo, &ada, "ci", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC6zoxk3Z5bwvcVFAgXzaj00HQ9WJq6OzV7DGgTKSwKF", false)
             .await
             .unwrap();
-        let deploy = core.lfs_deploy_token(&key, true);
-        assert_eq!(core.check_lfs_deploy_token(&deploy, &repo).await.unwrap(), Some(false), "the key may only read");
-        assert!(core.check_lfs_token(&deploy, &repo).await.unwrap().is_none(), "not a user's token");
-        assert!(core.check_lfs_deploy_token(&token, &repo).await.unwrap().is_none(), "not a key's token");
-        assert!(core.check_lfs_deploy_token(&deploy, &other).await.unwrap().is_none());
+        let deploy = core.lfs_token(&Pusher::DeployKey(key.id), &repo, true).await.unwrap();
+        let access = core.check_lfs_token(&deploy, &repo).await.unwrap().unwrap();
+        assert_eq!((access.user.is_none(), access.write), (true, false), "the key may only read");
+        assert!(core.check_lfs_token(&deploy, &other).await.unwrap().is_none());
         core.delete_deploy_key(repo.id, key.id).await.unwrap();
-        assert!(core.check_lfs_deploy_token(&deploy, &repo).await.unwrap().is_none(), "the key is gone");
+        assert!(core.check_lfs_token(&deploy, &repo).await.unwrap().is_none(), "the key is gone");
 
         // Locks.
         let mine = core.create_lfs_lock(repo.id, &ada, "/art/logo.psd", "refs/heads/main").await.unwrap().unwrap();
@@ -483,12 +523,27 @@ mod tests {
         let taken = core.create_lfs_lock(repo.id, &bob, "art/logo.psd", "").await.unwrap().unwrap_err();
         assert_eq!(taken.id, mine.id);
         assert!(core.create_lfs_lock(repo.id, &bob, " ", "").await.is_err());
+        for bad in ["refs/heads/a\nb".to_owned(), "x".repeat(1025)] {
+            assert!(core.create_lfs_lock(repo.id, &bob, "c.bin", &bad).await.is_err());
+        }
         core.create_lfs_lock(repo.id, &bob, "b.bin", "").await.unwrap().unwrap();
         assert_eq!(core.lfs_locks(repo.id, None, None, 0, 10).await.unwrap().len(), 2);
         assert_eq!(core.lfs_locks(repo.id, None, None, mine.id, 10).await.unwrap()[0].path, "b.bin", "paged");
         assert_eq!(core.lfs_locks(repo.id, Some("b.bin"), None, 0, 10).await.unwrap().len(), 1);
         core.delete_lfs_lock(repo.id, mine.id).await.unwrap();
         assert_eq!(core.lfs_locks(repo.id, None, None, 0, 10).await.unwrap().len(), 1);
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO lfs_locks (repo_id, path, owner_id, created_at) SELECT ?1, 'f' || i, 1, 0 FROM n",
+        )
+        .bind(repo.id)
+        .bind(MAX_LOCKS)
+        .execute(&core.db)
+        .await
+        .unwrap();
+        let refused = core.create_lfs_lock(repo.id, &bob, "one-more", "").await.unwrap_err();
+        assert!(refused.to_string().contains("10000 locks"), "{refused}");
+        assert!(core.create_lfs_lock(repo.id, &ada, "b.bin", "").await.unwrap().is_err(), "still says who has it");
 
         // Unused objects are pruned.
         let orphan = "c".repeat(64);
@@ -575,5 +630,61 @@ mod tests {
         for i in 0..60 {
             assert_eq!(core.lfs_path(&format!("{:0>64x}", i)).is_file(), i % 2 == 1, "{i}");
         }
+    }
+
+    /// Access with an LFS token ends with that of what it came from, and is
+    /// never more.
+    #[tokio::test]
+    async fn tokens_for_large_files() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&bob, "engine", "", true).await.unwrap();
+        let other = core.create_repo(&bob, "other", "", true).await.unwrap();
+        let (_, writes) = core.create_token(bob.id, "ci", true, false, false, None).await.unwrap();
+        let (read, reads) = core.create_token(bob.id, "reader", false, false, false, None).await.unwrap();
+        let ssh = core
+            .add_ssh_key(bob.id, "", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC6zoxk3Z5bwvcVFAgXzaj00HQ9WJq6OzV7DGgTKSwKF")
+            .await
+            .unwrap();
+        let access = async |token: &str| core.check_lfs_token(token, &repo).await.unwrap().map(|a| (a.user.unwrap().id, a.write));
+
+        let password = core.lfs_token(&Pusher::Password(bob.id), &repo, true).await.unwrap();
+        let write = core.lfs_token(&Pusher::Token(bob.id, TokenId::of(&writes)), &repo, true).await.unwrap();
+        let limited = core.lfs_token(&Pusher::Token(bob.id, TokenId::of(&reads)), &repo, true).await.unwrap();
+        let key = core.lfs_token(&Pusher::SshKey(bob.id, ssh.fingerprint.clone()), &repo, true).await.unwrap();
+        let download = core.lfs_token(&Pusher::Password(bob.id), &repo, false).await.unwrap();
+        for good in [&password, &write, &key] {
+            assert_eq!(access(good).await, Some((bob.id, true)));
+        }
+        assert_eq!((access(&limited).await, access(&download).await), (Some((bob.id, false)), Some((bob.id, false))));
+        let expires = core.check_lfs_token(&key, &repo).await.unwrap().unwrap().expires_at;
+        assert!((expires - now() - LFS_TOKEN_SECS).abs() <= 2);
+
+        // For another repository, forged, or none at all.
+        assert!(core.check_lfs_token(&password, &other).await.unwrap().is_none());
+        let with = password.split('.').nth(1).unwrap();
+        let text = String::from_utf8(URL_SAFE_NO_PAD.decode(with).unwrap()).unwrap();
+        let as_ada = password.replace(with, &URL_SAFE_NO_PAD.encode(text.replacen("password 2", "password 1", 1)));
+        assert_ne!(as_ada, password);
+        for bad in [as_ada.as_str(), "", "lfs2", "lfs2.a.b.c.d.e", "nonsense"] {
+            assert_eq!(access(bad).await, None, "{bad}");
+        }
+
+        // An everyday token of somebody who became an administrator stays
+        // that, as does what came from it.
+        core.set_site_admin(&bob, true).await.unwrap();
+        let admin = async |token: &str| core.check_lfs_token(token, &repo).await.unwrap().unwrap().user.unwrap().is_admin;
+        assert_eq!((admin(&write).await, admin(&key).await), (false, true));
+
+        // Taking away what it came from ends it.
+        core.delete_token(bob.id, read.id).await.unwrap();
+        core.delete_ssh_key(bob.id, ssh.id).await.unwrap();
+        assert_eq!((access(&limited).await, access(&key).await), (None, None));
+        assert_eq!(access(&password).await, Some((bob.id, true)));
+        core.set_password(bob.id, "password2").await.unwrap();
+        assert_eq!((access(&password).await, access(&write).await), (None, Some((bob.id, true))));
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        assert_eq!(access(&write).await, None);
     }
 }

@@ -104,7 +104,12 @@ pub async fn save_settings(
     Form(f): Form<SettingsForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    let settings = SiteSettings { registration_closed: f.registration_closed.is_some(), banner: f.banner };
+    // With --closed-registration the box can't be changed, and isn't sent.
+    let registration_closed = match state.core.config.open_registration {
+        true => f.registration_closed.is_some(),
+        false => state.core.site_settings().registration_closed,
+    };
+    let settings = SiteSettings { registration_closed, banner: f.banner };
     match confirmed(&state, &user, &headers, &f.password, &f.code, state.core.save_site_settings(&settings)).await {
         Ok(()) => Ok(Redirect::to("/admin?saved=1").into_response()),
         Err(keel_core::Error::Invalid(msg)) => overview_page(&state, user, settings, Some(msg), None).await,
@@ -142,6 +147,8 @@ struct UsersPage {
     older_url: Option<String>,
     error: Option<String>,
     notice: Option<String>,
+    /// Organizations whose owners' accounts are all disabled.
+    without_owner: Vec<String>,
     /// The create-account form after an error.
     new_username: String,
     new_email: String,
@@ -199,6 +206,7 @@ async fn users_page_with(
         q,
         error,
         notice,
+        without_owner: state.core.orgs_without_owner(20).await?,
         new_username,
         new_email,
     })
@@ -394,4 +402,23 @@ pub async fn repos(State(state): State<AppState>, SignedIn(user): SignedIn, Quer
         older_url: more.then(|| page_url("/admin/repos", &q.q, page_no + 1)),
         q: q.q,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::Site;
+
+    #[tokio::test]
+    async fn organizations_left_alone() {
+        let site = Site::start("left-alone", |_| {}).await;
+        let bob = site.user("bob").await;
+        site.state.core.create_org(&bob, "acme").await.unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        browser.on = "/admin/users".into();
+        assert!(!browser.get("/admin/users").await.text.contains("without an active owner"));
+        let disabled = browser.post(&format!("/admin/users/{}/disable", bob.id), &[("to", "on"), ("password", "password1")]).await;
+        assert_eq!(disabled.to(), "/admin/users");
+        browser.get("/admin/users").await.has(&["without an active owner", r#"href="/org/acme/settings">acme</a>"#]);
+        browser.get("/org/acme/settings").await.has(&["bob"]);
+    }
 }

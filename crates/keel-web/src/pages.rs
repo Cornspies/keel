@@ -366,7 +366,7 @@ pub async fn new_repo(
         };
         // People watch repositories they create (also in organizations).
         core.set_watching(user.id, repo.id, true).await?;
-        core.repo_created_event(repo.id, &user, None).await?;
+        core.repo_created_event(&repo, &user).await?;
         Ok(repo)
     };
     match created.await {

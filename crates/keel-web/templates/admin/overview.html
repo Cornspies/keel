@@ -11,6 +11,7 @@
   <div class="stat"><strong>{{ stats.pending_webhooks }}</strong> webhooks queued<span class="muted small{% if stats.failed_webhooks > 0 %} overdue{% endif %}">{{ stats.failed_webhooks }} given up</span></div>
   <div class="stat"><strong>{% if mail_enabled %}{{ stats.pending_mail }}{% else %}–{% endif %}</strong> emails queued<span class="muted small{% if stats.failed_mail > 0 %} overdue{% endif %}">{% if mail_enabled %}{{ stats.failed_mail }} given up{% else %}email is off{% endif %}</span></div>
 </div>
+{% if let Some(e) = stats.mail_error %}<p class="flash flash-error">The last email couldn’t be sent: <span class="mono">{{ e }}</span></p>{% endif %}
 
 <h2>Settings</h2>
 {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}

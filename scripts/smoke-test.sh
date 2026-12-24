@@ -822,7 +822,7 @@ check "read-only ones can't push" contains "$(cd "$T/deployed" && git checkout -
 check "nor reach other repositories" contains "$(GIT_SSH_COMMAND="$DEPLOY_SSH" git ls-remote "$SSH_URL/ada/secret.git" 2>&1)" "not found"
 check "or the wiki" contains "$(GIT_SSH_COMMAND="$DEPLOY_SSH" git ls-remote "$SSH_URL/ada/engine.wiki.git" 2>&1)" "not found"
 check "the greeting names the key" contains "$($DEPLOY_SSH -T git@127.0.0.1 2>&1)" "deploy key “ci”"
-check "Git LFS works with them" contains "$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine download 2>&1)" '"Bearer lfsk.'
+check "Git LFS works with them" contains "$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine download 2>&1)" '"Bearer lfs2.'
 LFS_TOKEN=$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine download | field '["header"]["Authorization"]')
 check "for downloads" is "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: $LFS_TOKEN" -H "Content-Type: application/vnd.git-lfs+json" -d '{"operation":"download","objects":[]}' "$B/ada/engine.git/info/lfs/objects/batch")" 200
 check "not uploads, read-only" contains "$($DEPLOY_SSH git@127.0.0.1 git-lfs-authenticate ada/engine upload 2>&1)" "read-only"
@@ -1016,8 +1016,10 @@ check "large files are served without guessing their type" contains "$(curl -s -
 check "then it's already there" bash -c "! grep -q '\"actions\"' <<<'$(batch "$RW" engine "$REQ")'"
 DOWN=$(batch "" engine '{"operation":"download","objects":[{"oid":"'$OID'","size":6}]}')
 check "public repositories' files download anonymously" is "$(curl -s "$(field '["objects"][0]["actions"]["download"]["href"]' <<<"$DOWN")")" large
+check "from where a download stopped" is "$(curl -s -r 2- "$(field '["objects"][0]["actions"]["download"]["href"]' <<<"$DOWN")")" rge
 check "other repositories can't read it" contains "$(batch "$RW" engine-mirror '{"operation":"download","objects":[{"oid":"'$OID'","size":6}]}')" "does not exist"
-check "forged tokens are refused" is "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer lfs1.1.1.1.9999999999.abc" "$HREF")" 401
+FORGED=$(sed -E 's/(lfs2\.[^.]+\.[0-9]+\.[01])\.[0-9]+/\1.9999999999/' <<<"$AUTH")
+check "tokens made to last longer are refused" is "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: $FORGED" "$HREF")" 401
 check "locks are answered" contains "$(curl -s -u "ada:$RW" -H "Content-Type: application/vnd.git-lfs+json" -d '{}' "$LFS_URL/locks/verify")" '"ours"'
 if command -v git-lfs >/dev/null; then
     L=$T/lfs-work

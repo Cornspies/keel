@@ -7,12 +7,12 @@ macro_rules! user_columns {
     () => {
         "id, username, COALESCE(email, '') AS email, password_hash, is_admin, kind, created_at,
          email_verified_at IS NOT NULL AS email_verified, email_notifications, disabled_at IS NOT NULL AS disabled,
-         totp_secret IS NOT NULL AS totp_enabled, avatar_type, avatar_version, theme"
+         totp_secret IS NOT NULL AS totp_enabled, avatar_type, avatar_version, theme, show_email"
     };
     (u) => {
         "u.id, u.username, COALESCE(u.email, '') AS email, u.password_hash, u.is_admin, u.kind, u.created_at,
          u.email_verified_at IS NOT NULL AS email_verified, u.email_notifications, u.disabled_at IS NOT NULL AS disabled,
-         u.totp_secret IS NOT NULL AS totp_enabled, u.avatar_type, u.avatar_version, u.theme"
+         u.totp_secret IS NOT NULL AS totp_enabled, u.avatar_type, u.avatar_version, u.theme, u.show_email"
     };
 }
 
@@ -86,7 +86,7 @@ pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
 pub use issues::{Comment, Issue, IssueCounts, IssueFilter};
 pub use labels::{LABEL_COLORS, Label};
-pub use lfs::{LFS_TOKEN_SECS, LfsLock, parse_pointer, valid_oid};
+pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
 pub use metrics::Metrics;
 pub use mail::Mail;
 pub use names::{validate_email, validate_repo_name, validate_username};
@@ -104,8 +104,8 @@ pub use profiles::{MAX_BIO, Profile, day_of};
 pub use releases::{Release, ReleaseAction, ReleaseAsset};
 pub use pulls::{PullRequest, private_into_public, pull_ref, related};
 pub use repos::{
-    ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, RepoHeaderStats,
-    Stargazer, StateFilter, parse_topics,
+    ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, RepoChange, RepoHeaderStats,
+    Stargazer, StateFilter, Transferred, parse_topics,
 };
 pub use reviews::{InlineAnchor, ReviewState, Verdict, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};

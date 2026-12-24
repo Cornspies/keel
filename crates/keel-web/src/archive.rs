@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
-use keel_git::{ArchiveFormat, archive_command};
+use keel_git::{ArchiveFormat, Oid, archive_command};
 use tokio_util::io::ReaderStream;
 
 use crate::error::AppResult;
@@ -36,8 +36,8 @@ fn file_label(rev: &str) -> String {
 }
 
 /// How long caches may keep the archive of `rev`.
-fn cache_control(private: bool, rev: &str, version: Version) -> &'static str {
-    match (private, rev.len() == 40) {
+fn cache_control(private: bool, rev: &str, commit: Oid, version: Version) -> &'static str {
+    match (private, rev == commit.to_string()) {
         // Over HTTP/1.0 the body ends with the connection, so a download
         // git didn't finish (see `stream`) can't be told from a whole one.
         _ if version < Version::HTTP_11 => "no-store",
@@ -61,7 +61,7 @@ pub async fn download(
     let r = rev.to_owned();
     let commit = with_git(&state, &repo, move |g| Ok(g.resolve_rev(&r))).await?.ok_or(AppError::NotFound)?;
     let etag = format!("\"{commit}-{}\"", format.extension());
-    let cache = cache_control(repo.is_private, rev, version);
+    let cache = cache_control(repo.is_private, rev, commit, version);
     if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
@@ -190,11 +190,14 @@ mod tests {
     #[test]
     fn caching() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(cache_control(false, commit, Version::HTTP_11), "public, max-age=31536000, immutable");
-        assert_eq!(cache_control(false, "main", Version::HTTP_11), "public, no-cache");
-        assert_eq!(cache_control(true, commit, Version::HTTP_11), "private, no-cache");
-        assert_eq!(cache_control(false, commit, Version::HTTP_10), "no-store");
-        assert_eq!(cache_control(true, "main", Version::HTTP_10), "no-store");
+        let id = Oid::from_str(commit).unwrap();
+        assert_eq!(cache_control(false, commit, id, Version::HTTP_11), "public, max-age=31536000, immutable");
+        assert_eq!(cache_control(false, "main", id, Version::HTTP_11), "public, no-cache");
+        // A branch can be called that, too, and move.
+        assert_eq!(cache_control(false, &"a".repeat(40), id, Version::HTTP_11), "public, no-cache");
+        assert_eq!(cache_control(true, commit, id, Version::HTTP_11), "private, no-cache");
+        assert_eq!(cache_control(false, commit, id, Version::HTTP_10), "no-store");
+        assert_eq!(cache_control(true, "main", id, Version::HTTP_10), "no-store");
     }
 
     /// A shell command in place of `git archive`, its output piped alike.

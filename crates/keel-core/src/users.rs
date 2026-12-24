@@ -307,6 +307,9 @@ pub struct User {
     /// `auto` (follow the system), `light` or `dark`.
     #[sqlx(default)]
     pub theme: String,
+    /// Commits they make here may carry `email` (see
+    /// [`Core::commit_email`]).
+    pub show_email: bool,
 }
 
 impl User {
@@ -375,6 +378,12 @@ impl Core {
             return invalid("Unknown theme.");
         }
         sqlx::query("UPDATE users SET theme = ?2 WHERE id = ?1").bind(user_id).bind(theme).execute(&self.db).await?;
+        Ok(())
+    }
+
+    /// Sets whether commits the user makes here carry their address.
+    pub async fn set_show_email(&self, user_id: i64, show: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET show_email = ?2 WHERE id = ?1").bind(user_id).bind(show).execute(&self.db).await?;
         Ok(())
     }
 
@@ -774,14 +783,12 @@ impl Core {
     }
 
     pub async fn session_user(&self, token: &str) -> Result<Option<User>> {
-        Ok(sqlx::query_as::<_, User>(
-            "SELECT u.id, u.username, COALESCE(u.email, '') AS email, u.password_hash, u.is_admin,
-                u.kind, u.created_at, u.email_verified_at IS NOT NULL AS email_verified, u.email_notifications,
-                u.disabled_at IS NOT NULL AS disabled, u.totp_secret IS NOT NULL AS totp_enabled,
-                u.avatar_type, u.avatar_version, u.theme
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL",
-        )
+        Ok(sqlx::query_as::<_, User>(concat!(
+            "SELECT ",
+            user_columns!(u),
+            " FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL"
+        ))
         .bind(hash_token(token))
         .bind(now())
         .fetch_optional(&self.db)
