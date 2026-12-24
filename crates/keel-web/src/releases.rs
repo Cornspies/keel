@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use askama::Template;
 use axum::Form;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use futures_util::StreamExt;
 use keel_core::{Access, Release, Repo, User};
@@ -17,7 +17,7 @@ use crate::error::{AppResult, html};
 use crate::issues::Renderer;
 use crate::render::{datetime, human_size, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
-use crate::session::{SignedIn, Viewer};
+use crate::session::{SignedIn, Viewer, still_signed_in};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 10;
@@ -427,9 +427,10 @@ pub async fn upload(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name, id)): Path<(String, String, i64)>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> AppResult {
-    let (repo, release) = writable_release(&state, &user, &owner, &name, id).await?;
+    let (mut repo, mut release) = writable_release(&state, &user, &owner, &name, id).await?;
     let mut error = None;
     while let Some(field) = multipart.next_field().await.map_err(|e| AppError::BadRequest(e.body_text()))? {
         if field.name() != Some("file") {
@@ -449,6 +450,10 @@ pub async fn upload(
                 break;
             }
         };
+        // Receiving a large file takes a while. Meanwhile the release may
+        // have been deleted, or the user may have lost their access.
+        let user = still_signed_in(&state, &headers, &user).await?;
+        (repo, release) = writable_release(&state, &user, &owner, &name, id).await?;
         match state.core.check_repo_storage(repo.id, size).await {
             Ok(()) => {}
             Err(keel_core::Error::Invalid(msg)) => {

@@ -232,14 +232,10 @@ impl Core {
         // Others may have been made while this one was.
         self.check_repo_limit_in(&mut *tx, owner).await?;
         if let Some(parent) = fork_of {
-            // Deleted meanwhile, its id may have been given to another
-            // repository (or would be to this one).
-            let (still,): (bool,) =
-                sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1 AND created_at = ?2)")
-                    .bind(parent.id)
-                    .bind(parent.created_at)
-                    .fetch_one(&mut *tx)
-                    .await?;
+            let (still,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1)")
+                .bind(parent.id)
+                .fetch_one(&mut *tx)
+                .await?;
             if !still {
                 return invalid(format!("{}/{} was deleted while it was being forked.", parent.owner, parent.name));
             }
@@ -294,11 +290,11 @@ impl Core {
                 .await?;
         }
         let path = self.config.repo_path(id);
-        // No other repository has the id, so anything at its paths is left
-        // over: by a crash after the rename below, before the commit, or
-        // during a delete, or by an older keel's delete that couldn't remove
-        // everything. Ids are given out again, so it's moved out of the way,
-        // not left to stop every repository after this one.
+        // No repository has the id, but something can be at its paths: a
+        // crash after the rename below, before the commit, leaves the files
+        // and gives the id out again, and so did deleting a repository before
+        // migration 0031. It's moved out of the way, not left to stop every
+        // repository after this one.
         if let Some(leftovers) = self.move_away(id).map_err(anyhow::Error::from)? {
             tracing::warn!(repo = id, "moved what was left at {} out of the way, to be removed", path.display());
             leftovers.remove_later(id);
@@ -486,11 +482,16 @@ impl Core {
     /// webhooks and notifies subscribers. Without `changes` (branches and
     /// tags), all but the webhooks and the activity feed.
     pub async fn after_push(&self, repo_id: i64, pusher: Option<i64>, changes: Vec<keel_git::RefChange>) -> Result<()> {
-        sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1")
+        let updated = sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1")
             .bind(repo_id)
             .bind(now())
             .execute(&self.db)
             .await?;
+        if updated.rows_affected() == 0 {
+            // Deleted while it was pushed to.
+            self.remove_files_if_gone(repo_id).await;
+            return Ok(());
+        }
         self.push_mirrors_pending(repo_id).await?;
         let path = self.config.repo_path(repo_id);
         let core = self.clone();
@@ -512,6 +513,7 @@ impl Core {
             core.emit(crate::RepoEvent::Pushed { repo_id });
             // Last: it can take a while, and nothing above needs it.
             core.repack(repo_id, path).await;
+            core.remove_files_if_gone(repo_id).await;
         });
         Ok(())
     }
@@ -537,8 +539,13 @@ impl Core {
     }
 
     /// Removes what git left in repositories when it was cut off (see
-    /// [`keel_git::clean_up`]).
+    /// [`keel_git::clean_up`]), and the files of deleted repositories that
+    /// weren't removed (keel stopped at that moment, say).
     pub async fn clean_repos(&self) -> Result<()> {
+        for id in self.deleted_repos_with_files().await? {
+            tracing::info!(repo = id, "removing the files of a deleted repository");
+            self.remove_files(id).await?;
+        }
         for id in self.all_repo_ids().await? {
             let paths = [self.config.repo_path(id), self.wiki_path(id)];
             let clean = move || paths.iter().map(|path| keel_git::clean_up(path)).sum::<usize>();
@@ -713,67 +720,127 @@ impl Core {
     }
 
     pub async fn delete_repo(&self, repo: &Repo) -> Result<()> {
-        let done = sqlx::query("DELETE FROM repositories WHERE id = ?1")
-            .bind(repo.id)
-            .execute(&self.db)
-            .await?;
-        if done.rows_affected() == 0 {
+        // In a task of its own, so that a caller who stops waiting (a request
+        // whose client went away) doesn't leave it half done.
+        let (core, id) = (self.clone(), repo.id);
+        tokio::spawn(async move { core.delete_repo_by_id(id).await }).await.map_err(anyhow::Error::from)?
+    }
+
+    async fn delete_repo_by_id(&self, id: i64) -> Result<()> {
+        self.empty_large_repo(id).await?;
+        let mut tx = self.write_tx().await?;
+        let large_files: Vec<(String,)> =
+            sqlx::query_as("SELECT oid FROM lfs_objects WHERE repo_id = ?1").bind(id).fetch_all(&mut *tx).await?;
+        let release_files: Vec<(i64,)> = sqlx::query_as(
+            "SELECT a.id FROM releases r JOIN release_assets a ON a.release_id = r.id WHERE r.repo_id = ?1",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let deleted = sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(id).execute(&mut *tx).await?;
+        if deleted.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        tx.commit().await?;
         self.unread_cache.invalidate_all();
-        self.emit(crate::RepoEvent::Deleted { repo_id: repo.id });
-        // In a task of its own, so that a caller who stops waiting doesn't
-        // leave the files where the next repository given the id goes.
-        let (core, id) = (self.clone(), repo.id);
+        self.activity_cache.invalidate(&id);
+        self.emit(crate::RepoEvent::Deleted { repo_id: id });
+        if let Err(e) = self.remove_files(id).await {
+            tracing::warn!(repo = id, "removing the deleted repository's files: {e}");
+        }
+        // Release files, and large files that only it used.
+        let core = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = core.remove_files(id).await {
-                tracing::warn!(repo = id, "removing the deleted repository's files: {e}");
+            core.remove_release_files(release_files.into_iter().map(|(id,)| id)).await;
+            if let Err(e) = core.remove_unused_lfs(large_files.into_iter().map(|(oid,)| oid).collect()).await {
+                tracing::warn!(repo = id, "removing the deleted repository's large files: {e}");
             }
-            // Large files and release files only it used can go.
-            tokio::spawn(async move {
-                if let Err(e) = core.prune_lfs().await {
-                    tracing::warn!("pruning LFS objects: {e}");
-                }
-                if let Err(e) = core.prune_release_assets().await {
-                    tracing::warn!("pruning release files: {e}");
-                }
-            });
-        })
-        .await
-        .map_err(anyhow::Error::from)?;
+        });
+        Ok(())
+    }
+
+    /// Deletes what a repository with a lot of issues, comments and activity
+    /// has of them a part at a time, before the rest is deleted with its row.
+    /// All at once, nobody else could change anything on the server meanwhile,
+    /// for seconds if there are tens of thousands. If keel stops in between,
+    /// the repository is still there, to be deleted again.
+    async fn empty_large_repo(&self, id: i64) -> Result<()> {
+        const FEW: i64 = 5000;
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE repo_id = ?1 LIMIT ?2))
+                  + (SELECT COUNT(*) FROM (SELECT 1 FROM issues i JOIN comments c ON c.issue_id = i.id
+                                           WHERE i.repo_id = ?1 LIMIT ?2))
+                  + (SELECT COUNT(*) FROM (SELECT 1 FROM issues WHERE repo_id = ?1 LIMIT ?2))",
+        )
+        .bind(id)
+        .bind(FEW)
+        .fetch_one(&self.db)
+        .await?;
+        if rows < FEW {
+            return Ok(());
+        }
+        for part in [
+            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE repo_id = ?1 LIMIT ?2)",
+            "DELETE FROM comments WHERE id IN (SELECT c.id FROM issues i JOIN comments c ON c.issue_id = i.id
+                                               WHERE i.repo_id = ?1 LIMIT ?2)",
+            "DELETE FROM issues WHERE id IN (SELECT id FROM issues WHERE repo_id = ?1 LIMIT ?2)",
+        ] {
+            self.in_parts(part, id).await?;
+        }
         Ok(())
     }
 
     /// Removes the files of deleted repository `id`, and of its wiki.
-    /// They're moved out of their paths first, holding the database so that
-    /// the id isn't given to another repository meanwhile: unlike removing,
-    /// moving can't fail half way (removing does when git still writes into
-    /// them, say). What a failed removal leaves is then in `repos/tmp`,
-    /// which keel empties when it next starts, and not where the next
-    /// repository with the id goes.
+    /// They're moved out of their paths first: unlike removing, moving can't
+    /// fail half way (removing does when git still writes into them, say).
+    /// What a failed removal leaves is then in `repos/tmp`, which keel empties
+    /// when it next starts.
     async fn remove_files(&self, id: i64) -> Result<()> {
-        let moved = {
-            let mut tx = self.write_tx().await?;
-            let (given,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1)")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if given {
-                // To a new repository, which moved them out of its way.
-                return Ok(());
-            }
-            self.move_away(id).map_err(anyhow::Error::from)?
-        };
-        if let Some(moved) = moved {
+        if let Some(moved) = self.move_away(id).map_err(anyhow::Error::from)? {
             moved.remove(id).await;
         }
         Ok(())
     }
 
+    /// For the end of anything that worked on the files of repository `id` for
+    /// a while: if the repository was deleted meanwhile, git may have made its
+    /// directory again, which nobody would remove now.
+    pub(crate) async fn remove_files_if_gone(&self, id: i64) {
+        let exists = sqlx::query_as::<_, (bool,)>("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1)")
+            .bind(id)
+            .fetch_one(&self.db)
+            .await;
+        let removed = match exists {
+            Ok((true,)) => return,
+            Ok((false,)) => self.remove_files(id).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = removed {
+            tracing::warn!(repo = id, "removing the deleted repository's files: {e}");
+        }
+    }
+
+    /// Ids of deleted repositories that still have files.
+    async fn deleted_repos_with_files(&self) -> Result<Vec<i64>> {
+        let mut found: Vec<i64> = std::fs::read_dir(self.config.repos_dir())
+            .map_err(anyhow::Error::from)?
+            .flatten()
+            .filter_map(|e| {
+                // `7.git` or `7.wiki.git`.
+                let name = e.file_name().into_string().ok()?;
+                let name = name.strip_suffix(".git")?;
+                name.strip_suffix(".wiki").unwrap_or(name).parse().ok()
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        self.deleted_ids(crate::deleted_ids_sql!("repositories"), &found).await
+    }
+
     /// Moves the directories of repository `id` and of its wiki, those that
     /// exist, into a directory of their own under `repos/tmp` (renaming
     /// them; it's on the same file system). Only for an id no repository
-    /// has, while holding the database.
+    /// has.
     fn move_away(&self, id: i64) -> std::io::Result<Option<Moved>> {
         let mut moved: Option<Moved> = None;
         for (path, name) in [(self.config.repo_path(id), "repo.git"), (self.wiki_path(id), "wiki.git")] {
@@ -785,7 +852,11 @@ impl Core {
                 Some(moved) => &moved.0,
                 None => &moved.insert(Moved(tmp_dir(&self.config)?)).0,
             };
-            std::fs::rename(&path, into.join(name))?;
+            match std::fs::rename(&path, into.join(name)) {
+                // Someone else just moved it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                r => r?,
+            }
         }
         Ok(moved)
     }
@@ -1281,8 +1352,6 @@ mod tests {
             async move { core.fork_repo(&parent, &bob, "assets").await }
         });
         forking_started(&core, "assets").await;
-        // Deleted while it's copied, the parent's id is free again: the fork
-        // would take it and be recorded as a fork of itself.
         sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(parent.id).execute(&mut *writer).await.unwrap();
         writer.commit().await.unwrap();
         let fork = fork.await.unwrap();
@@ -1300,19 +1369,19 @@ mod tests {
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
-        core.create_repo(&ada, "engine", "", false).await.unwrap();
-        let newest = core.create_repo(&ada, "scratch", "", false).await.unwrap();
-        core.delete_repo(&newest).await.unwrap();
-        // What a delete that failed half way (or a crash after a repository
-        // was moved into place, before its row was added) leaves at the id
-        // the next repository gets.
-        let (path, wiki) = (core.repo_path(&newest), core.wiki_path(newest.id));
+        let newest = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        // What a crash after a repository was moved into place, before its
+        // row was added, leaves at the id the next repository gets. It isn't
+        // a deleted repository's, so cleaning up doesn't touch it.
+        let (path, wiki) = (core.config.repo_path(newest.id + 1), core.wiki_path(newest.id + 1));
         std::fs::create_dir_all(path.join("objects/pack")).unwrap();
         std::fs::write(path.join("objects/pack/tmp_pack_left"), "left").unwrap();
         keel_git::create_bare(&wiki, "main").unwrap();
+        core.clean_repos().await.unwrap();
+        assert!(path.exists() && wiki.exists());
 
         let next = core.create_repo(&bob, "next", "", false).await.unwrap();
-        assert_eq!(next.id, newest.id, "ids are given out again");
+        assert_eq!(next.id, newest.id + 1);
         assert!(!core.repo_path(&next).join("objects/pack/tmp_pack_left").exists());
         assert!(core.git(next.id, |g| Ok(g.branch_tip("main"))).await.unwrap().is_none());
         assert!(!core.has_wiki(next.id), "the new repository has the old one's wiki");
@@ -1341,9 +1410,6 @@ mod tests {
         core.delete_repo(&newest).await.unwrap();
         assert!(core.repo_by_id(newest.id).await.unwrap().is_none());
         assert!(!core.repo_path(&newest).exists() && !core.has_wiki(newest.id));
-        let next = core.create_repo(&ada, "next", "", false).await.unwrap();
-        assert_eq!(next.id, newest.id);
-        assert!(!core.has_wiki(next.id));
         // What couldn't be removed waits in repos/tmp, which keel empties
         // when it next starts.
         assert!(!nothing_staged(&core));
@@ -1397,16 +1463,102 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
-        // Only the repositories that are left have directories.
-        let mut on_disk: Vec<String> = std::fs::read_dir(core.config.repos_dir())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".git"))
-            .collect();
-        on_disk.sort();
-        assert_eq!(on_disk, [format!("{}.git", engine.id)]);
+        // Only the repositories that are left have directories, once the
+        // maintenance is through.
+        let on_disk = || -> Vec<String> {
+            let names = std::fs::read_dir(core.config.repos_dir()).unwrap();
+            names.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".git")).collect()
+        };
+        let engines = [format!("{}.git", engine.id)];
+        assert!(eventually(async || on_disk() == engines).await, "{:?}", on_disk());
         let next = core.create_repo(&ada, "next", "", false).await.unwrap();
         assert!(core.repo_path(&next).join("HEAD").is_file());
+    }
+
+    #[tokio::test]
+    async fn ids_are_given_out_once() {
+        let (core, dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        // Files are named after them, or work goes by them for a while.
+        for table in [
+            "users", "repositories", "issues", "releases", "release_assets", "ssh_keys", "deploy_keys", "access_tokens",
+            "webhooks", "webhook_deliveries", "mail_outbox", "push_mirrors",
+        ] {
+            let (sql,): (String,) = sqlx::query_as("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1")
+                .bind(table)
+                .fetch_one(&core.db)
+                .await
+                .unwrap();
+            assert!(sql.contains("PRIMARY KEY AUTOINCREMENT"), "{sql}");
+        }
+        let old = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.delete_repo(&old).await.unwrap();
+        let new = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        assert!(new.id > old.id);
+
+        // Work that was under way for the old one ends without a trace.
+        let tmp = dir.path().join("upload");
+        std::fs::write(&tmp, "content").unwrap();
+        let oid = "a".repeat(64);
+        assert!(matches!(core.lfs_store(old.id, &tmp, &oid, 7).await, Err(Error::NotFound)));
+        assert_eq!(core.lfs_usage(new.id).await.unwrap(), (0, 0));
+        assert!(matches!(core.set_import_progress(old.id, "Issues").await, Err(Error::Invalid(_))));
+        core.ensure_wiki(old.id).await.unwrap();
+        core.after_push(old.id, Some(ada.id), Vec::new()).await.unwrap();
+        assert!(!core.has_wiki(old.id) && !core.repo_path(&old).exists());
+        assert!(core.repo_path(&new).exists());
+    }
+
+    #[tokio::test]
+    async fn files_of_deleted_repositories_are_removed_later_at_the_latest() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let kept = core.create_repo(&ada, "kept", "", false).await.unwrap();
+        core.ensure_wiki(kept.id).await.unwrap();
+        let gone = core.create_repo(&ada, "gone", "", false).await.unwrap();
+        core.ensure_wiki(gone.id).await.unwrap();
+        // keel stopped right after the row was deleted.
+        sqlx::query("DELETE FROM repositories WHERE id = ?1").bind(gone.id).execute(&core.db).await.unwrap();
+        std::fs::create_dir(core.config.repos_dir().join("notes.git")).unwrap();
+        core.clean_repos().await.unwrap();
+        assert!(!core.repo_path(&gone).exists() && !core.has_wiki(gone.id));
+        assert!(core.repo_path(&kept).join("HEAD").exists() && core.has_wiki(kept.id));
+        assert!(core.config.repos_dir().join("notes.git").exists(), "not keel's");
+    }
+
+    #[tokio::test]
+    async fn others_can_write_while_a_large_repository_is_deleted() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let [big, other] = [core.create_repo(&ada, "big", "", false).await.unwrap(), core.create_repo(&ada, "other", "", false).await.unwrap()];
+        core.create_issue(other.id, &ada, "Stays", "").await.unwrap();
+        for sql in [
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+             INSERT INTO issues (repo_id, number, title, created_at, updated_at) SELECT ?1, i, 'Bug', 0, 0 FROM n",
+            "INSERT INTO comments (issue_id, body, created_at, updated_at) SELECT id, 'Same', 0, 0 FROM issues WHERE repo_id = ?1",
+            "INSERT INTO events (repo_id, kind, issue_id, created_at) SELECT ?1, 'issue', id, 0 FROM issues WHERE repo_id = ?1",
+        ] {
+            sqlx::query(sql).bind(big.id).execute(&core.db).await.unwrap();
+        }
+        let left = async || {
+            let sql = "SELECT (SELECT COUNT(*) FROM issues), (SELECT COUNT(*) FROM comments), (SELECT COUNT(*) FROM events)";
+            sqlx::query_as::<_, (i64, i64, i64)>(sql).fetch_one(&core.db).await.unwrap()
+        };
+        let before = left().await;
+        assert_eq!((before.0, before.1), (4001, 4000));
+        // Somebody else gets to write before all of it is gone.
+        let deleting = tokio::spawn({
+            let (core, big) = (core.clone(), big.clone());
+            async move { core.delete_repo(&big).await }
+        });
+        assert!(eventually(async || left().await.2 < before.2).await);
+        core.create_issue(other.id, &ada, "Meanwhile", "").await.unwrap();
+        let then = left().await;
+        assert!(then.0 > 2, "{then:?}");
+        deleting.await.unwrap().unwrap();
+        assert_eq!((left().await.0, left().await.1), (2, 0));
+        assert!(core.repo_by_id(big.id).await.unwrap().is_none());
+        assert!(matches!(core.delete_repo(&big).await, Err(Error::NotFound)));
     }
 
     #[tokio::test]

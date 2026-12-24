@@ -259,7 +259,8 @@ pub async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let (repo, _) = match authorize(&state, &headers, &owner, &name, true).await {
+    let started = std::time::Instant::now();
+    let (mut repo, _) = match authorize(&state, &headers, &owner, &name, true).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -274,6 +275,14 @@ pub async fn upload(
         // The room is checked again before storing and inside the
         // transaction as it's recorded.
         Ok(Ok((tmp, size))) => {
+            // If receiving it took a while, the repository may have been
+            // deleted, or whoever sends it may have lost their access.
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                repo = match authorize(&state, &headers, &owner, &name, true).await {
+                    Ok((repo, _)) => repo,
+                    Err(res) => return res,
+                };
+            }
             if let Err(e) = state.core.check_repo_storage(repo.id, size).await {
                 return match e {
                     keel_core::Error::Invalid(msg) => fail(StatusCode::INSUFFICIENT_STORAGE, &msg),

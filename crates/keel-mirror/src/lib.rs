@@ -170,7 +170,7 @@ pub async fn push(core: &Core, client: &reqwest::Client, id: i64, repo_id: i64) 
         if !files.is_empty() {
             lfs::upload(core, client, &remote, &files).await.map_err(|e| format!("Git LFS: {e}"))?;
         }
-        core.push_to_mirror(repo_id, &remote).await.map_err(message)
+        core.push_to_mirror(id, repo_id, &remote).await.map_err(message)
     }
     .await;
     if let Err(e) = core.finish_push(id, result.err()).await {

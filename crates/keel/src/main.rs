@@ -360,20 +360,6 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             }
         });
     }
-    {
-        // What git left behind when it was cut off, which can be in the way
-        // of pushes. Then packs and refs of repositories from before they
-        // were kept in shape after pushes, and of those nobody pushes to.
-        let core = core.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.clean_repos().await {
-                tracing::warn!("cleaning up repositories failed: {e}");
-            }
-            if let Err(e) = core.tidy_repos().await {
-                tracing::warn!("tidying repositories failed: {e}");
-            }
-        });
-    }
     core.start_maintenance();
     keel_hooks::start(core.clone());
     keel_mail::start(core.clone()).context("setting up email")?;

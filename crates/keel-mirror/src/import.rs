@@ -304,9 +304,15 @@ pub async fn run(core: &Core, client: &reqwest::Client, repo_id: i64) {
 
 /// Imports; returns problems that didn't stop it.
 async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<Vec<String>, String> {
+    // Fails, which ends the import, once the repository is deleted.
     let progress = |p: String| async move {
-        if let Err(e) = core.set_import_progress(repo_id, &p).await {
-            tracing::warn!(repo = repo_id, "import progress: {e}");
+        match core.set_import_progress(repo_id, &p).await {
+            Err(e @ keel_core::Error::Invalid(_)) => Err(message(e)),
+            Err(e) => {
+                tracing::warn!(repo = repo_id, "import progress: {e}");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         }
     };
     let import = core.import(repo_id).await.map_err(message)?.ok_or("The import is gone.")?;
@@ -316,17 +322,17 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
     let remote = core.import_remote(repo_id, &source.git_url).await.map_err(message)?;
     let mut warnings = Vec::new();
 
-    progress("Fetching the git repository".into()).await;
+    progress("Fetching the git repository".into()).await?;
     let wanted = core.import_git(repo_id, &remote).await.map_err(|e| format!("Fetching the repository failed: {}", message(e)))?;
     if !wanted.is_empty() {
-        progress(format!("Downloading {} Git LFS files", wanted.len())).await;
+        progress(format!("Downloading {} Git LFS files", wanted.len())).await?;
         let (missing, problem) = lfs::download(core, client, repo_id, &remote, &wanted).await;
         if let Some(p) = problem {
             warnings.push(format!("{} Git LFS files couldn't be downloaded ({p}).", missing.len()));
         }
     }
     if import.with_wiki {
-        progress("Fetching the wiki".into()).await;
+        progress("Fetching the wiki".into()).await?;
         if let Err(e) = core.import_wiki(&repo, &remote).await {
             warnings.push(format!("The wiki couldn't be imported: {}.", message(e)));
         }
@@ -341,17 +347,17 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
         read: AtomicU64::new(0),
     };
     if import.with_issues {
-        progress("Labels and milestones".into()).await;
+        progress("Labels and milestones".into()).await?;
         let labels: Vec<ImportedLabel> = api.all("/labels", |v| Some(label(&v))).await?;
         core.import_labels(repo_id, &labels).await.map_err(message)?;
         for m in api.all("/milestones?state=all", |v| Some(milestone(&v))).await? {
             core.import_milestone(repo_id, &m).await.map_err(message)?;
         }
 
-        progress("Pull requests".into()).await;
+        progress("Pull requests".into()).await?;
         let pulls: HashMap<i64, Value> =
             api.all("/pulls?state=all", |p| Some((p["number"].as_i64()?, slim_pull(&p)))).await?.into_iter().collect();
-        progress("Issues".into()).await;
+        progress("Issues".into()).await?;
         let mut issues: Vec<ImportedIssue> =
             api.all("/issues?state=all&sort=created&direction=asc", |v| issue(&v, &pulls, &web)).await?;
         // Pull requests that the issue list left out.
@@ -360,18 +366,18 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
         let total = issues.len();
         for (n, i) in issues.iter().enumerate() {
             if n % 50 == 0 {
-                progress(format!("Issues and pull requests: {n} of {total}")).await;
+                progress(format!("Issues and pull requests: {n} of {total}")).await?;
             }
             core.import_issue(repo_id, i).await.map_err(message)?;
         }
 
-        progress("Comments".into()).await;
+        progress("Comments".into()).await?;
         let mut comments: Vec<ImportedComment> = api.all("/issues/comments", |c| comment(&c, &web)).await?;
         let mut numbers: Vec<i64> = pulls.keys().copied().collect();
         numbers.sort_unstable();
         for (n, number) in numbers.iter().enumerate() {
             if n % 20 == 0 {
-                progress(format!("Reviews: {n} of {} pull requests", numbers.len())).await;
+                progress(format!("Reviews: {n} of {} pull requests", numbers.len())).await?;
             }
             match api.all(&format!("/pulls/{number}/reviews"), |r| review(&r, *number, &web)).await {
                 Ok(reviews) => comments.extend(reviews),
@@ -396,7 +402,7 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
     }
 
     if import.with_releases {
-        progress("Releases".into()).await;
+        progress("Releases".into()).await?;
         let uploader = match import.created_by {
             Some(id) => core.user_by_id(id).await.map_err(message)?,
             None => None,
@@ -408,7 +414,7 @@ async fn import(core: &Core, client: &reqwest::Client, repo_id: i64) -> Result<V
             let (Some(uploader), Some(assets)) = (&uploader, v["assets"].as_array()) else { continue };
             for a in assets {
                 let name = text(&a["name"]);
-                progress(format!("Release {}: {name}", r.tag)).await;
+                progress(format!("Release {}: {name}", r.tag)).await?;
                 if let Err(e) = asset(core, &api, &r, uploader, a).await {
                     warnings.push(format!("{} of {} couldn't be downloaded: {e}", name, r.tag));
                 }

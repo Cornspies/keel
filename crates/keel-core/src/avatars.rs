@@ -90,6 +90,10 @@ impl Core {
             .bind(user_id)
             .execute(&self.db)
             .await?;
+        self.remove_avatar_file(user_id).await
+    }
+
+    pub(crate) async fn remove_avatar_file(&self, user_id: i64) -> Result<()> {
         if let Err(e) = tokio::fs::remove_file(self.avatar_path(user_id)).await
             && e.kind() != std::io::ErrorKind::NotFound
         {

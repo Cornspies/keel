@@ -314,7 +314,7 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(())
+        self.remove_avatar_file(org.id).await
     }
 
     /// Whether `user` may create repositories owned by `owner` (themselves

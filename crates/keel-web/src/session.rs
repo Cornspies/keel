@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use keel_core::User;
 
+use crate::error::AppResult;
 use crate::{AppError, AppState};
 
 const COOKIE: &str = "keel_session";
@@ -82,6 +83,17 @@ impl FromRequestParts<AppState> for SignedIn {
             }
         }
     }
+}
+
+/// The signed-in `user` as they are now, after a request took a while (an
+/// upload can take minutes): `Forbidden` if they were signed out meanwhile,
+/// say because the account was disabled.
+pub(crate) async fn still_signed_in(state: &AppState, headers: &HeaderMap, user: &User) -> AppResult<User> {
+    let now = match session_token(state, headers) {
+        Some(token) => state.core.session_user(token).await?,
+        None => None,
+    };
+    now.filter(|now| now.id == user.id).ok_or(AppError::Forbidden)
 }
 
 /// A cookie for the whole site (`__Host-` ones must be), `Secure` behind

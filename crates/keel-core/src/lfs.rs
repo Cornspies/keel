@@ -83,14 +83,19 @@ impl Core {
     /// An object refused here stays unlinked, for `prune_lfs` to remove.
     pub async fn lfs_link_new(&self, repo_id: i64, oid: &str, size: u64) -> Result<()> {
         let mut tx = self.write_tx().await?;
-        let (counted,): (bool,) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM lfs_objects l JOIN repositories r ON r.id = l.repo_id
+        let (exists, counted): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1),
+                    EXISTS (SELECT 1 FROM lfs_objects l JOIN repositories r ON r.id = l.repo_id
                             WHERE r.owner_id = (SELECT owner_id FROM repositories WHERE id = ?1) AND l.oid = ?2)",
         )
         .bind(repo_id)
         .bind(oid)
         .fetch_one(&mut *tx)
         .await?;
+        if !exists {
+            // Deleted while the file was being sent.
+            return Err(crate::Error::NotFound);
+        }
         if !counted {
             self.check_repo_storage_in(&mut tx, repo_id, size).await?;
         }
@@ -206,51 +211,72 @@ impl Core {
             .await?)
     }
 
+    /// Removes the stored files of those of `oids` that no repository uses
+    /// any more, and folders that are empty then. Returns how many files.
+    pub(crate) async fn remove_unused_lfs(&self, oids: Vec<String>) -> Result<usize> {
+        let mut removed = 0;
+        for some in oids.chunks(500) {
+            let unused = self.unused_lfs(some).await?;
+            if unused.is_empty() {
+                continue;
+            }
+            // New files wait meanwhile (see `lfs_store`), so that none is
+            // removed between being moved in and recorded. One that was
+            // before that isn't unused any more.
+            let _pruning = self.lfs_gc.write().await;
+            let unused = self.unused_lfs(&unused).await?;
+            let paths: Vec<PathBuf> = unused.iter().map(|oid| self.lfs_path(oid)).collect();
+            let remove = move || {
+                let mut removed = 0;
+                for path in &paths {
+                    removed += usize::from(std::fs::remove_file(path).is_ok());
+                    remove_empty_folders(path);
+                }
+                removed
+            };
+            removed += tokio::task::spawn_blocking(remove).await.map_err(anyhow::Error::from)?;
+        }
+        Ok(removed)
+    }
+
+    /// Which of `oids` no repository uses.
+    async fn unused_lfs(&self, oids: &[String]) -> Result<Vec<String>> {
+        let unused: Vec<(String,)> = sqlx::query_as(
+            "SELECT value FROM json_each(?1) WHERE NOT EXISTS (SELECT 1 FROM lfs_objects WHERE oid = value)",
+        )
+        .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(unused.into_iter().map(|(oid,)| oid).collect())
+    }
+
     /// Deletes stored objects no repository uses any more, and uploads that
     /// were abandoned. Returns how many files were removed.
     pub async fn prune_lfs(&self) -> Result<usize> {
-        let root = self.config.data_dir.join("lfs");
-        if !root.is_dir() {
-            return Ok(0);
-        }
-        // New files wait (see `lfs_store`) until the unrecorded ones are
-        // removed, so none is removed between being moved in and recorded.
-        let _pruning = self.lfs_gc.write().await;
-        let used: std::collections::HashSet<String> = sqlx::query_as::<_, (String,)>("SELECT DISTINCT oid FROM lfs_objects")
-            .fetch_all(&self.db)
-            .await?
-            .into_iter()
-            .map(|(o,)| o)
-            .collect();
         let tmp = self.lfs_tmp_dir();
-        let removed = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
-            let mut removed = 0;
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    if entry.file_type()?.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    let stale = if path.starts_with(&tmp) {
-                        // Uploads in progress are recent.
-                        entry.metadata()?.modified()?.elapsed().map(|e| e.as_secs() > 86_400).unwrap_or(false)
-                    } else {
-                        !used.contains(&entry.file_name().to_string_lossy().into_owned())
-                    };
-                    if stale {
-                        std::fs::remove_file(&path)?;
-                        removed += 1;
-                    }
-                }
+        let abandoned = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&tmp) else { return 0 };
+            let old = |e: &std::fs::DirEntry| {
+                // Uploads in progress are recent.
+                let modified = e.metadata().and_then(|m| m.modified()).ok();
+                modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 86_400)
+            };
+            entries.flatten().filter(|e| old(e) && std::fs::remove_file(e.path()).is_ok()).count()
+        });
+        let mut removed = abandoned.await.map_err(anyhow::Error::from)?;
+        // One of the 256 folders after the other, without keeping anybody
+        // from storing files until some have to go.
+        for first in 0..=u8::MAX {
+            let folder = self.config.data_dir.join("lfs").join(format!("{first:02x}"));
+            let found = tokio::task::spawn_blocking(move || objects_in(&folder)).await.map_err(anyhow::Error::from)?;
+            let (oids, empty) = found.map_err(anyhow::Error::from)?;
+            removed += self.remove_unused_lfs(oids).await?;
+            if !empty.is_empty() {
+                let _pruning = self.lfs_gc.write().await;
+                let remove = move || empty.iter().for_each(|dir| remove_empty_folders(&dir.join("object")));
+                tokio::task::spawn_blocking(remove).await.map_err(anyhow::Error::from)?;
             }
-            Ok(removed)
-        })
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(anyhow::Error::from)?;
+        }
         Ok(removed)
     }
 
@@ -326,6 +352,40 @@ impl Core {
             .await?;
         let (s,): (String,) = sqlx::query_as("SELECT value FROM site_settings WHERE key = 'token_secret'").fetch_one(db).await?;
         Ok(s)
+    }
+}
+
+/// The objects stored in one of the top folders (`<aa>`), and those of its
+/// folders that are empty.
+fn objects_in(folder: &std::path::Path) -> std::io::Result<(Vec<String>, Vec<PathBuf>)> {
+    let (mut oids, mut empty) = (Vec::new(), Vec::new());
+    let folders = match std::fs::read_dir(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((oids, empty)),
+        folders => folders?,
+    };
+    for entry in folders {
+        let path = entry?.path();
+        let mut entries = match std::fs::read_dir(&path) {
+            // Removed meanwhile, or not a folder.
+            Err(_) => continue,
+            Ok(entries) => entries.peekable(),
+        };
+        if entries.peek().is_none() {
+            empty.push(path);
+            continue;
+        }
+        oids.extend(entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|name| valid_oid(name)));
+    }
+    Ok((oids, empty))
+}
+
+/// Removes the two folders an object at `path` is in, if they're empty. Only
+/// while nobody stores one (see [`Core::lfs_store`]).
+fn remove_empty_folders(path: &std::path::Path) {
+    for folder in path.ancestors().skip(1).take(2) {
+        if std::fs::remove_dir(folder).is_err() {
+            break;
+        }
     }
 }
 
@@ -411,8 +471,82 @@ mod tests {
         assert!(core.lfs_path(&oid).is_file());
         core.delete_repo(&fork).await.unwrap();
         core.delete_repo(&repo).await.unwrap();
-        // Deleting prunes in the background too; either way it's gone.
+        // They're removed in the background; pruning finds what wasn't.
         core.prune_lfs().await.unwrap();
         assert!(!core.lfs_path(&oid).exists());
+    }
+
+    /// Stores an object named `oid` (its content doesn't matter here).
+    async fn store(core: &Core, repo: &Repo, oid: &str) {
+        let tmp = core.lfs_tmp_dir().join(oid);
+        std::fs::create_dir_all(core.lfs_tmp_dir()).unwrap();
+        std::fs::write(&tmp, "x").unwrap();
+        core.lfs_store(repo.id, &tmp, oid, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_removes_only_its_own_objects() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let [one, two] = [core.create_repo(&ada, "one", "", false).await.unwrap(), core.create_repo(&ada, "two", "", false).await.unwrap()];
+        let [own, shared, other] = ["a", "b", "c"].map(|c| c.repeat(64));
+        store(&core, &one, &own).await;
+        for repo in [&one, &two] {
+            store(&core, repo, &shared).await;
+        }
+        store(&core, &two, &other).await;
+        // Left over from before; deleting something else doesn't look for it.
+        let left = "d".repeat(64);
+        std::fs::create_dir_all(core.lfs_path(&left).parent().unwrap()).unwrap();
+        std::fs::write(core.lfs_path(&left), "x").unwrap();
+        let empty = core.config.data_dir.join("lfs/ee/ee");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        core.delete_repo(&one).await.unwrap();
+        for _ in 0..500 {
+            if !core.lfs_path(&own).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!core.config.data_dir.join("lfs/aa").exists(), "with its folders");
+        assert!(core.lfs_path(&shared).is_file() && core.lfs_path(&other).is_file() && core.lfs_path(&left).is_file());
+
+        assert_eq!(core.prune_lfs().await.unwrap(), 1);
+        assert!(!core.config.data_dir.join("lfs/dd").exists() && !core.config.data_dir.join("lfs/ee").exists());
+        assert!(core.lfs_path(&shared).is_file() && core.lfs_path(&other).is_file());
+        assert!(core.lfs_tmp_dir().is_dir());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn storing_and_pruning_at_once() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pruning = tokio::spawn({
+            let (core, done) = (core.clone(), done.clone());
+            async move {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    core.prune_lfs().await.unwrap();
+                }
+            }
+        });
+        // All in the same two folders, which are empty again and again.
+        for i in 0..60 {
+            let oid = format!("{:0>64x}", i);
+            store(&core, &repo, &oid).await;
+            assert!(core.lfs_path(&oid).is_file());
+            if i % 2 == 0 {
+                sqlx::query("DELETE FROM lfs_objects WHERE oid = ?1").bind(&oid).execute(&core.db).await.unwrap();
+                core.remove_unused_lfs(vec![oid.clone()]).await.unwrap();
+                assert!(!core.lfs_path(&oid).exists());
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        pruning.await.unwrap();
+        for i in 0..60 {
+            assert_eq!(core.lfs_path(&format!("{:0>64x}", i)).is_file(), i % 2 == 1, "{i}");
+        }
     }
 }

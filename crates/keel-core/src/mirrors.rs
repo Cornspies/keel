@@ -25,7 +25,7 @@ const PUSH_RETRY_SECS: &[i64] = &[60, 300, 1800, 7200, 21_600];
 const RETRY_SECS: i64 = 3600;
 
 /// Where a mirror fetches from or pushes to, with credentials.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MirrorRemote {
     pub url: String,
     pub username: String,
@@ -383,7 +383,10 @@ impl Core {
             .await?
         {
             Some(row) => row,
-            None => return Ok(()),
+            None => {
+                self.remove_files_if_gone(repo_id).await;
+                return Ok(());
+            }
         };
         let now = now();
         let next = if error.is_some() { now + interval.min(RETRY_SECS) } else { now + interval };
@@ -571,8 +574,13 @@ impl Core {
         Ok(out)
     }
 
-    /// Pushes branches and tags to a push mirror.
-    pub async fn push_to_mirror(&self, repo_id: i64, remote: &MirrorRemote) -> Result<()> {
+    /// Pushes branches and tags to push mirror `id`, if `remote` is still
+    /// where it is: it may have been removed or changed since that was read,
+    /// as finding out what to upload and uploading it takes a while.
+    pub async fn push_to_mirror(&self, id: i64, repo_id: i64, remote: &MirrorRemote) -> Result<()> {
+        if self.push_mirror_remote(id).await?.as_ref() != Some(remote) {
+            return invalid("The mirror was removed or changed meanwhile.");
+        }
         let path = self.config.repo_path(repo_id);
         self.with_remote(remote, move |r| keel_git::mirror_push(&path, r, FETCH_LIMIT)).await
     }
@@ -710,6 +718,14 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // One that's removed (or moved with new credentials) while keel
+        // finds out what to push gets nothing any more.
+        let id = core.push_mirrors(src.id).await.unwrap()[0].id;
+        let remote = core.push_mirror_remote(id).await.unwrap().unwrap();
+        core.delete_push_mirror(src.id, id).await.unwrap();
+        let e = core.push_to_mirror(id, src.id, &remote).await.unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m.contains("was removed or changed")), "{e:?}");
     }
 
     /// Serves the repositories in `root` with `git http-backend` (git's

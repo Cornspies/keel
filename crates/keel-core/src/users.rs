@@ -39,10 +39,8 @@ fn login_failure_key(raw: &str) -> [u8; 32] {
 /// Whose sign-ins count together.
 #[derive(Clone, Copy)]
 enum LoginKey {
-    /// An account, whichever of its name and email signs in: its id, and
-    /// when it was made, since SQLite gives the id of the newest account,
-    /// once deleted, to the next one.
-    Account(i64, i64),
+    /// An account, whichever of its name and email signs in: its id.
+    Account(i64),
     /// A name or email without an account: SHA-256 of it with ASCII letters
     /// lowercased, the only ones SQLite folds when looking it up.
     Unknown([u8; 32]),
@@ -110,8 +108,7 @@ fn make_room<K>(map: &mut HashMap<K, Attempts>, next: &mut usize, cap: usize, no
 /// names when full instead would tell them apart at the first try.
 #[derive(Default)]
 pub(crate) struct LoginFailures {
-    /// By id and creation time; see [`LoginKey::Account`].
-    accounts: HashMap<(i64, i64), Attempts>,
+    accounts: HashMap<i64, Attempts>,
     unknown: HashMap<[u8; 32], Attempts>,
     /// Sizes at which to make room again; see [`make_room`].
     next_accounts: usize,
@@ -132,11 +129,11 @@ enum Turn {
 impl LoginFailures {
     fn attempts(&mut self, key: LoginKey, now: i64) -> &mut Attempts {
         match key {
-            LoginKey::Account(id, made) => {
-                if !self.accounts.contains_key(&(id, made)) {
+            LoginKey::Account(id) => {
+                if !self.accounts.contains_key(&id) {
                     make_room(&mut self.accounts, &mut self.next_accounts, usize::MAX, now);
                 }
-                self.accounts.entry((id, made)).or_default()
+                self.accounts.entry(id).or_default()
             }
             LoginKey::Unknown(name) => {
                 if !self.unknown.contains_key(&name) {
@@ -170,7 +167,7 @@ impl LoginFailures {
     /// password was checked, `None` if it couldn't be.
     fn finish(&mut self, key: LoginKey, right: Option<bool>, now: i64) {
         let a = match key {
-            LoginKey::Account(id, made) => self.accounts.get_mut(&(id, made)),
+            LoginKey::Account(id) => self.accounts.get_mut(&id),
             LoginKey::Unknown(name) => self.unknown.get_mut(&name),
         };
         // Always there: entries are kept while busy.
@@ -194,20 +191,9 @@ impl LoginFailures {
         }
         if a.idle(now) {
             match key {
-                LoginKey::Account(id, made) => self.accounts.remove(&(id, made)),
+                LoginKey::Account(id) => self.accounts.remove(&id),
                 LoginKey::Unknown(name) => self.unknown.remove(&name),
             };
-        }
-    }
-
-    /// Forgets the wrong passwords given for a deleted account. Checks in
-    /// progress keep their tries, and what they find counts for it alone.
-    fn forget_account(&mut self, id: i64, made: i64, now: i64) {
-        if let Some(a) = self.accounts.get_mut(&(id, made)) {
-            a.failed.clear();
-            if a.idle(now) {
-                self.accounts.remove(&(id, made));
-            }
         }
     }
 
@@ -461,7 +447,7 @@ impl Core {
         // locking one spelling out (say with a Kelvin sign for "k", which
         // Unicode lowercases) would tell whether another has an account.
         let key = match &user {
-            Some(u) => LoginKey::Account(u.id, u.created_at),
+            Some(u) => LoginKey::Account(u.id),
             None => LoginKey::Unknown(login_failure_key(&trimmed.to_ascii_lowercase())),
         };
         // Taken before running Argon2id, so parallel guesses can't get past
@@ -484,13 +470,6 @@ impl Core {
         let ok = verify_password(password.to_owned(), hash).await? && user.as_ref().is_some_and(User::has_password);
         attempt.checked(ok);
         Ok(user.filter(|_| ok))
-    }
-
-    /// Forgets the wrong passwords given for `user`, once deleted: SQLite
-    /// gives its id to the next account made, perhaps in the same second.
-    pub(crate) fn forget_login_failures(&self, user: &User) {
-        let mut failures = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
-        failures.forget_account(user.id, user.created_at, now());
     }
 
     pub async fn user_by_name(&self, username: &str) -> Result<Option<User>> {
@@ -802,47 +781,22 @@ mod tests {
     async fn new_accounts_start_without_failures() {
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
-        // SQLite gives a deleted account's id to the next one made, but not
-        // its wrong passwords: neither those counted (even within the same
-        // second)...
+        // Not even with those of the last account that was deleted.
         let bob = core.register("bob", "bob@example.com", "battery staple").await.unwrap();
         for _ in 0..MAX_LOGIN_FAILURES {
             assert!(core.authenticate("bob", "wrong").await.unwrap().is_none());
         }
         core.delete_user(&ada, &bob).await.unwrap();
         let carol = core.register("carol", "carol@example.com", "carols password").await.unwrap();
-        assert_eq!(carol.id, bob.id);
+        assert!(carol.id > bob.id);
         assert!(core.authenticate("carol", "carols password").await.unwrap().is_some());
-        // ...nor those still being checked when it's deleted (made a while
-        // before the next, as accounts that get deleted are).
-        sqlx::query("UPDATE users SET created_at = created_at - 60 WHERE id = ?1")
-            .bind(carol.id)
-            .execute(&core.db)
-            .await
-            .unwrap();
-        let carol = core.user_by_id(carol.id).await.unwrap().unwrap();
-        let hashing = crate::auth::hold_hashing().await;
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..MAX_LOGIN_FAILURES {
-            let c = core.clone();
-            set.spawn(async move { c.authenticate("carol", "wrong").await });
-        }
-        until_in_progress(&core, LoginKey::Account(carol.id, carol.created_at), MAX_LOGIN_FAILURES, 0).await;
-        core.delete_user(&ada, &carol).await.unwrap();
-        drop(hashing);
-        while let Some(res) = set.join_next().await {
-            assert!(res.unwrap().unwrap().is_none());
-        }
-        let dave = core.register("dave", "dave@example.com", "daves password").await.unwrap();
-        assert_eq!(dave.id, carol.id);
-        assert!(core.authenticate("dave", "daves password").await.unwrap().is_some());
     }
 
     /// Sign-ins for `key` being checked, and waiting for those.
     fn in_progress(core: &Core, key: LoginKey) -> (usize, usize) {
         let failures = core.login_failures.lock().unwrap();
         let attempts = match key {
-            LoginKey::Account(id, made) => failures.accounts.get(&(id, made)),
+            LoginKey::Account(id) => failures.accounts.get(&id),
             LoginKey::Unknown(name) => failures.unknown.get(&name),
         };
         attempts.map_or((0, 0), |a| (a.checking, a.done.as_ref().map_or(0, |d| Arc::strong_count(d) - 1)))
@@ -871,7 +825,7 @@ mod tests {
             let c = core.clone();
             set.spawn(async move { c.authenticate("ada", "correct horse").await });
         }
-        until_in_progress(&core, LoginKey::Account(ada.id, ada.created_at), 10, 5).await;
+        until_in_progress(&core, LoginKey::Account(ada.id), 10, 5).await;
         drop(hashing);
         // ...rather than being told the account is locked.
         while let Some(res) = set.join_next().await {
@@ -884,7 +838,7 @@ mod tests {
             let c = core.clone();
             set.spawn(async move { c.authenticate("bob", "wrong").await });
         }
-        until_in_progress(&core, LoginKey::Account(bob.id, bob.created_at), 10, 5).await;
+        until_in_progress(&core, LoginKey::Account(bob.id), 10, 5).await;
         drop(hashing);
         let (mut wrong, mut locked) = (0, 0);
         while let Some(res) = set.join_next().await {
@@ -901,7 +855,7 @@ mod tests {
     async fn unchecked_passwords_give_their_try_back() {
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
-        let key = LoginKey::Account(ada.id, ada.created_at);
+        let key = LoginKey::Account(ada.id);
         // A check that fails isn't a wrong password, whether it got no turn
         // to hash in time or the hash can't be read: retrying through it
         // doesn't lock the account.
@@ -950,7 +904,7 @@ mod tests {
     fn made_up_names_dont_unlock_accounts() {
         let mut failures = LoginFailures::default();
         let now = crate::now();
-        let ada = LoginKey::Account(1, 0);
+        let ada = LoginKey::Account(1);
         for _ in 0..MAX_LOGIN_FAILURES {
             assert!(matches!(failures.take(ada, now), Turn::Go));
             failures.finish(ada, Some(false), now);
@@ -1001,7 +955,7 @@ mod tests {
     #[tokio::test]
     async fn tries_freed_over_time_go_to_those_waiting() {
         let failures = std::sync::Mutex::new(LoginFailures::default());
-        let key = LoginKey::Account(1, 0);
+        let key = LoginKey::Account(1);
         for _ in 0..5 {
             LoginTry::take(&failures, key, Duration::ZERO).await.unwrap().checked(false);
         }

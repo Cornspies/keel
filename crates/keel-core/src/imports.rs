@@ -318,9 +318,13 @@ impl Core {
         Ok(())
     }
 
+    /// Says what the import into `repo_id` is doing. An error if there's no
+    /// such import any more, which must then stop: its repository was
+    /// deleted.
     pub async fn set_import_progress(&self, repo_id: i64, progress: &str) -> Result<()> {
-        sqlx::query("UPDATE imports SET progress = ?2 WHERE repo_id = ?1").bind(repo_id).bind(progress).execute(&self.db).await?;
-        Ok(())
+        let updated =
+            sqlx::query("UPDATE imports SET progress = ?2 WHERE repo_id = ?1").bind(repo_id).bind(progress).execute(&self.db).await?;
+        if updated.rows_affected() == 0 { invalid("The repository was deleted.") } else { Ok(()) }
     }
 
     /// Records how the import ended, forgetting its token.
@@ -337,6 +341,7 @@ impl Core {
         if let Some(e) = error {
             tracing::info!(repo = repo_id, "import failed: {e}");
         }
+        self.remove_files_if_gone(repo_id).await;
         Ok(())
     }
 

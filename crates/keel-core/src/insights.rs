@@ -90,9 +90,14 @@ impl Core {
                 if c.tip == tip {
                     return Ok(Outcome::Unchanged);
                 }
-                if git.is_ancestor(c.tip, tip)? {
+                // If this fails, the commit counted to is gone (history was
+                // rewritten, and git removed what nothing led to any more):
+                // all of them are counted again.
+                if git.is_ancestor(c.tip, tip).unwrap_or(false)
+                    && let Ok(newer) = git.commit_stamps(tip, Some(c.tip))
+                {
                     let mut next = RepoActivity::clone(&c);
-                    next.add(&git.commit_stamps(tip, Some(c.tip))?);
+                    next.add(&newer);
                     next.tip = tip;
                     return Ok(Outcome::Counted(next));
                 }
@@ -193,6 +198,12 @@ mod tests {
         // A rewritten branch is counted again.
         push(&["reset", "-q", "--hard", "HEAD~2"]);
         push(&["push", "-qf", remote.to_str().unwrap(), "main"]);
+        assert_eq!(core.repo_activity(&repo).await.unwrap().unwrap().total(), 2);
+        // Also if git has removed the commits it had before.
+        let mut before = RepoActivity::clone(&core.repo_activity(&repo).await.unwrap().unwrap());
+        before.tip = Oid::from_str(&"1".repeat(40)).unwrap();
+        before.days.clear();
+        core.activity_cache.insert(repo.id, Arc::new(before));
         assert_eq!(core.repo_activity(&repo).await.unwrap().unwrap().total(), 2);
 
         let authors = core.commit_authors(&["ada@example.com", "bob@example.com"]).await.unwrap();

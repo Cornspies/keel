@@ -366,10 +366,12 @@ impl Core {
 
     /// Forgets read notifications older than `days`.
     pub(crate) async fn prune_notifications(&self, days: i64) -> Result<()> {
-        sqlx::query("DELETE FROM notifications WHERE unread = 0 AND updated_at < ?1")
-            .bind(now() - days * 86_400)
-            .execute(&self.db)
-            .await?;
+        self.in_parts(
+            "DELETE FROM notifications
+             WHERE id IN (SELECT id FROM notifications WHERE unread = 0 AND updated_at < ?1 LIMIT ?2)",
+            now() - days * 86_400,
+        )
+        .await?;
         Ok(())
     }
 }

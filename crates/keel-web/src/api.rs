@@ -207,13 +207,19 @@ impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let token = match parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        Self::of(&parts.headers, state).await
+    }
+}
+
+impl Caller {
+    async fn of(headers: &axum::http::HeaderMap, state: &AppState) -> Result<Self, ApiError> {
+        let token = match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
             None => return Ok(Self { user: None, can_write: false, can_manage_keys: false }),
             Some(value) => match value.split_once(' ') {
                 Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token") => {
                     Some(t.trim().to_owned())
                 }
-                Some((scheme, _)) if scheme.eq_ignore_ascii_case("basic") => basic_auth(&parts.headers)
+                Some((scheme, _)) if scheme.eq_ignore_ascii_case("basic") => basic_auth(headers)
                     .map(|(login, secret)| if looks_like_token(&secret) { secret } else { login }),
                 _ => None,
             },
@@ -230,9 +236,7 @@ impl FromRequestParts<AppState> for Caller {
             )),
         }
     }
-}
 
-impl Caller {
     fn user(&self) -> ApiResult<&User> {
         self.user.as_ref().ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Requires authentication"))
     }
@@ -2291,16 +2295,25 @@ async fn upload_asset(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> ApiResult {
-    let user = caller.writer()?;
-    let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
-    need(&caller, &r, access, Access::Write)?;
-    let rel = find_release(&state, &r, access, id).await?;
+    let writable = async |caller: &Caller| -> ApiResult<(Repo, keel_core::Release)> {
+        caller.writer()?;
+        let (r, access) = find_repo(&state, caller, &owner, &name).await?;
+        need(caller, &r, access, Access::Write)?;
+        let rel = find_release(&state, &r, access, id).await?;
+        Ok((r, rel))
+    };
+    let (r, _) = writable(&caller).await?;
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
     let stream = futures_util::StreamExt::map(body.into_data_stream(), |c| c.map_err(|e| e.to_string()));
     let room = state.core.storage_room(r.owner_id).await?;
     let (mut tmp, size) = crate::releases::receive_upload(&state, room, Box::pin(stream))
         .await?
         .map_err(|msg| error(StatusCode::PAYLOAD_TOO_LARGE, msg))?;
+    // Receiving a large file takes a while. Meanwhile the release or the
+    // token may have been deleted, or the user may have lost their access.
+    let caller = Caller::of(&headers, &state).await?;
+    let user = caller.writer()?;
+    let (r, rel) = writable(&caller).await?;
     state.core.check_repo_storage(r.id, size).await?;
     state.core.add_release_asset(&rel, user, &q.name, content_type, tmp.path(), size).await?;
     tmp.persist();

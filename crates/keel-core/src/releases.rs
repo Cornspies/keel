@@ -254,14 +254,17 @@ impl Core {
 
     /// Deletes a release and its files (the tag stays).
     pub async fn delete_release(&self, release: &Release, actor: &User) -> Result<()> {
-        let assets = self.release_assets(release.id).await?;
         if !release.draft {
             self.record(Activity::Release { release: release.clone(), actor: actor.id, action: ReleaseAction::Deleted }).await;
         }
-        sqlx::query("DELETE FROM releases WHERE id = ?1").bind(release.id).execute(&self.db).await?;
-        for a in assets {
-            let _ = tokio::fs::remove_file(self.release_asset_path(a.id)).await;
-        }
+        let mut tx = self.write_tx().await?;
+        let files: Vec<(i64,)> = sqlx::query_as("SELECT id FROM release_assets WHERE release_id = ?1")
+            .bind(release.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM releases WHERE id = ?1").bind(release.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.remove_release_files(files.into_iter().map(|(id,)| id)).await;
         Ok(())
     }
 
@@ -308,10 +311,16 @@ impl Core {
         // Counted and checked in the transaction that adds it, so that
         // concurrent uploads can't go past the limits together.
         let mut tx = self.write_tx().await?;
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM release_assets WHERE release_id = ?1")
-            .bind(release.id)
-            .fetch_one(&mut *tx)
-            .await?;
+        // Not deleted while the file was being sent?
+        let (exists, count): (bool, i64) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM releases WHERE id = ?1), (SELECT COUNT(*) FROM release_assets WHERE release_id = ?1)",
+        )
+        .bind(release.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
         if count >= MAX_ASSETS {
             return invalid(format!("A release can have at most {MAX_ASSETS} files."));
         }
@@ -334,16 +343,16 @@ impl Core {
             }
             r => r?,
         };
-        tx.commit().await?;
+        // Moved in before the row is there for others, so that there's never
+        // one without its file. If this stops in between (keel does, say),
+        // the id is given out again, and the next file takes this one's
+        // place.
         let path = self.release_asset_path(id);
-        let moved = async {
-            tokio::fs::create_dir_all(path.parent().expect("has a parent")).await?;
-            tokio::fs::rename(tmp, &path).await
-        }
-        .await;
-        if let Err(e) = moved {
-            sqlx::query("DELETE FROM release_assets WHERE id = ?1").bind(id).execute(&self.db).await?;
-            return Err(anyhow::Error::from(e).into());
+        tokio::fs::create_dir_all(path.parent().expect("has a parent")).await.map_err(anyhow::Error::from)?;
+        tokio::fs::rename(tmp, &path).await.map_err(anyhow::Error::from)?;
+        if let Err(e) = tx.commit().await {
+            let _ = tokio::fs::rename(&path, tmp).await;
+            return Err(e.into());
         }
         self.release_asset(release.id, name).await?.ok_or(Error::NotFound)
     }
@@ -367,8 +376,19 @@ impl Core {
         if deleted.rows_affected() != 1 {
             return Err(Error::NotFound);
         }
-        let _ = tokio::fs::remove_file(self.release_asset_path(asset_id)).await;
+        self.remove_release_files([asset_id]).await;
         Ok(())
+    }
+
+    /// Removes the files of deleted release assets.
+    pub(crate) async fn remove_release_files(&self, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            if let Err(e) = tokio::fs::remove_file(self.release_asset_path(id)).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(asset = id, "removing the file of a deleted release asset: {e}");
+            }
+        }
     }
 
     pub async fn count_download(&self, asset_id: i64) -> Result<()> {
@@ -379,37 +399,35 @@ impl Core {
         Ok(())
     }
 
-    /// Deletes files of releases that are gone (e.g. with their
-    /// repository).
+    /// Removes the files of release assets that are gone and weren't removed
+    /// with them (keel stopped at that moment, say), and uploads that were
+    /// abandoned. Returns how many there were.
     pub async fn prune_release_assets(&self) -> Result<usize> {
         let dir = self.config.data_dir.join("releases");
-        if !dir.is_dir() {
-            return Ok(0);
-        }
-        let ids: std::collections::HashSet<i64> = sqlx::query_as::<_, (i64,)>("SELECT id FROM release_assets")
-            .fetch_all(&self.db)
-            .await?
-            .into_iter()
-            .map(|(i,)| i)
-            .collect();
-        let mut removed = 0;
-        for entry in std::fs::read_dir(&dir).map_err(anyhow::Error::from)? {
-            let entry = entry.map_err(anyhow::Error::from)?;
-            let keep = entry.file_name().to_str().and_then(|n| n.parse().ok()).is_some_and(|id: i64| ids.contains(&id));
-            if !keep {
-                // Uploads in progress are named differently and are recent.
-                let old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|e| e.as_secs() > 86_400);
-                if entry.file_name().to_string_lossy().parse::<i64>().is_ok() || old {
-                    let _ = std::fs::remove_file(entry.path());
+        let listed = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<i64>, usize)> {
+            let (mut ids, mut removed) = (Vec::new(), 0);
+            let entries = match std::fs::read_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((ids, removed)),
+                entries => entries?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                if let Ok(id) = entry.file_name().to_string_lossy().parse() {
+                    ids.push(id);
+                    continue;
+                }
+                // Uploads in progress have other names and are recent.
+                let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|age| age.as_secs() > 86_400) && std::fs::remove_file(entry.path()).is_ok() {
                     removed += 1;
                 }
             }
-        }
+            Ok((ids, removed))
+        });
+        let (files, removed) = listed.await.map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
+        let gone = self.deleted_ids(crate::deleted_ids_sql!("release_assets"), &files).await?;
+        let removed = removed + gone.len();
+        self.remove_release_files(gone).await;
         Ok(removed)
     }
 }
@@ -478,9 +496,63 @@ mod tests {
         std::fs::write(&tmp2, "x").unwrap();
         let a2 = core.add_release_asset(&old, &ada, "x.bin", "", &tmp2, 1).await.unwrap();
         core.delete_repo(&repo).await.unwrap();
-        // Deleting prunes in the background too; either way it's gone.
+        // They're removed in the background; pruning finds what wasn't.
         core.prune_release_assets().await.unwrap();
         assert!(!core.release_asset_path(a2.id).exists());
+        std::fs::write(&tmp2, "x").unwrap();
+        assert!(matches!(core.add_release_asset(&old, &ada, "y.bin", "", &tmp2, 1).await, Err(Error::NotFound)), "the release is gone");
+        assert!(tmp2.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uploads_and_pruning_at_once() {
+        let (core, dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let release = async |tag: &str| {
+            let sql = "INSERT INTO releases (repo_id, tag, created_at) VALUES (?1, ?2, 0) RETURNING id";
+            let (id,): (i64,) = sqlx::query_as(sql).bind(repo.id).bind(tag).fetch_one(&core.db).await.unwrap();
+            core.release(repo.id, id).await.unwrap().unwrap()
+        };
+        let [kept, gone] = [release("v1").await, release("v2").await];
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pruning = tokio::spawn({
+            let (core, done) = (core.clone(), done.clone());
+            async move {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    core.prune_release_assets().await.unwrap();
+                }
+            }
+        });
+        // Files are added to one release while the other's are deleted again.
+        let mut deleted = 0;
+        for i in 0..60 {
+            for release in [&kept, &gone] {
+                let tmp = dir.path().join(format!("upload-{i}"));
+                std::fs::write(&tmp, format!("{} {i}", release.tag)).unwrap();
+                let asset = core.add_release_asset(release, &ada, &format!("f{i}"), "", &tmp, 1).await.unwrap();
+                if release.id == gone.id {
+                    core.delete_release_asset(release, asset.id).await.unwrap();
+                    deleted = asset.id;
+                }
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        pruning.await.unwrap();
+        let assets = core.release_assets(kept.id).await.unwrap();
+        assert_eq!(assets.len(), 60);
+        for asset in assets {
+            let content = std::fs::read_to_string(core.release_asset_path(asset.id)).unwrap();
+            assert_eq!(content, format!("v1 {}", asset.name.trim_start_matches('f')));
+        }
+        assert_eq!(std::fs::read_dir(core.config.data_dir.join("releases")).unwrap().count(), 60);
+        // One whose row was deleted when keel stopped goes then; not an
+        // upload, which may be under way.
+        let left = core.release_asset_path(deleted);
+        std::fs::write(&left, "x").unwrap();
+        std::fs::write(left.with_file_name("upload-1"), "x").unwrap();
+        assert_eq!(core.prune_release_assets().await.unwrap(), 1);
+        assert!(!left.exists() && left.with_file_name("upload-1").exists());
     }
 
     #[tokio::test]

@@ -68,7 +68,7 @@ mod wiki;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::SqlitePool;
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 pub use auto_merge::{parse_style, style_name};
@@ -223,6 +223,23 @@ pub struct Core {
     hooks_problem: Option<Arc<str>>,
 }
 
+/// SQL that finds which ids of a JSON array were given out to rows of a table
+/// that are deleted. The table's ids must be given out only once (see
+/// migration 0031).
+macro_rules! deleted_ids_sql {
+    ($table:literal) => {
+        concat!(
+            "SELECT value FROM json_each(?1)
+             WHERE value <= (SELECT seq FROM sqlite_sequence WHERE name = '",
+            $table,
+            "') AND NOT EXISTS (SELECT 1 FROM ",
+            $table,
+            " WHERE id = value)"
+        )
+    };
+}
+pub(crate) use deleted_ids_sql;
+
 /// Makes a data directory from before 0.15 (or one someone loosened)
 /// private again: the directory `0700`, the database files `0600`. SQLite
 /// gives its `-wal` and `-shm` files the database's permissions.
@@ -307,9 +324,12 @@ impl Core {
             .test_before_acquire(false)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_with(options)
+            .connect_with(options.clone())
             .await?;
-        sqlx::migrate!("./migrations").run(&db).await?;
+        // Some rebuild whole tables; slow statements are logged in full.
+        let mut quiet = options.disable_statement_logging().connect().await?;
+        sqlx::migrate!("./migrations").run(&mut quiet).await?;
+        quiet.close().await?;
         tighten_permissions(&config);
         let signing_key = signing::SigningKey::load(&config.data_dir.join(signing::KEY_FILE), true)?;
         // A missing key must not be replaced while secrets need the old one.
@@ -334,12 +354,6 @@ impl Core {
         }
         core.load_settings().await?;
         core.announce_setup_code().await?;
-        core.delete_expired_sessions().await?;
-        core.prune_notifications(180).await?;
-        core.prune_mail().await?;
-        core.prune_lfs().await?;
-        core.prune_release_assets().await?;
-        core.prune_events().await?;
         Ok(core)
     }
 
@@ -396,6 +410,46 @@ impl Core {
         }
     }
 
+    /// Runs `sql`, which changes at most `?2` of the rows that `?1` picks,
+    /// until there are none left. One statement for all of them would keep
+    /// everybody else from writing until it's done, for seconds if there are
+    /// tens of thousands; this lets them in between. Returns how many there
+    /// were.
+    pub(crate) async fn in_parts(&self, sql: &'static str, of: i64) -> Result<u64> {
+        const ROWS: u32 = 1000;
+        let mut changed = 0;
+        loop {
+            let started = std::time::Instant::now();
+            let rows = sqlx::query(sql).bind(of).bind(ROWS).execute(&self.db).await?.rows_affected();
+            changed += rows;
+            if rows < u64::from(ROWS) {
+                return Ok(changed);
+            }
+            // As long as it took: those waiting try only every so often.
+            tokio::time::sleep(started.elapsed().max(Duration::from_millis(5))).await;
+        }
+    }
+
+    /// Which of `ids`, found as names of files, are of rows that were deleted,
+    /// so that the files can go. `sql` is from [`deleted_ids_sql`].
+    pub(crate) async fn deleted_ids(&self, sql: &'static str, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut deleted = Vec::new();
+        for some in ids.chunks(10_000) {
+            // While nobody else writes: what was being added when its file
+            // was found has its row by now. An id that wasn't given out yet
+            // is no deleted one's: whatever left the file stopped before it
+            // was done, or the database is older than the files (restored
+            // from a backup without them, say).
+            let mut tx = self.write_tx().await?;
+            let rows: Vec<(i64,)> = sqlx::query_as(sql)
+                .bind(serde_json::to_string(some).map_err(anyhow::Error::from)?)
+                .fetch_all(&mut *tx)
+                .await?;
+            deleted.extend(rows.into_iter().map(|(id,)| id));
+        }
+        Ok(deleted)
+    }
+
     /// Starts a transaction that writes. It takes the write lock up front
     /// (`BEGIN IMMEDIATE`), waiting for other writers as long as the busy
     /// timeout allows. A plain `BEGIN` reads first and upgrades when it
@@ -428,14 +482,21 @@ impl Core {
         let _ = self.events.send(event);
     }
 
-    /// Periodically prunes expired data and runs `PRAGMA optimize`.
+    /// Removes what expired, is no longer used or was left behind, now and
+    /// every six hours, in the background: with a lot of files it takes a
+    /// while, which starting doesn't wait for.
     pub fn start_maintenance(&self) {
         let core = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
-            interval.tick().await; // initial run already happened in Core::open
+            let mut started = true;
             loop {
+                // The first one comes at once.
                 interval.tick().await;
+                // First, as it can be in the way of pushes.
+                if let Err(e) = core.clean_repos().await {
+                    tracing::warn!("cleaning up repositories: {e}");
+                }
                 if let Err(e) = core.delete_expired_sessions().await {
                     tracing::warn!("pruning expired sessions: {e}");
                 }
@@ -445,20 +506,28 @@ impl Core {
                 if let Err(e) = core.prune_mail().await {
                     tracing::warn!("pruning mail: {e}");
                 }
+                if let Err(e) = core.prune_events().await {
+                    tracing::warn!("pruning events: {e}");
+                }
                 if let Err(e) = core.prune_lfs().await {
                     tracing::warn!("pruning LFS objects: {e}");
                 }
                 if let Err(e) = core.prune_release_assets().await {
                     tracing::warn!("pruning release files: {e}");
                 }
-                if let Err(e) = core.prune_events().await {
-                    tracing::warn!("pruning events: {e}");
-                }
-                if let Err(e) = core.clean_repos().await {
-                    tracing::warn!("cleaning up repositories: {e}");
-                }
                 if let Err(e) = sqlx::query("PRAGMA optimize").execute(&core.db).await {
                     tracing::warn!("PRAGMA optimize: {e}");
+                }
+                if std::mem::take(&mut started) {
+                    // Repositories from before keel kept them in shape after
+                    // pushes, and those nobody pushes to. This can take
+                    // longer than the time until the next round.
+                    let core = core.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = core.tidy_repos().await {
+                            tracing::warn!("tidying repositories: {e}");
+                        }
+                    });
                 }
             }
         });

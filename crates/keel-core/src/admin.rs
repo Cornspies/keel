@@ -243,21 +243,26 @@ impl Core {
         if disabled && self.other_admins_in(&mut *tx, user.id).await? == 0 {
             return invalid("The site needs at least one administrator.");
         }
-        sqlx::query("UPDATE users SET disabled_at = ?2 WHERE id = ?1")
-            .bind(user.id)
-            .bind(disabled.then(now))
-            .execute(&mut *tx)
-            .await?;
         if disabled {
-            sqlx::query("DELETE FROM sessions WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM email_tokens WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM login_challenges WHERE user_id = ?1").bind(user.id).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1")
-                .bind(user.id)
-                .execute(&mut *tx)
-                .await?;
+            Self::lock_out(&mut tx, user.id).await?;
+        } else {
+            sqlx::query("UPDATE users SET disabled_at = NULL WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Disables an account and signs it out everywhere.
+    async fn lock_out(conn: &mut sqlx::SqliteConnection, user_id: i64) -> Result<()> {
+        sqlx::query("UPDATE users SET disabled_at = ?2 WHERE id = ?1").bind(user_id).bind(now()).execute(&mut *conn).await?;
+        for sql in [
+            "DELETE FROM sessions WHERE user_id = ?1",
+            "DELETE FROM email_tokens WHERE user_id = ?1",
+            "DELETE FROM login_challenges WHERE user_id = ?1",
+            "DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
+        }
         Ok(())
     }
 
@@ -271,7 +276,52 @@ impl Core {
         if user.is_org() {
             return invalid("Delete organizations from their settings.");
         }
+        self.may_delete_user(&mut *self.db.acquire().await?, user).await?;
+        // In a task of its own, so that a caller who stops waiting (a request
+        // whose client went away) doesn't leave it half done.
+        let (core, user) = (self.clone(), user.clone());
+        tokio::spawn(async move { core.delete_user_for_good(&user).await }).await.map_err(anyhow::Error::from)?
+    }
+
+    async fn delete_user_for_good(&self, user: &User) -> Result<()> {
+        // Somebody who wrote a lot is taken off it a part at a time first: as
+        // part of deleting their row, nobody else could change anything on
+        // the server meanwhile, for seconds if it's tens of thousands. They
+        // are signed out for good before that.
+        const FEW: i64 = 5000;
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM issues WHERE author_id = ?1 LIMIT ?2))
+                  + (SELECT COUNT(*) FROM (SELECT 1 FROM comments WHERE author_id = ?1 LIMIT ?2))
+                  + (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE actor_id = ?1 LIMIT ?2))
+                  + (SELECT COUNT(*) FROM (SELECT 1 FROM notifications WHERE user_id = ?1 LIMIT ?2))",
+        )
+        .bind(user.id)
+        .bind(FEW)
+        .fetch_one(&self.db)
+        .await?;
+        if rows >= FEW {
+            let mut tx = self.write_tx().await?;
+            Self::lock_out(&mut tx, user.id).await?;
+            tx.commit().await?;
+            for part in [
+                "UPDATE issues SET author_id = NULL WHERE id IN (SELECT id FROM issues WHERE author_id = ?1 LIMIT ?2)",
+                "UPDATE comments SET author_id = NULL WHERE id IN (SELECT id FROM comments WHERE author_id = ?1 LIMIT ?2)",
+                "UPDATE events SET actor_id = NULL WHERE id IN (SELECT id FROM events WHERE actor_id = ?1 LIMIT ?2)",
+                "DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE user_id = ?1 LIMIT ?2)",
+            ] {
+                self.in_parts(part, user.id).await?;
+            }
+        }
         let mut tx = self.write_tx().await?;
+        self.may_delete_user(&mut tx, user).await?;
+        sqlx::query("DELETE FROM users WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.remove_avatar_file(user.id).await
+    }
+
+    /// Errors if `user` has something that has to be dealt with before their
+    /// account can go.
+    async fn may_delete_user(&self, tx: &mut sqlx::SqliteConnection, user: &User) -> Result<()> {
         let (repos, sole_owner): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM repositories WHERE owner_id = ?1),
                     (SELECT COUNT(*) FROM org_members m WHERE m.user_id = ?1 AND m.role = 'owner'
@@ -290,9 +340,6 @@ impl Core {
         if self.other_admins_in(&mut *tx, user.id).await? == 0 {
             return invalid("The site needs at least one administrator.");
         }
-        sqlx::query("DELETE FROM users WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        self.forget_login_failures(user);
         Ok(())
     }
 }
@@ -349,8 +396,45 @@ mod tests {
         let issue = core.create_issue(notes.id, &bob, "Bug", "").await.unwrap();
         assert!(core.delete_user(&ada, &bob).await.is_err(), "the last admin");
         core.set_site_admin(&ada, true).await.unwrap();
+        core.set_avatar(bob.id, b"GIF89a").await.unwrap();
+        let avatar = core.config.data_dir.join(format!("avatars/{}", bob.id));
+        assert!(avatar.exists());
         core.delete_user(&ada, &bob).await.unwrap();
         assert!(core.user_by_name("bob").await.unwrap().is_none());
         assert_eq!(core.issue(issue.repo_id, issue.number).await.unwrap().unwrap().author, None);
+        assert!(!avatar.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_somebody_who_wrote_a_lot() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let session = core.create_session(bob.id).await.unwrap();
+        for sql in [
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             INSERT INTO issues (repo_id, number, author_id, title, created_at, updated_at) SELECT ?1, i, ?2, 'Spam', 0, 0 FROM n",
+            "INSERT INTO comments (issue_id, author_id, body, created_at, updated_at) SELECT id, ?2, '', 0, 0 FROM issues WHERE repo_id = ?1",
+            "INSERT INTO events (repo_id, actor_id, kind, issue_id, created_at) SELECT ?1, ?2, 'issue', id, 0 FROM issues WHERE repo_id = ?1",
+        ] {
+            sqlx::query(sql).bind(repo.id).bind(bob.id).execute(&core.db).await.unwrap();
+        }
+        // Something that keeps the account from being deleted does so before
+        // anything is changed.
+        let kept = core.create_repo(&bob, "kept", "", false).await.unwrap();
+        assert!(core.delete_user(&ada, &bob).await.is_err());
+        assert!(core.session_user(&session).await.unwrap().is_some());
+        core.delete_repo(&kept).await.unwrap();
+        core.delete_user(&ada, &bob).await.unwrap();
+        assert!(core.user_by_id(bob.id).await.unwrap().is_none() && core.session_user(&session).await.unwrap().is_none());
+        let (issues, comments, by_someone): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM issues), (SELECT COUNT(*) FROM comments),
+                    (SELECT COUNT(author_id) FROM issues) + (SELECT COUNT(author_id) FROM comments)",
+        )
+        .fetch_one(&core.db)
+        .await
+        .unwrap();
+        assert_eq!((issues, comments, by_someone), (3000, 3000, 0));
     }
 }

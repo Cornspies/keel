@@ -5,6 +5,7 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::{Multipart, Path, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, FileEdit, FileWrite, Repo, User};
 use keel_git::Oid;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use crate::error::{AppResult, html};
 use crate::render::human_size;
 use crate::repo::{RepoView, encode_path, load, with_git};
-use crate::session::SignedIn;
+use crate::session::{SignedIn, still_signed_in};
 use crate::{AppError, AppState, Page};
 
 /// Bigger files aren't edited in the browser.
@@ -584,9 +585,10 @@ pub async fn upload(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name, rest)): Path<(String, String, String)>,
+    headers: HeaderMap,
     mut form: Multipart,
 ) -> AppResult {
-    let (repo, access) = writer(&state, &user, &owner, &name).await?;
+    let (repo, _) = writer(&state, &user, &owner, &name).await?;
     let s = spot(&state, &repo, &user, rest).await?;
     folder(&state, &repo, &s).await?;
     // Nothing is read before it's this upload's turn.
@@ -597,6 +599,10 @@ pub async fn upload(
         Ok(received) => received?,
         Err(_) => return Err(AppError::BadRequest("The upload took too long; push the files with git instead.".into())),
     };
+    // Meanwhile the repository may have been deleted or given to someone
+    // else, or the user may have lost their access.
+    let user = still_signed_in(&state, &headers, &user).await?;
+    let (repo, access) = writer(&state, &user, &owner, &name).await?;
     let Received { fields, files, mut problem } = received;
     if files.is_empty() && problem.is_none() {
         problem = Some("Choose one or more files to upload.".into());

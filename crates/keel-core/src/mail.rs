@@ -186,10 +186,12 @@ impl Core {
     /// Forgets mail sent or given up on more than a week ago, and expired
     /// email links.
     pub(crate) async fn prune_mail(&self) -> Result<()> {
-        sqlx::query("DELETE FROM mail_outbox WHERE status != 'pending' AND created_at < ?1")
-            .bind(now() - 7 * 86_400)
-            .execute(&self.db)
-            .await?;
+        self.in_parts(
+            "DELETE FROM mail_outbox
+             WHERE id IN (SELECT id FROM mail_outbox WHERE status != 'pending' AND created_at < ?1 LIMIT ?2)",
+            now() - 7 * 86_400,
+        )
+        .await?;
         sqlx::query("DELETE FROM email_tokens WHERE expires_at < ?1").bind(now()).execute(&self.db).await?;
         Ok(())
     }

@@ -128,6 +128,14 @@ async fn batch(client: &reqwest::Client, core: &Core, remote: &MirrorRemote, ope
         .map_err(|_| "the server's batch response isn't valid".to_owned())
 }
 
+const DELETED: &str = "the repository was deleted";
+
+/// Whether the repository was deleted, so that nothing more needs to be
+/// downloaded for it.
+async fn gone(core: &Core, repo_id: i64) -> bool {
+    matches!(core.repo_by_id(repo_id).await, Ok(None))
+}
+
 /// Downloads `wanted` objects into the store for `repo_id`. Returns those
 /// still missing, and the first problem.
 pub async fn download(
@@ -143,6 +151,9 @@ pub async fn download(
         problem.get_or_insert(p);
     };
     for chunk in wanted.chunks(BATCH) {
+        if gone(core, repo_id).await {
+            return (wanted.to_vec(), Some(DELETED.into()));
+        }
         let objects = match batch(client, core, remote, "download", chunk).await {
             Ok(o) => o,
             Err(e) => {
@@ -180,6 +191,9 @@ async fn fetch(core: &Core, client: &reqwest::Client, repo_id: i64, remote: &Mir
     let max = core.config.lfs_max_bytes;
     if size > max {
         return Err(format!("{oid} is larger than this server's limit of {} MiB", max >> 20));
+    }
+    if gone(core, repo_id).await {
+        return Err(DELETED.into());
     }
     core.check_repo_storage(repo_id, size).await.map_err(|e| e.to_string())?;
     let res = request(client, core, reqwest::Method::GET, remote, action)?

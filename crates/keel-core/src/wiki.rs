@@ -387,6 +387,7 @@ impl Core {
                 tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
             }
             core.repack(repo_id, path).await;
+            core.remove_files_if_gone(repo_id).await;
         });
         if changes.is_empty() {
             return;
@@ -598,7 +599,15 @@ mod tests {
         let feed = core.feed(&ada, None, 50).await.unwrap();
         assert!(feed.iter().any(|e| e.kind == "wiki" && e.details()["pages"][0]["action"] == "deleted"));
         core.delete_repo(&repo).await.unwrap();
-        assert!(!core.wiki_path(repo.id).exists());
+        // The maintenance after the last changes may still be under way, and
+        // clean up after itself.
+        for _ in 0..500 {
+            if !core.wiki_path(repo.id).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the wiki is still there");
     }
 
     #[tokio::test]

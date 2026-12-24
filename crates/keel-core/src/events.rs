@@ -124,10 +124,11 @@ impl Core {
     }
 
     pub(crate) async fn prune_events(&self) -> Result<()> {
-        sqlx::query("DELETE FROM events WHERE created_at < ?1")
-            .bind(now() - KEEP_DAYS * 86_400)
-            .execute(&self.db)
-            .await?;
+        self.in_parts(
+            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at < ?1 LIMIT ?2)",
+            now() - KEEP_DAYS * 86_400,
+        )
+        .await?;
         Ok(())
     }
 
