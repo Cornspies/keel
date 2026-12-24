@@ -8,7 +8,7 @@
 <link rel="icon" href="{{ page.icon_url }}" type="image/svg+xml">
 <script src="{{ page.js_url }}" defer></script>
 </head>
-<body class="{% block body_class %}{% endblock %}">
+<body data-viewer="{% if let Some(user) = page.viewer %}{{ user.username }}{% endif %}" class="{% block body_class %}{% endblock %}">
 <header class="topbar">
   <div class="wrap topbar-inner">
     <a class="brand" href="/">{{ page.site_name }}</a>

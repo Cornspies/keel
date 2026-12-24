@@ -424,6 +424,8 @@ struct UserPage {
 const POPULAR: usize = 6;
 
 const STARRED_PAGE: i64 = 30;
+/// Repositories on each page of a profile's Repositories tab.
+const REPOS_PAGE: usize = 30;
 
 #[derive(Deserialize)]
 pub struct ProfileQuery {
@@ -436,6 +438,13 @@ pub struct ProfileQuery {
     kind: Option<String>,
     /// … in this order (`updated`, `name`, `stars`).
     sort: Option<String>,
+}
+
+impl ProfileQuery {
+    /// From 1.
+    pub(crate) fn page_no(&self) -> i64 {
+        self.page.unwrap_or(1).clamp(1, 100_000)
+    }
 }
 
 /// The search above a profile's repositories.
@@ -491,6 +500,36 @@ impl RepoFilter {
             _ => repos.sort_by_key(|r| std::cmp::Reverse(r.updated_at)),
         }
     }
+
+    /// The cards on page `page_no` of those of `owner`'s `repos` that fit,
+    /// and the addresses of the page before it and the one after it.
+    pub(crate) async fn page(
+        &self,
+        state: &AppState,
+        owner: &str,
+        mut repos: Vec<Repo>,
+        page_no: i64,
+    ) -> AppResult<(Vec<RepoCard>, Option<String>, Option<String>)> {
+        self.apply(&mut repos);
+        let start = (page_no as usize - 1) * REPOS_PAGE;
+        let more = repos.len() > start + REPOS_PAGE;
+        let shown: Vec<Repo> = repos.into_iter().skip(start).take(REPOS_PAGE).collect();
+        let url = |n: i64| {
+            let mut query = form_urlencoded::Serializer::new(String::new());
+            query.append_pair("tab", "repositories");
+            for (name, value, usual) in [("q", self.q.as_str(), ""), ("type", self.kind, "all"), ("sort", self.sort, "updated")] {
+                if value != usual {
+                    query.append_pair(name, value);
+                }
+            }
+            format!("/{owner}?{}", query.append_pair("page", &n.to_string()).finish())
+        };
+        Ok((
+            crate::profile::cards_with_languages(state, &shown, crate::orgs::LANGUAGE_SAMPLE).await?,
+            (page_no > 1).then(|| url(page_no - 1)),
+            more.then(|| url(page_no + 1)),
+        ))
+    }
 }
 
 pub async fn user(
@@ -506,14 +545,14 @@ pub async fn user(
     if user.is_org() {
         return crate::orgs::profile(&state, viewer, user, &q).await;
     }
-    let mut repos = state.core.repos_of(user.id, viewer.as_ref()).await?;
+    let repos = state.core.repos_of(user.id, viewer.as_ref()).await?;
     let orgs = state.core.orgs_of(user.id).await?.into_iter().map(|(o, _)| o.username).collect();
     let tab = match q.tab.as_deref() {
         Some("repositories") => "repositories",
         Some("stars") => "stars",
         _ => "overview",
     };
-    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let page_no = q.page_no();
     let profile = state.core.profile(user.id).await?;
     let mut page = UserPage {
         website_label: crate::orgs::website_label(&profile.website),
@@ -540,8 +579,7 @@ pub async fn user(
     };
     match tab {
         "repositories" => {
-            page.filter.apply(&mut repos);
-            page.repos = crate::profile::cards_with_languages(&state, &repos, crate::orgs::LANGUAGE_SAMPLE).await?;
+            (page.repos, page.newer_url, page.older_url) = page.filter.page(&state, &user.username, repos, page_no).await?;
         }
         "stars" => {
             let mut starred = state.core.starred_repos(user.id, viewer.as_ref(), page_no.saturating_sub(1).saturating_mul(STARRED_PAGE), STARRED_PAGE + 1).await?;
@@ -617,5 +655,45 @@ mod tests {
         assert_eq!(names(query("", "forks", "")), ["Engine-fork"]);
         let odd = RepoFilter::from_query(&query(" ", "nonsense", "nonsense"));
         assert!(!odd.narrowed() && odd.kind == "all" && odd.sort == "updated");
+    }
+
+    /// Profiles and organizations show their repositories in pages, which
+    /// keep the search.
+    #[tokio::test]
+    async fn repositories_in_pages() {
+        let site = crate::tests::Site::start("repopages", |_| ()).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        for owner in [&ada, &org] {
+            for i in 0..=REPOS_PAGE {
+                core.create_repo(owner, &format!("tool-{i:02}"), "", false).await.unwrap();
+            }
+            core.create_repo(owner, "a-tool", "", true).await.unwrap();
+            core.create_repo(owner, "other", "", false).await.unwrap();
+        }
+        let mut browser = site.browser();
+        for owner in ["ada", "acme"] {
+            let shown = |text: &str| {
+                let start = format!(r#"href="/{owner}/"#);
+                let mut names: Vec<String> = text.split(&start).skip(1).map(|p| p.split('"').next().unwrap().to_owned()).collect();
+                names.retain(|n| n.contains("tool") && !n.contains('/'));
+                names
+            };
+            let all: Vec<String> = (0..=REPOS_PAGE).map(|i| format!("tool-{i:02}")).collect();
+            let first = browser.get(&format!("/{owner}?tab=repositories&q=tool&type=sources&sort=name")).await;
+            let link = |n| format!(r#"href="/{owner}?tab=repositories&#38;q=tool&#38;type=sources&#38;sort=name&#38;page={n}""#);
+            first.has(&[&link(2), "Next →", r#"Repositories <span class="count">32</span>"#]);
+            assert!(!first.text.contains("← Previous"));
+            assert_eq!(shown(&first.text), all[..REPOS_PAGE]);
+            let second = browser.get(&format!("/{owner}?tab=repositories&q=tool&type=sources&sort=name&page=2")).await;
+            second.has(&[&link(1), "← Previous"]);
+            assert!(!second.text.contains("Next →"));
+            assert_eq!(shown(&second.text), all[REPOS_PAGE..]);
+            // What's usual isn't in the links, and a page is no search.
+            browser.get(&format!("/{owner}?tab=repositories")).await.has(&[&format!(r#"href="/{owner}?tab=repositories&#38;page=2""#)]);
+            let few = browser.get(&format!("/{owner}?tab=repositories&q=other")).await;
+            assert!(!few.text.contains("Next →") && !few.text.contains("← Previous"));
+        }
     }
 }

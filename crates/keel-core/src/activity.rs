@@ -4,13 +4,16 @@
 //! Webhook payloads follow the shape of GitHub's for the same events (a
 //! subset of the fields), so receivers written for GitHub mostly work.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use serde_json::{Value, json};
 
 use keel_git::{GitRepo, Oid, RefChange, Refs};
 
 use crate::events::EventTarget;
 use crate::releases::{Release, ReleaseAction};
-use crate::{Comment, CommitStatus, Core, Issue, Label, Milestone, PullRequest, Repo, Result, User, pull_ref};
+use crate::{Access, Comment, CommitStatus, Core, Issue, Label, Milestone, PullRequest, Repo, Result, User, pull_ref};
 
 /// Commits listed in a push payload.
 const PUSH_COMMITS: usize = 20;
@@ -446,15 +449,6 @@ impl Core {
         format!("{}/{}/{}/{kind}/{}", self.config.base_url, repo.owner, repo.name, issue.number)
     }
 
-    async fn labels_and_assignees(&self, issue: &Issue) -> Result<(Value, Value)> {
-        let labels = self.labels_of(&[issue.id]).await?.remove(&issue.id).unwrap_or_default();
-        let assignees = self.assignees_of(&[issue.id]).await?.remove(&issue.id).unwrap_or_default();
-        Ok((
-            labels.iter().map(label_json).collect(),
-            assignees.iter().map(|a| self.login_json(Some(a))).collect(),
-        ))
-    }
-
     pub fn status_json(&self, repo: &Repo, s: &CommitStatus) -> Value {
         json!({
             "id": s.id,
@@ -523,51 +517,72 @@ impl Core {
     }
 
     pub async fn issue_json(&self, repo: &Repo, issue: &Issue) -> Result<Value> {
-        let (labels, assignees) = self.labels_and_assignees(issue).await?;
-        let milestone = self.issue_milestone(issue).await?;
-        let mut v = json!({
-            "id": issue.id,
-            "number": issue.number,
-            "title": issue.title,
-            "body": issue.body,
-            "state": if issue.is_open() { "open" } else { "closed" },
-            "html_url": self.issue_url(repo, issue),
-            "user": self.login_json(issue.author.as_deref()),
-            "labels": labels,
-            "assignees": assignees,
-            "milestone": milestone.as_ref().map_or(Value::Null, |m| self.milestone_json(m)),
-            "comments": issue.comment_count,
-            "created_at": time(issue.created_at),
-            "updated_at": time(issue.updated_at),
-            "closed_at": issue.closed_at.map_or(Value::Null, time),
-            "reactions": self.reactions_json(issue.id, None).await?,
-        });
-        if issue.is_pull {
-            v["pull_request"] = json!({ "html_url": self.issue_url(repo, issue) });
-        }
-        Ok(v)
+        Ok(self.issues_json(&[(repo, issue)]).await?.remove(0))
     }
 
-    pub async fn pull_json(&self, repo: &Repo, issue: &Issue, viewer: Option<&crate::User>) -> Result<Value> {
-        let Some(pull) = self.pull(issue.id).await? else {
-            return self.issue_json(repo, issue).await;
-        };
-        let mut v = self.issue_json(repo, issue).await?;
-        let (base_ref, number) = (pull.base_ref.clone(), issue.number);
-        let (base_sha, head_sha) = self
-            .git(repo.id, move |g| Ok((g.branch_tip(&base_ref), g.ref_tip(&pull_ref(number)))))
+    /// Several issues, each with the repository it's in: what belongs to
+    /// them is loaded for all at once.
+    pub async fn issues_json(&self, issues: &[(&Repo, &Issue)]) -> Result<Vec<Value>> {
+        let ids: Vec<i64> = issues.iter().map(|(_, issue)| issue.id).collect();
+        let labels = self.labels_of(&ids).await?;
+        let assignees = self.assignees_of(&ids).await?;
+        let milestones = self.milestones_of(&ids).await?;
+        let mut reactions = self.issue_reactions_json(&ids).await?;
+        let json = issues.iter().map(|(repo, issue)| {
+            let labels: Value = labels.get(&issue.id).into_iter().flatten().map(label_json).collect();
+            let assignees: Value = assignees.get(&issue.id).into_iter().flatten().map(|a| self.login_json(Some(a))).collect();
+            let mut v = json!({
+                "id": issue.id,
+                "number": issue.number,
+                "title": issue.title,
+                "body": issue.body,
+                "state": if issue.is_open() { "open" } else { "closed" },
+                "html_url": self.issue_url(repo, issue),
+                "user": self.login_json(issue.author.as_deref()),
+                "labels": labels,
+                "assignees": assignees,
+                "milestone": milestones.get(&issue.id).map_or(Value::Null, |m| self.milestone_json(m)),
+                "comments": issue.comment_count,
+                "created_at": time(issue.created_at),
+                "updated_at": time(issue.updated_at),
+                "closed_at": issue.closed_at.map_or(Value::Null, time),
+                "reactions": reactions.remove(&issue.id),
+            });
+            if issue.is_pull {
+                v["pull_request"] = json!({ "html_url": self.issue_url(repo, issue) });
+            }
+            v
+        });
+        Ok(json.collect())
+    }
+
+    pub async fn pull_json(&self, repo: &Repo, issue: &Issue, viewer: Option<&User>) -> Result<Value> {
+        Ok(self.pulls_json(repo, &[issue], viewer).await?.remove(0))
+    }
+
+    /// Several pull requests of `repo`, as `viewer` may see them, loaded
+    /// like [`issues_json`](Self::issues_json).
+    pub async fn pulls_json(&self, repo: &Repo, issues: &[&Issue], viewer: Option<&User>) -> Result<Vec<Value>> {
+        let ids: Vec<i64> = issues.iter().map(|issue| issue.id).collect();
+        let mut json = self.issues_json(&issues.iter().map(|issue| (repo, *issue)).collect::<Vec<_>>()).await?;
+        let mut pulls = self.pulls_of(&ids).await?;
+        let mut reviewers = self.review_requests_of(&ids).await?;
+        let refs: Vec<(i64, i64, String)> =
+            issues.iter().filter_map(|issue| Some((issue.id, issue.number, pulls.get(&issue.id)?.base_ref.clone()))).collect();
+        let tips: HashMap<i64, (Option<Oid>, Option<Oid>)> = self
+            .git(repo.id, move |g| Ok(refs.iter().map(|(id, number, base)| (*id, (g.branch_tip(base), g.ref_tip(&pull_ref(*number))))).collect()))
             .await?;
-        let head_repo = match pull.head_repo_id {
-            Some(id) if id == repo.id => Some(repo.clone()),
-            // A private head's identity stays out of PR payloads unless the
-            // viewer can read that head repository.
-            Some(id) => match self.repo_by_id(id).await? {
-                Some(h) if !h.is_private => Some(h),
-                Some(h) if self.access(&h, viewer).await? != crate::Access::None => Some(h),
-                _ => None,
-            },
-            None => None,
-        };
+        // The repositories they come from, where the viewer may know them.
+        let mut heads = HashMap::from([(repo.id, Some(repo.clone()))]);
+        for id in pulls.values().filter_map(|pull| pull.head_repo_id) {
+            if let Entry::Vacant(head) = heads.entry(id) {
+                let found = self.repo_by_id(id).await?;
+                head.insert(match found {
+                    Some(h) if h.is_private && self.access(&h, viewer).await? == Access::None => None,
+                    found => found,
+                });
+            }
+        }
         let side = |r: Option<&Repo>, branch: &str, sha: Option<Oid>, label: String| {
             json!({
                 "label": label,
@@ -576,30 +591,34 @@ impl Core {
                 "repo": r.map(|r| self.repo_json(r)),
             })
         };
-        let PullRequest { merge_commit, merged_at, merged_by, .. } = &pull;
-        v["merged"] = json!(issue.state == "merged");
-        v["merged_at"] = merged_at.map_or(Value::Null, time);
-        v["merged_by"] = merged_by.as_deref().map_or(Value::Null, |m| self.login_json(Some(m)));
-        v["merge_commit_sha"] = json!(merge_commit);
-        v["draft"] = json!(pull.is_draft);
-        v["auto_merge"] = match &pull.auto_merge_by {
-            Some(by) => json!({
-                "enabled_by": self.login_json(Some(by)),
-                "merge_method": pull.auto_merge_style,
-            }),
-            None => Value::Null,
-        };
-        let head_label = if pull.head_repo_id == Some(repo.id) || head_repo.is_some() {
-            pull.head_label(issue)
-        } else {
-            format!("unknown:{}", pull.head_ref)
-        };
-        v["head"] = side(head_repo.as_ref(), &pull.head_ref, head_sha, head_label);
-        let reviewers = self.review_requests(issue.id).await?;
-        v["requested_reviewers"] = reviewers.iter().map(|(_, name)| self.login_json(Some(name))).collect();
-        v["base"] = side(Some(repo), &pull.base_ref, base_sha, format!("{}:{}", repo.owner, pull.base_ref));
-        v.as_object_mut().map(|o| o.remove("pull_request"));
-        Ok(v)
+        for (issue, v) in issues.iter().zip(&mut json) {
+            let Some(pull) = pulls.remove(&issue.id) else { continue };
+            let (base_sha, head_sha) = tips.get(&issue.id).copied().unwrap_or_default();
+            let head_repo = pull.head_repo_id.and_then(|id| heads.get(&id)?.as_ref());
+            let PullRequest { merge_commit, merged_at, merged_by, .. } = &pull;
+            v["merged"] = json!(issue.state == "merged");
+            v["merged_at"] = merged_at.map_or(Value::Null, time);
+            v["merged_by"] = merged_by.as_deref().map_or(Value::Null, |m| self.login_json(Some(m)));
+            v["merge_commit_sha"] = json!(merge_commit);
+            v["draft"] = json!(pull.is_draft);
+            v["auto_merge"] = match &pull.auto_merge_by {
+                Some(by) => json!({
+                    "enabled_by": self.login_json(Some(by)),
+                    "merge_method": pull.auto_merge_style,
+                }),
+                None => Value::Null,
+            };
+            // A private head's identity stays out of it.
+            let head_label = match head_repo {
+                Some(_) => pull.head_label(issue),
+                None => format!("unknown:{}", pull.head_ref),
+            };
+            v["head"] = side(head_repo, &pull.head_ref, head_sha, head_label);
+            v["requested_reviewers"] = reviewers.remove(&issue.id).iter().flatten().map(|name| self.login_json(Some(name))).collect();
+            v["base"] = side(Some(repo), &pull.base_ref, base_sha, format!("{}:{}", repo.owner, pull.base_ref));
+            v.as_object_mut().map(|o| o.remove("pull_request"));
+        }
+        Ok(json)
     }
 
     pub fn comment_json(&self, repo: &Repo, issue: &Issue, c: &Comment) -> Value {
@@ -757,5 +776,39 @@ mod tests {
         assert_eq!(many.len(), few.len() + PUSH_EVENTS_OF_MORE + 1);
         assert_eq!((many[0].kind.as_str(), &many[0].ref_name, many[0].details()["refs"].as_i64()), ("refs", &None, Some(250)));
         assert_eq!(sent().await.len(), PUSH_EVENTS + PUSH_DELIVERIES);
+    }
+
+    /// Lists load what belongs to their entries for all at once: each gets
+    /// its own.
+    #[tokio::test]
+    async fn issues_at_once() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let (one, two) = (core.create_repo(&ada, "one", "", false).await.unwrap(), core.create_repo(&ada, "two", "", false).await.unwrap());
+        let first = core.create_issue(one.id, &bob, "First", "").await.unwrap();
+        let second = core.create_issue(one.id, &bob, "Second", "").await.unwrap();
+        let other = core.create_issue(two.id, &bob, "Other", "").await.unwrap();
+        let labels = core.label_ids(one.id, &["bug".into(), "question".into()]).await.unwrap();
+        core.set_issue_labels(&first, &ada, &labels).await.unwrap();
+        core.set_assignees(&one, &second, &ada, &[ada.id]).await.unwrap();
+        for (repo, issue, title) in [(&one, &first, "v1"), (&two, &other, "v2")] {
+            let id = core.save_milestone(repo.id, None, title, "", None).await.unwrap();
+            core.set_issue_milestone(issue, &ada, Some(id)).await.unwrap();
+        }
+        core.add_reaction(&second, None, &ada, "heart").await.unwrap();
+        let comment = core.add_comment(&first, &ada, "Thanks").await.unwrap();
+        core.add_reaction(&first, Some(comment), &ada, "rocket").await.unwrap();
+
+        let all = core.issues_json(&[(&one, &second), (&two, &other), (&one, &first)]).await.unwrap();
+        let brief = |v: &Value| {
+            let names = |field: &str, name: &str| v[field].as_array().unwrap().iter().map(|x| x[name].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ");
+            let (milestone, hearts) = (v["milestone"]["title"].as_str().unwrap_or("none"), v["reactions"]["total_count"].as_i64().unwrap());
+            format!("{} | {} | {} | {milestone} | {hearts}", v["title"].as_str().unwrap(), names("labels", "name"), names("assignees", "login"))
+        };
+        assert_eq!(all.iter().map(brief).collect::<Vec<_>>(), ["Second |  | ada | none | 1", "Other |  |  | v2 | 0", "First | bug question |  | v1 | 0"]);
+        assert!(all[1]["html_url"].as_str().unwrap().ends_with("/ada/two/issues/1"));
+        assert_eq!(core.issue_json(&one, &second).await.unwrap(), all[0]);
+        assert!(core.issues_json(&[]).await.unwrap().is_empty());
     }
 }

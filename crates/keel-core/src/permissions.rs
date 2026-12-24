@@ -77,6 +77,29 @@ impl OrgRole {
     }
 }
 
+/// Somebody in an organization, as its page shows them.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Person {
+    pub id: i64,
+    pub username: String,
+    pub full_name: String,
+    pub is_owner: bool,
+}
+
+/// A member with their role, or an organization with somebody's in it.
+#[derive(sqlx::FromRow)]
+struct Membership {
+    role: String,
+    #[sqlx(flatten)]
+    user: User,
+}
+
+impl Membership {
+    fn all(rows: Vec<Self>) -> Vec<(User, OrgRole)> {
+        rows.into_iter().filter_map(|m| Some((m.user, OrgRole::parse(&m.role)?))).collect()
+    }
+}
+
 impl Core {
     /// What `viewer` may do in `repo`. Archived repositories are read-only
     /// for everyone.
@@ -212,34 +235,51 @@ impl Core {
     }
 
     pub async fn org_members(&self, org_id: i64) -> Result<Vec<(User, OrgRole)>> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT role, user_id FROM org_members WHERE org_id = ?1")
-                .bind(org_id)
-                .fetch_all(&self.db)
-                .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (role, user_id) in rows {
-            if let (Some(user), Some(role)) = (self.user_by_id(user_id).await?, OrgRole::parse(&role)) {
-                out.push((user, role));
-            }
-        }
+        let rows: Vec<Membership> = sqlx::query_as(concat!(
+            "SELECT m.role, ",
+            user_columns!(u),
+            " FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ?1"
+        ))
+        .bind(org_id)
+        .fetch_all(&self.db)
+        .await?;
+        let mut out = Membership::all(rows);
         out.sort_by_key(|(u, r)| (*r != OrgRole::Owner, u.username.to_lowercase()));
         Ok(out)
     }
 
+    /// The people of an organization for its page, owners first, then by
+    /// name: `limit` of them from `offset` on.
+    pub async fn org_people(&self, org_id: i64, offset: i64, limit: i64) -> Result<Vec<Person>> {
+        Ok(sqlx::query_as(
+            "SELECT u.id, u.username, u.full_name, m.role = 'owner' AS is_owner
+             FROM org_members m JOIN users u ON u.id = m.user_id
+             WHERE m.org_id = ?1 ORDER BY is_owner DESC, u.username COLLATE NOCASE LIMIT ?2 OFFSET ?3",
+        )
+        .bind(org_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    pub async fn org_people_count(&self, org_id: i64) -> Result<i64> {
+        let (n,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM org_members WHERE org_id = ?1").bind(org_id).fetch_one(&self.db).await?;
+        Ok(n)
+    }
+
     /// Organizations `user_id` belongs to.
     pub async fn orgs_of(&self, user_id: i64) -> Result<Vec<(User, OrgRole)>> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT role, org_id FROM org_members WHERE user_id = ?1")
-                .bind(user_id)
-                .fetch_all(&self.db)
-                .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (role, org_id) in rows {
-            if let (Some(org), Some(role)) = (self.user_by_id(org_id).await?, OrgRole::parse(&role)) {
-                out.push((org, role));
-            }
-        }
+        let rows: Vec<Membership> = sqlx::query_as(concat!(
+            "SELECT m.role, ",
+            user_columns!(u),
+            " FROM org_members m JOIN users u ON u.id = m.org_id WHERE m.user_id = ?1"
+        ))
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await?;
+        let mut out = Membership::all(rows);
         out.sort_by_key(|(o, _)| o.username.to_lowercase());
         Ok(out)
     }
@@ -385,7 +425,11 @@ mod tests {
         assert_eq!(core.repos_of(ada.id, Some(&bob)).await.unwrap().len(), 2);
         assert_eq!(core.repos_of(ada.id, Some(&eve)).await.unwrap().len(), 1);
         assert_eq!(core.repos_for(&bob, 10).await.unwrap().len(), 1);
+        for (viewer, n) in [(None, 1), (Some(&eve), 1), (Some(&bob), 2), (Some(&ada), 2), (Some(&root), 2)] {
+            assert_eq!(core.repo_count_of(ada.id, viewer).await.unwrap(), n);
+        }
         core.remove_collaborator(secret.id, bob.id).await.unwrap();
+        assert_eq!(core.repo_count_of(ada.id, Some(&bob)).await.unwrap(), 1);
         assert_eq!(a(&secret, Some(&bob)).await, Access::None);
 
         // Organizations.
@@ -410,6 +454,14 @@ mod tests {
         core.set_org_member(&org, "bob", OrgRole::Owner).await.unwrap();
         core.set_org_member(&org, "ada", OrgRole::Member).await.unwrap();
         assert_eq!(core.org_members(org.id).await.unwrap()[0].0.username, "bob");
+        let people = async |offset, limit| {
+            let people = core.org_people(org.id, offset, limit).await.unwrap();
+            people.into_iter().map(|p| (p.username, p.is_owner)).collect::<Vec<_>>()
+        };
+        assert_eq!(people(0, 10).await, [("bob".into(), true), ("ada".into(), false)], "owners first");
+        assert_eq!((people(0, 1).await, people(1, 1).await), (vec![("bob".into(), true)], vec![("ada".into(), false)]));
+        assert_eq!((people(2, 1).await.len(), core.org_people_count(org.id).await.unwrap()), (0, 2));
+        assert_eq!(core.org_people(org.id, 0, 1).await.unwrap()[0].id, bob.id);
         // One whose account is disabled doesn't count.
         core.set_org_member(&org, "eve", OrgRole::Owner).await.unwrap();
         core.set_disabled(&root, &eve, true).await.unwrap();

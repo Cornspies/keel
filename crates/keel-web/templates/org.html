@@ -68,4 +68,10 @@
   {% endfor %}
 </ul>
 {% endif %}
+{% if newer_url.is_some() || older_url.is_some() %}
+<div class="pager">
+  {% if let Some(u) = newer_url %}<a class="btn" href="{{ u }}">← Previous</a>{% endif %}
+  {% if let Some(u) = older_url %}<a class="btn" href="{{ u }}">Next →</a>{% endif %}
+</div>
+{% endif %}
 {% endblock %}

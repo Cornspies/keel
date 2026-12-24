@@ -76,6 +76,13 @@ use std::time::Duration;
 use sqlx::{ConnectOptions, Connection, SqlitePool};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+/// Has SQLite note how large the tables and their indexes are, where it
+/// hasn't yet or they've grown a lot, to choose between ways to answer a
+/// query: a sample of each, so also for the largest it's quick. (All tables,
+/// `0x10000`, and not only those that this connection used; `0x10` is for
+/// the sample.) Connections learn it when they open.
+const MEASURE_TABLES: &str = "PRAGMA optimize = 0x10012";
+
 pub use auto_merge::{parse_style, style_name};
 pub use backup::{BackupReport, backup};
 pub use activity::{Activity, IssueAction, label_json, time as json_time};
@@ -96,7 +103,7 @@ pub use notifications::{Notification, Subscription, mentions};
 pub use milestones::{Milestone, parse_due_date};
 pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror, SYNCED_BUT};
 pub use quotas::{Reservation, file_bytes};
-pub use permissions::{Access, OrgRole};
+pub use permissions::{Access, OrgRole, Person};
 pub use protection::{BranchRule, MergeCheck, rule_for};
 pub use pushes::{PushRoom, Pusher, Receiving, TokenId, own_program, run_hook};
 pub use fork_commits::{Behind, PullTips};
@@ -220,6 +227,7 @@ pub struct Core {
     pull_sync: Arc<per_id::PerId<pulls::PullSync>>,
     /// See [`fork_commits`].
     fork_copies: Arc<fork_commits::ForkCopies>,
+    contributions: Arc<profiles::Contributions>,
     /// Commit counts for graphs, by repository id.
     activity_cache: moka::sync::Cache<i64, Arc<insights::RepoActivity>>,
     /// Cached unread notification counts per user id.
@@ -358,6 +366,13 @@ impl Core {
             .pragma("cache_size", "-32000")
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "268435456");
+        // Some rebuild whole tables; slow statements are logged in full.
+        let mut quiet = options.clone().disable_statement_logging().connect().await?;
+        sqlx::migrate!("./migrations").run(&mut quiet).await?;
+        if let Err(e) = sqlx::query(MEASURE_TABLES).execute(&mut quiet).await {
+            tracing::warn!("PRAGMA optimize: {e}");
+        }
+        quiet.close().await?;
         let db = SqlitePoolOptions::new()
             .max_connections(16)
             // The database is a local file: there's no server that could
@@ -365,13 +380,10 @@ impl Core {
             // the connection's thread. Kept connections keep their cache.
             .test_before_acquire(false)
             .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(options.clone())
+            // New ones know what the tables were last measured as.
+            .max_lifetime(Duration::from_secs(24 * 3600))
+            .connect_with(options)
             .await?;
-        // Some rebuild whole tables; slow statements are logged in full.
-        let mut quiet = options.disable_statement_logging().connect().await?;
-        sqlx::migrate!("./migrations").run(&mut quiet).await?;
-        quiet.close().await?;
         tighten_permissions(&config);
         let signing_key = signing::SigningKey::load(&config.data_dir.join(signing::KEY_FILE), true)?;
         // A missing key must not be replaced while secrets need the old one.
@@ -435,6 +447,7 @@ impl Core {
                 .build(),
             pull_sync: Arc::default(),
             fork_copies: Arc::default(),
+            contributions: Arc::default(),
             activity_cache: moka::sync::Cache::new(64),
             unread_cache: moka::sync::Cache::builder()
                 .max_capacity(50_000)

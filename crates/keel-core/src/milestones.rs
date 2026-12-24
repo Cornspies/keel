@@ -1,6 +1,8 @@
 //! Milestones: groups of issues and pull requests with an optional due
 //! date, and their progress.
 
+use std::collections::{BTreeSet, HashMap};
+
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{insert_comment, shown_text};
 use crate::{Core, Issue, Result, User, invalid, now};
@@ -213,6 +215,24 @@ impl Core {
         .bind(issue.id)
         .fetch_optional(&self.db)
         .await?)
+    }
+
+    /// The milestones of `issues`, by issue id.
+    pub(crate) async fn milestones_of(&self, issues: &[i64]) -> Result<HashMap<i64, Milestone>> {
+        let ids = serde_json::to_string(issues).map_err(anyhow::Error::from)?;
+        let of: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id, milestone_id FROM issues WHERE id IN (SELECT value FROM json_each(?1)) AND milestone_id IS NOT NULL",
+        )
+        .bind(ids)
+        .fetch_all(&self.db)
+        .await?;
+        let ids: BTreeSet<i64> = of.iter().map(|(_, id)| *id).collect();
+        let milestones: Vec<Milestone> = sqlx::query_as(concat!(milestone_select!(), "WHERE m.id IN (SELECT value FROM json_each(?1))"))
+            .bind(serde_json::to_string(&ids).map_err(anyhow::Error::from)?)
+            .fetch_all(&self.db)
+            .await?;
+        let milestones: HashMap<i64, Milestone> = milestones.into_iter().map(|m| (m.id, m)).collect();
+        Ok(of.into_iter().filter_map(|(issue, id)| Some((issue, milestones.get(&id)?.clone()))).collect())
     }
 
     /// Puts an issue in milestone `id` of its repository, or none, and

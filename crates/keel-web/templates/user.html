@@ -68,9 +68,11 @@
     {% else %}
     <ul class="card-list">{% for r in starred %}{% include "repo_card.html" %}{% endfor %}</ul>
     {% endif %}
+    {% endif %}
+    {% if newer_url.is_some() || older_url.is_some() %}
     <div class="pager">
-      {% if let Some(u) = newer_url %}<a class="btn" href="{{ u }}">← Newer</a>{% endif %}
-      {% if let Some(u) = older_url %}<a class="btn" href="{{ u }}">Older →</a>{% endif %}
+      {% if let Some(u) = newer_url %}<a class="btn" href="{{ u }}">← Previous</a>{% endif %}
+      {% if let Some(u) = older_url %}<a class="btn" href="{{ u }}">Next →</a>{% endif %}
     </div>
     {% endif %}
   </div>

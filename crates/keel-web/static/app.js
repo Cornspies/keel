@@ -18,6 +18,27 @@ document.addEventListener("click", (event) => {
   }
 });
 
+// On Back the browser may show a page that it kept: not to somebody else
+// than whom it was for, after signing out for example.
+const viewer = document.body.dataset.viewer;
+const checkViewer = () => {
+  let last;
+  try {
+    last = localStorage.getItem("viewer");
+  } catch {} // Then it's always loaded again.
+  if (viewer === last) return;
+  document.body.hidden = true;
+  location.reload();
+};
+addEventListener("pageshow", (event) => event.persisted && checkViewer());
+if (performance.getEntriesByType("navigation")[0]?.type === "back_forward") {
+  checkViewer();
+} else {
+  try {
+    localStorage.setItem("viewer", viewer);
+  } catch {}
+}
+
 // Links in emails carry their token after "#", which browsers don't send to
 // the server (so it stays out of request logs): move it into the form, and
 // out of the address bar and history.

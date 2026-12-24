@@ -134,7 +134,7 @@ mod tests {
         site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
         let mut browser = site.browser();
         browser.on = "/ada/x/issues/new?title=y".into();
-        let form = [("title", "It <crashes>"), ("body", "First\n\nSecond"), ("milestone", "7"), ("description", " ")];
+        let form = [("title", "It <crashes>"), ("body", "First\n\nSecond"), ("milestone", "123454321"), ("description", " ")];
         let page = browser.post("/ada/x/issues", &form).await;
         assert_eq!(page.status, 403);
         page.has(&[
@@ -143,7 +143,7 @@ mod tests {
             "Text <textarea rows=\"3\" readonly>First\n\nSecond</textarea>",
             r#"href="/login?next=/ada/x/issues/new%3Ftitle%3Dy" target="_blank""#,
         ]);
-        assert!(!page.text.contains("Description") && !page.text.contains('7'), "{}", page.text);
+        assert!(!page.text.contains("Description") && !page.text.contains("123454321"), "{}", page.text);
         let repo = site.state.core.repo("ada", "x").await.unwrap().unwrap().id;
         assert!(site.state.core.issue(repo, 1).await.unwrap().is_none());
 

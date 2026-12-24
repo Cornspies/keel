@@ -78,6 +78,15 @@ macro_rules! event_select {
     };
 }
 
+/// SQL condition: the comment that entry `e` is about, if it's about one, is
+/// still there (see [`event_select!`]).
+macro_rules! still_there {
+    () => {
+        "(e.kind != 'comment' OR EXISTS (SELECT 1 FROM comments c WHERE c.id = json_extract(e.data, '$.comment_id')
+            AND c.issue_id = e.issue_id AND c.author_id IS e.actor_id))"
+    };
+}
+
 /// What to attach an event to.
 #[derive(Default)]
 pub(crate) struct EventTarget {
@@ -107,11 +116,25 @@ impl Core {
 
     /// The home page feed: events in repositories `viewer` watches, and
     /// their own, newest first, older than event `before` (for paging).
+    ///
+    /// The newest of each kind are found by themselves, so that a page takes
+    /// as long as it's long, not as long as the feed is.
     pub async fn feed(&self, viewer: &User, before: Option<i64>, limit: i64) -> Result<Vec<Event>> {
         Ok(sqlx::query_as(concat!(
             event_select!(),
-            "(e.repo_id IN (SELECT repo_id FROM watches WHERE user_id = ?1) OR e.actor_id = ?1)
-               AND e.id < ?3 ORDER BY e.id DESC LIMIT ?4"
+            "e.id IN (
+                SELECT id FROM (
+                    SELECT e.id FROM events e INDEXED BY events_actor JOIN repositories r ON r.id = e.repo_id
+                    WHERE e.actor_id = ?1 AND e.id < ?3 AND ", still_there!(), " AND ", readable!("r"), "
+                    ORDER BY e.id DESC LIMIT ?4)
+                UNION
+                SELECT id FROM (
+                    SELECT e.id FROM events e INDEXED BY events_repo
+                    WHERE e.repo_id IN (SELECT w.repo_id FROM watches w JOIN repositories r ON r.id = w.repo_id
+                                        WHERE w.user_id = ?1 AND ", readable!("r"), ")
+                        AND e.id < ?3 AND ", still_there!(), "
+                    ORDER BY e.id DESC LIMIT ?4))
+             ORDER BY e.id DESC LIMIT ?4"
         ))
         .bind(viewer.id)
         .bind(viewer.is_admin)

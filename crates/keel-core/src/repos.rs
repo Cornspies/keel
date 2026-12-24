@@ -397,6 +397,17 @@ impl Core {
         .await?)
     }
 
+    /// How many repositories of an owner are visible to `viewer`.
+    pub async fn repo_count_of(&self, owner_id: i64, viewer: Option<&User>) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as(concat!("SELECT COUNT(*) FROM repositories r WHERE r.owner_id = ?1 AND ", visible_to!()))
+            .bind(owner_id)
+            .bind(viewer.map_or(-1, |u| u.id))
+            .bind(viewer.is_some_and(|u| u.is_admin))
+            .fetch_one(&self.db)
+            .await?;
+        Ok(n)
+    }
+
     /// Repositories `user` can push to: their own, their organizations' and
     /// those they collaborate on with write access. Most recent first, and
     /// at most `limit`.

@@ -299,7 +299,12 @@ impl Core {
     }
 
     pub async fn pull(&self, issue_id: i64) -> Result<Option<PullRequest>> {
-        Ok(sqlx::query_as(
+        Ok(self.pulls_of(&[issue_id]).await?.remove(&issue_id))
+    }
+
+    /// The pull requests among `issues`, by issue id.
+    pub(crate) async fn pulls_of(&self, issues: &[i64]) -> Result<HashMap<i64, PullRequest>> {
+        let pulls: Vec<PullRequest> = sqlx::query_as(
             "SELECT p.issue_id, p.base_ref, p.head_ref, p.head_repo_id,
                 hu.username || '/' || hr.name AS head_repo,
                 p.base_commit, p.head_commit, p.merge_commit, u.username AS merged_by, p.merged_at,
@@ -309,11 +314,12 @@ impl Core {
              LEFT JOIN users au ON au.id = p.auto_merge_by
              LEFT JOIN repositories hr ON hr.id = p.head_repo_id
              LEFT JOIN users hu ON hu.id = hr.owner_id
-             WHERE p.issue_id = ?1",
+             WHERE p.issue_id IN (SELECT value FROM json_each(?1))",
         )
-        .bind(issue_id)
-        .fetch_optional(&self.db)
-        .await?)
+        .bind(serde_json::to_string(issues).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(pulls.into_iter().map(|pull| (pull.issue_id, pull)).collect())
     }
 
     /// Records a merge: by `actor` through the web UI (with the merge commit
@@ -1576,6 +1582,14 @@ pub(crate) mod tests {
         let eve_json = core.pull_json(&repo, &open, Some(&eve)).await.unwrap();
         assert!(eve_json["head"]["repo"].is_null(), "eve has no access to bob's private fork");
         assert_eq!(eve_json["head"]["label"], "unknown:topic");
+        // In a list each keeps its own: two merged ones, and this one.
+        let list = core.issues(repo.id, true, None, crate::IssueFilter::default(), 0, 10).await.unwrap();
+        let list = core.pulls_json(&repo, &list.iter().collect::<Vec<_>>(), Some(&eve)).await.unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0], core.pull_json(&repo, &core.issue(repo.id, open.number).await.unwrap().unwrap(), Some(&eve)).await.unwrap());
+        assert_eq!((list[0]["merged"].as_bool(), list[1]["merged"].as_bool()), (Some(false), Some(true)));
+        assert_eq!((list[1]["head"]["ref"].as_str(), list[2]["head"]["ref"].as_str()), (Some("lfs"), Some("topic")));
+        assert_ne!(list[1]["head"]["sha"], list[2]["head"]["sha"]);
         std::fs::write(work.path().join("c"), "4").unwrap();
         git(&["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-qam", "secret"]);
         git(&["push", "-q", core.repo_path(&fork).to_str().unwrap(), "topic"]);

@@ -742,6 +742,7 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
     } else {
         (None, None, None)
     };
+    let kept = safe && !takes_secrets(req.uri().path());
     let theme = theme::from_cookie(req.headers());
     let mut res = theme::with_cookie(theme, unsaved::run(&state, req, next)).await;
     // Pages of renamed or transferred repositories move along.
@@ -771,14 +772,29 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
             .or_insert(HeaderValue::from_static("max-age=31536000"));
     }
     // Whatever doesn't say otherwise may be for the viewer only: a cache in
-    // front of keel must not give it to others.
-    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
+    // front of keel must not give it to others. The browser may show it
+    // again on Back, at once and with what was typed there, to the same
+    // viewer (`app.js` sees to pages that the browser keeps whole).
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let cache = if kept { "private, no-cache" } else { "private, no-store" };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        headers.append(header::VARY, HeaderValue::from_static("cookie"));
+    }
     // Pages say which links may be loaded ahead of a click (`assets`).
     let is_html = headers.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
     if is_html && let Ok(rules) = HeaderValue::from_str(&format!("\"{}\"", state.assets.rules_url)) {
         headers.insert("speculation-rules", rules);
     }
     res
+}
+
+/// Whether the page at `path` has fields for passwords, or may show a
+/// secret: browsers aren't to keep those.
+fn takes_secrets(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let first = parts.next().unwrap_or_default();
+    // `/settings/…`, `/{owner}/{repo}/settings/…` and `/org/{org}/settings/…`
+    ["admin", "email", "login", "new", "password", "register", "settings"].contains(&first) || parts.nth(1) == Some("settings")
 }
 
 /// Where `path` is now if it's under the old name of a repository the
@@ -1027,17 +1043,40 @@ pub(crate) mod tests {
     }
 
     /// Nothing that a page's address leads to is kept by a cache in front of
-    /// keel unless it says so.
+    /// keel unless it says so. Browsers may keep pages for Back, but none
+    /// with secrets or passwords.
     #[tokio::test]
     async fn caches() {
         let site = Site::start("caches", |_| {}).await;
         let ada = site.user("ada").await;
         site.state.core.create_repo(&ada, "x", "", true).await.unwrap();
+        site.state.core.create_org(&ada, "team").await.unwrap();
         let mut browser = site.signed_in("ada", 0).await;
-        for path in ["/", "/ada/x", "/ada/x/settings", "/nobody", "/settings", "/robots.txt"] {
-            let cached = browser.get(path).await.headers.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap().to_owned());
-            assert!(cached.as_ref().is_some_and(|c| c.starts_with("private")), "{path}: {cached:?}");
+        let sent = |answer: &Answer, name| {
+            let all = answer.headers.get_all(name).iter().map(|v| v.to_str().unwrap().to_owned());
+            all.collect::<Vec<_>>().join(", ")
+        };
+        for path in ["/", "/ada", "/ada/x", "/ada/x/issues/new", "/team", "/nobody", "/robots.txt"] {
+            let page = browser.get(path).await;
+            assert_eq!(sent(&page, header::CACHE_CONTROL), "private, no-cache", "{path}");
+            assert!(sent(&page, header::VARY).contains("cookie"), "{path}");
         }
+        let secret = [
+            "/settings", "/settings/tokens", "/settings/security", "/ada/x/settings", "/ada/x/settings/hooks", "/org/team/settings",
+            "/admin/users", "/new", "/new/import", "/login", "/register", "/password/forgot", "/password/reset", "/email/verify",
+        ];
+        for path in secret {
+            assert_eq!(sent(&browser.get(path).await, header::CACHE_CONTROL), "private, no-store", "{path}");
+        }
+        // Answers to forms aren't kept either.
+        let page = browser.post("/ada/x/issues", &[("title", " ")]).await;
+        assert_eq!(sent(&page, header::CACHE_CONTROL), "private, no-store");
+        // What everybody gets doesn't depend on who asks.
+        let style = browser.get(site.state.assets.css_url).await;
+        assert!(sent(&style, header::CACHE_CONTROL).starts_with("public") && !sent(&style, header::VARY).contains("cookie"));
+        // For the browser's Back, pages say whom they're for.
+        browser.get("/ada/x").await.has(&[r#"<body data-viewer="ada""#]);
+        site.browser().get("/explore").await.has(&[r#"<body data-viewer="""#]);
     }
 
     #[test]

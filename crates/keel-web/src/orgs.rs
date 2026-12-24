@@ -173,8 +173,10 @@ pub(crate) struct OrgHead {
 
 /// [`OrgHead`] for `org` as `viewer` sees it, on `tab`.
 pub(crate) async fn org_head(state: &AppState, org: &User, viewer: Option<&User>, tab: &'static str) -> AppResult<OrgHead> {
-    let members = state.core.org_members(org.id).await?;
-    let role = viewer.and_then(|v| members.iter().find(|(m, _)| m.id == v.id).map(|(_, r)| *r));
+    let role = match viewer {
+        Some(v) => state.core.org_role(org.id, v.id).await?,
+        None => None,
+    };
     let is_member = role.is_some() || viewer.is_some_and(|v| v.is_admin);
     let project_count = match is_member {
         true => Some(state.core.project_counts(keel_core::ProjectOwner::Org(org.id)).await?.0),
@@ -188,8 +190,8 @@ pub(crate) async fn org_head(state: &AppState, org: &User, viewer: Option<&User>
         profile,
         is_member,
         is_owner: role == Some(OrgRole::Owner) || viewer.is_some_and(|v| v.is_admin),
-        repo_count: state.core.repos_of(org.id, viewer).await?.len(),
-        people_count: members.len(),
+        repo_count: state.core.repo_count_of(org.id, viewer).await? as usize,
+        people_count: state.core.org_people_count(org.id).await? as usize,
         project_count,
         tab,
     })
@@ -228,17 +230,21 @@ struct OrgPage {
     recent: Vec<RepoCard>,
     languages: Vec<Tally>,
     topics: Vec<Tally>,
-    /// Overview: some of the people; the People tab: all of them.
+    /// Overview: some of the people; the People tab: a page of them.
     people: Vec<PersonRow>,
     /// Repositories tab.
     repos: Vec<RepoCard>,
     filter: RepoFilter,
+    newer_url: Option<String>,
+    older_url: Option<String>,
 }
 
 /// Shown on the overview.
 const POPULAR: usize = 6;
 const RECENT: usize = 5;
-const PEOPLE_SHOWN: usize = 24;
+const PEOPLE_SHOWN: i64 = 24;
+/// On each page of the People tab.
+const PEOPLE_PAGE: i64 = if cfg!(test) { 3 } else { 100 };
 /// How many repositories' main languages "Top languages" counts, and how
 /// many main languages are worked out at most for one page of a list.
 pub(crate) const LANGUAGE_SAMPLE: usize = 12;
@@ -263,28 +269,32 @@ pub(crate) async fn profile(state: &AppState, viewer: Option<User>, org: User, q
         people: Vec::new(),
         repos: Vec::new(),
         filter: RepoFilter::from_query(q),
+        newer_url: None,
+        older_url: None,
     };
-    let viewer = viewer.as_ref();
+    let (viewer, page_no) = (viewer.as_ref(), q.page_no());
+    let row = |p: keel_core::Person| PersonRow {
+        leave: viewer.is_some_and(|v| v.id == p.id).then_some(p.id),
+        username: p.username,
+        full_name: p.full_name,
+        is_owner: p.is_owner,
+    };
     match tab {
         "repositories" => {
-            let mut repos = state.core.repos_of(org.id, viewer).await?;
-            page.filter.apply(&mut repos);
-            page.repos = crate::profile::cards_with_languages(state, &repos, LANGUAGE_SAMPLE).await?;
+            let repos = state.core.repos_of(org.id, viewer).await?;
+            (page.repos, page.newer_url, page.older_url) = page.filter.page(state, &org.username, repos, page_no).await?;
+        }
+        "people" => {
+            let mut people = state.core.org_people(org.id, (page_no - 1) * PEOPLE_PAGE, PEOPLE_PAGE + 1).await?;
+            let url = |n| format!("/{}?tab=people&page={n}", org.username);
+            page.older_url = (people.len() as i64 > PEOPLE_PAGE).then(|| url(page_no + 1));
+            page.newer_url = (page_no > 1).then(|| url(page_no - 1));
+            people.truncate(PEOPLE_PAGE as usize);
+            page.people = people.into_iter().map(row).collect();
         }
         _ => {
-            let mut members = state.core.org_members(org.id).await?;
-            members.sort_by(|(a, ar), (b, br)| (*br == OrgRole::Owner).cmp(&(*ar == OrgRole::Owner)).then(a.username.cmp(&b.username)));
-            if tab == "overview" {
-                members.truncate(PEOPLE_SHOWN);
-            }
-            for (u, role) in members {
-                let full_name = if tab == "people" { state.core.profile(u.id).await?.full_name } else { String::new() };
-                let leave = viewer.is_some_and(|v| v.id == u.id).then_some(u.id);
-                page.people.push(PersonRow { username: u.username, full_name, is_owner: role == OrgRole::Owner, leave });
-            }
-            if tab == "overview" {
-                overview(state, &org, viewer, &mut page).await?;
-            }
+            page.people = state.core.org_people(org.id, 0, PEOPLE_SHOWN).await?.into_iter().map(row).collect();
+            overview(state, &org, viewer, &mut page).await?;
         }
     }
     html(page)
@@ -372,6 +382,34 @@ mod tests {
         assert!(core.collaborators(hers.id).await.unwrap().is_empty());
         core.set_collaborator(&theirs, "bob", keel_core::Access::Read).await.unwrap();
         browser.get("/acme/x").await.has(&["You’re a collaborator here."]);
+    }
+
+    #[tokio::test]
+    async fn people_in_pages() {
+        let site = Site::start("people", |_| ()).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        for name in ["Zoe", "carl", "Dora", "ed"] {
+            core.register(name, &format!("{name}@example.com"), "password1").await.unwrap();
+            core.set_org_member(&org, name, OrgRole::Member).await.unwrap();
+        }
+        let mut browser = site.browser();
+        let shown = |page: &str| {
+            let people = page.split(r#"class="org-member" href="/"#).skip(1);
+            people.map(|p| p.split('"').next().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let first = browser.get("/acme?tab=people").await;
+        first.has(&[r#"href="/acme?tab=people&#38;page=2">Next →</a>"#, "5 members"]);
+        assert!(!first.text.contains("← Previous"));
+        assert_eq!(shown(&first.text), ["ada", "carl", "Dora"], "owners first, then by name");
+        let second = browser.get("/acme?tab=people&page=2").await;
+        second.has(&[r#"href="/acme?tab=people&#38;page=1">← Previous</a>"#]);
+        assert!(!second.text.contains("Next →"));
+        assert_eq!(shown(&second.text), ["ed", "Zoe"]);
+        // Nobody is on a page after the last, or before the first.
+        assert_eq!(shown(&browser.get("/acme?tab=people&page=3").await.text), [""; 0]);
+        assert_eq!(shown(&browser.get("/acme?tab=people&page=-5").await.text), ["ada", "carl", "Dora"]);
     }
 
     #[test]

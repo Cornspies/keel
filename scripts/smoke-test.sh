@@ -296,6 +296,12 @@ check "org repositories can be searched" contains "$(curl -s -b "$T/eve" "$B/acm
 check "with nothing found" contains "$(curl -s -b "$T/eve" "$B/acme?tab=repositories&q=zzz")" "No repositories match"
 check "and by type" contains "$(curl -s -b "$T/eve" "$B/acme?tab=repositories&type=forks")" "No repositories match"
 check "people's repositories too" contains "$(curl -s "$B/ada?tab=repositories&q=eng&sort=name")" "ada/<strong>engine"
+check "eve makes an organization" is "$(post "$T/eve" /org/new name=many)" 303
+made=$(for i in $(seq 10 41); do post "$T/eve" /new owner=many name="part-$i" private=on; done)
+check "with many repositories" is "$made" "$(printf '303%.0s' $(seq 32))"
+check "30 of them fit on a page" is "$(curl -s -b "$T/eve" "$B/many?tab=repositories&q=part&sort=name" | grep -c 'class="repo-link"')" 30
+check "which leads to the next" contains "$(curl -s -b "$T/eve" "$B/many?tab=repositories&q=part&sort=name")" 'q=part&#38;sort=name&#38;page=2">Next'
+check "with the rest" is "$(curl -s -b "$T/eve" "$B/many?tab=repositories&q=part&sort=name&page=2" | grep -o 'many/<strong>part-[0-9]*' | tr '\n' ' ')" "many/<strong>part-40 many/<strong>part-41 "
 check "the API describes the org" contains "$(curl -s "$B/api/v1/orgs/acme")" '"description":"We make tools."'
 check "users aren't orgs there" is "$(status "$B/api/v1/orgs/ada")" 404
 
@@ -764,7 +770,10 @@ field() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
 check "version needs authentication" is "$(status "$API/version")" 401
 check "version" contains "$(api "$RO" GET /version)" '"version"'
 check "API sets nosniff and no-store" bash -c "hdr=\$(curl -s -D - -o /dev/null -H 'Authorization: Bearer $RO' '$API/version'); grep -iq '^x-content-type-options: nosniff' <<<\"\$hdr\" && grep -iq '^cache-control: private, no-store' <<<\"\$hdr\""
-check "HTML sets nosniff and no-store" bash -c "hdr=\$(curl -s -D - -o /dev/null '$B/explore'); grep -iq '^x-content-type-options: nosniff' <<<\"\$hdr\" && grep -iq '^cache-control: private, no-store' <<<\"\$hdr\""
+check "HTML sets nosniff and stays private" bash -c "hdr=\$(curl -s -D - -o /dev/null '$B/explore'); grep -iq '^x-content-type-options: nosniff' <<<\"\$hdr\" && grep -iq '^cache-control: private, no-cache' <<<\"\$hdr\""
+check "browsers keep it for whom it was for" contains "$(curl -s -D - -o /dev/null "$B/ada/engine" | tr -d '\r' | tr A-Z a-z)" 'vary: cookie'
+check "but no pages with tokens" contains "$(curl -s -D - -o /dev/null -b "$T/ada" "$B/settings/tokens" | tr -d '\r')" 'private, no-store'
+check "or with passwords" contains "$(curl -s -D - -o /dev/null "$B/login" | tr -d '\r')" 'private, no-store'
 check "anonymous /user needs a token" is "$(status "$API/user")" 401
 check "bad tokens are refused" contains "$(api keel_nope GET /user)" "Bad credentials"
 check "passwords don't work" is "$(curl -s -o /dev/null -w '%{http_code}' -u ada:password-ada "$API/user")" 401
@@ -1199,8 +1208,8 @@ check "bad topics are refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "topic
 check "explore by topic" contains "$(curl -s "$B/explore?topic=git")" 'href="/ada/engine"'
 check "only those with it" bash -c "! curl -s '$B/explore?topic=git' | grep -q 'href=\"/bob/engine\"'"
 check "explore everything" contains "$(curl -s "$B/explore?q=bob/engine")" 'href="/bob/engine"'
-check "but not private repositories" bash -c "! curl -s '$B/explore' | grep -q 'href=\"/ada/secret\"'"
-check "unless you can see them" contains "$(curl -s -b "$T/ada" "$B/explore")" 'href="/ada/secret"'
+check "but not private repositories" bash -c "! curl -s '$B/explore?q=ada/secret' | grep -q 'href=\"/ada/secret\"'"
+check "unless you can see them" contains "$(curl -s -b "$T/ada" "$B/explore?q=ada/secret")" 'href="/ada/secret"'
 check "search" contains "$(curl -s "$B/explore?q=small+eng")" 'href="/ada/engine"'
 check "popular topics" contains "$(curl -s "$B/explore")" 'topic-count'
 check "topics in the API" is "$(curl -s "$API/repos/ada/engine/topics" | field '["names"]')" "['cli', 'git', 'rust']"

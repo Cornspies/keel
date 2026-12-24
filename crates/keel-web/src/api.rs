@@ -609,7 +609,7 @@ async fn org(State(state): State<AppState>, Path(name): Path<String>) -> ApiResu
     {
         map.insert("description".into(), bio);
     }
-    v["public_repos"] = json!(state.core.repos_of(org.id, None).await?.len());
+    v["public_repos"] = json!(state.core.repo_count_of(org.id, None).await?);
     Ok(Json(v))
 }
 
@@ -1575,14 +1575,11 @@ async fn issue_list(state: &AppState, caller: &Caller, owner: &str, name: &str, 
     let mut list = state.core.issues(r.id, pulls, open, filter, offset, limit + 1).await?;
     let more = list.len() as i64 > limit;
     list.truncate(limit as usize);
-    let mut items = Vec::new();
-    for i in &list {
-        items.push(if pulls {
-            state.core.pull_json(&r, i, caller.user.as_ref()).await?
-        } else {
-            state.core.issue_json(&r, i).await?
-        });
-    }
+    let items = if pulls {
+        state.core.pulls_json(&r, &list.iter().collect::<Vec<_>>(), caller.user.as_ref()).await?
+    } else {
+        state.core.issues_json(&list.iter().map(|i| (&r, i)).collect::<Vec<_>>()).await?
+    };
     Ok(paged(state, uri, &q.paging, items, more))
 }
 
@@ -1813,18 +1810,17 @@ async fn search_issues(State(state): State<AppState>, caller: Caller, Q(s): Q<Is
     }
     let found = state.core.search_issues(viewer, None, &q, s.paging.offset(), s.paging.per_page()).await?;
     let mut repos: std::collections::HashMap<i64, Repo> = Default::default();
-    let mut items = Vec::with_capacity(found.hits.len());
     for h in &found.hits {
         if !repos.contains_key(&h.issue.repo_id)
             && let Some(r) = state.core.repo_by_id(h.issue.repo_id).await?
         {
             repos.insert(r.id, r);
         }
-        if let Some(r) = repos.get(&h.issue.repo_id) {
-            let mut v = state.core.issue_json(r, &h.issue).await?;
-            v["repository_url"] = json!(format!("{}/api/v1/repos/{}/{}", state.core.config.base_url, r.owner, r.name));
-            items.push(v);
-        }
+    }
+    let issues: Vec<_> = found.hits.iter().filter_map(|h| Some((repos.get(&h.issue.repo_id)?, &h.issue))).collect();
+    let mut items = state.core.issues_json(&issues).await?;
+    for ((r, _), v) in issues.iter().zip(&mut items) {
+        v["repository_url"] = json!(format!("{}/api/v1/repos/{}/{}", state.core.config.base_url, r.owner, r.name));
     }
     Ok(Json(json!({ "total_count": found.total, "incomplete_results": false, "items": items })))
 }

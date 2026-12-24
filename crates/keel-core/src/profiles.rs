@@ -1,6 +1,11 @@
 //! What people say about themselves on their profile (name, bio, location,
 //! website), and their contributions per day, for the calendar on it.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::per_id::PerId;
 use crate::{Core, Result, User, invalid, now};
 
 pub const MAX_BIO: usize = 160;
@@ -72,30 +77,88 @@ impl Core {
     /// issues and pull requests opened, releases and new repositories, as
     /// GitHub counts them.
     pub async fn contributions(&self, user_id: i64, viewer: Option<&User>) -> Result<Vec<(i64, i64)>> {
-        Ok(sqlx::query_as(concat!(
-            "SELECT e.created_at / 86400 AS day,
+        let all = self.contributed(user_id).await?;
+        let repos: BTreeSet<i64> = all.iter().map(|(repo, ..)| *repo).collect();
+        let readable: Vec<(i64,)> = sqlx::query_as(concat!(
+            "SELECT r.id FROM repositories r WHERE r.id IN (SELECT value FROM json_each(?3)) AND ",
+            readable!("r")
+        ))
+        .bind(viewer.map_or(-1, |v| v.id))
+        .bind(viewer.is_some_and(|v| v.is_admin))
+        .bind(serde_json::to_string(&repos).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        let readable: HashSet<i64> = readable.into_iter().map(|(id,)| id).collect();
+        let mut days = BTreeMap::new();
+        for (_, day, n) in all.iter().filter(|(repo, ..)| readable.contains(repo)) {
+            *days.entry(*day).or_default() += n;
+        }
+        Ok(days.into_iter().collect())
+    }
+
+    /// The same per repository and day, whoever can read them. All of the
+    /// year's entries are added up for it. Where that takes long, it's done
+    /// every few minutes at most, however often the profile is looked at.
+    async fn contributed(&self, user_id: i64) -> Result<Arc<Counts>> {
+        let turn = self.contributions.turns.of(user_id);
+        let _turn = turn.lock().await;
+        if let Some(kept) = self.contributions.kept.get(&user_id) {
+            return Ok(kept);
+        }
+        let started = Instant::now();
+        let all: Counts = sqlx::query_as(
+            "SELECT e.repo_id, e.created_at / 86400 AS day,
                 SUM(CASE
                     WHEN e.kind IN ('push', 'create_ref') THEN COALESCE(json_extract(e.data, '$.count'), 0)
                     WHEN e.kind = 'issue' AND json_extract(e.data, '$.action') = 'opened' THEN 1
                     WHEN e.kind IN ('release', 'repo_created') THEN 1
                     ELSE 0 END) AS n
-             FROM events e JOIN repositories r ON r.id = e.repo_id
-             WHERE e.actor_id = ?3 AND e.created_at >= ?4 AND ",
-            readable!("r"),
-            " GROUP BY day HAVING n > 0 ORDER BY day"
-        ))
-        .bind(viewer.map_or(-1, |v| v.id))
-        .bind(viewer.is_some_and(|v| v.is_admin))
+             FROM events e WHERE e.actor_id = ?1 AND e.created_at >= ?2
+             GROUP BY e.repo_id, day HAVING n > 0",
+        )
         .bind(user_id)
         .bind(now() - 371 * 86_400)
         .fetch_all(&self.db)
-        .await?)
+        .await?;
+        let all = Arc::new(all);
+        if started.elapsed() > SLOW_COUNT {
+            self.contributions.kept.insert(user_id, all.clone());
+        }
+        Ok(all)
+    }
+}
+
+/// Counting what somebody contributed takes long if it takes longer than
+/// this. What was counted is then kept for a few minutes.
+const SLOW_COUNT: Duration = Duration::from_millis(50);
+const KEEP_COUNT: Duration = Duration::from_secs(5 * 60);
+/// Most memory for that.
+const COUNTS_BYTES: u64 = 16 << 20;
+
+/// How much somebody did: the repository, the day (since 1970), and how
+/// many things.
+type Counts = Vec<(i64, i64, i64)>;
+
+/// See [`Core::contributed`].
+pub(crate) struct Contributions {
+    /// By account.
+    kept: moka::sync::Cache<i64, Arc<Counts>>,
+    /// Counting takes turns for each account: the next has the result.
+    turns: PerId<tokio::sync::Mutex<()>>,
+}
+
+impl Default for Contributions {
+    fn default() -> Self {
+        let size = |_: &i64, all: &Arc<Counts>| (all.len() * 24 + 64).try_into().unwrap_or(u32::MAX);
+        let kept = moka::sync::Cache::builder().max_capacity(COUNTS_BYTES).weigher(size).time_to_live(KEEP_COUNT).build();
+        Self { kept, turns: PerId::default() }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Access;
 
     #[tokio::test]
     async fn profiles_and_contributions() {
@@ -127,5 +190,13 @@ mod tests {
         assert_eq!(total(&mine), 2);
         let theirs = core.contributions(ada.id, Some(&bob)).await.unwrap();
         assert_eq!(total(&theirs), 1, "the private repository's issue is hidden");
+
+        // What took long to count is kept, but not who may see it.
+        let kept = |all: Vec<(i64, i64, i64)>| core.contributions.kept.insert(ada.id, Arc::new(all));
+        kept(vec![(public.id, today, 5), (secret.id, today, 7), (secret.id, today - 1, 1)]);
+        assert_eq!(core.contributions(ada.id, None).await.unwrap(), [(today, 5)]);
+        assert_eq!(core.contributions(ada.id, Some(&ada)).await.unwrap(), [(today - 1, 1), (today, 12)]);
+        core.set_collaborator(&secret, "bob", Access::Read).await.unwrap();
+        assert_eq!(core.contributions(ada.id, Some(&bob)).await.unwrap(), [(today - 1, 1), (today, 12)]);
     }
 }

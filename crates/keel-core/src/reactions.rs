@@ -67,6 +67,16 @@ fn reactions_value(rows: &[(String, i64)]) -> Value {
     v
 }
 
+/// [`reactions_value`] for each of `ids`, from how many of each kind there
+/// are for each (`rows`).
+fn by_id(ids: &[i64], rows: Vec<(i64, String, i64)>) -> HashMap<i64, Value> {
+    let mut grouped: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+    for (id, content, count) in rows {
+        grouped.entry(id).or_default().push((content, count));
+    }
+    ids.iter().map(|id| (*id, reactions_value(grouped.get(id).map_or(&[], Vec::as_slice)))).collect()
+}
+
 impl Core {
     /// `limit` reactions to the issue or one of its comments from `offset`
     /// on, oldest first; only those of the kind `content`, if it's given.
@@ -249,23 +259,24 @@ impl Core {
         .map(|(n,)| n))
     }
 
-    /// GitHub's `reactions` rollup of the issue or one of its comments.
-    pub async fn reactions_json(&self, issue_id: i64, comment_id: Option<i64>) -> Result<Value> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT content, COUNT(*) FROM reactions WHERE issue_id = ?1 AND IFNULL(comment_id, 0) = IFNULL(?2, 0) GROUP BY content",
+    /// Reaction counts in GitHub's format for each of `issues`, by issue
+    /// id: without those to its comments.
+    pub(crate) async fn issue_reactions_json(&self, issues: &[i64]) -> Result<HashMap<i64, Value>> {
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT issue_id, content, COUNT(*) FROM reactions
+             WHERE issue_id IN (SELECT value FROM json_each(?1)) AND comment_id IS NULL
+             GROUP BY issue_id, content",
         )
-        .bind(issue_id)
-        .bind(comment_id)
+        .bind(serde_json::to_string(issues).map_err(anyhow::Error::from)?)
         .fetch_all(&self.db)
         .await?;
-        Ok(reactions_value(&rows))
+        Ok(by_id(issues, rows))
     }
 
-    /// Batched `reactions_json` for a list of comments on `issue_id`.
+    /// The same for comments on `issue_id`, by comment id.
     pub async fn comment_reactions_json(&self, issue_id: i64, comment_ids: &[i64]) -> Result<HashMap<i64, Value>> {
-        let mut out = HashMap::new();
         if comment_ids.is_empty() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
         let rows: Vec<(i64, String, i64)> = sqlx::query_as(
             "SELECT comment_id, content, COUNT(*)
@@ -277,15 +288,7 @@ impl Core {
         .bind(serde_json::to_string(comment_ids).map_err(anyhow::Error::from)?)
         .fetch_all(&self.db)
         .await?;
-        let mut grouped: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
-        for (cid, content, count) in rows {
-            grouped.entry(cid).or_default().push((content, count));
-        }
-        for id in comment_ids {
-            let counts = grouped.get(id).map(Vec::as_slice).unwrap_or(&[]);
-            out.insert(*id, reactions_value(counts));
-        }
-        Ok(out)
+        Ok(by_id(comment_ids, rows))
     }
 
     pub fn reaction_json(&self, r: &Reaction) -> Value {
@@ -327,7 +330,7 @@ mod tests {
         assert_eq!(groups[&Some(comment)][0].content, "heart");
         let groups = core.reaction_groups(issue.id, &[], None).await.unwrap();
         assert!(!groups.contains_key(&Some(comment)) && !groups[&None][0].mine, "only what's asked for, and nobody's");
-        let rollup = core.reactions_json(issue.id, None).await.unwrap();
+        let rollup = &core.issue_reactions_json(&[issue.id]).await.unwrap()[&issue.id];
         assert_eq!((rollup["total_count"].as_i64(), rollup["+1"].as_i64(), rollup["eyes"].as_i64()), (Some(3), Some(2), Some(0)));
 
         assert!(!core.toggle_reaction(&issue, None, &bob, "+1").await.unwrap());

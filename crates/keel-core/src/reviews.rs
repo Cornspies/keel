@@ -1,6 +1,7 @@
 //! Code review on pull requests: comments on lines of the diff (with reply
 //! threads), suggested changes, review requests and review verdicts.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use keel_git::{Identity, Oid, RefChange, replace_line};
@@ -274,6 +275,22 @@ impl Core {
         .bind(issue_id)
         .fetch_all(&self.db)
         .await?)
+    }
+
+    /// The names of those asked to review each of `issues`, by issue id.
+    pub(crate) async fn review_requests_of(&self, issues: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT r.issue_id, u.username FROM review_requests r JOIN users u ON u.id = r.user_id
+             WHERE r.issue_id IN (SELECT value FROM json_each(?1)) ORDER BY u.username",
+        )
+        .bind(serde_json::to_string(issues).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?;
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        for (issue, name) in rows {
+            out.entry(issue).or_default().push(name);
+        }
+        Ok(out)
     }
 
     /// Who can be ticked as asked to review: people with write access other
