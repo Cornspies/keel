@@ -276,6 +276,16 @@ document.addEventListener("submit", (event) => {
     });
 });
 
+// Long conversations are shown in parts. The server doesn't see which
+// comment a link is to: if this page doesn't show it, get the part it's in.
+const linked = /^#comment-(\d+)$/.exec(location.hash);
+if (linked && new URLSearchParams(location.search).get("at") !== linked[1]) {
+  const comment = document.getElementById(linked[0].slice(1));
+  if (comment ? comment.querySelector("[data-left-out]") : document.querySelector("[data-gap]")) {
+    location.replace(`?at=${linked[1]}${linked[0]}`);
+  }
+}
+
 // Pages that show work in progress (like an import) reload until it's done.
 const refresh = document.querySelector("[data-refresh]");
 if (refresh) setTimeout(() => location.reload(), Number(refresh.dataset.refresh) * 1000);

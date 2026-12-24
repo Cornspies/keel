@@ -2303,6 +2303,7 @@ name = "keel-git"
 version = "0.27.1"
 dependencies = [
  "base64 0.23.1",
+ "encoding_rs",
  "git2",
  "libc",
  "tempfile",
@@ -2398,6 +2399,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "html5ever",
+ "http-body",
  "keel-core",
  "keel-git",
  "keel-hooks",

@@ -1,8 +1,9 @@
 //! HTML rendering helpers: syntax highlighting, Markdown, dates and sizes.
 
-use std::sync::LazyLock;
-
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use syntect::highlighting::{Color, FontStyle};
@@ -13,9 +14,18 @@ use two_face::theme::EmbeddedThemeName;
 /// Files larger than this are shown without highlighting: syntect is the
 /// slowest part of rendering a page and huge files are rarely read anyway.
 const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
-/// Lines longer than this (e.g. minified bundles or data dumps) fall back
-/// to plain escaped lines so syntect tokenization stays fast.
-const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+/// Lines longer than this (data, minified code) are shown without colours,
+/// and the next goes on as if they weren't there. For some grammars the
+/// time a line takes grows with the cube of its length: 500 bytes can take
+/// a second or two, twice as many ten.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 500;
+/// The rest of a file is shown without colours once they've taken this much
+/// processor time. Most files take a few hundredths of a second.
+const MAX_HIGHLIGHT_TIME: Duration = Duration::from_secs(2);
+/// Or once this many syntax scopes are inside each other: what's inside all
+/// of them is looked at for the colour of each piece of text. Real code
+/// stays far below it.
+const MAX_HIGHLIGHT_DEPTH: usize = 400;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
@@ -241,10 +251,31 @@ pub fn highlight_css() -> String {
     )
 }
 
+/// The processor time this thread has used: unlike the time that passes, it
+/// doesn't depend on what else the server is doing.
+#[cfg(unix)]
+pub(crate) fn thread_time() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: it only writes to `time`, which it's given to fill in.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn thread_time() -> Duration {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    START.elapsed()
+}
+
 /// Highlights `text` and returns one self-contained HTML fragment per line,
-/// so lines can be put in table rows with line numbers.
+/// so lines can be put in table rows with line numbers. Colours stop where
+/// they'd take too long.
 pub fn highlight_lines(filename: &str, text: &str) -> Vec<String> {
-    if text.len() > MAX_HIGHLIGHT_BYTES || text.lines().any(|l| l.len() > MAX_HIGHLIGHT_LINE_BYTES) {
+    highlight_for(filename, text, MAX_HIGHLIGHT_TIME)
+}
+
+fn highlight_for(filename: &str, text: &str, max: Duration) -> Vec<String> {
+    if text.len() > MAX_HIGHLIGHT_BYTES {
         return plain_lines(text);
     }
     let ss = &*SYNTAXES;
@@ -263,13 +294,20 @@ pub fn highlight_lines(filename: &str, text: &str) -> Vec<String> {
     // pieces of text: the look of each stack is worked out once.
     let mut looks: HashMap<Vec<Scope>, Look> = HashMap::new();
     let mut lines = Vec::new();
+    let started = thread_time();
+    let mut enough = false;
     for line in LinesWithEndings::from(text) {
-        let Ok(changes) = parser.parse_line(line, ss) else {
-            return plain_lines(text);
-        };
         // The line ending isn't shown.
         let shown = line.strip_suffix('\n').unwrap_or(line);
         let shown = shown.strip_suffix('\r').unwrap_or(shown).len();
+        enough = enough || scopes.len() > MAX_HIGHLIGHT_DEPTH || thread_time() - started > max;
+        if enough || shown > MAX_HIGHLIGHT_LINE_BYTES {
+            lines.push(escape(&line[..shown]));
+            continue;
+        }
+        let Ok(changes) = parser.parse_line(line, ss) else {
+            return plain_lines(text);
+        };
         let mut html = String::with_capacity(line.len() * 2);
         let (mut at, mut open) = (0, Look::default());
         // The text up to each change of scopes, then the rest of the line.
@@ -281,6 +319,7 @@ pub fn highlight_lines(filename: &str, text: &str) -> Vec<String> {
             if !piece.trim().is_empty() {
                 let look = match looks.get(scopes.as_slice()) {
                     Some(look) => *look,
+                    None if scopes.len() > MAX_HIGHLIGHT_DEPTH => Look::default(),
                     None => {
                         let elements: Vec<Vec<String>> = scopes.as_slice().iter().copied().map(classes_of).collect();
                         let look = Look::of(&elements);
@@ -348,27 +387,27 @@ pub struct LinkBase<'a> {
     pub dir: &'a str,
 }
 
-/// Renders Markdown to sanitized HTML. Relative links are rewritten to point
-/// into the repository, relative images to raw file URLs.
-pub fn markdown(src: &str, base: &LinkBase<'_>) -> String {
-    render_markdown(src, base, None)
+/// Renders Markdown to at most `max` bytes of sanitized HTML; `None` if
+/// that's too little, or it's too much work. Relative links are rewritten to
+/// point into the repository, relative images to raw file URLs.
+pub fn markdown(src: &str, base: &LinkBase<'_>, max: usize) -> Option<String> {
+    render_markdown(src, base, None, max)
 }
 
 /// Markdown for issues and comments: additionally links `#123` to issues
 /// and pull requests of the repository at `repo_url`, and `@name` to
 /// profiles.
-pub fn markdown_with_refs(src: &str, base: &LinkBase<'_>, repo_url: &str) -> String {
-    render_markdown(src, base, Some(repo_url))
+pub fn markdown_with_refs(src: &str, base: &LinkBase<'_>, repo_url: &str, max: usize) -> Option<String> {
+    render_markdown(src, base, Some(repo_url), max)
 }
 
 /// Markdown for wiki pages: relative links and `[[Page]]` or
 /// `[[Text|Page]]` (as on GitHub) go to pages of the wiki at `wiki_url`,
 /// relative images to its files at `raw_url`.
-pub fn wiki_markdown(src: &str, wiki_url: &str, raw_url: &str) -> String {
+pub fn wiki_markdown(src: &str, wiki_url: &str, raw_url: &str, max: usize) -> Option<String> {
     let base = LinkBase { blob: wiki_url, raw: raw_url, dir: "" };
     let options = MARKDOWN_OPTIONS | Options::ENABLE_WIKILINKS;
-    let events = wiki_links(Parser::new_ext(src, options), wiki_url);
-    finish_markdown(events.into_iter(), &base)
+    finish_markdown(wiki_links(Parser::new_ext(src, options), wiki_url), &base, max)
 }
 
 /// A wiki link's target: the page `name` (spaces as in titles), maybe
@@ -387,13 +426,16 @@ fn wiki_href(wiki_url: &str, target: &str) -> String {
 
 /// Resolves wiki links. pulldown-cmark reads `[[a|b]]` the Obsidian way
 /// (page `a`, text `b`); wikis from GitHub mean the opposite.
-fn wiki_links<'a>(events: impl Iterator<Item = Event<'a>>, wiki_url: &str) -> Vec<Event<'a>> {
-    let mut out = Vec::new();
-    let mut events = events.into_iter();
-    while let Some(event) = events.next() {
+fn wiki_links<'a>(mut events: impl Iterator<Item = Event<'a>>, wiki_url: &str) -> impl Iterator<Item = Event<'a>> {
+    // The rest of a link.
+    let mut link = VecDeque::new();
+    std::iter::from_fn(move || {
+        if let Some(event) = link.pop_front() {
+            return Some(event);
+        }
+        let event = events.next()?;
         let Event::Start(Tag::Link { link_type: LinkType::WikiLink { has_pothole }, dest_url, title, id }) = event else {
-            out.push(event);
-            continue;
+            return Some(event);
         };
         let mut inner = Vec::new();
         for e in events.by_ref() {
@@ -414,12 +456,11 @@ fn wiki_links<'a>(events: impl Iterator<Item = Event<'a>>, wiki_url: &str) -> Ve
         } else {
             (dest_url.to_string(), inner)
         };
+        link.extend(text);
+        link.push_back(Event::End(TagEnd::Link));
         let href = wiki_href(wiki_url, target.trim());
-        out.push(Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url: href.into(), title, id }));
-        out.extend(text);
-        out.push(Event::End(TagEnd::Link));
-    }
-    out
+        Some(Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url: href.into(), title, id }))
+    })
 }
 
 const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
@@ -428,7 +469,7 @@ const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
     .union(Options::ENABLE_HEADING_ATTRIBUTES);
 
-fn render_markdown(src: &str, base: &LinkBase<'_>, repo_url: Option<&str>) -> String {
+fn render_markdown(src: &str, base: &LinkBase<'_>, repo_url: Option<&str>, max: usize) -> Option<String> {
     let options = MARKDOWN_OPTIONS;
     // Inside code and links, `#1` and `@x` are left alone.
     let mut verbatim = 0usize;
@@ -445,11 +486,28 @@ fn render_markdown(src: &str, base: &LinkBase<'_>, repo_url: Option<&str>) -> St
             (e, _) => vec![e],
         }
     });
-    finish_markdown(events, base)
+    finish_markdown(events, base, max)
 }
 
-/// Rewrites relative links and images, renders and sanitizes.
-fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<'_>) -> String {
+/// HTML that ends in an error where it gets longer than `max`.
+struct Limited {
+    html: String,
+    max: usize,
+}
+
+impl std::fmt::Write for Limited {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if s.len() > self.max - self.html.len() {
+            return Err(std::fmt::Error);
+        }
+        self.html.push_str(s);
+        Ok(())
+    }
+}
+
+/// Rewrites relative links and images, renders and sanitizes, within the
+/// limits.
+fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<'_>, max: usize) -> Option<String> {
     let rewrite = |url: CowStr<'static>, prefix: &str| -> CowStr<'static> {
         match resolve_relative(base.dir, &url) {
             Some(path) => format!("{prefix}/{path}").into(),
@@ -477,9 +535,19 @@ fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<
         }
         e => e,
     });
-    let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, events);
-    sanitize(&html)
+    let mut out = Limited { html: String::new(), max };
+    pulldown_cmark::html::write_html_fmt(&mut out, events).ok()?;
+    if !crate::html_cost::is_fine(&out.html, max) {
+        return None;
+    }
+    // It can get longer still: images get addresses of the image proxy.
+    Some(sanitize(&out.html)).filter(|html| html.len() <= max)
+}
+
+/// Text as it was written, for when it can't be shown with its formatting;
+/// `why` says so.
+pub fn as_written(src: &str, why: &str) -> String {
+    format!("<p class=\"muted\"><em>{}</em></p>\n<pre class=\"plain-doc\">{}</pre>", escape(why), escape(src))
 }
 
 /// Prefixed to ids in rendered Markdown, so that they can't take the
@@ -752,6 +820,49 @@ mod tests {
         assert_eq!(highlight_lines("a.rs", &long_line), vec![long_line.trim_end().replace('"', "&quot;")]);
     }
 
+    /// What takes long to highlight is shown without colours.
+    #[test]
+    fn slow_code_is_plain() {
+        // A long line; those after it go on where the one before it ended.
+        let long = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        let lines = highlight_lines("a.c", &format!("/* a\n{long}\nb */\nint c;\n"));
+        assert_eq!(lines[1], long);
+        assert!(lines[2].starts_with("<span") && lines[2].contains(">b */<") && lines[3].contains("<span"), "{lines:?}");
+        // The rest of a file for which there's no time left.
+        let src = "int a = 1; // <\n".repeat(1000);
+        let plain = highlight_for("a.c", &src, Duration::ZERO);
+        assert_eq!((plain.len(), plain[999].as_str()), (1000, "int a = 1; // &lt;"));
+        // Something in something in something.
+        let deep = "(".repeat(400) + "\n";
+        let lines = highlight_lines("a.js", &deep.repeat(50));
+        assert_eq!((lines.len(), lines[49].as_str()), (50, deep.trim_end()));
+    }
+
+    fn md(src: &str, base: &LinkBase<'_>) -> String {
+        markdown(src, base, 100_000).unwrap()
+    }
+
+    /// What would become too long or take too long isn't rendered.
+    #[test]
+    fn markdown_has_limits() {
+        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
+        assert_eq!(markdown("*a*", &base, 21).as_deref(), Some("<p><em>a</em></p>\n"));
+        assert_eq!(markdown("*a*", &base, 17), None);
+        let max = 1024 * 1024;
+        let refs = |src: &str| markdown_with_refs(src, &base, "/a/r", max);
+        assert!(refs(&"#1 ".repeat(2_000)).is_some_and(|html| html.matches("<a ").count() == 2_000));
+        assert_eq!(refs(&"#1 ".repeat(20_000)), None);
+        // An image's address gets longer: it's fetched through the proxy.
+        let images = "![](http://a.b/::::::::::::)".repeat(100);
+        assert!(markdown(&images, &base, 20_000).is_some_and(|html| html.len() > 10_000));
+        assert_eq!(markdown(&images, &base, 10_000), None);
+        // These are short, but become long, or deep.
+        for src in ["<b>\n\n".repeat(10_000), "> ".repeat(30_000), format!("{}\n\n{}", "<b><i><u>".repeat(1_000), "x\n\n".repeat(10_000))] {
+            assert_eq!(refs(&src), None, "{}", &src[..20]);
+        }
+        assert_eq!(as_written("<b>", "It's too long."), "<p class=\"muted\"><em>It&#39;s too long.</em></p>\n<pre class=\"plain-doc\">&lt;b&gt;</pre>");
+    }
+
     #[test]
     fn markdown_links_and_sanitizing() {
         let base = LinkBase {
@@ -759,7 +870,7 @@ mod tests {
             raw: "/ada/engine/raw/main",
             dir: "docs",
         };
-        let html = markdown(
+        let html = md(
             "[a](guide.md#x) [b](../LICENSE) [c](https://x.org) [d](#top) ![i](img/logo.png)\n\n<script>alert(1)</script>",
             &base,
         );
@@ -775,7 +886,7 @@ mod tests {
     #[test]
     fn images_elsewhere_go_through_the_proxy() {
         let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        let html = markdown(
+        let html = md(
             "![ci](https://ci.example.com/badge.svg) ![local](logo.png)\n\n\
              <img src=\"//tracker.example/pixel.gif\" srcset=\"https://tracker.example/2x.gif 2x\">",
             &base,
@@ -789,7 +900,7 @@ mod tests {
     #[test]
     fn task_lists_and_footnotes() {
         let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        let html = markdown("- [x] done\n- [ ] open\n\nText[^1].\n\n[^1]: Note.\n\n<input type=\"text\" name=\"q\">\n", &base);
+        let html = md("- [x] done\n- [ ] open\n\nText[^1].\n\n[^1]: Note.\n\n<input type=\"text\" name=\"q\">\n", &base);
         // Every `<input>` is a disabled checkbox (attributes in no set order).
         assert_eq!(html.matches("<input ").count(), 3, "{html}");
         assert_eq!(html.matches(r#"type="checkbox""#).count(), 3, "{html}");
@@ -802,7 +913,7 @@ mod tests {
             "{html}"
         );
         // Markdown can't take the page's own ids.
-        assert!(markdown("<div id=\"readme\">x</div>", &base).contains(r#"id="user-content-readme""#));
+        assert!(md("<div id=\"readme\">x</div>", &base).contains(r#"id="user-content-readme""#));
     }
 
     #[test]
@@ -811,13 +922,15 @@ mod tests {
             "[[Getting Started]] [[the setup|Setup Guide#install]] [x](Other-Page) ![i](img/a.png) [[#top]]",
             "/a/r/wiki",
             "/a/r/wiki/_raw",
-        );
+            10_000,
+        )
+        .unwrap();
         assert!(html.contains(r#"href="/a/r/wiki/Getting-Started" rel="noopener noreferrer">Getting Started</a>"#), "{html}");
         assert!(html.contains(r#"href="/a/r/wiki/Setup-Guide#install" rel="noopener noreferrer">the setup</a>"#), "{html}");
         assert!(html.contains(r#"href="/a/r/wiki/Other-Page""#));
         assert!(html.contains(r#"src="/a/r/wiki/_raw/img/a.png""#));
         assert!(html.contains(r##"href="#top""##), "{html}");
-        assert!(wiki_markdown("`[[x]]`", "/w", "/r").contains("<code>[[x]]</code>"));
+        assert!(wiki_markdown("`[[x]]`", "/w", "/r", 100).unwrap().contains("<code>[[x]]</code>"));
     }
 
     #[test]
@@ -827,14 +940,16 @@ mod tests {
             "Fixes #12, see @bob-x. Not #0, a#3, x@y.org, `#4` or [#5](https://x.org).\n\n```\n#6\n```",
             &base,
             "/a/r",
-        );
+            10_000,
+        )
+        .unwrap();
         assert!(html.contains(r#"href="/a/r/issues/12" rel="noopener noreferrer">#12</a>"#), "{html}");
         assert!(html.contains(r#"href="/bob-x" rel="noopener noreferrer">@bob-x</a>."#), "{html}");
         for not in ["issues/0", "issues/3", "/y.org", "issues/4", "issues/5", "issues/6"] {
             assert!(!html.contains(not), "{not} in {html}");
         }
         // Plain Markdown rendering leaves references alone.
-        assert!(!markdown("#12 @bob", &base).contains("<a"));
+        assert!(!md("#12 @bob", &base).contains("<a"));
     }
 
     #[test]

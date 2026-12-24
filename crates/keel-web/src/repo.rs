@@ -17,8 +17,9 @@ use tokio_util::io::ReaderStream;
 use crate::changes::DiffView;
 use crate::error::{AppResult, html};
 use crate::lastcommit::{BACKGROUND_WALK, last_commits_for};
-use crate::render::{self, LinkBase, datetime, human_size, relative_time};
+use crate::render::{self, datetime, human_size, relative_time};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::Renderer;
 use crate::{AppError, AppState, Page};
 
 /// Commits to walk while rendering a tree page. If that doesn't resolve
@@ -29,6 +30,11 @@ const LAST_COMMIT_SYNC_WALK: usize = 500;
 const COMMITS_PER_PAGE: usize = 50;
 /// Larger files are offered as a raw download instead of being rendered.
 pub(crate) const MAX_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
+/// And of a file with more lines only these are shown: each is a row of a
+/// table, however short it is.
+const MAX_LINES: usize = 50_000;
+/// How long a file waits until it can be highlighted.
+const HIGHLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How much of a file or archive is read at a time when it's streamed.
 /// The 4 KiB `ReaderStream` reads by default make a system call, and for
@@ -62,7 +68,7 @@ pub(crate) fn encode_path(p: &str) -> String {
     out
 }
 
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default()
@@ -412,7 +418,7 @@ struct TreePage {
     /// Set when last commits are loaded asynchronously.
     last_commits_url: Option<String>,
     readme_name: String,
-    readme: Option<Arc<String>>,
+    readme: Option<Arc<str>>,
     refs: RefNames,
     /// Where to add files here, for people who can.
     new_file_url: Option<String>,
@@ -454,7 +460,8 @@ enum TreeData {
         default_branch: String,
         entries: Vec<keel_git::TreeEntry>,
         latest: Option<CommitSummary>,
-        readme: Option<(String, Arc<String>)>,
+        /// Its name and text.
+        readme: Option<(String, String)>,
         refs: RefNames,
         /// At the top of the tree: the license file and which license it is.
         license: Option<(String, Option<&'static str>)>,
@@ -515,18 +522,10 @@ async fn render_tree(
                 && README_NAMES.contains(&e.name.to_ascii_lowercase().as_str())
         });
         let readme = match readme_entry {
-            Some(e) => {
-                let file = join(&resolved.path, &e.name);
-                let rev = encode_path(&resolved.rev);
-                let links = LinkBase {
-                    blob: &format!("{link_base}/blob/{rev}"),
-                    raw: &format!("{link_base}/raw/{rev}"),
-                    dir: &resolved.path,
-                };
-                g.blob(resolved.commit, &file, MAX_DISPLAY_BYTES)?
-                    .filter(|b| !b.binary)
-                    .map(|b| (e.name.clone(), render_text_doc(&st, &e.name, &b, &links)))
-            }
+            Some(e) => g
+                .blob(resolved.commit, &join(&resolved.path, &e.name), MAX_DISPLAY_BYTES)?
+                .filter(|b| !b.binary)
+                .map(|b| (e.name.clone(), text_of(b.data))),
             None => None,
         };
 
@@ -597,7 +596,11 @@ async fn render_tree(
                 format!("{} at {} · {}/{}", resolved.path, resolved.rev, repo.owner, repo.name)
             };
             let (readme_name, readme) = match readme {
-                Some((n, r)) => (n, Some(r)),
+                Some((name, text)) => {
+                    let (blob, raw) = (format!("{base}/blob/{rev_url}"), format!("{base}/raw/{rev_url}"));
+                    let html = Renderer::file(&name, blob, raw, &resolved.path).one(&state, text).await?;
+                    (name, Some(html))
+                }
                 None => (String::new(), None),
             };
             let mut latest = latest.as_ref().map(|c| CommitView::new(&base, c));
@@ -698,22 +701,9 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// Renders Markdown, or other text as a preformatted block. Cached by blob
-/// id and link base, since relative links depend on where the file is shown.
-fn render_text_doc(state: &AppState, name: &str, blob: &keel_git::Blob, links: &LinkBase<'_>) -> Arc<String> {
-    let key = (blob.id, format!("{}\0{}\0{}", links.blob, links.dir, name));
-    if let Some(hit) = state.markdown.get(&key) {
-        return hit;
-    }
-    let text = String::from_utf8_lossy(&blob.data);
-    let html = if matches!(extension(name).as_str(), "md" | "markdown") {
-        render::markdown(&text, links)
-    } else {
-        format!("<pre class=\"plain-doc\">{}</pre>", render::escape(&text))
-    };
-    let html = Arc::new(html);
-    state.markdown.insert(key, html.clone());
-    html
+/// A file's text; bytes that aren't UTF-8 are shown as `�`.
+fn text_of(data: Vec<u8>) -> String {
+    String::from_utf8(data).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -722,7 +712,7 @@ fn render_text_doc(state: &AppState, name: &str, blob: &keel_git::Blob, links: &
 
 pub(crate) enum BlobContent {
     Lines(Arc<Vec<String>>),
-    Rendered(Arc<String>),
+    Rendered(Arc<str>),
     Image,
     Binary,
     TooLarge,
@@ -740,6 +730,8 @@ struct BlobPage {
     path: String,
     crumbs: Vec<Crumb>,
     content: BlobContent,
+    /// All lines of the file, if not all are shown.
+    cut: Option<usize>,
     raw_url: String,
     history_url: String,
     latest: Option<CommitView>,
@@ -790,43 +782,45 @@ pub async fn blob(
             match &blob {
                 None => BlobContent::TooLarge,
                 Some(blob) if blob.binary => BlobContent::Binary,
-                Some(blob) if is_markdown && !plain => {
-                    let dir = r.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                    let rev = encode_path(&r.rev);
-                    let links = LinkBase {
-                        blob: &format!("{link_base}/blob/{rev}"),
-                        raw: &format!("{link_base}/raw/{rev}"),
-                        dir,
-                    };
-                    BlobContent::Rendered(render_text_doc(&st, &filename, blob, &links))
-                }
+                // What these show is filled in below.
+                Some(_) if is_markdown && !plain => BlobContent::Rendered(Arc::default()),
                 Some(_) => BlobContent::Lines(Arc::default()),
             }
         };
-        let needs_highlight = matches!(content, BlobContent::Lines(_));
         let line_count = match &blob {
-            Some(blob) => bytecount_lines(&blob.data),
+            Some(blob) => count_lines(&blob.data),
             // Not read, so not counted.
             None => 0,
         };
         let latest = latest_commit(&st, g, r.commit, &r.path)?;
         let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
-        Ok(Ok((r, filename, blob, needs_highlight, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))
+        Ok(Ok((r, filename, blob, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))
     })
     .await?;
 
-    let (r, filename, blob, needs_highlight, default_branch, size, mut line_count, mut content, is_markdown, latest, refs, lfs, image, tree) = match result {
+    let (r, filename, blob, default_branch, size, line_count, mut content, is_markdown, latest, refs, lfs, image, tree) = match result {
         Ok(v) => v,
         Err(r) => {
             return Ok(Redirect::to(&format!("{base}/tree/{}/{}", encode_path(&r.rev), encode_path(&r.path)))
                 .into_response());
         }
     };
-    if needs_highlight && let Some(blob) = &blob {
-        let lines = highlighted(&state, blob.id, blob.data.clone(), filename).await?;
-        line_count = lines.len();
-        content = BlobContent::Lines(lines);
+    let (rev_url, path_url) = (encode_path(&r.rev), encode_path(&r.path));
+    let mut cut = None;
+    if let Some(blob) = blob {
+        match &mut content {
+            BlobContent::Lines(lines) => {
+                *lines = highlighted(&state, blob.id, blob.data, filename, MAX_LINES).await?;
+                cut = (line_count > lines.len()).then_some(line_count);
+            }
+            BlobContent::Rendered(html) => {
+                let (blob_base, raw_base) = (format!("{base}/blob/{rev_url}"), format!("{base}/raw/{rev_url}"));
+                let dir = r.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                *html = Renderer::file(&filename, blob_base, raw_base, dir).one(&state, text_of(blob.data)).await?;
+            }
+            _ => {}
+        }
     }
     // For LFS files, the size of the file rather than of its pointer.
     let shown_size = match &lfs {
@@ -844,8 +838,6 @@ pub async fn blob(
         };
     }
     let locked_by = state.core.lfs_locks(repo.id, Some(&r.path), None, 0, 1).await?.into_iter().next().map(|l| l.owner);
-    let rev_url = encode_path(&r.rev);
-    let path_url = encode_path(&r.path);
     let view = RepoView::new(&state, &repo, access, viewer.as_ref(), "code", &default_branch).await?;
     let changeable = view.can_write && view.mirror.is_none() && refs.branches.iter().any(|b| b.name == r.rev);
     let editable = changeable && size <= 1024 * 1024 && matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
@@ -872,6 +864,7 @@ pub async fn blob(
         page: Page::new(&state, viewer, format!("{} at {} · {}/{}", r.path, r.rev, repo.owner, repo.name)),
         crumbs: crumbs(&base, &r.rev, &r.path),
         content,
+        cut,
         raw_url: format!("{base}/raw/{rev_url}/{path_url}"),
         history_url: format!("{base}/commits/{rev_url}/{path_url}"),
         latest,
@@ -882,23 +875,45 @@ pub async fn blob(
     })
 }
 
-/// The lines of a text file as highlighted HTML, cached by blob.
-pub(crate) async fn highlighted(state: &AppState, blob_id: Oid, data: Vec<u8>, filename: String) -> AppResult<Arc<Vec<String>>> {
-    let key = (blob_id, filename.clone());
+/// The first `max` lines of a text file as highlighted HTML, cached by blob.
+/// Only a few files are highlighted at a time: one that waits too long for
+/// its turn is shown without colours.
+pub(crate) async fn highlighted(state: &AppState, blob_id: Oid, data: Vec<u8>, filename: String, max: usize) -> AppResult<Arc<Vec<String>>> {
+    let key = (blob_id, format!("{max}:{filename}"));
     if let Some(hit) = state.highlighted.get(&key) {
         return Ok(hit);
     }
+    let turn = tokio::time::timeout(HIGHLIGHT_WAIT, state.highlight_slots.clone().acquire_owned()).await;
+    let st = state.clone();
     let lines = tokio::task::spawn_blocking(move || {
         let text = String::from_utf8_lossy(&data);
-        Arc::new(render::highlight_lines(&filename, &text))
+        let text = first_lines(&text, max);
+        let Ok(_turn) = turn else {
+            return Arc::new(render::plain_lines(text));
+        };
+        // Another page may have had it highlighted meanwhile.
+        if let Some(hit) = st.highlighted.get(&key) {
+            return hit;
+        }
+        let lines = Arc::new(render::highlight_lines(&filename, text));
+        st.highlighted.insert(key, lines.clone());
+        lines
     })
     .await?;
-    state.highlighted.insert(key, lines.clone());
     Ok(lines)
 }
 
-fn bytecount_lines(data: &[u8]) -> usize {
-    data.iter().filter(|&&b| b == b'\n').count()
+/// How many lines a text has, with one at the end that isn't finished.
+pub(crate) fn count_lines(data: &[u8]) -> usize {
+    data.iter().filter(|&&b| b == b'\n').count() + usize::from(data.last().is_some_and(|&b| b != b'\n'))
+}
+
+/// The first `max` lines of `text`.
+fn first_lines(text: &str, max: usize) -> &str {
+    match text.match_indices('\n').nth(max.saturating_sub(1)) {
+        Some((end, _)) => &text[..=end],
+        None => text,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1192,7 +1207,7 @@ pub async fn commit(
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "commits", &default_branch).await?,
         page: Page::new(&state, viewer, format!("{} · {}/{}", detail.commit.summary, repo.owner, repo.name)),
         commit,
-        body: detail.body,
+        body: detail.body(),
         committer: detail.committer.name,
         parents: detail
             .parents

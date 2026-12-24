@@ -150,6 +150,7 @@ fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Opti
     {
         return Err(too_large(max));
     }
+    crate::check_objects(&incoming.0.join("objects"))?;
     let theirs = matching_refs(&incoming.0, patterns)?;
 
     let mut head = git(path, remote);

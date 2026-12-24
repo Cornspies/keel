@@ -24,6 +24,10 @@ const DEFAULT_LABELS: &[(&str, &str, &str)] = &[
 ];
 
 const MAX_ASSIGNEES: usize = 10;
+/// Labels a repository can have.
+pub(crate) const MAX_LABELS: i64 = 1_000;
+/// And an issue, as on GitHub.
+pub(crate) const MAX_ISSUE_LABELS: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct Label {
@@ -67,9 +71,10 @@ fn validate_label(name: &str, color: &str, description: &str) -> Result<()> {
 impl Core {
     pub async fn labels(&self, repo_id: i64) -> Result<Vec<Label>> {
         Ok(sqlx::query_as(
-            "SELECT id, repo_id, name, color, description FROM labels WHERE repo_id = ?1 ORDER BY name",
+            "SELECT id, repo_id, name, color, description FROM labels WHERE repo_id = ?1 ORDER BY name LIMIT ?2",
         )
         .bind(repo_id)
+        .bind(MAX_LABELS)
         .fetch_all(&self.db)
         .await?)
     }
@@ -96,6 +101,11 @@ impl Core {
         validate_label(name, color, description)?;
         let result = match id {
             None => {
+                let (count,): (i64,) =
+                    sqlx::query_as("SELECT COUNT(*) FROM labels WHERE repo_id = ?1").bind(repo_id).fetch_one(&self.db).await?;
+                if count >= MAX_LABELS {
+                    return invalid(format!("A repository can have at most {MAX_LABELS} labels."));
+                }
                 sqlx::query(
                     "INSERT INTO labels (repo_id, name, color, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
@@ -150,6 +160,11 @@ impl Core {
 
     /// Labels of each of `issues`, by issue id, sorted by name.
     pub async fn labels_of(&self, issues: &[i64]) -> Result<HashMap<i64, Vec<Label>>> {
+        self.first_labels_of(issues, MAX_ISSUE_LABELS).await
+    }
+
+    /// The same, but at most the first `max` of each.
+    pub async fn first_labels_of(&self, issues: &[i64], max: usize) -> Result<HashMap<i64, Vec<Label>>> {
         let mut out: HashMap<i64, Vec<Label>> = HashMap::new();
         if issues.is_empty() {
             return Ok(out);
@@ -157,12 +172,15 @@ impl Core {
         // One query for the whole page via a JSON array parameter.
         let ids = serde_json::to_string(issues).map_err(anyhow::Error::from)?;
         let rows: Vec<(i64, i64, i64, String, String, String)> = sqlx::query_as(
-            "SELECT il.issue_id, l.id, l.repo_id, l.name, l.color, l.description
-             FROM issue_labels il JOIN labels l ON l.id = il.label_id
-             WHERE il.issue_id IN (SELECT value FROM json_each(?1))
-             ORDER BY l.name",
+            "SELECT issue_id, id, repo_id, name, color, description FROM (
+                SELECT il.issue_id, l.id, l.repo_id, l.name, l.color, l.description,
+                    ROW_NUMBER() OVER (PARTITION BY il.issue_id ORDER BY l.name) AS place
+                FROM issue_labels il JOIN labels l ON l.id = il.label_id
+                WHERE il.issue_id IN (SELECT value FROM json_each(?1)))
+             WHERE place <= ?2 ORDER BY name",
         )
         .bind(ids)
+        .bind(max as i64)
         .fetch_all(&self.db)
         .await?;
         for (issue_id, id, repo_id, name, color, description) in rows {
@@ -176,6 +194,9 @@ impl Core {
     /// Sets the labels of an issue to `label_ids` (ignoring ids of other
     /// repositories) and records what changed in the timeline.
     pub async fn set_issue_labels(&self, issue: &Issue, actor: &User, label_ids: &[i64]) -> Result<()> {
+        if label_ids.len() > MAX_ISSUE_LABELS {
+            return invalid(format!("An issue can have at most {MAX_ISSUE_LABELS} labels."));
+        }
         let available = self.labels(issue.repo_id).await?;
         let current: Vec<i64> = self
             .labels_of(&[issue.id])

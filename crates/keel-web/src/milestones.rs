@@ -8,16 +8,19 @@ use keel_core::{Access, Milestone, Repo, User, parse_due_date};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::issues::{Renderer, issue_url, load_issue};
+use crate::issues::{issue_url, load_issue};
 use crate::render::{date, relative_time};
 use crate::repo::{RepoView, load};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::{Listed, Renderer};
 use crate::{AppError, AppState, Page};
+
+const PER_PAGE: i64 = 25;
 
 pub(crate) struct MilestoneView {
     pub id: i64,
     pub title: String,
-    pub description_html: String,
+    pub description: Listed,
     pub is_open: bool,
     /// "Due by 2026-11-01", "Overdue by …", "Closed 3 days ago" or empty.
     pub due: String,
@@ -31,7 +34,7 @@ pub(crate) struct MilestoneView {
 }
 
 impl MilestoneView {
-    pub(crate) fn new(repo: &Repo, m: &Milestone, description_html: String) -> Self {
+    pub(crate) fn new(repo: &Repo, m: &Milestone, description: Listed) -> Self {
         let now = crate::now();
         let due = match (m.is_open(), m.due_on, m.closed_at) {
             (false, _, Some(closed)) => format!("Closed {}", relative_time(closed)),
@@ -42,7 +45,7 @@ impl MilestoneView {
         Self {
             id: m.id,
             title: m.title.clone(),
-            description_html,
+            description,
             is_open: m.is_open(),
             overdue: m.is_overdue(now),
             due,
@@ -84,11 +87,14 @@ struct ListPage {
     open_count: i64,
     closed_count: i64,
     can_edit: bool,
+    previous_url: Option<String>,
+    next_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ListQuery {
     state: Option<String>,
+    page: Option<i64>,
 }
 
 pub async fn index(
@@ -99,23 +105,24 @@ pub async fn index(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let show_open = q.state.as_deref() != Some("closed");
-    let renderer = Renderer::new(&state, &repo).await?;
-    let milestones = state.core.milestones(repo.id, show_open).await?;
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let mut milestones = state.core.milestones(repo.id, Some(show_open), (page_no - 1) * PER_PAGE, PER_PAGE + 1).await?;
+    let more = milestones.len() as i64 > PER_PAGE;
+    milestones.truncate(PER_PAGE as usize);
     let (open_count, closed_count) = state.core.milestone_counts(repo.id).await?;
+    let descriptions = milestones.iter().map(|m| m.description.clone()).collect();
+    let descriptions = Renderer::new(&state, &repo).await?.list(&state, descriptions).await?;
+    let url = |page: i64| format!("/{}/{}/milestones?state={}&page={page}", repo.owner, repo.name, if show_open { "open" } else { "closed" });
     html(ListPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "milestones", "").await?,
         page: Page::new(&state, viewer, format!("Milestones · {}/{}", repo.owner, repo.name)),
-        milestones: milestones
-            .iter()
-            .map(|m| {
-                let description = if m.description.is_empty() { String::new() } else { renderer.render(&m.description) };
-                MilestoneView::new(&repo, m, description)
-            })
-            .collect(),
+        milestones: milestones.iter().zip(descriptions).map(|(m, description)| MilestoneView::new(&repo, m, description)).collect(),
         show_open,
         open_count,
         closed_count,
         can_edit: access >= Access::Write,
+        previous_url: (page_no > 1).then(|| url(page_no - 1)),
+        next_url: more.then(|| url(page_no + 1)),
     })
 }
 

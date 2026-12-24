@@ -12,13 +12,15 @@ use tokio::sync::Semaphore;
 use crate::error::{AppResult, html};
 use crate::kept::Kept;
 use crate::render::{datetime, relative_time};
-use crate::repo::{Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, crumbs, encode_path, highlighted, load, with_git};
+use crate::repo::{Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, count_lines, crumbs, encode_path, highlighted, load, with_git};
 use crate::session::Viewer;
 use crate::{AppError, AppState, Page};
 
 /// Longer blames are stopped, and the page says so; most take well under a
 /// second thanks to the commit-graph's Bloom filters.
 const BLAME_TIMEOUT: Duration = Duration::from_secs(20);
+/// Lines shown of a file: each can have a commit's details beside it.
+const MAX_LINES: usize = 20_000;
 
 /// The first line of a hunk, with what it says about the commit.
 pub(crate) struct HunkView {
@@ -68,6 +70,8 @@ struct BlamePage {
     blob_url: String,
     history_url: String,
     content: BlameContent,
+    /// All lines of the file, if not all are shown.
+    cut: Option<usize>,
     bar: crate::file_view::FileBar,
     /// The file tree beside it (HTML).
     tree: String,
@@ -105,6 +109,7 @@ pub async fn blame(
     };
     let filename = r.path.rsplit('/').next().unwrap_or_default().to_owned();
     let mut commit_count = 0;
+    let mut cut = None;
     let content = match &blob {
         None => BlameContent::Unavailable("This file is too large to blame."),
         Some(blob) if blob.binary || keel_core::parse_pointer(&blob.data).is_some() => {
@@ -114,7 +119,8 @@ pub async fn blame(
             Some(b) => {
                 commit_count = b.commits.len();
                 let history = format!("{base}/commits/{}/{}", encode_path(&r.rev), encode_path(&r.path));
-                let lines = highlighted(&state, blob.id, blob.data.clone(), filename.clone()).await?;
+                let lines = highlighted(&state, blob.id, blob.data.clone(), filename.clone(), MAX_LINES).await?;
+                cut = Some(count_lines(&blob.data)).filter(|all| *all > lines.len());
                 BlameContent::Rows(rows(&base, &history, &b, &lines))
             }
             None => BlameContent::TooSlow,
@@ -140,6 +146,7 @@ pub async fn blame(
         history_url: format!("{base}/commits/{rev_url}/{path_url}"),
         refs,
         content,
+        cut,
         rev: r.rev,
         rev_url,
     })

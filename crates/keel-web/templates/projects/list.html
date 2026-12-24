@@ -18,7 +18,8 @@
     <div class="milestone-main">
       <a class="milestone-title" href="{{ p.url }}">{{ p.title }}</a>
       <div class="small muted">Updated {{ p.updated }}</div>
-      {% if !p.description_html.is_empty() %}<div class="markdown milestone-desc">{{ p.description_html|safe }}</div>{% endif %}
+      {% if let Some(html) = p.description.html() %}<div class="markdown milestone-desc">{{ html|safe }}</div>
+      {% else if let Some(text) = p.description.beginning() %}<p class="milestone-desc">{{ text }}</p>{% endif %}
     </div>
     <div class="milestone-side">
       <progress max="100" value="{{ p.progress }}" aria-label="{{ p.progress }}% done">{{ p.progress }}%</progress>
@@ -27,5 +28,11 @@
   </li>
   {% endfor %}
 </ul>
+{% endif %}
+{% if previous_url.is_some() || next_url.is_some() %}
+<div class="pager">
+  {% if let Some(u) = previous_url %}<a class="btn" href="{{ u }}">← Previous</a>{% endif %}
+  {% if let Some(u) = next_url %}<a class="btn" href="{{ u }}">Next →</a>{% endif %}
+</div>
 {% endif %}
 {% endblock %}

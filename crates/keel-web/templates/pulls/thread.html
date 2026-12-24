@@ -18,13 +18,16 @@
       {% if let Some(u) = c.edit_url %}<a class="btn btn-small" href="{{ u }}">Edit</a>{% endif %}
       {% if let Some(d) = c.delete_url %}<form method="post" action="{{ d }}" class="inline"><button class="btn btn-small btn-danger">Delete</button></form>{% endif %}
     </div>
-    <article class="markdown comment-body">{{ c.body_html|safe }}</article>
+    {% if let Some(html) = c.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
+    {% else if c.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ c.id }}#comment-{{ c.id }}">Show it</a></p>{% endif %}
     {% let r = c.reactions %}{% include "issues/reactions.html" %}
     {% if let Some(u) = c.apply_url %}{% if !t.outdated %}
     <form method="post" action="{{ u }}" class="suggestion-apply"><input type="hidden" name="expected" value="{{ c.suggestion_digest }}"><button class="btn btn-small btn-primary" title="Commit this change to the pull request's branch">Apply suggestion</button></form>
     {% endif %}{% endif %}
   </div>
+  {% if loop.first %}{% if let Some(g) = t.earlier %}<p class="gap" data-gap><a href="?at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}{% endif %}
   {% endfor %}
+  {% if let Some(g) = t.later %}<p class="gap" data-gap><a href="?at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}
   {% if t.can_reply %}
   <form method="post" action="{{ t.reply_url }}" class="form thread-reply">
     <input type="hidden" name="back" value="{% if t.in_diff %}files{% endif %}">

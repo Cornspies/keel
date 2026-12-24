@@ -14,10 +14,10 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{AppResult, html};
-use crate::issues::Renderer;
 use crate::render::{datetime, human_size, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer, still_signed_in};
+use crate::texts::{Listed, Renderer};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 10;
@@ -34,7 +34,7 @@ pub(crate) struct ReleaseView {
     pub id: i64,
     pub tag: String,
     pub name: String,
-    pub notes_html: String,
+    pub notes: Listed,
     pub draft: bool,
     pub prerelease: bool,
     pub latest: bool,
@@ -54,7 +54,7 @@ fn base(repo: &Repo) -> String {
     format!("/{}/{}", repo.owner, repo.name)
 }
 
-async fn view(state: &AppState, repo: &Repo, r: &Release, latest: Option<i64>, renderer: &Renderer) -> AppResult<ReleaseView> {
+async fn view(state: &AppState, repo: &Repo, r: &Release, latest: Option<i64>, notes: Listed) -> AppResult<ReleaseView> {
     let b = base(repo);
     let tag = encode_path(&r.tag);
     let assets = state
@@ -78,7 +78,7 @@ async fn view(state: &AppState, repo: &Repo, r: &Release, latest: Option<i64>, r
     Ok(ReleaseView {
         id: r.id,
         name: r.name().to_owned(),
-        notes_html: if r.notes.trim().is_empty() { String::new() } else { renderer.render(&r.notes) },
+        notes,
         draft: r.draft,
         prerelease: r.prerelease,
         latest: latest == Some(r.id),
@@ -130,10 +130,11 @@ pub async fn list(
     let more = releases.len() as i64 > PER_PAGE;
     releases.truncate(PER_PAGE as usize);
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
-    let renderer = Renderer::new(&state, &repo).await?;
+    let notes = releases.iter().map(|r| r.notes.clone()).collect();
+    let notes = Renderer::new(&state, &repo).await?.list(&state, notes).await?;
     let mut views = Vec::new();
-    for r in &releases {
-        views.push(view(&state, &repo, r, latest, &renderer).await?);
+    for (r, notes) in releases.iter().zip(notes) {
+        views.push(view(&state, &repo, r, latest, notes).await?);
     }
     let b = base(&repo);
     html(ListPage {
@@ -161,8 +162,8 @@ pub async fn show(
         .filter(|r| can_edit || !r.draft)
         .ok_or(AppError::NotFound)?;
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
-    let renderer = Renderer::new(&state, &repo).await?;
-    let v = view(&state, &repo, &release, latest, &renderer).await?;
+    let notes = Renderer::new(&state, &repo).await?.list(&state, vec![release.notes.clone()]).await?;
+    let v = view(&state, &repo, &release, latest, notes.into_iter().next().unwrap_or_default()).await?;
     html(ListPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "releases", "").await?,
         page: Page::new(&state, viewer, format!("{} · {}/{}", release.name(), repo.owner, repo.name)),
@@ -252,10 +253,8 @@ async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&R
     })
     .await?;
     let view = match release {
-        Some(r) => {
-            let renderer = Renderer::new(state, repo).await?;
-            Some(view(state, repo, r, None, &renderer).await?)
-        }
+        // The form shows the notes as they're written.
+        Some(r) => Some(view(state, repo, r, None, Listed::Empty).await?),
         None => None,
     };
     let title = match release {

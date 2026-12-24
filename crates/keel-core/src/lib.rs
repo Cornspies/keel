@@ -24,6 +24,7 @@ mod avatars;
 mod backup;
 mod cache;
 mod config;
+mod conversation;
 mod deploy_keys;
 #[macro_use]
 mod events;
@@ -80,6 +81,7 @@ pub use admin::{AdminUser, SiteSettings, SiteStats};
 pub use cache::EntryCommits;
 pub use deploy_keys::{DeployKey, MAX_DEPLOY_KEYS};
 pub use config::{Config, MailConfig, Network, OidcConfig, SshConfig};
+pub use conversation::{Entry, Gap, ThreadPlace, Timeline};
 pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
 pub use issues::{Comment, Issue, IssueCounts, IssueFilter};
@@ -120,7 +122,7 @@ pub use imports::{
     ImportedPull, ImportedRelease, import_source, label_color,
 };
 pub use issue_templates::{IssueTemplate, IssueTemplates, parse_issue_template};
-pub use reactions::{REACTIONS, Reaction, ReactionGroup, group_reactions, reaction_kind};
+pub use reactions::{REACTIONS, Reaction, ReactionGroup, reaction_kind};
 pub use wiki::{GitSession, GitTarget, SPECIAL as WIKI_SPECIAL, WikiAction, WikiContent, WikiEdit, WikiPage, page_name, page_title};
 pub use webhooks::{Attempt, Delivery, HookOwner, Outbound, WEBHOOK_EVENTS, Webhook, WebhookSummary, is_private_ip, sign};
 
@@ -699,6 +701,14 @@ mod tests {
             "EXPLAIN QUERY PLAN SELECT 1 FROM comments WHERE author_id = 1 AND issue_id = 2",
             "comments_author",
             false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "comments_entries",
+            "EXPLAIN QUERY PLAN SELECT id FROM comments WHERE issue_id = 1 AND reply_to IS NULL AND id < 9 ORDER BY id DESC LIMIT 10",
+            "COVERING INDEX comments_entries",
+            true,
         )
         .await;
         assert_uses_index(

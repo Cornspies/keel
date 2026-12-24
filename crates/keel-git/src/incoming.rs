@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use git2::Oid;
+use git2::{ObjectType, Oid};
 
+use crate::read::short;
 use crate::{Error, GitRepo, Result};
 
 /// A repository of its own in the one that something comes into, with that
@@ -92,6 +93,43 @@ impl Drop for Incoming {
     }
 }
 
+/// The largest commits and annotated tags that may come in. Whatever reads
+/// one, keel or git, has all of it in memory, for each list and each page
+/// that shows it, and git has no limit: a message of a gigabyte is a few
+/// megabytes to push.
+const MAX_COMMIT: usize = 4 << 20;
+
+/// Checks what came into the quarantine whose objects are in the folder
+/// `objects`, whether refs lead to it or not (commits can be opened by
+/// their ids too). Fails with [`Error::Refused`] if a repository may not
+/// have it though git has nothing against it.
+pub fn check_objects(objects: &Path) -> Result<()> {
+    crate::read::configure_libgit2();
+    let odb = git2::Odb::new()?;
+    odb.add_disk_alternate(&objects.to_string_lossy())?;
+    let check = |id: Oid| {
+        let (size, kind) = odb.read_header(id)?;
+        let what = match kind {
+            ObjectType::Commit => "commit",
+            ObjectType::Tag => "tag",
+            _ => return Ok(()),
+        };
+        if size <= MAX_COMMIT {
+            return Ok(());
+        }
+        let (has, most) = (size.div_ceil(1 << 20), MAX_COMMIT >> 20);
+        Err(Error::Refused(format!("the {what} {} takes {has} MiB, and commits and tags can have at most {most} MiB", short(id))))
+    };
+    let mut checked = Ok(());
+    let listed = odb.foreach(|id| {
+        checked = check(*id);
+        checked.is_ok()
+    });
+    // Stopping early is an error as well.
+    checked?;
+    Ok(listed?)
+}
+
 /// Bytes of the packs git is writing into the repository at `path`.
 pub(crate) fn incoming_bytes(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path.join("objects/pack")) else { return 0 };
@@ -166,6 +204,60 @@ mod tests {
     use crate::read::tests::Scratch;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn large_commits() {
+        let s = Scratch::new();
+        s.write("a.txt", "a\n");
+        s.commit("base");
+        // Objects of their own, as in a quarantine: loose, and in a pack.
+        let check = |loose: bool| {
+            let incoming = tempfile::tempdir_in(s.dir.path().join(".git")).unwrap();
+            let objects = incoming.path().join("objects");
+            for dir in ["pack", "info"] {
+                std::fs::create_dir_all(objects.join(dir)).unwrap();
+            }
+            let mut pack = crate::command();
+            pack.current_dir(s.dir.path()).args(["pack-objects", "--all", "--quiet", "--delta-base-offset"]).arg(objects.join("pack/pack"));
+            assert!(pack.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().unwrap().success());
+            if loose {
+                let packs = std::fs::read_dir(objects.join("pack")).unwrap().map(|e| e.unwrap().path());
+                let packs: Vec<PathBuf> = packs.collect();
+                let pack = packs.iter().find(|p| p.extension().is_some_and(|e| e == "pack")).unwrap();
+                let moved = incoming.path().join("pack");
+                std::fs::rename(pack, &moved).unwrap();
+                packs.iter().filter(|p| *p != pack).for_each(|p| std::fs::remove_file(p).unwrap());
+                std::fs::write(incoming.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                std::fs::create_dir(incoming.path().join("refs")).unwrap();
+                let mut unpack = crate::command();
+                unpack.arg("--git-dir").arg(incoming.path()).args(["unpack-objects", "-q"]).stdin(std::fs::File::open(moved).unwrap());
+                assert!(unpack.status().unwrap().success());
+            }
+            check_objects(&objects)
+        };
+        s.write(".git/message", &format!("Large\n\n{}", "x".repeat(MAX_COMMIT - 1000)));
+        s.git(&["commit", "-q", "--allow-empty", "-F", ".git/message"]);
+        s.git(&["tag", "-a", "large", "-F", ".git/message"]);
+        // Large files are fine.
+        s.write("large.txt", &"x".repeat(2 * MAX_COMMIT));
+        s.commit("a file");
+        for loose in [true, false] {
+            check(loose).unwrap();
+        }
+        s.write(".git/message", &format!("Too large\n\n{}", "x".repeat(MAX_COMMIT)));
+        s.git(&["tag", "-a", "too-large", "-F", ".git/message"]);
+        let tag = s.git(&["rev-parse", "too-large"]);
+        for loose in [true, false] {
+            let refused = check(loose).unwrap_err();
+            let why = format!("the tag {} takes 5 MiB, and commits and tags can have at most 4 MiB", &tag[..10]);
+            assert!(matches!(&refused, Error::Refused(w) if *w == why), "{refused}");
+        }
+        s.git(&["tag", "-d", "too-large"]);
+        s.git(&["commit", "-q", "--allow-empty", "-F", ".git/message"]);
+        assert!(check(false).unwrap_err().to_string().starts_with("the commit "));
+        // Nothing came in.
+        check_objects(&s.dir.path().join("nothing")).unwrap();
+    }
 
     #[test]
     fn copying_from_a_fork() {

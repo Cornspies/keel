@@ -35,6 +35,7 @@
       </tbody>
     </table>
   </div>
+  {% if let Some(all) = cut %}<p class="blob-note">Only the first {{ rows.len() }} of {{ all }} lines are shown. <a href="{{ blob_url }}">View the file</a></p>{% endif %}
   {% when BlameContent::Unavailable(why) %}
   <p class="blob-note">{{ why }} <a href="{{ blob_url }}">View the file</a></p>
   {% when BlameContent::TooSlow %}

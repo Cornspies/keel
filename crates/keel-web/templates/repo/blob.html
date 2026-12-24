@@ -23,6 +23,7 @@
             </tbody>
           </table>
         </div>
+        {% if let Some(all) = cut %}<p class="blob-note">Only the first {{ lines.len() }} of {{ all }} lines are shown. <a href="{{ raw_url }}">View raw</a></p>{% endif %}
         {% when BlobContent::Rendered(html) %}
         <article class="markdown">{{ html|safe }}</article>
         {% when BlobContent::Image %}

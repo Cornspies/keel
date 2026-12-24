@@ -1,6 +1,8 @@
 use askama::Template;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
+
+pub use crate::send::html;
 
 #[derive(Debug)]
 pub enum AppError {
@@ -8,8 +10,13 @@ pub enum AppError {
     Forbidden,
     BadRequest(String),
     Conflict(String),
+    /// There's no room for this now, but there will be soon.
+    Busy,
     Internal(anyhow::Error),
 }
+
+/// After how many seconds to try again what the server was too busy for.
+pub const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
 impl From<keel_core::Error> for AppError {
     fn from(e: keel_core::Error) -> Self {
@@ -59,6 +66,11 @@ impl IntoResponse for AppError {
             ),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad request", msg.as_str()),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg.as_str()),
+            Self::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Busy",
+                "The server is busy with many large pages. Try again in a few seconds.",
+            ),
             Self::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 (
@@ -75,16 +87,15 @@ impl IntoResponse for AppError {
             title,
             message,
         };
-        match page.render() {
+        let mut response = match page.render() {
             Ok(html) => (status, Html(html)).into_response(),
             Err(_) => (status, title.to_owned()).into_response(),
+        };
+        if matches!(self, Self::Busy) {
+            response.headers_mut().insert(header::RETRY_AFTER, RETRY_AFTER);
         }
+        response
     }
 }
 
 pub type AppResult<T = Response> = Result<T, AppError>;
-
-/// Renders a template into an HTML response.
-pub fn html(t: impl Template) -> AppResult {
-    Ok(Html(t.render()?).into_response())
-}

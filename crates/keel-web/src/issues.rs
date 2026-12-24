@@ -2,21 +2,23 @@
 //! with pull requests, which are issues with extra data.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect};
-use keel_core::{Access, Issue, IssueFilter, Label, ReactionGroup, Repo, User};
+use keel_core::{Access, Gap, Issue, IssueFilter, Label, ReactionGroup, Repo, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::labels::LabelView;
 use crate::milestones::milestone_url;
-use crate::pulls::{Shown, ThreadView, inline_threads};
-use crate::render::{LinkBase, datetime, markdown_with_refs, relative_time};
+use crate::pulls::{Shown, ThreadView, Threads, thread_texts};
+use crate::render::{datetime, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::{Renderer, Text};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 50;
@@ -99,6 +101,67 @@ pub(crate) fn issue_url(repo: &Repo, issue: &Issue) -> String {
     format!("/{}/{}/{kind}/{}", repo.owner, repo.name, issue.number)
 }
 
+/// The address of a comment, on the page of the issue or on its `tab`. If
+/// there are many, only the one that's asked for is shown for sure.
+pub(crate) fn comment_url(repo: &Repo, issue: &Issue, tab: &str, id: i64) -> String {
+    let at = if issue.comment_count >= 50 { format!("?at={id}") } else { String::new() };
+    format!("{}{tab}{at}#comment-{id}", issue_url(repo, issue))
+}
+
+/// Which comment of a long conversation is wanted: it's shown with those
+/// around it.
+#[derive(Deserialize)]
+pub struct AtQuery {
+    at: Option<String>,
+}
+
+impl AtQuery {
+    /// Anything but a number is ignored.
+    pub(crate) fn id(&self) -> Option<i64> {
+        self.at.as_deref()?.parse().ok()
+    }
+}
+
+/// The texts on a page, as HTML, by the comments they belong to (0: the
+/// description).
+pub(crate) struct Bodies(HashMap<i64, Option<Arc<str>>>);
+
+impl Bodies {
+    /// Renders them, first the comment that's asked for, if there's one,
+    /// then in the order given. When the page is long enough, the rest is
+    /// left out.
+    pub(crate) async fn render(state: &AppState, renderer: &Renderer, mut texts: Vec<(i64, Text)>, at: Option<i64>) -> AppResult<Self> {
+        texts.sort_by_key(|(id, _)| at != Some(*id));
+        let (ids, texts): (Vec<i64>, Vec<Text>) = texts.into_iter().unzip();
+        Ok(Self(ids.into_iter().zip(renderer.all(state, texts).await?).collect()))
+    }
+
+    pub(crate) fn of(&self, id: i64) -> Body {
+        Body(self.0.get(&id).cloned())
+    }
+}
+
+/// The text of a comment on a page: nothing if it has none, and otherwise
+/// its HTML, unless that's left out.
+#[derive(Default)]
+pub(crate) struct Body(Option<Option<Arc<str>>>);
+
+impl Body {
+    pub(crate) const LEFT_OUT: Self = Self(Some(None));
+
+    pub(crate) fn html(&self) -> Option<&str> {
+        self.0.as_ref()?.as_deref()
+    }
+
+    pub(crate) fn is_left_out(&self) -> bool {
+        matches!(self.0, Some(None))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// Reactions to the description or a comment, and how to add more.
 pub(crate) struct ReactionsView {
     /// Element id, so a script can swap in the updated reactions.
@@ -123,11 +186,11 @@ pub(crate) struct Reactions {
 }
 
 impl Reactions {
-    pub(crate) async fn load(state: &AppState, repo: &Repo, issue: &Issue, viewer: Option<&User>) -> AppResult<Self> {
-        let all = state.core.reactions(issue.id).await?;
+    /// Those to the issue itself and to `comments`.
+    pub(crate) async fn load(state: &AppState, repo: &Repo, issue: &Issue, comments: &[i64], viewer: Option<&User>) -> AppResult<Self> {
         Ok(Self {
             url: format!("/{}/{}/issues/{}/reactions", repo.owner, repo.name, issue.number),
-            groups: keel_core::group_reactions(&all, viewer.map(|v| v.id)),
+            groups: state.core.reaction_groups(issue.id, comments, viewer.map(|v| v.id)).await?,
             can_react: viewer.is_some() && !repo.is_archived(),
         })
     }
@@ -151,6 +214,10 @@ impl Reactions {
 /// One entry of the conversation: the description, a comment, a review,
 /// a thread of inline comments or an event.
 pub(crate) struct TimelineItem {
+    /// What isn't shown right before it.
+    pub gap: Option<Gap>,
+    /// The one that was asked for.
+    pub here: bool,
     pub id: i64,
     /// `description` or a comment kind (see [`keel_core::Comment`]).
     pub kind: String,
@@ -161,7 +228,8 @@ pub(crate) struct TimelineItem {
     pub imported: bool,
     pub when: String,
     pub when_full: String,
-    pub body_html: String,
+    /// For comments and reviews.
+    pub body: Body,
     pub edited: bool,
     pub can_edit: bool,
     pub edit_url: String,
@@ -210,6 +278,8 @@ pub(crate) struct Conversation {
     pub opened: String,
     pub comment_count: i64,
     pub timeline: Vec<TimelineItem>,
+    /// What isn't shown after the last entry.
+    pub gap: Option<Gap>,
     /// Signed in with read access.
     pub can_comment: bool,
     /// Open boards it's on: title, column and URL.
@@ -247,49 +317,16 @@ pub(crate) struct Conversation {
     pub milestone_choices: Vec<(i64, String, bool)>,
 }
 
-/// Renders comments: Markdown with `#123` and `@name` links, and relative
-/// links resolved against the default branch.
-pub(crate) struct Renderer {
-    blob: String,
-    raw: String,
-    /// `None` outside a repository (organization boards): `#123` stays
-    /// text.
-    repo_url: Option<String>,
-}
-
-impl Renderer {
-    pub(crate) async fn new(state: &AppState, repo: &Repo) -> AppResult<Self> {
-        let repo_url = format!("/{}/{}", repo.owner, repo.name);
-        let branch = with_git(state, repo, |g| Ok(g.default_branch()?.unwrap_or_else(|| "main".into()))).await?;
-        Ok(Self {
-            blob: format!("{repo_url}/blob/{}", encode_path(&branch)),
-            raw: format!("{repo_url}/raw/{}", encode_path(&branch)),
-            repo_url: Some(repo_url),
-        })
-    }
-
-    /// For Markdown that doesn't belong to a repository.
-    pub(crate) fn plain() -> Self {
-        Self { blob: String::new(), raw: String::new(), repo_url: None }
-    }
-
-    pub(crate) fn render(&self, body: &str) -> String {
-        let links = LinkBase { blob: &self.blob, raw: &self.raw, dir: "" };
-        match &self.repo_url {
-            Some(repo_url) => markdown_with_refs(body, &links, repo_url),
-            None => crate::render::markdown(body, &links),
-        }
-    }
-}
-
-/// Builds the conversation of an issue or pull request for `viewer`. For a
-/// pull request, `shown` says which comments and reviews are outdated.
+/// Builds the conversation of an issue or pull request for `viewer`: if
+/// it's long, the part around `at`. For a pull request, `shown` says which
+/// comments and reviews are outdated.
 pub(crate) async fn conversation(
     state: &AppState,
     repo: &Repo,
     access: Access,
     issue: &Issue,
     viewer: Option<&User>,
+    at: Option<i64>,
     shown: Option<&Shown>,
 ) -> AppResult<Conversation> {
     let base_url = format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number);
@@ -302,12 +339,32 @@ pub(crate) async fn conversation(
         }
         None => None,
     };
-    let renderer = Renderer::new(state, repo).await?;
-    let render = |body: &str| renderer.render(body);
     let writer = access >= Access::Write;
     // Archived repositories are read-only for authors too.
     let is_author = !repo.is_archived() && viewer.is_some_and(|v| issue.is_author(v));
-    let reactions = Reactions::load(state, repo, issue, viewer).await?;
+
+    let part = state.core.timeline(issue.id, at).await?;
+    let ids: Vec<i64> = part.entries.iter().flat_map(|e| std::iter::once(&e.comment).chain(&e.replies)).map(|c| c.id).collect();
+    let reactions = Reactions::load(state, repo, issue, &ids, viewer).await?;
+    // Like a description, and unlike an event, whose body says what
+    // happened.
+    let has_text = |c: &keel_core::Comment| matches!(c.kind.as_str(), "comment" | "approved" | "changes_requested") && !c.body.is_empty();
+    let mut texts: Vec<(i64, Text)> = Vec::new();
+    for e in &part.entries {
+        if e.comment.kind == "inline" {
+            texts.extend(thread_texts(e));
+        } else if has_text(&e.comment) {
+            texts.push((e.comment.id, Text::Simple(e.comment.body.clone())));
+        }
+    }
+    if at.is_none() {
+        // The newest are the last to be left out.
+        texts.reverse();
+    }
+    if !issue.body.trim().is_empty() {
+        texts.insert(0, (0, Text::Simple(issue.body.clone())));
+    }
+    let bodies = Bodies::render(state, &Renderer::new(state, repo).await?, texts, at).await?;
 
     let all_labels = state.core.labels(repo.id).await?;
     let label_view = |name: &str| match all_labels.iter().find(|l| l.name == name) {
@@ -323,6 +380,8 @@ pub(crate) async fn conversation(
 
     let who = person(&issue.author, &issue.original_author);
     let mut timeline = vec![TimelineItem {
+        gap: None,
+        here: false,
         id: 0,
         kind: "description".into(),
         author: author_name(&issue.author, &issue.original_author),
@@ -331,11 +390,7 @@ pub(crate) async fn conversation(
         imported: issue.original_author.is_some(),
         when: relative_time(issue.created_at),
         when_full: datetime(issue.created_at),
-        body_html: if issue.body.trim().is_empty() {
-            "<p class=\"muted\"><em>No description provided.</em></p>".into()
-        } else {
-            render(&issue.body)
-        },
+        body: bodies.of(0),
         edited: false,
         can_edit: is_author || writer,
         edit_url: format!("{base_url}/edit"),
@@ -357,24 +412,23 @@ pub(crate) async fn conversation(
         Some(org) => state.core.org_board_access(org, viewer).await?,
         None => Access::None,
     };
-    let comments = state.core.comments(issue.id).await?;
     // Whether there are newer commits than one that was reviewed.
     let outdated = |commit: Option<&String>| {
         let newest = shown.and_then(|s| s.head.as_ref());
         newest.is_some() && commit.is_some() && commit != newest
     };
     let can_apply = crate::pulls::can_apply_suggestions(state, repo, issue, viewer).await?;
-    let mut threads: HashMap<i64, ThreadView> = inline_threads(repo, issue, &comments, viewer, access, can_apply, &render, &reactions)
-        .into_iter()
-        .map(|mut t| {
-            t.outdated = shown.is_some_and(|s| !s.placed.contains_key(&t.id));
-            (t.id, t)
-        })
-        .collect();
-    for c in comments {
-        if c.kind == "inline" && c.reply_to.is_some() {
-            continue; // Shown in its thread.
-        }
+    let threads = Threads { repo, issue, viewer, access, can_apply, bodies: &bodies, reactions: &reactions };
+    // Isn't lost with an entry that's skipped.
+    let mut gap = None;
+    for e in part.entries {
+        gap = gap.or(e.gap);
+        let thread = (e.comment.kind == "inline").then(|| {
+            let mut thread = threads.view(&e);
+            thread.outdated = shown.is_some_and(|s| !s.placed.contains_key(&thread.id));
+            thread
+        });
+        let c = e.comment;
         let board = matches!(c.kind.as_str(), "added_to_project" | "moved_columns_in_project" | "removed_from_project")
             .then(|| serde_json::from_str::<serde_json::Value>(&c.body).unwrap_or_default());
         let board_org = board.as_ref().and_then(|b| b["org"].as_str().map(str::to_owned));
@@ -394,6 +448,8 @@ pub(crate) async fn conversation(
         });
         let review = matches!(c.kind.as_str(), "approved" | "changes_requested");
         timeline.push(TimelineItem {
+            gap: gap.take(),
+            here: at == Some(c.id),
             id: c.id,
             commit: c
                 .commit_id
@@ -408,15 +464,12 @@ pub(crate) async fn conversation(
             imported: c.original_author.is_some(),
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
-            body_html: match c.kind.as_str() {
-                "comment" | "approved" | "changes_requested" if !c.body.is_empty() => render(&c.body),
-                _ => String::new(),
-            },
+            body: if c.text_left_out { Body::LEFT_OUT } else { bodies.of(c.id) },
             edited: c.updated_at > c.created_at,
             can_edit: editable,
             edit_url: format!("{base_url}/comments/{}/edit", c.id),
             delete_url: editable.then(|| format!("{base_url}/comments/{}/delete", c.id)),
-            thread: threads.remove(&c.id),
+            thread,
             label: matches!(c.kind.as_str(), "labeled" | "unlabeled").then(|| label_view(&c.body)),
             target_url: if matches!(c.kind.as_str(), "milestoned" | "demilestoned") {
                 milestone_url(repo, &c.body, issue.is_pull)
@@ -491,19 +544,19 @@ pub(crate) async fn conversation(
     let project_choices = if writer {
         let mut choices: Vec<(String, String)> = state
             .core
-            .projects(keel_core::ProjectOwner::Repo(repo.id), true)
+            .open_projects(keel_core::ProjectOwner::Repo(repo.id))
             .await?
             .into_iter()
-            .filter(|p| !on(None, p.number))
-            .map(|p| (p.number.to_string(), p.title))
+            .filter(|(number, _)| !on(None, *number))
+            .map(|(number, title)| (number.to_string(), title))
             .collect();
         if let Some(org) = org.as_ref().filter(|_| org_boards >= Access::Write) {
-            let theirs = state.core.projects(keel_core::ProjectOwner::Org(org.id), true).await?;
+            let theirs = state.core.open_projects(keel_core::ProjectOwner::Org(org.id)).await?;
             choices.extend(
                 theirs
                     .into_iter()
-                    .filter(|p| !on(Some(org.id), p.number))
-                    .map(|p| (format!("org:{}", p.number), format!("{} ({})", p.title, org.username))),
+                    .filter(|(number, _)| !on(Some(org.id), *number))
+                    .map(|(number, title)| (format!("org:{number}"), format!("{title} ({})", org.username))),
             );
         }
         choices
@@ -522,14 +575,14 @@ pub(crate) async fn conversation(
         .collect();
     let milestone = state.core.issue_milestone(issue).await?;
     let milestone_choices = if writer {
-        let mut all = state.core.milestones(repo.id, true).await?;
+        let mut all = state.core.open_milestones(repo.id).await?;
         if let Some(m) = milestone.as_ref().filter(|m| !m.is_open()) {
-            all.push(m.clone());
+            all.push((m.id, m.title.clone()));
         }
         all.into_iter()
-            .map(|m| {
-                let on = milestone.as_ref().is_some_and(|x| x.id == m.id);
-                (m.id, m.title, on)
+            .map(|(id, title)| {
+                let on = milestone.as_ref().is_some_and(|m| m.id == id);
+                (id, title, on)
             })
             .collect()
     } else {
@@ -545,6 +598,7 @@ pub(crate) async fn conversation(
         opened: relative_time(issue.created_at),
         comment_count: issue.comment_count,
         timeline,
+        gap: part.gap,
         can_comment: viewer.is_some() && !repo.is_archived(),
         projects,
         project_choices,
@@ -598,6 +652,7 @@ pub(crate) async fn conversation_head(
         opened: relative_time(issue.created_at),
         comment_count: issue.comment_count,
         timeline: Vec::new(),
+        gap: None,
         can_comment: viewer.is_some() && !repo.is_archived(),
         projects: Vec::new(),
         project_choices: Vec::new(),
@@ -773,7 +828,7 @@ pub(crate) async fn list_page(
     };
     let assignee_id = user_id(f.assignee).await?;
     let reviewer_id = user_id(f.review_requested).await?;
-    let milestones = state.core.milestones(repo.id, true).await?;
+    let milestones = state.core.open_milestones(repo.id).await?;
     let milestone_id = match f.milestone {
         Some(title) => Some(state.core.milestone_by_title(repo.id, title).await?.map_or(-1, |m| m.id)),
         None => None,
@@ -858,10 +913,10 @@ pub(crate) async fn list_page(
             .collect(),
         milestone_filters: milestones
             .iter()
-            .map(|m| {
-                let on = milestone_id == Some(m.id);
-                let target = if on { None } else { Some(m.title.as_str()) };
-                (m.title.clone(), url(show_open, Filters { milestone: target, ..f }, None), on)
+            .map(|(id, title)| {
+                let on = milestone_id == Some(*id);
+                let target = if on { None } else { Some(title.as_str()) };
+                (title.clone(), url(show_open, Filters { milestone: target, ..f }, None), on)
             })
             .collect(),
         review_filter,
@@ -1029,13 +1084,15 @@ pub async fn show(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name, number)): Path<(String, String, i64)>,
+    Query(q): Query<AtQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     if issue.is_pull {
-        return Ok(Redirect::to(&issue_url(&repo, &issue)).into_response());
+        let at = q.id().map(|id| format!("?at={id}")).unwrap_or_default();
+        return Ok(Redirect::to(&format!("{}{at}", issue_url(&repo, &issue))).into_response());
     }
-    show_page(&state, viewer, &repo, access, &issue, None).await
+    show_page(&state, viewer, &repo, access, &issue, q.id(), None).await
 }
 
 async fn show_page(
@@ -1044,9 +1101,10 @@ async fn show_page(
     repo: &Repo,
     access: Access,
     issue: &Issue,
+    at: Option<i64>,
     error: Option<String>,
 ) -> AppResult {
-    let conv = conversation(state, repo, access, issue, viewer.as_ref(), None).await?;
+    let conv = conversation(state, repo, access, issue, viewer.as_ref(), at, None).await?;
     html(IssuePage {
         repo: RepoView::new(state, repo, access, viewer.as_ref(), "issues", "").await?,
         page: Page::new(state, viewer, format!("{} · Issue #{} · {}/{}", issue.title, issue.number, repo.owner, repo.name)),
@@ -1093,7 +1151,7 @@ pub async fn comment(
         match state.core.add_comment(&issue, &user, &f.body).await {
             Ok(id) => format!("#comment-{id}"),
             Err(keel_core::Error::Invalid(msg)) if !issue.is_pull => {
-                return show_page(&state, Some(user), &repo, access, &issue, Some(msg)).await;
+                return show_page(&state, Some(user), &repo, access, &issue, None, Some(msg)).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -1127,12 +1185,12 @@ pub async fn react(
     let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     state.core.toggle_reaction(&issue, f.comment, &user, &f.content).await?;
-    let anchor = match f.comment {
-        Some(id) => format!("#comment-{id}"),
-        None => "#description".into(),
+    let tab = if f.back == "files" && issue.is_pull { "/files" } else { "" };
+    let url = match f.comment {
+        Some(id) => comment_url(&repo, &issue, tab, id),
+        None => format!("{}{tab}#description", issue_url(&repo, &issue)),
     };
-    let page = if f.back == "files" && issue.is_pull { "/files" } else { "" };
-    Ok(Redirect::to(&format!("{}{page}{anchor}", issue_url(&repo, &issue))).into_response())
+    Ok(Redirect::to(&url).into_response())
 }
 
 #[derive(Template)]
@@ -1236,7 +1294,7 @@ pub async fn edit_comment_form(
         page: Page::new(&state, Some(user), "Edit comment"),
         heading: "Edit comment".into(),
         action: format!("/{}/{}/issues/{}/comments/{id}/edit", repo.owner, repo.name, number),
-        cancel_url: format!("{}#comment-{id}", issue_url(&repo, &issue)),
+        cancel_url: comment_url(&repo, &issue, "", id),
         with_title: false,
         title: String::new(),
         body: comment.body,
@@ -1257,7 +1315,7 @@ pub async fn edit_comment(
 ) -> AppResult {
     let (repo, access, issue, comment) = own_comment(&state, &user, &owner, &name, number, id).await?;
     match state.core.edit_comment(&comment, &f.body).await {
-        Ok(()) => Ok(Redirect::to(&format!("{}#comment-{id}", issue_url(&repo, &issue))).into_response()),
+        Ok(()) => Ok(Redirect::to(&comment_url(&repo, &issue, "", id)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => html(EditPage {
             repo: RepoView::new(&state, &repo, access, Some(&user), "issues", "").await?,
             page: Page::new(&state, Some(user), "Edit comment"),

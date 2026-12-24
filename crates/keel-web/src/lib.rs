@@ -28,6 +28,7 @@ mod notifications;
 mod oidc;
 mod orgs;
 mod hooks;
+mod html_cost;
 mod images;
 mod pages;
 mod password;
@@ -41,12 +42,14 @@ mod render;
 mod repo;
 mod repo_side;
 mod search;
+mod send;
 mod session;
 mod stars;
 mod system;
 mod settings;
 mod signatures;
 mod statuses;
+mod texts;
 mod theme;
 mod twofactor;
 mod wiki;
@@ -115,11 +118,12 @@ pub struct Inner {
     search: Option<Arc<keel_search::SearchIndex>>,
     /// Git objects are immutable, so caches keyed by object ids never need
     /// invalidation; they only need a size bound.
-    last_commits: Cache<(Oid, String), Arc<HashMap<String, CommitSummary>>>,
+    last_commits: Cache<(Oid, String), lastcommit::LastCommits>,
     highlighted: Cache<(Oid, String), Arc<Vec<String>>>,
-    markdown: Cache<(Oid, String), Arc<String>>,
-    /// Rendered wiki markdown (page, sidebar, footer), keyed by commit + path + base URL.
-    wiki_html: Cache<(Oid, String), Arc<String>>,
+    /// Limits how many files are highlighted at once.
+    highlight_slots: Arc<tokio::sync::Semaphore>,
+    /// Texts people write, as HTML: comments, READMEs, wiki pages.
+    texts: texts::Texts,
     /// Branch and tag names in the order they're listed, by a hash of what
     /// the refs point at (see `repo::ref_names`).
     ref_names: Cache<[u8; 32], Arc<keel_git::RefNames>>,
@@ -191,8 +195,11 @@ impl AppState {
             core,
             assets: assets::Assets::new(),
             last_commits: Cache::builder()
-                .max_capacity(20_000)
-                .weigher(|_, v: &Arc<HashMap<String, CommitSummary>>| v.len().max(1) as u32)
+                .max_capacity(lastcommit::MAX_KEPT)
+                .weigher(|k: &(Oid, String), v: &lastcommit::LastCommits| {
+                    let entries: usize = v.iter().map(|(name, c)| name.len() + 32 + lastcommit::kept_bytes(c)).sum();
+                    (k.1.len() + entries + 128).min(u32::MAX as usize) as u32
+                })
                 .build(),
             highlighted: Cache::builder()
                 .max_capacity(mib(128))
@@ -200,14 +207,8 @@ impl AppState {
                     v.iter().map(|l| l.len() + 24).sum::<usize>().min(u32::MAX as usize) as u32
                 })
                 .build(),
-            markdown: Cache::builder()
-                .max_capacity(mib(32))
-                .weigher(|_, v: &Arc<String>| v.len().min(u32::MAX as usize) as u32)
-                .build(),
-            wiki_html: Cache::builder()
-                .max_capacity(mib(16))
-                .weigher(|_, v: &Arc<String>| v.len().min(u32::MAX as usize) as u32)
-                .build(),
+            highlight_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
+            texts: texts::Texts::new(),
             ref_names: Cache::builder()
                 .max_capacity(mib(16))
                 .weigher(|_, v: &Arc<keel_git::RefNames>| {
@@ -220,9 +221,7 @@ impl AppState {
             languages: Cache::new(10_000),
             latest_commits: Cache::builder()
                 .max_capacity(mib(8))
-                .weigher(|k: &(Oid, String), v: &Arc<CommitSummary>| {
-                    (k.1.len() + v.summary.len() + v.author.name.len() + v.author.email.len() + 128).min(u32::MAX as usize) as u32
-                })
+                .weigher(|k: &(Oid, String), v: &Arc<CommitSummary>| (k.1.len() + lastcommit::kept_bytes(v) + 32).min(u32::MAX as usize) as u32)
                 .build(),
             comparisons: changes::Comparisons::new(),
             blames: blame::kept(),

@@ -30,6 +30,14 @@ pub const BACKGROUND_WALK: usize = 1_000_000;
 
 pub type LastCommits = Arc<HashMap<String, CommitSummary>>;
 
+/// How much of them is kept in memory, in bytes.
+pub const MAX_KEPT: u64 = 32 << 20;
+
+/// About how much memory `commit` takes.
+pub fn kept_bytes(commit: &CommitSummary) -> usize {
+    std::mem::size_of::<CommitSummary>() + commit.summary.len() + commit.author.name.len() + commit.author.email.len()
+}
+
 /// A walk without budget that's under way, and its result for everyone
 /// waiting (`Err` if it failed; why is in the log).
 pub type Job = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<Option<LastCommits>, ()>>>;
@@ -148,10 +156,8 @@ async fn compute(state: &AppState, repo: &Repo, commit: Oid, path: &str, budget:
 
 /// Looks up the commits of a stored result; `None` if any is missing.
 fn summaries(g: &GitRepo, stored: &EntryCommits) -> Option<HashMap<String, CommitSummary>> {
-    stored
-        .iter()
-        .map(|(name, id)| Some((name.clone(), g.commit_summary(Oid::from_str(id).ok()?).ok()?)))
-        .collect()
+    let ids = stored.iter().map(|(name, id)| Some((name.clone(), Oid::from_str(id).ok()?))).collect::<Option<Vec<_>>>()?;
+    g.commit_summaries(ids).ok()
 }
 
 /// After each push, computes the default branch's root listing in the

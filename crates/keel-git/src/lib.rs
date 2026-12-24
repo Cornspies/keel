@@ -29,7 +29,7 @@ pub use read::{
 };
 pub use edit::{FileChange, replace_line};
 pub use files::{FileChanges, FileRef, cat_blob_command};
-pub use incoming::copy_commits;
+pub use incoming::{check_objects, copy_commits};
 pub use memory::{limit_memory, process_limit, total_memory};
 pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
@@ -272,8 +272,9 @@ pub enum Error {
     /// to show.
     #[error("{0}")]
     TooLarge(String),
-    /// Why git would refuse a file keel was to commit, as it refuses it in
-    /// a push (an unsafe `.gitmodules`, say); fine to show.
+    /// Why something can't come into a repository: a file keel was to
+    /// commit that git refuses in a push (an unsafe `.gitmodules`, say), or
+    /// see [`check_objects`]; fine to show.
     #[error("{0}")]
     Refused(String),
 }

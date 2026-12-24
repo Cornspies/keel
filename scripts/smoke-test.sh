@@ -1655,6 +1655,67 @@ check "with everything" is "$(git -C "$T/bulk-clone" rev-parse HEAD) $(git -C "$
 check "and takes pushes" bash -c "cd '$BW' && echo more >more.txt && git add -A && git commit -qm More && git push -q 'http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/bulk.git' main"
 check "which pages show" contains "$(curl -s "$B/ada/bulk")" 'more.txt'
 
+echo "== long texts, lists and files"
+check "create a repository" is "$(post "$T/ada" /new name=long)" 303
+LONGW=$T/long
+LONG="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/long.git"
+sql() { sqlite3 -cmd ".timeout 5000" "$T/data/keel.db" "$1"; } # what would take too long over HTTP
+small() { [ "${#1}" -lt "$2" ] || { echo "${#1} characters"; return 1; }; } # small <text> <characters>
+LONG_REPO=$(sql "SELECT id FROM repositories WHERE name = 'long'")
+git init -q -b main "$LONGW"
+yes line | head -60000 >"$LONGW/lines.txt"
+# Formatting that's never closed is repeated in each paragraph.
+python3 -c 'print("<p>" + "".join(f"<b title={i}>" for i in range(4000)) + "\n\n" + "<p>x\n\n" * 12000)' >"$LONGW/README.md"
+python3 -c 'print("S" * 100000 + "\n\n" + "The end")' >"$T/message"
+git -C "$LONGW" add -A && git -C "$LONGW" commit -qF "$T/message"
+LONG_ID=$(git -C "$LONGW" rev-parse HEAD)
+check "push a commit with a first line of 100,000 characters" git -C "$LONGW" push -q "$LONG" main
+check "lists have the start of it" contains "$(curl -s "$B/ada/long/commits/main")" "SSS…"
+check "not all" small "$(curl -s "$B/ada/long/commits/main")" 20000
+check "the folder page neither" is "$(curl -s "$B/ada/long/tree/main/" | grep -c "$(printf 'S%.0s' $(seq 1 400))")" 0
+check "nor the feed" is "$(sql "SELECT max(length(data)) < 2000 FROM events WHERE repo_id = $LONG_REPO")" 1
+check "the commit's page has the rest" contains "$(curl -s "$B/ada/long/commit/$LONG_ID")" '<pre class="commit-body">…SSS'
+check "up to a limit" is "$(curl -s "$API/repos/ada/long/commits/$LONG_ID" | field '["commit"]["message"]' | wc -m)" 65538
+python3 -c 'print("Large\n\n" + "x" * 5 * 1024 * 1024)' >"$T/message"
+git -C "$LONGW" commit -q --allow-empty -F "$T/message"
+check "commits of 5 MiB are refused" contains "$(git -C "$LONGW" push "$LONG" main:large 2>&1)" "takes 6 MiB, and commits and tags can have at most 4 MiB"
+check "a README that's too complex is shown as it is" contains "$(curl -s -m 20 "$B/ada/long")" "too complex to show with its formatting"
+check "a long file is shown in part" contains "$(curl -s "$B/ada/long/blob/main/lines.txt")" "Only the first 50000 of 60000 lines are shown"
+check "so is its blame" contains "$(curl -s "$B/ada/long/blame/main/lines.txt")" "Only the first 20000 of 60000 lines are shown"
+
+post "$T/ada" /ada/long/issues title=Long body=First >/dev/null
+LONG_ISSUE=$(sql "SELECT id FROM issues WHERE repo_id = $LONG_REPO AND number = 1")
+comments() { # comments <issue> <count> <text>
+    sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $2)
+        INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at) SELECT $1, 1, 'comment', $3, unixepoch(), unixepoch() FROM n;
+        UPDATE issues SET comment_count = (SELECT count(*) FROM comments WHERE issue_id = $1) WHERE id = $1"
+}
+comments "$LONG_ISSUE" 300 "'number ' || i"
+FIRST=$(sql "SELECT min(id) FROM comments WHERE issue_id = $LONG_ISSUE")
+LONG_PAGE=$(curl -s "$B/ada/long/issues/1")
+check "a long conversation starts with its beginning" contains "$LONG_PAGE" "id=\"comment-$((FIRST + 19))\""
+check "ends with its end" contains "$LONG_PAGE" "id=\"comment-$((FIRST + 299))\""
+check "and leaves out what's between" is "$(grep -c "id=\"comment-$((FIRST + 150))\"" <<<"$LONG_PAGE")" 0
+check "with a link to it" contains "$LONG_PAGE" "href=\"?at=[0-9]*#here\">200 more comments and events"
+check "it shows any comment asked for" contains "$(curl -s "$B/ada/long/issues/1?at=$((FIRST + 150))")" "id=\"comment-$((FIRST + 150))\""
+check "editing one leads back to it" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d body=Changed "$B/ada/long/issues/1/comments/$((FIRST + 150))/edit")" "$B/ada/long/issues/1?at=$((FIRST + 150))#comment-$((FIRST + 150))"
+comments "$LONG_ISSUE" 80 "replace(hex(zeroblob(32700)), '0', 'x')"
+LONG_PAGE=$(curl -s "$B/ada/long/issues/1")
+check "it isn't longer than that takes" small "$LONG_PAGE" 6000000
+check "and says which comments are left out" contains "$LONG_PAGE" "data-left-out>This comment isn’t shown"
+comments "$LONG_ISSUE" 2200 "'more'"
+check "at some point there's no room for more" contains "$(curl -s -b "$T/ada" -H "$O" -d body=x "$B/ada/long/issues/1/comments")" "no room for more"
+check "closing it still works" is "$(post "$T/ada" /ada/long/issues/1/comments body= action=close)" 303
+
+sql "WITH RECURSIVE n(i) AS (SELECT 101 UNION ALL SELECT i + 1 FROM n WHERE i < 130)
+    INSERT INTO milestones (repo_id, title, description, created_at) SELECT $LONG_REPO, 'M' || i, 'For #1', 1 FROM n"
+check "milestones come in pages" is "$(curl -s "$B/ada/long/milestones" | grep -c 'class="milestone-title"') $(curl -s "$B/ada/long/milestones?page=2" | grep -c 'class="milestone-title"')" "25 5"
+check "which lead to each other" contains "$(curl -s "$B/ada/long/milestones")" 'page=2">Next'
+sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+    INSERT INTO labels (repo_id, name, color, created_at) SELECT $LONG_REPO, 'l' || i, 'blue', 1 FROM n
+    WHERE (SELECT count(*) FROM labels WHERE repo_id = $LONG_REPO) + i <= 1000"
+check "a repository can have 1000 labels" contains "$(curl -s -b "$T/ada" -H "$O" -d name=another -d color=blue -d description= "$B/ada/long/labels")" "at most 1000 labels"
+
 echo "== what pushes may do, and what comes of them"
 # Pushes as git's client wouldn't: `raw_push <user> <mode>` makes the
 # updates it reads ("<old> <new> <ref>" a line) in ada/race, of objects that

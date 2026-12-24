@@ -124,7 +124,11 @@ fn not_found_error() -> ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "message": self.1 }))).into_response()
+        let mut response = (self.0, Json(json!({ "message": self.1 }))).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(header::RETRY_AFTER, crate::error::RETRY_AFTER);
+        }
+        response
     }
 }
 
@@ -146,6 +150,7 @@ impl From<AppError> for ApiError {
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
             AppError::BadRequest(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
+            AppError::Busy => error(StatusCode::SERVICE_UNAVAILABLE, "The server is busy, try again in a few seconds"),
             AppError::Internal(e) => {
                 tracing::error!("api: {e:#}");
                 error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
@@ -348,7 +353,10 @@ impl Paging {
 
 /// A list response. `more`: there's a next page, linked in `Link`.
 fn paged(state: &AppState, uri: &axum::http::Uri, paging: &Paging, items: Vec<Value>, more: bool) -> Response {
-    let mut res = Json(Value::Array(items)).into_response();
+    let mut res = match crate::send::json(&items) {
+        Ok(res) => res,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
     let link = |page: i64, rel: &str| {
         let mut q = form_urlencoded::Serializer::new(String::new());
         for (k, v) in form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
@@ -382,6 +390,14 @@ fn page_of<T>(items: Vec<T>, paging: &Paging) -> (Vec<T>, bool) {
     let more = end < total;
     let mut items = items;
     (items.drain(start..end).collect(), more)
+}
+
+/// A page that was read with one item more than fits on it, to see whether
+/// there are more.
+fn whole_page<T>(mut items: Vec<T>, paging: &Paging) -> (Vec<T>, bool) {
+    let more = items.len() as i64 > paging.per_page();
+    items.truncate(paging.per_page() as usize);
+    (items, more)
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +1044,6 @@ async fn tags(
 }
 
 fn commit_value(repo_url: &str, c: &CommitDetail, signed: &HashMap<Oid, Verification>) -> Value {
-    let message = if c.body.is_empty() { c.commit.summary.clone() } else { format!("{}\n\n{}", c.commit.summary, c.body) };
     let sha = c.commit.id.to_string();
     let verification = match signed.get(&c.commit.id) {
         Some(v) => json!({ "verified": v.verified, "reason": v.reason, "key": v.key, "signer": v.signer }),
@@ -1038,7 +1053,7 @@ fn commit_value(repo_url: &str, c: &CommitDetail, signed: &HashMap<Oid, Verifica
         "sha": sha,
         "html_url": format!("{repo_url}/commit/{sha}"),
         "commit": {
-            "message": message,
+            "message": c.message,
             "author": { "name": c.commit.author.name, "email": c.commit.author.email, "date": json_time(c.commit.author.time) },
             "committer": { "name": c.committer.name, "email": c.committer.email, "date": json_time(c.committer.time) },
             "verification": verification,
@@ -1388,15 +1403,9 @@ async fn projects(
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult {
     let b = boards(&state, &caller, &w, false).await?;
-    let mut list = Vec::new();
-    match parse_state(q.state.as_deref())? {
-        Some(open) => list.extend(state.core.projects(b.owner, open).await?),
-        None => {
-            list.extend(state.core.projects(b.owner, true).await?);
-            list.extend(state.core.projects(b.owner, false).await?);
-        }
-    }
-    let (list, more) = page_of(list, &q.paging);
+    let open = parse_state(q.state.as_deref())?;
+    let list = state.core.projects(b.owner, open, q.paging.offset(), q.paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, &q.paging);
     let items = list.iter().map(|p| project_value(&b, p)).collect();
     Ok(paged(&state, &uri, &q.paging, items, more))
 }
@@ -1500,15 +1509,9 @@ async fn milestones(
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
-    let mut list = Vec::new();
-    match parse_state(q.state.as_deref())? {
-        Some(open) => list.extend(state.core.milestones(r.id, open).await?),
-        None => {
-            list.extend(state.core.milestones(r.id, true).await?);
-            list.extend(state.core.milestones(r.id, false).await?);
-        }
-    }
-    let (list, more) = page_of(list, &q.paging);
+    let open = parse_state(q.state.as_deref())?;
+    let list = state.core.milestones(r.id, open, q.paging.offset(), q.paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, &q.paging);
     let items = list.iter().map(|m| state.core.milestone_json(m)).collect();
     Ok(paged(&state, &uri, &q.paging, items, more))
 }
@@ -1701,8 +1704,8 @@ async fn comments(
 ) -> ApiResult {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_issue(&state, &r, number).await?;
-    let all: Vec<_> = state.core.comments(i.id).await?.into_iter().filter(|c| c.kind == "comment").collect();
-    let (list, more) = page_of(all, &paging);
+    let list = state.core.plain_comments(i.id, paging.offset(), paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, &paging);
     let ids: Vec<i64> = list.iter().map(|c| c.id).collect();
     let reactions = state.core.comment_reactions_json(i.id, &ids).await?;
     let mut items = Vec::with_capacity(list.len());
@@ -1807,14 +1810,9 @@ pub struct ReactionQuery {
 }
 
 async fn list_reactions(state: &AppState, issue: &Issue, comment: Option<i64>, q: &ReactionQuery, uri: &axum::http::Uri) -> ApiResult {
-    let all: Vec<_> = state
-        .core
-        .reactions(issue.id)
-        .await?
-        .into_iter()
-        .filter(|r| r.comment_id == comment && q.content.as_ref().is_none_or(|c| *c == r.content))
-        .collect();
-    let (list, more) = page_of(all, &q.paging);
+    let content = q.content.as_deref();
+    let list = state.core.reactions(issue.id, comment, content, q.paging.offset(), q.paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, &q.paging);
     let items = list.iter().map(|r| state.core.reaction_json(r)).collect();
     Ok(paged(state, uri, &q.paging, items, more))
 }

@@ -303,8 +303,9 @@ impl Core {
             let before = if created { git.refs_before(&changes)? } else { Refs::new() };
             changes.truncate(told);
             let pushed = git.pushed_commits(&changes, &before, PUSH_COMMITS, count_to)?;
-            let head = |c: &RefChange| git.commit_detail(c.new?).ok();
-            Ok(changes.into_iter().zip(pushed).map(|(c, pushed)| (head(&c), c, pushed)).collect())
+            // Only webhooks are told about it.
+            let head = |i: usize, c: &RefChange| (i < deliveries).then(|| git.commit_detail(c.new?).ok()).flatten();
+            Ok(changes.into_iter().zip(pushed).enumerate().map(|(i, (c, pushed))| (head(i, &c), c, pushed)).collect())
         })
         .await
         .map_err(anyhow::Error::from)??;
@@ -341,14 +342,9 @@ impl Core {
 
         let zero = Oid::ZERO_SHA1.to_string();
         let commit_json = |c: &keel_git::CommitDetail| {
-            let message = if c.body.is_empty() {
-                c.commit.summary.clone()
-            } else {
-                format!("{}\n\n{}", c.commit.summary, c.body)
-            };
             json!({
                 "id": c.commit.id.to_string(),
-                "message": message,
+                "message": c.message,
                 "timestamp": time(c.commit.author.time),
                 "url": format!("{repo_url}/commit/{}", c.commit.id),
                 "author": { "name": c.commit.author.name, "email": c.commit.author.email },

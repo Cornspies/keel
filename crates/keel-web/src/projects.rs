@@ -14,12 +14,17 @@ use keel_core::{Access, Project, ProjectCard, ProjectOwner, Repo, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::issues::{Renderer, issue_url, load_issue};
+use crate::issues::{issue_url, load_issue};
 use crate::labels::LabelView;
 use crate::render::relative_time;
 use crate::repo::{RepoView, load};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::{Listed, Renderer};
 use crate::{AppError, AppState, Page};
+
+const PER_PAGE: i64 = 25;
+/// Labels shown on a card of an issue; a board can have thousands.
+const CARD_LABELS: usize = 10;
 
 /// The path of a board page: `owner` and `repo`, or `org`; then the
 /// board's number and a column's or card's id.
@@ -105,7 +110,7 @@ impl Home {
     async fn renderer(&self, state: &AppState) -> AppResult<Renderer> {
         match &self.repo {
             Some((repo, _)) => Renderer::new(state, repo).await,
-            None => Ok(Renderer::plain()),
+            None => Ok(Renderer::outside_repo()),
         }
     }
 
@@ -134,7 +139,7 @@ pub(crate) struct HomeView {
 
 pub(crate) struct ProjectView {
     pub title: String,
-    pub description_html: String,
+    pub description: Listed,
     pub is_open: bool,
     pub url: String,
     pub updated: String,
@@ -145,10 +150,10 @@ pub(crate) struct ProjectView {
 }
 
 impl ProjectView {
-    fn new(home: &Home, p: &Project, description_html: String) -> Self {
+    fn new(home: &Home, p: &Project, description: Listed) -> Self {
         Self {
             title: p.title.clone(),
-            description_html,
+            description,
             is_open: p.is_open(),
             url: home.project_url(p.number),
             updated: relative_time(p.updated_at),
@@ -174,11 +179,14 @@ struct ListPage {
     open_count: i64,
     closed_count: i64,
     can_edit: bool,
+    previous_url: Option<String>,
+    next_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ListQuery {
     state: Option<String>,
+    page: Option<i64>,
 }
 
 pub async fn index(
@@ -189,23 +197,24 @@ pub async fn index(
 ) -> AppResult {
     let home = Home::load(&state, viewer.as_ref(), &w).await?;
     let show_open = q.state.as_deref() != Some("closed");
-    let renderer = home.renderer(&state).await?;
-    let projects = state.core.projects(home.owner, show_open).await?;
+    let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let mut projects = state.core.projects(home.owner, Some(show_open), (page_no - 1) * PER_PAGE, PER_PAGE + 1).await?;
+    let more = projects.len() as i64 > PER_PAGE;
+    projects.truncate(PER_PAGE as usize);
     let (open_count, closed_count) = state.core.project_counts(home.owner).await?;
+    let descriptions = projects.iter().map(|p| p.description.clone()).collect();
+    let descriptions = home.renderer(&state).await?.list(&state, descriptions).await?;
+    let url = |page: i64| format!("{}?state={}&page={page}", home.url(), if show_open { "open" } else { "closed" });
     html(ListPage {
         home: home.view(&state, viewer.as_ref()).await?,
         page: Page::new(&state, viewer, format!("Projects · {}", home.name())),
-        projects: projects
-            .iter()
-            .map(|p| {
-                let description = if p.description.is_empty() { String::new() } else { renderer.render(&p.description) };
-                ProjectView::new(&home, p, description)
-            })
-            .collect(),
+        projects: projects.iter().zip(descriptions).map(|(p, description)| ProjectView::new(&home, p, description)).collect(),
         show_open,
         open_count,
         closed_count,
         can_edit: home.can_edit,
+        previous_url: (page_no > 1).then(|| url(page_no - 1)),
+        next_url: more.then(|| url(page_no + 1)),
     })
 }
 
@@ -350,9 +359,9 @@ pub(crate) struct CardView {
     pub is_pull: bool,
     pub labels: Vec<LabelView>,
     pub assignees: Vec<String>,
-    /// Note cards.
+    /// Note cards: as it was written, and as it's shown.
     pub note: Option<String>,
-    pub note_html: String,
+    pub shown_note: Listed,
 }
 
 pub(crate) struct ColumnView {
@@ -378,17 +387,20 @@ struct BoardPage {
 }
 
 async fn board_page(state: &AppState, viewer: Option<User>, home: &Home, project: &Project, error: Option<String>) -> AppResult {
-    let renderer = home.renderer(state).await?;
     let mut cards = state.core.project_cards(project.id).await?;
     if home.org.is_some() {
         readable_cards(state, viewer.as_ref(), &mut cards).await?;
     }
     let issue_ids: Vec<i64> = cards.iter().filter_map(|c| c.issue_id).collect();
-    let mut labels = state.core.labels_of(&issue_ids).await?;
+    let mut labels = state.core.first_labels_of(&issue_ids, CARD_LABELS).await?;
     let mut assignees = state.core.assignees_of(&issue_ids).await?;
+    // The description, then the notes.
+    let texts = std::iter::once(project.description.clone()).chain(cards.iter().map(|c| c.note.clone().unwrap_or_default())).collect();
+    let mut texts = home.renderer(state).await?.list(state, texts).await?.into_iter();
+    let description = texts.next().unwrap_or_default();
     let mut by_column: HashMap<i64, Vec<CardView>> = HashMap::new();
-    for c in cards {
-        let view = card_view(home, &renderer, &c, &mut labels, &mut assignees);
+    for (c, note) in cards.into_iter().zip(texts) {
+        let view = card_view(home, &c, note, &mut labels, &mut assignees);
         by_column.entry(c.column_id).or_default().push(view);
     }
     let columns = state
@@ -404,7 +416,6 @@ async fn board_page(state: &AppState, viewer: Option<User>, home: &Home, project
             position: c.position,
         })
         .collect();
-    let description = if project.description.is_empty() { String::new() } else { renderer.render(&project.description) };
     html(BoardPage {
         home: home.view(state, viewer.as_ref()).await?,
         page: Page::new(state, viewer, format!("{} · Projects · {}", project.title, home.name())),
@@ -434,8 +445,8 @@ pub(crate) async fn readable_cards(state: &AppState, viewer: Option<&User>, card
 
 fn card_view(
     home: &Home,
-    renderer: &Renderer,
     c: &ProjectCard,
+    shown_note: Listed,
     labels: &mut HashMap<i64, Vec<keel_core::Label>>,
     assignees: &mut HashMap<i64, Vec<String>>,
 ) -> CardView {
@@ -464,7 +475,7 @@ fn card_view(
             .map(|l| LabelView::at(&owner, &repo, l, is_pull))
             .collect(),
         assignees: c.issue_id.and_then(|id| assignees.remove(&id)).unwrap_or_default(),
-        note_html: c.note.as_deref().map(|n| renderer.render(n)).unwrap_or_default(),
+        shown_note,
         note: c.note.clone(),
     }
 }

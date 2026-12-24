@@ -167,11 +167,12 @@ impl Core {
             sqlx::query("DELETE FROM labels WHERE repo_id = ?1").bind(repo.id).execute(&mut *tx).await?;
             sqlx::query(
                 "INSERT INTO labels (repo_id, name, color, description, created_at)
-                 SELECT ?1, name, color, description, ?3 FROM labels WHERE repo_id = ?2",
+                 SELECT ?1, name, color, description, ?3 FROM labels WHERE repo_id = ?2 ORDER BY name LIMIT ?4",
             )
             .bind(repo.id)
             .bind(template.id)
             .bind(now)
+            .bind(crate::labels::MAX_LABELS)
             .execute(&mut *tx)
             .await?;
         }

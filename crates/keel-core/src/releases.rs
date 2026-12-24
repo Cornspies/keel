@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use keel_git::RefChange;
 
 use crate::activity::Activity;
+use crate::issues::shown_text;
 use crate::{Core, Error, Repo, Result, User, invalid, now};
 
 const MAX_ASSETS: i64 = 100;
@@ -57,13 +58,17 @@ pub enum ReleaseAction {
 
 macro_rules! release_select {
     () => {
-        "SELECT r.id, r.repo_id, r.tag, r.target, r.title, r.notes, r.draft, r.prerelease,
+        concat!(
+            "SELECT r.id, r.repo_id, r.tag, r.target, r.title, ",
+            shown_text!("r.notes"),
+            " AS notes, r.draft, r.prerelease,
             -- Imported releases: the last part of the author's profile URL.
             COALESCE(u.username, replace(r.original_author, rtrim(r.original_author, replace(r.original_author, '/', '')), ''))
               AS author,
             CASE WHEN u.username IS NULL THEN r.original_author END AS imported_author,
             r.created_at, r.published_at
          FROM releases r LEFT JOIN users u ON u.id = r.author_id "
+        )
     };
 }
 

@@ -8,6 +8,8 @@ use crate::{Access, Core, Error, Result, User, invalid, now};
 
 const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 65_536;
+/// Comments an issue or pull request can have, as on GitHub.
+const MAX_COMMENTS: i64 = 2_500;
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Issue {
@@ -44,7 +46,7 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, Default, sqlx::FromRow)]
 pub struct Comment {
     pub id: i64,
     pub issue_id: i64,
@@ -76,6 +78,10 @@ pub struct Comment {
     /// Imported: the author's profile where it came from.
     #[sqlx(default)]
     pub original_author: Option<String>,
+    /// The body is empty here, because others already make a page long
+    /// enough.
+    #[sqlx(default)]
+    pub text_left_out: bool,
 }
 
 impl Comment {
@@ -104,12 +110,34 @@ pub struct IssueCounts {
     pub closed_pulls: i64,
 }
 
+/// SQL for a column with text people wrote. An import could bring texts of
+/// up to 32 MiB before there was a limit: of what's longer than anybody can
+/// write on GitHub (65,536 characters), that much is shown.
+macro_rules! shown_text {
+    ($column:literal) => {
+        concat!(
+            "CASE WHEN octet_length(",
+            $column,
+            ") > 262200 THEN substr(",
+            $column,
+            ", 1, 65536) || '\n\n*(The rest is too long to show.)*' ELSE ",
+            $column,
+            " END"
+        )
+    };
+}
+pub(crate) use shown_text;
+
 macro_rules! issue_select {
     () => {
-        "SELECT i.id, i.repo_id, i.number, i.author_id, u.username AS author, i.title, i.body,
+        concat!(
+            "SELECT i.id, i.repo_id, i.number, i.author_id, u.username AS author, i.title, ",
+            shown_text!("i.body"),
+            " AS body,
             i.is_pull, i.state, i.comment_count, i.created_at, i.updated_at, i.closed_at, i.original_author,
             i.is_pull AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft) AS is_draft
          FROM issues i LEFT JOIN users u ON u.id = i.author_id "
+        )
     };
 }
 
@@ -125,15 +153,20 @@ macro_rules! filtered {
 
 macro_rules! comment_select {
     ($hunk:literal) => {
+        comment_select!($hunk, shown_text!("c.body"), " AS body")
+    };
+    ($hunk:literal, $($body:expr),+) => {
         concat!(
-            "SELECT c.id, c.issue_id, c.author_id, u.username AS author, c.kind, c.body,
-                c.created_at, c.updated_at, c.path, c.side, c.line, c.commit_id, c.blob_id, ",
+            "SELECT c.id, c.issue_id, c.author_id, u.username AS author, c.kind, ",
+            $($body,)+
+            ", c.created_at, c.updated_at, c.path, c.side, c.line, c.commit_id, c.blob_id, ",
             $hunk,
             " AS hunk, c.reply_to, c.original_author
              FROM comments c LEFT JOIN users u ON u.id = c.author_id "
         )
     };
 }
+pub(crate) use comment_select;
 
 pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
     if title.trim().is_empty() || title.len() > MAX_TITLE {
@@ -229,6 +262,19 @@ pub(crate) async fn insert_comment(
     .await?;
     touch(conn, issue_id).await?;
     Ok(id)
+}
+
+/// Refuses another comment on an issue that has as many as it can have.
+pub(crate) async fn ensure_room<'c>(db: impl sqlx::SqliteExecutor<'c>, issue_id: i64) -> Result<()> {
+    let full: Option<(bool,)> = sqlx::query_as("SELECT comment_count >= ?2 FROM issues WHERE id = ?1")
+        .bind(issue_id)
+        .bind(MAX_COMMENTS)
+        .fetch_optional(db)
+        .await?;
+    match full {
+        Some((true,)) => invalid(format!("There are {MAX_COMMENTS} comments here, and no room for more. Open a new issue and link to this one.")),
+        _ => Ok(()),
+    }
 }
 
 /// Bumps `updated_at` and recounts the comments of an issue: everything
@@ -333,11 +379,27 @@ impl Core {
         Ok(c)
     }
 
-    pub async fn comments(&self, issue_id: i64) -> Result<Vec<Comment>> {
+    /// All of them, events too. Pages show [`Core::timeline`].
+    #[cfg(test)]
+    pub(crate) async fn comments(&self, issue_id: i64) -> Result<Vec<Comment>> {
         Ok(sqlx::query_as(concat!(comment_select!("c.hunk"), "WHERE c.issue_id = ?1 ORDER BY c.id"))
             .bind(issue_id)
             .fetch_all(&self.db)
             .await?)
+    }
+
+    /// `limit` comments from `offset` on, oldest first: no events, reviews
+    /// or comments on lines.
+    pub async fn plain_comments(&self, issue_id: i64, offset: i64, limit: i64) -> Result<Vec<Comment>> {
+        Ok(sqlx::query_as(concat!(
+            comment_select!("c.hunk"),
+            "WHERE c.issue_id = ?1 AND c.kind = 'comment' ORDER BY c.id LIMIT ?3 OFFSET ?2"
+        ))
+        .bind(issue_id)
+        .bind(offset)
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?)
     }
 
     /// One comment; if it's a reply, with the `hunk` of the comment that
@@ -356,6 +418,7 @@ impl Core {
     pub async fn add_comment(&self, issue: &Issue, author: &User, body: &str) -> Result<i64> {
         validate_comment(body)?;
         let mut tx = self.write_tx().await?;
+        ensure_room(&mut *tx, issue.id).await?;
         let id = insert_comment(&mut tx, issue.id, Some(author.id), "comment", body).await?;
         tx.commit().await?;
         self.record(Activity::Comment { issue_id: issue.id, comment_id: id }).await;

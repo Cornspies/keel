@@ -67,43 +67,80 @@ fn reactions_value(rows: &[(String, i64)]) -> Value {
     v
 }
 
-/// Groups reactions by what they react to (`None`: the issue), each in
-/// [`REACTIONS`] order.
-pub fn group_reactions(reactions: &[Reaction], viewer: Option<i64>) -> HashMap<Option<i64>, Vec<ReactionGroup>> {
-    let mut out: HashMap<Option<i64>, Vec<ReactionGroup>> = HashMap::new();
-    for r in reactions {
-        let Some(i) = REACTIONS.iter().position(|(k, _)| *k == r.content) else { continue };
-        let groups = out.entry(r.comment_id).or_default();
-        let group = match groups.iter_mut().find(|g| g.content == REACTIONS[i].0) {
-            Some(g) => g,
-            None => {
-                groups.push(ReactionGroup { content: REACTIONS[i].0, emoji: REACTIONS[i].1, count: 0, names: Vec::new(), mine: false });
-                groups.last_mut().expect("just pushed")
-            }
-        };
-        group.count += 1;
-        if group.names.len() < NAMES_SHOWN {
-            group.names.push(r.username.clone());
-        }
-        group.mine |= viewer == Some(r.user_id);
-    }
-    for groups in out.values_mut() {
-        groups.sort_by_key(|g| REACTIONS.iter().position(|(k, _)| *k == g.content));
-    }
-    out
-}
-
 impl Core {
-    /// Every reaction to the issue and its comments, oldest first.
-    pub async fn reactions(&self, issue_id: i64) -> Result<Vec<Reaction>> {
+    /// `limit` reactions to the issue or one of its comments from `offset`
+    /// on, oldest first; only those of the kind `content`, if it's given.
+    pub async fn reactions(
+        &self,
+        issue_id: i64,
+        comment_id: Option<i64>,
+        content: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Reaction>> {
         Ok(sqlx::query_as(
             "SELECT r.id, r.comment_id, r.user_id, u.username, r.content, r.created_at
              FROM reactions r JOIN users u ON u.id = r.user_id
-             WHERE r.issue_id = ?1 ORDER BY r.id",
+             WHERE r.issue_id = ?1 AND IFNULL(r.comment_id, 0) = IFNULL(?2, 0) AND (?3 IS NULL OR r.content = ?3)
+             ORDER BY r.id LIMIT ?5 OFFSET ?4",
         )
         .bind(issue_id)
+        .bind(comment_id)
+        .bind(content)
+        .bind(offset)
+        .bind(limit)
         .fetch_all(&self.db)
         .await?)
+    }
+
+    /// The reactions to the issue (`None`) and to these of its comments,
+    /// each in [`REACTIONS`] order.
+    pub async fn reaction_groups(
+        &self,
+        issue_id: i64,
+        comments: &[i64],
+        viewer: Option<i64>,
+    ) -> Result<HashMap<Option<i64>, Vec<ReactionGroup>>> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            comment_id: Option<i64>,
+            content: String,
+            count: i64,
+            mine: bool,
+            names: String,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT comment_id, content, COUNT(*) AS count, MAX(user_id IS ?3) AS mine,
+                json_group_array((SELECT username FROM users WHERE users.id = user_id) ORDER BY id)
+                    FILTER (WHERE place <= ?4) AS names
+             FROM (SELECT id, comment_id, content, user_id,
+                       ROW_NUMBER() OVER (PARTITION BY comment_id, content ORDER BY id) AS place
+                   FROM reactions
+                   WHERE issue_id = ?1 AND IFNULL(comment_id, 0) IN (SELECT value FROM json_each(?2)))
+             GROUP BY comment_id, content",
+        )
+        .bind(issue_id)
+        // 0: the issue itself.
+        .bind(json!([&[0], comments].concat()).to_string())
+        .bind(viewer)
+        .bind(NAMES_SHOWN as i64)
+        .fetch_all(&self.db)
+        .await?;
+        let mut out: HashMap<Option<i64>, Vec<ReactionGroup>> = HashMap::new();
+        for row in rows {
+            let Some((content, emoji)) = REACTIONS.iter().find(|(kind, _)| *kind == row.content) else { continue };
+            out.entry(row.comment_id).or_default().push(ReactionGroup {
+                content,
+                emoji,
+                count: row.count as usize,
+                names: serde_json::from_str(&row.names).unwrap_or_default(),
+                mine: row.mine,
+            });
+        }
+        for groups in out.values_mut() {
+            groups.sort_by_key(|g| REACTIONS.iter().position(|(kind, _)| *kind == g.content));
+        }
+        Ok(out)
     }
 
     /// Checks that `comment_id` is a comment of `issue` that can have
@@ -283,19 +320,40 @@ mod tests {
         assert!(core.add_reaction(&issue, None, &ada, "party").await.is_err());
         assert!(matches!(core.add_reaction(&issue, Some(comment + 100), &ada, "eyes").await, Err(Error::NotFound)));
 
-        let all = core.reactions(issue.id).await.unwrap();
-        let groups = group_reactions(&all, Some(bob.id));
+        let groups = core.reaction_groups(issue.id, &[comment], Some(bob.id)).await.unwrap();
         let on_issue = &groups[&None];
         assert_eq!(on_issue.iter().map(|g| (g.content, g.count, g.mine)).collect::<Vec<_>>(), [("+1", 2, true), ("rocket", 1, false)]);
         assert_eq!(on_issue[0].describe(), "bob, ada reacted with 👍");
         assert_eq!(groups[&Some(comment)][0].content, "heart");
+        let groups = core.reaction_groups(issue.id, &[], None).await.unwrap();
+        assert!(!groups.contains_key(&Some(comment)) && !groups[&None][0].mine, "only what's asked for, and nobody's");
         let rollup = core.reactions_json(issue.id, None).await.unwrap();
         assert_eq!((rollup["total_count"].as_i64(), rollup["+1"].as_i64(), rollup["eyes"].as_i64()), (Some(3), Some(2), Some(0)));
 
         assert!(!core.toggle_reaction(&issue, None, &bob, "+1").await.unwrap());
-        let heart = all.iter().find(|r| r.content == "heart").unwrap();
-        assert!(core.delete_reaction(&issue, Some(comment), &bob, heart.id).await.is_err(), "only your own");
-        core.delete_reaction(&issue, Some(comment), &ada, heart.id).await.unwrap();
-        assert_eq!(core.reactions(issue.id).await.unwrap().len(), 2);
+        let hearts = core.reactions(issue.id, Some(comment), Some("heart"), 0, 10).await.unwrap();
+        assert_eq!(hearts.len(), 1);
+        assert!(core.delete_reaction(&issue, Some(comment), &bob, hearts[0].id).await.is_err(), "only your own");
+        core.delete_reaction(&issue, Some(comment), &ada, hearts[0].id).await.unwrap();
+        assert!(core.reactions(issue.id, Some(comment), None, 0, 10).await.unwrap().is_empty());
+        assert_eq!(core.reactions(issue.id, None, None, 0, 10).await.unwrap().len(), 2);
+        assert_eq!(core.reactions(issue.id, None, None, 1, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn names_of_the_first_few() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let issue = core.create_issue(repo.id, &ada, "Crash", "On start").await.unwrap();
+        // Not in the order they signed up.
+        for n in (1..=12).rev() {
+            let user = core.register(&format!("u{n}"), &format!("u{n}@example.com"), "password1").await.unwrap();
+            core.add_reaction(&issue, None, &user, "eyes").await.unwrap();
+        }
+        let groups = core.reaction_groups(issue.id, &[], Some(ada.id)).await.unwrap();
+        let eyes = &groups[&None][0];
+        assert_eq!((eyes.count, eyes.mine), (12, false));
+        assert_eq!(eyes.describe(), "u12, u11, u10, u9, u8, u7, u6, u5, u4, u3 and 2 more reacted with 👀");
     }
 }

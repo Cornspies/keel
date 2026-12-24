@@ -2,8 +2,11 @@
 //! date, and their progress.
 
 use crate::activity::{Activity, IssueAction};
-use crate::issues::insert_comment;
+use crate::issues::{insert_comment, shown_text};
 use crate::{Core, Issue, Result, User, invalid, now};
+
+/// Milestones a repository can have.
+pub(crate) const MAX_MILESTONES: i64 = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct Milestone {
@@ -40,10 +43,14 @@ impl Milestone {
 
 macro_rules! milestone_select {
     () => {
-        "SELECT m.id, m.repo_id, m.title, m.description, m.due_on, m.state, m.created_at, m.closed_at,
+        concat!(
+            "SELECT m.id, m.repo_id, substr(m.title, 1, 100) AS title, ",
+            shown_text!("m.description"),
+            " AS description, m.due_on, m.state, m.created_at, m.closed_at,
             (SELECT COUNT(*) FROM issues i WHERE i.milestone_id = m.id AND i.state = 'open') AS open_items,
             (SELECT COUNT(*) FROM issues i WHERE i.milestone_id = m.id AND i.state != 'open') AS closed_items
          FROM milestones m "
+        )
     };
 }
 
@@ -71,17 +78,32 @@ fn validate(title: &str, description: &str) -> Result<()> {
 }
 
 impl Core {
-    /// Open (`open`) or closed milestones; open ones by due date, closed
-    /// ones most recently closed first.
-    pub async fn milestones(&self, repo_id: i64, open: bool) -> Result<Vec<Milestone>> {
+    /// `limit` milestones from `offset` on, open (`open`), closed or both:
+    /// first the open ones by due date, then the closed ones, most recently
+    /// closed first.
+    pub async fn milestones(&self, repo_id: i64, open: Option<bool>, offset: i64, limit: i64) -> Result<Vec<Milestone>> {
         Ok(sqlx::query_as(concat!(
             milestone_select!(),
-            "WHERE m.repo_id = ?1 AND (m.state = 'open') = ?2
-             ORDER BY CASE WHEN ?2 THEN m.due_on IS NULL END, CASE WHEN ?2 THEN m.due_on END,
-                m.closed_at DESC, m.title"
+            "WHERE m.repo_id = ?1 AND (?2 IS NULL OR (m.state = 'open') = ?2)
+             ORDER BY m.state != 'open', IIF(m.state = 'open', m.due_on IS NULL, 0), IIF(m.state = 'open', m.due_on, 0),
+                m.closed_at DESC, m.title, m.id LIMIT ?4 OFFSET ?3"
         ))
         .bind(repo_id)
         .bind(open)
+        .bind(offset)
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    /// Ids and titles of the open milestones, in the same order.
+    pub async fn open_milestones(&self, repo_id: i64) -> Result<Vec<(i64, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, substr(title, 1, 100) FROM milestones WHERE repo_id = ?1 AND state = 'open'
+             ORDER BY due_on IS NULL, due_on, title, id LIMIT ?2",
+        )
+        .bind(repo_id)
+        .bind(MAX_MILESTONES)
         .fetch_all(&self.db)
         .await?)
     }
@@ -122,6 +144,12 @@ impl Core {
         due_on: Option<i64>,
     ) -> Result<i64> {
         validate(title, description)?;
+        if id.is_none() {
+            let (open, closed) = self.milestone_counts(repo_id).await?;
+            if open + closed >= MAX_MILESTONES {
+                return invalid(format!("A repository can have at most {MAX_MILESTONES} milestones."));
+            }
+        }
         let result = match id {
             None => sqlx::query_as(
                 "INSERT INTO milestones (repo_id, title, description, due_on, created_at)
@@ -245,7 +273,8 @@ mod tests {
         assert!(core.save_milestone(repo.id, None, "V1.0", "", None).await.is_err(), "names are unique");
         let foreign = core.save_milestone(other.id, None, "v1.0", "", None).await.unwrap();
         let titles = |ms: Vec<Milestone>| ms.into_iter().map(|m| m.title).collect::<Vec<_>>();
-        assert_eq!(titles(core.milestones(repo.id, true).await.unwrap()), ["v1.0", "v2.0"], "due first");
+        assert_eq!(titles(core.milestones(repo.id, Some(true), 0, 10).await.unwrap()), ["v1.0", "v2.0"], "due first");
+        assert_eq!(titles(core.milestones(repo.id, Some(true), 1, 10).await.unwrap()), ["v2.0"]);
 
         let a = core.create_issue(repo.id, &ada, "A", "").await.unwrap();
         let b = core.create_issue(repo.id, &ada, "B", "").await.unwrap();
@@ -271,7 +300,9 @@ mod tests {
         ]);
 
         core.set_milestone_open(repo.id, v1, false).await.unwrap();
-        assert_eq!(titles(core.milestones(repo.id, false).await.unwrap()), ["v1.0"]);
+        assert_eq!(titles(core.milestones(repo.id, Some(false), 0, 10).await.unwrap()), ["v1.0"]);
+        assert_eq!(titles(core.milestones(repo.id, None, 0, 10).await.unwrap()), ["v2.0", "v1.0"], "open first");
+        assert_eq!(core.open_milestones(repo.id).await.unwrap(), [(v2, "v2.0".to_owned())]);
         assert_eq!(core.milestone_counts(repo.id).await.unwrap(), (1, 1));
         core.delete_milestone(repo.id, v2).await.unwrap();
         assert_eq!(core.issue_milestone(&a).await.unwrap(), None);

@@ -196,6 +196,32 @@ pub struct ImportedRelease {
     pub published_at: Option<i64>,
 }
 
+/// How long an imported text may be, in bytes. GitHub's issues and comments
+/// have at most 65,536 characters, of up to 4 bytes each. (Pages show texts
+/// of that length whole: see `shown_text!`.)
+const MAX_TEXT: usize = 256 * 1024;
+/// And the description of a milestone, as for those made here.
+const MAX_DESCRIPTION: usize = 10_000;
+
+/// `text` with at most `max` bytes, and a note if that's not all of it.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    format!("{}\n\n*(The rest was too long to import.)*", &text[..text.floor_char_boundary(max)])
+}
+
+/// The first `max` characters: names, addresses and the like, of which no
+/// real one is longer.
+fn first(max: usize, text: &str) -> String {
+    text.chars().take(max).collect()
+}
+
+/// A milestone's title as it's stored, which is how issues name it.
+fn milestone_title(title: &str) -> String {
+    first(100, title.trim())
+}
+
 /// The nearest of keel's label colors to an `rrggbb` color.
 pub fn label_color(hex: &str) -> &'static str {
     let hex = hex.trim_start_matches('#');
@@ -391,41 +417,47 @@ impl Core {
 
     // -- Data ---------------------------------------------------------------
 
-    /// Adds labels, or updates those with the same name.
+    /// Adds labels, or updates those with the same name, as long as there
+    /// are no more than a repository can have.
     pub async fn import_labels(&self, repo_id: i64, labels: &[ImportedLabel]) -> Result<()> {
         for l in labels {
-            let name: String = l.name.trim().chars().take(50).collect();
+            let name = first(50, l.name.trim());
             if name.is_empty() {
                 continue;
             }
-            let description: String = l.description.chars().take(200).collect();
             sqlx::query(
-                "INSERT INTO labels (repo_id, name, color, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO labels (repo_id, name, color, description, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT COUNT(*) FROM labels WHERE repo_id = ?1) < ?6
                  ON CONFLICT DO UPDATE SET color = excluded.color, description = excluded.description",
             )
             .bind(repo_id)
             .bind(&name)
             .bind(label_color(&l.color))
-            .bind(description)
+            .bind(first(200, &l.description))
             .bind(now())
+            .bind(crate::labels::MAX_LABELS)
             .execute(&self.db)
             .await?;
         }
         Ok(())
     }
 
+    /// Adds a milestone, unless there's one with its title, or as many as a
+    /// repository can have.
     pub async fn import_milestone(&self, repo_id: i64, m: &ImportedMilestone) -> Result<()> {
         sqlx::query(
             "INSERT INTO milestones (repo_id, title, description, due_on, state, created_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE (SELECT COUNT(*) FROM milestones WHERE repo_id = ?1) < ?8
+             ON CONFLICT DO NOTHING",
         )
         .bind(repo_id)
-        .bind(m.title.trim())
-        .bind(&m.description)
+        .bind(milestone_title(&m.title))
+        .bind(cut(&m.description, MAX_DESCRIPTION))
         .bind(m.due_on)
         .bind(if m.closed { "closed" } else { "open" })
         .bind(m.created_at)
         .bind(m.closed_at)
+        .bind(crate::milestones::MAX_MILESTONES)
         .execute(&self.db)
         .await?;
         Ok(())
@@ -449,19 +481,19 @@ impl Core {
         )
         .bind(repo_id)
         .bind(i.number)
-        .bind(&i.author)
-        .bind(i.title.chars().take(256).collect::<String>())
-        .bind(&i.body)
+        .bind(first(500, &i.author))
+        .bind(first(256, &i.title))
+        .bind(cut(&i.body, MAX_TEXT))
         .bind(i.pull.is_some())
         .bind(state)
         .bind(i.created_at)
         .bind(i.updated_at.max(i.created_at))
         .bind(i.closed_at.filter(|_| state != "open"))
-        .bind(&i.milestone)
+        .bind(i.milestone.as_deref().map(milestone_title))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((id,)) = inserted else { return Ok(false) };
-        for label in &i.labels {
+        for label in i.labels.iter().take(crate::labels::MAX_ISSUE_LABELS) {
             sqlx::query(
                 "INSERT OR IGNORE INTO issue_labels (issue_id, label_id)
                  SELECT ?1, id FROM labels WHERE repo_id = ?2 AND lower(name) = lower(?3)",
@@ -478,11 +510,11 @@ impl Core {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .bind(id)
-            .bind(&p.base_ref)
-            .bind(&p.head_ref)
+            .bind(first(250, &p.base_ref))
+            .bind(first(250, &p.head_ref))
             .bind(repo_id)
-            .bind(&p.head_commit)
-            .bind(&p.merge_commit)
+            .bind(p.head_commit.as_deref().map(|id| first(64, id)))
+            .bind(p.merge_commit.as_deref().map(|id| first(64, id)))
             .bind(p.merged_at)
             .bind(p.draft)
             .execute(&mut *tx)
@@ -505,12 +537,12 @@ impl Core {
         )
         .bind(repo_id)
         .bind(c.issue_number)
-        .bind(&c.author)
+        .bind(first(500, &c.author))
         .bind(kind)
-        .bind(&c.body)
+        .bind(cut(&c.body, MAX_TEXT))
         .bind(c.created_at)
         .bind(c.updated_at.max(c.created_at))
-        .bind(&c.commit_id)
+        .bind(c.commit_id.as_deref().map(|id| first(64, id)))
         .execute(&self.db)
         .await?
         .rows_affected()
@@ -534,11 +566,11 @@ impl Core {
         )
         .bind(repo_id)
         .bind(&r.tag)
-        .bind(r.title.chars().take(200).collect::<String>())
-        .bind(&r.notes)
+        .bind(first(200, &r.title))
+        .bind(cut(&r.notes, MAX_TEXT))
         .bind(r.draft)
         .bind(r.prerelease)
-        .bind(&r.author)
+        .bind(first(500, &r.author))
         .bind(r.created_at)
         .bind(r.published_at.filter(|_| !r.draft))
         .fetch_optional(&self.db)
@@ -665,5 +697,52 @@ mod tests {
         let r = core.import_release(repo.id, &release).await.unwrap().unwrap();
         assert_eq!(r.author.as_deref(), Some("octocat"));
         assert!(core.import_release(repo.id, &release).await.unwrap().is_none());
+    }
+
+    /// What another server sends has the limits of what people enter here.
+    #[tokio::test]
+    async fn long_texts_are_cut() {
+        assert_eq!(cut("short", 10), "short");
+        assert_eq!(cut("äöü", 3), "ä\n\n*(The rest was too long to import.)*");
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let long = "x".repeat(1_000_000);
+        let labels: Vec<ImportedLabel> = (0..crate::labels::MAX_LABELS + 50)
+            .map(|n| ImportedLabel { name: format!("label {n}"), color: "e4e669".into(), description: long.clone() })
+            .collect();
+        core.import_labels(repo.id, &labels).await.unwrap();
+        let kept = core.labels(repo.id).await.unwrap();
+        assert_eq!(kept.len() as i64, crate::labels::MAX_LABELS);
+        assert_eq!(kept.iter().find(|l| l.name == "label 0").unwrap().description.len(), 200);
+        let milestone = ImportedMilestone {
+            title: long.clone(),
+            description: long.clone(),
+            due_on: None,
+            closed: false,
+            created_at: 1,
+            closed_at: None,
+        };
+        core.import_milestone(repo.id, &milestone).await.unwrap();
+        let issue = ImportedIssue {
+            number: 1,
+            title: long.clone(),
+            body: long.clone(),
+            author: long.clone(),
+            state: "open".into(),
+            created_at: 1,
+            updated_at: 1,
+            closed_at: None,
+            labels: labels.iter().map(|l| l.name.clone()).collect(),
+            milestone: Some(long.clone()),
+            pull: None,
+        };
+        assert!(core.import_issue(repo.id, &issue).await.unwrap());
+        let found = core.issue(repo.id, 1).await.unwrap().unwrap();
+        assert!(found.body.len() < MAX_TEXT + 100 && found.body.ends_with("too long to import.)*"));
+        assert_eq!(found.original_author.as_ref().map(String::len), Some(500));
+        assert_eq!(core.labels_of(&[found.id]).await.unwrap()[&found.id].len(), crate::labels::MAX_ISSUE_LABELS);
+        let (_, title) = core.issue_milestone(&found).await.unwrap().map(|m| (m.id, m.title)).unwrap();
+        assert_eq!(title.len(), 100, "found by its shortened title");
     }
 }

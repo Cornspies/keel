@@ -1,6 +1,8 @@
 //! Wiki pages: reading them, the page list, a page's history, and
 //! creating, editing and deleting pages on the web.
 
+use std::sync::Arc;
+
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
@@ -11,9 +13,10 @@ use keel_git::Oid;
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::render::{datetime, relative_time, wiki_markdown};
+use crate::render::{datetime, relative_time};
 use crate::repo::{RAW_CSP, RepoView, encode_path, file_response, load};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::Renderer;
 use crate::{AppError, AppState, Page};
 
 const HISTORY_PAGE: usize = 30;
@@ -85,9 +88,10 @@ struct PageView {
     repo: RepoView,
     wiki: WikiNav,
     title: String,
-    html: String,
-    sidebar: String,
-    footer: String,
+    html: Arc<str>,
+    /// Empty without one.
+    sidebar: Arc<str>,
+    footer: Arc<str>,
     edited_by: String,
     edited: String,
     edited_full: String,
@@ -155,27 +159,15 @@ pub async fn show(
     show_page(&state, viewer, &repo, access, content, rev.is_some()).await
 }
 
-async fn render_cached_wiki(state: &AppState, commit: Oid, cache_key: String, text: String, base: String, raw: String) -> AppResult<String> {
-    let key = (commit, cache_key);
-    if let Some(hit) = state.wiki_html.get(&key) {
-        return Ok((*hit).clone());
-    }
-    let rendered = tokio::task::spawn_blocking(move || wiki_markdown(&text, &base, &raw)).await?;
-    let arc = std::sync::Arc::new(rendered.clone());
-    state.wiki_html.insert(key, arc);
-    Ok(rendered)
-}
-
 async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: Access, content: WikiContent, old: bool) -> AppResult {
     let b = base(repo);
-    let raw = format!("{b}/_raw");
+    let renderer = Renderer::wiki(b.clone(), format!("{b}/_raw"));
     let rev = old.then_some(content.commit);
-    let mut around = [String::new(), String::new()];
+    let mut around: [Arc<str>; 2] = Default::default();
     if !content.page.is_special() {
         for (slot, special) in around.iter_mut().zip(keel_core::WIKI_SPECIAL) {
             if let Some(c) = state.core.wiki_page(repo.id, special, rev).await? {
-                let key = format!("{}:{b}", c.page.path);
-                *slot = render_cached_wiki(state, c.commit, key, c.text, b.clone(), raw.clone()).await?;
+                *slot = renderer.one(state, c.text).await?;
             }
         }
     }
@@ -185,13 +177,11 @@ async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: 
         Some(c) => (c.author.name.clone(), relative_time(c.author.time), datetime(c.author.time)),
         None => Default::default(),
     };
-    let page_key = format!("{}:{b}", content.page.path);
-    let html_body = render_cached_wiki(state, content.commit, page_key, content.text, b, raw).await?;
     html(PageView {
         wiki: nav(state, repo, access, &content.page.name).await?,
         repo: repo_view(state, repo, access, viewer.as_ref()).await?,
         page: Page::new(state, viewer, format!("{title} · {}/{} wiki", repo.owner, repo.name)),
-        html: html_body,
+        html: renderer.one(state, content.text).await?,
         url: page_url(repo, &content.page.name),
         old_rev: rev.map(|r| r.to_string()[..7].to_owned()),
         title,

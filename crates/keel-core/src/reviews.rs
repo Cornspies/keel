@@ -4,7 +4,7 @@
 use keel_git::{Identity, Oid, RefChange, replace_line};
 
 use crate::activity::{Activity, IssueAction};
-use crate::issues::{ensure_issue_unarchived, insert_comment, touch, validate_comment};
+use crate::issues::{ensure_issue_unarchived, ensure_room, insert_comment, touch, validate_comment};
 use crate::protection::pinned_head;
 use crate::{Access, Behind, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
 
@@ -115,6 +115,7 @@ impl Core {
         validate_comment(body)?;
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
+        ensure_room(&mut *tx, issue.id).await?;
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at,
                 path, side, line, commit_id, blob_id, hunk)
@@ -148,6 +149,7 @@ impl Core {
         let root = to.reply_to.unwrap_or(to.id);
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
+        ensure_room(&mut *tx, issue.id).await?;
         // The excerpt is only kept with the first comment.
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at,
@@ -214,6 +216,10 @@ impl Core {
             return conflict("New commits were pushed since you loaded this pull request.");
         }
         let mut tx = self.write_tx().await?;
+        // An approval without a word always has room.
+        if !body.trim().is_empty() {
+            ensure_room(&mut *tx, issue.id).await?;
+        }
         let id = insert_comment(&mut tx, issue.id, Some(author.id), verdict.as_str(), body).await?;
         sqlx::query("UPDATE comments SET commit_id = ?2 WHERE id = ?1")
             .bind(id)

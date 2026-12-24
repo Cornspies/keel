@@ -2,9 +2,11 @@
 
 use git2::Oid;
 
+use crate::read::shorten_name;
 use crate::{Error, GitRepo, Result};
 
-/// A commit's author and time.
+/// A commit's author and time, with names and addresses limited as in a
+/// [`Signature`](crate::Signature).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitStamp {
     /// Unix time the commit was authored.
@@ -24,8 +26,7 @@ impl GitRepo {
         let mut cmd = crate::command();
         cmd.arg("--git-dir")
             .arg(self.repo.path())
-            .arg("-c")
-            .arg(format!("mailmap.blob={tip}:.mailmap"))
+            .args(["-c", &self.mailmap(tip)?])
             .args(["log", "--no-merges", "--format=%at%x00%aN%x00%aE", &tip.to_string()]);
         if let Some(since) = since {
             cmd.arg(format!("^{since}"));
@@ -41,7 +42,7 @@ impl GitRepo {
             .filter_map(|line| {
                 let mut parts = line.splitn(3, '\0');
                 let time = parts.next()?.parse().ok()?;
-                Some(CommitStamp { time, name: parts.next()?.to_owned(), email: parts.next()?.to_owned() })
+                Some(CommitStamp { time, name: shorten_name(parts.next()?), email: shorten_name(parts.next()?) })
             })
             .collect())
     }

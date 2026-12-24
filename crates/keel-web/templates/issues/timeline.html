@@ -1,5 +1,7 @@
 <div class="timeline">
   {% for item in conv.timeline %}
+  {% if let Some(g) = item.gap %}<p class="gap" data-gap><a href="?at={{ g.show }}#here">{% if g.count == 1 %}One more comment or event{% else %}{{ g.count }} more comments and events{% endif %}</a></p>{% endif %}
+  {% if item.here %}<span id="here"></span>{% endif %}
   {% if item.kind == "comment" || item.kind == "description" %}
   <div class="box comment" id="{% if item.kind == "description" %}description{% else %}comment-{{ item.id }}{% endif %}">
     <div class="box-head comment-head">
@@ -8,7 +10,9 @@
       {% if item.can_edit %}<a class="btn btn-small" href="{{ item.edit_url }}">Edit</a>{% endif %}
       {% if let Some(d) = item.delete_url %}<form method="post" action="{{ d }}" class="inline"><button class="btn btn-small btn-danger">Delete</button></form>{% endif %}
     </div>
-    <article class="markdown comment-body">{{ item.body_html|safe }}</article>
+    {% if let Some(html) = item.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
+    {% else if item.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ item.id }}#comment-{{ item.id }}">Show it</a></p>
+    {% else %}<article class="markdown comment-body"><p class="muted"><em>No description provided.</em></p></article>{% endif %}
     {% let r = item.reactions %}{% include "issues/reactions.html" %}
   </div>
   {% else if item.kind == "inline" %}
@@ -24,7 +28,11 @@
     <span class="state-dot state-{{ item.kind }}" aria-hidden="true"></span>
     <a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}
   </div>
-  {% if !item.body_html.is_empty() %}<div class="box comment review-comment"><article class="markdown comment-body">{{ item.body_html|safe }}</article>{% let r = item.reactions %}{% include "issues/reactions.html" %}</div>{% endif %}
+  {% if !item.body.is_empty() %}<div class="box comment review-comment">
+    {% if let Some(html) = item.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
+    {% else %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ item.id }}#comment-{{ item.id }}">Show it</a></p>{% endif %}
+    {% let r = item.reactions %}{% include "issues/reactions.html" %}
+  </div>{% endif %}
   {% else if item.kind == "pushed" || item.kind == "force_pushed" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-label" aria-hidden="true"></span>
@@ -91,4 +99,5 @@
   </div>
   {% endif %}
   {% endfor %}
+  {% if let Some(g) = conv.gap %}<p class="gap" data-gap><a href="?at={{ g.show }}#here">{{ g.count }} more {% if g.count == 1 %}comment or event{% else %}comments and events{% endif %}</a></p>{% endif %}
 </div>

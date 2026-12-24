@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use git2::Oid;
 
+use crate::read::{shorten_name, shorten_subject};
 use crate::{Error, GitRepo, Result};
 
 /// Revisions listed in this file (in the blamed commit) are skipped, as on
@@ -40,6 +41,8 @@ pub struct BlameHunk {
     pub previous: Option<(Oid, String)>,
 }
 
+/// What it has of a commit's texts is limited as in a
+/// [`CommitSummary`](crate::CommitSummary).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameCommit {
     pub summary: String,
@@ -66,8 +69,7 @@ impl GitRepo {
         let mut cmd = crate::command();
         cmd.arg("--git-dir")
             .arg(self.repo.path())
-            .args(["-c", "core.quotePath=false", "-c"])
-            .arg(format!("mailmap.blob={commit}:.mailmap"))
+            .args(["-c", "core.quotePath=false", "-c", &self.mailmap(commit)?])
             .args(["blame", "--incremental"]);
         for rev in self.ignored_revs(commit)? {
             cmd.arg("--ignore-rev").arg(rev.to_string());
@@ -173,10 +175,10 @@ fn parse_incremental(text: &str) -> Blame {
         }
         let h = hunk.as_mut().expect("in a hunk");
         match key {
-            "author" => info.author = value.to_owned(),
-            "author-mail" => info.email = value.trim_start_matches('<').trim_end_matches('>').to_owned(),
+            "author" => info.author = shorten_name(value),
+            "author-mail" => info.email = shorten_name(value.trim_start_matches('<').trim_end_matches('>')),
             "author-time" => info.time = value.parse().unwrap_or(0),
-            "summary" => info.summary = value.to_owned(),
+            "summary" => info.summary = shorten_subject(value),
             "previous" => {
                 h.previous = value
                     .split_once(' ')

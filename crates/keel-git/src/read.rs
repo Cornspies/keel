@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
@@ -18,8 +21,18 @@ pub struct GitRepo {
     pub(crate) also: Option<PathBuf>,
 }
 
+/// How much is shown of a commit's first line, and of each name and address
+/// in it, in characters; what's longer ends with `…`. git sets no limits,
+/// and these are copied for everything that shows them: each file of a
+/// folder, each line of a blame, each entry of the activity feed.
+const MAX_SUBJECT: usize = 300;
+const MAX_NAME: usize = 200;
+/// How much is shown of a whole message, in bytes.
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct Signature {
+    /// At most [`MAX_NAME`] characters, and so is `email`.
     pub name: String,
     pub email: String,
     /// Seconds since the Unix epoch.
@@ -29,6 +42,7 @@ pub struct Signature {
 #[derive(Clone, Debug)]
 pub struct CommitSummary {
     pub id: Oid,
+    /// The first line of the message, at most [`MAX_SUBJECT`] characters.
     pub summary: String,
     pub author: Signature,
 }
@@ -42,10 +56,26 @@ impl CommitSummary {
 #[derive(Clone, Debug)]
 pub struct CommitDetail {
     pub commit: CommitSummary,
-    /// The message without the summary line.
-    pub body: String,
+    /// The whole message; if it's longer than [`MAX_MESSAGE`], the start of
+    /// it and `…`.
+    pub message: String,
     pub committer: Signature,
     pub parents: Vec<Oid>,
+}
+
+impl CommitDetail {
+    /// The message after its first line. If that's too long to be shown
+    /// whole as the [`summary`](CommitSummary::summary), what's missing
+    /// there comes first.
+    pub fn body(&self) -> String {
+        let (line, rest) = self.message.split_once('\n').unwrap_or((&self.message, ""));
+        let (line, rest) = (line.trim(), rest.trim());
+        match line.char_indices().nth(MAX_SUBJECT) {
+            None => rest.to_owned(),
+            Some((end, _)) if rest.is_empty() => format!("…{}", &line[end..]),
+            Some((end, _)) => format!("…{}\n\n{rest}", &line[end..]),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +103,7 @@ pub struct RefInfo {
 
 #[derive(Default)]
 struct NameWalk {
-    found: HashMap<String, CommitSummary>,
+    found: HashMap<String, Oid>,
     /// Entries attributed to merges, to confirm with `git log -1`.
     recheck: Vec<String>,
     /// Every entry name any walked commit changed.
@@ -123,26 +153,55 @@ pub(crate) fn short(id: Oid) -> String {
     s
 }
 
-fn signature(sig: &git2::Signature<'_>) -> Signature {
+/// What `commit` has in `bytes`, as text: UTF-8, or what the commit says it
+/// is, as old ones can.
+fn decode<'a>(commit: &git2::Commit<'_>, bytes: &'a [u8]) -> Cow<'a, str> {
+    let encoding = commit.message_encoding().ok().flatten().and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes()));
+    match encoding.filter(|e| e.is_ascii_compatible()) {
+        Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
+        None => String::from_utf8_lossy(bytes),
+    }
+}
+
+/// `text` if it has at most `max` characters, or that many and `…`.
+pub(crate) fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// [`shorten`]s a commit's first line, as git prints it.
+pub(crate) fn shorten_subject(subject: &str) -> String {
+    shorten(subject.trim(), MAX_SUBJECT)
+}
+
+/// [`shorten`]s a name or an address.
+pub(crate) fn shorten_name(name: &str) -> String {
+    shorten(name, MAX_NAME)
+}
+
+/// [`shorten`]s what `commit` has in `bytes`, reading no more than it takes.
+fn beginning(commit: &git2::Commit<'_>, bytes: &[u8], max: usize) -> String {
+    // No character has more than four bytes.
+    shorten(&decode(commit, &bytes[..bytes.len().min(4 * (max + 1))]), max)
+}
+
+fn signature(commit: &git2::Commit<'_>, sig: &git2::Signature<'_>) -> Signature {
     Signature {
-        name: String::from_utf8_lossy(sig.name_bytes()).into_owned(),
-        email: String::from_utf8_lossy(sig.email_bytes()).into_owned(),
+        name: beginning(commit, sig.name_bytes(), MAX_NAME),
+        email: beginning(commit, sig.email_bytes(), MAX_NAME),
         time: sig.when().seconds(),
     }
 }
 
 pub(crate) fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
-    let message = String::from_utf8_lossy(commit.message_bytes());
+    let line = commit.message_bytes().split(|&b| b == b'\n').next().unwrap_or_default();
     CommitSummary {
         id: commit.id(),
-        summary: message.lines().next().unwrap_or_default().trim().to_owned(),
-        author: signature(&commit.author()),
+        summary: beginning(commit, line.trim_ascii(), MAX_SUBJECT),
+        author: signature(commit, &commit.author()),
     }
-}
-
-/// `git log` limited to `path`. See [`GitRepo::log`].
-fn git_log_path(git_dir: &Path, start: Oid, path: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-    git_log(git_dir, start, path, None, skip, limit)
 }
 
 const MAX_TREE_DEPTH: usize = 64;
@@ -151,17 +210,21 @@ const MAX_LOG_STDOUT: usize = 16 * 1024 * 1024;
 const MAX_LOG_STDERR: usize = 256 * 1024;
 const MAX_WALK_RECORD_BYTES: usize = 1024 * 1024;
 
-/// `git log` from `start`, limited to `path` (if not empty) and to commits
-/// whose author's email is `author` (if given).
-fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<&str>, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
+/// The commits `git log` lists from `start`, limited to `path` (if not
+/// empty) and to commits whose author's address is `author` (if given, with
+/// the setting for the [`mailmap`](GitRepo::mailmap)).
+fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<(&str, &str)>, skip: usize, limit: usize) -> Result<Vec<Oid>> {
     let mut cmd = crate::command();
+    // By default git reads the mailmap for every log, and it can be large.
+    let mailmap = author.map_or("log.mailmap=false", |(_, mailmap)| mailmap);
     cmd.arg("--git-dir")
         .arg(git_dir)
-        .args(["-c", "log.showSignature=false", "log", "--no-color"])
-        .arg("--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e")
+        .args(["-c", "log.showSignature=false", "-c", mailmap, "log", "--no-color"])
+        // Only the ids: a commit's texts can be of any length.
+        .arg("--format=%H")
         .arg(format!("--skip={skip}"))
         .arg(format!("--max-count={limit}"));
-    if let Some(email) = author {
+    if let Some((email, _)) = author {
         // A fixed string, not a pattern; the brackets make it the whole
         // address rather than part of one.
         cmd.arg("--fixed-strings").arg(format!("--author=<{email}>"));
@@ -178,32 +241,7 @@ fn git_log(git_dir: &Path, start: Oid, path: &str, author: Option<&str>, skip: u
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    out.stdout
-        .split(|&b| b == 0x1e)
-        .map(|r| r.trim_ascii())
-        .filter(|r| !r.is_empty())
-        .map(|r| {
-            parse_log_header(r).ok_or_else(|| {
-                Error::Other(format!("unexpected git log output: {:?}", String::from_utf8_lossy(r)))
-            })
-        })
-        .collect()
-}
-
-/// Parses `%H%x1f%an%x1f%ae%x1f%at%x1f%s` from `git log`.
-fn parse_log_header(header: &[u8]) -> Option<CommitSummary> {
-    let text = String::from_utf8_lossy(header);
-    let mut f = text.splitn(5, '\x1f');
-    let (id, name, email, time, summary) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-    Some(CommitSummary {
-        id: Oid::from_str(id).ok()?,
-        summary: summary.trim().to_owned(),
-        author: Signature {
-            name: name.to_owned(),
-            email: email.to_owned(),
-            time: time.parse().ok()?,
-        },
-    })
+    String::from_utf8_lossy(&out.stdout).lines().map(|id| Ok(Oid::from_str(id)?)).collect()
 }
 
 fn entry_kind(entry: &git2::TreeEntry<'_>) -> EntryKind {
@@ -376,18 +414,42 @@ impl GitRepo {
         Ok(summarize(&self.repo.find_commit(id)?))
     }
 
+    /// [`commit_summary`](Self::commit_summary) for the commits of many
+    /// things, the files of a folder, say. Many can have the same one, so
+    /// each is read once.
+    pub fn commit_summaries<K: Eq + Hash>(&self, commits: impl IntoIterator<Item = (K, Oid)>) -> Result<HashMap<K, CommitSummary>> {
+        let mut read: HashMap<Oid, CommitSummary> = HashMap::new();
+        let mut summary = |id| match read.entry(id) {
+            Entry::Occupied(known) => Ok(known.get().clone()),
+            Entry::Vacant(new) => Ok::<_, Error>(new.insert(self.commit_summary(id)?).clone()),
+        };
+        commits.into_iter().map(|(of, id)| Ok((of, summary(id)?))).collect()
+    }
+
     pub fn commit_detail(&self, id: Oid) -> Result<CommitDetail> {
         let commit = self.repo.find_commit(id)?;
-        let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
-        let body = message
-            .split_once('\n')
-            .map(|(_, rest)| rest.trim().to_owned())
-            .unwrap_or_default();
+        let bytes = commit.message_bytes().trim_ascii_end();
+        let message = match bytes.get(..MAX_MESSAGE) {
+            // Without half a character at the end.
+            Some(start) if bytes.len() > MAX_MESSAGE => format!("{}…", decode(&commit, start).trim_end_matches('\u{fffd}')),
+            _ => decode(&commit, bytes).into_owned(),
+        };
         Ok(CommitDetail {
             commit: summarize(&commit),
-            body,
-            committer: signature(&commit.committer()),
+            message,
+            committer: signature(&commit, &commit.committer()),
             parents: commit.parent_ids().collect(),
+        })
+    }
+
+    /// The git setting for reading names and addresses through the
+    /// `.mailmap` of `commit`, unless it's too large for one: git reads all
+    /// of it each time.
+    pub(crate) fn mailmap(&self, commit: Oid) -> Result<String> {
+        const MAX_MAILMAP: usize = 256 * 1024;
+        Ok(match self.blob_info(commit, ".mailmap")? {
+            Some(file) if file.size <= MAX_MAILMAP => format!("mailmap.blob={}", file.id),
+            _ => "mailmap.blob=".to_owned(),
         })
     }
 
@@ -473,7 +535,12 @@ impl GitRepo {
     /// Like [`log`](Self::log), but only commits authored by the address
     /// `email`.
     pub fn log_by(&self, start: Oid, path: &str, email: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-        git_log(self.repo.path(), start, path, Some(email), skip, limit)
+        let mailmap = self.mailmap(start)?;
+        self.listed(git_log(self.repo.path(), start, path, Some((email, &mailmap)), skip, limit)?)
+    }
+
+    fn listed(&self, ids: Vec<Oid>) -> Result<Vec<CommitSummary>> {
+        ids.into_iter().map(|id| self.commit_summary(id)).collect()
     }
 
     pub fn log(
@@ -493,7 +560,7 @@ impl GitRepo {
             return self.log_path(start, path, skip, limit);
         }
         if skip > libgit2_max_skip {
-            return git_log(self.repo.path(), start, "", None, skip, limit);
+            return self.listed(git_log(self.repo.path(), start, "", None, skip, limit)?);
         }
         let mut walk = self.repo.revwalk()?;
         // Not `Sort::TIME`: any explicit sorting makes libgit2 walk the
@@ -512,7 +579,7 @@ impl GitRepo {
     /// On large repositories this is two orders of magnitude faster than
     /// walking with libgit2.
     fn log_path(&self, start: Oid, path: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-        git_log_path(self.repo.path(), start, path, skip, limit)
+        self.listed(git_log(self.repo.path(), start, path, None, skip, limit)?)
     }
 
     /// For each entry of directory `path` at `commit`, finds the most recent
@@ -548,14 +615,13 @@ impl GitRepo {
             return Ok((HashMap::new(), true));
         };
         let walk = self.walk_names(&[commit.to_string()], path, &mut pending, Some(max_commits))?;
-        if !walk.complete {
-            return Ok((walk.found, false));
-        }
         let mut found = walk.found;
-        let mut rest: Vec<String> = pending.into_keys().collect();
-        rest.extend(walk.recheck);
-        found.extend(self.lookup_paths(commit, path, &rest)?);
-        Ok((found, true))
+        if walk.complete {
+            let mut rest: Vec<String> = pending.into_keys().collect();
+            rest.extend(walk.recheck);
+            found.extend(self.lookup_paths(commit, path, &rest)?);
+        }
+        Ok((self.commit_summaries(found)?, walk.complete))
     }
 
     /// Like [`last_commits`](Self::last_commits), but starting from a known
@@ -593,13 +659,13 @@ impl GitRepo {
                 && base_entries.get(&name).is_some_and(|(base_id, _)| *base_id == id);
             match base.get(&name) {
                 Some(c) if unchanged => {
-                    found.insert(name, summarize(&self.repo.find_commit(*c)?));
+                    found.insert(name, *c);
                 }
                 _ => rest.push(name),
             }
         }
         found.extend(self.lookup_paths(commit, path, &rest)?);
-        Ok(Some(found))
+        self.commit_summaries(found).map(Some)
     }
 
     /// Entries of directory `path`: name → (object id, is a directory).
@@ -632,9 +698,9 @@ impl GitRepo {
         let mut cmd = crate::command();
         cmd.arg("--git-dir")
             .arg(self.repo.path())
-            .args(["-c", "log.showSignature=false", "log", "--no-color", "-z"])
+            .args(["-c", "log.showSignature=false", "-c", "log.mailmap=false", "log", "--no-color", "-z"])
             .args(["--name-only", "--no-renames", "-c"])
-            .arg("--format=%x01%P%x1f%H%x1f%an%x1f%ae%x1f%at%x1f%s")
+            .arg("--format=%x01%P%x1f%H")
             .args(revs)
             .env("GIT_LITERAL_PATHSPECS", "1")
             .stdout(Stdio::piped())
@@ -658,7 +724,10 @@ impl GitRepo {
         let deadline = std::time::Instant::now() + GIT_READ_TIMEOUT;
         let mut reader = BufReader::new(stdout);
         let mut token = Vec::new();
-        let mut current: Option<(CommitSummary, bool)> = None;
+        // The commit whose names come next, whether it's a merge, and its
+        // version of the directory, once that's needed.
+        let mut current: Option<(Oid, bool)> = None;
+        let mut directory: Option<Option<Tree<'_>>> = None;
         let mut read_commits = 0;
         loop {
             if std::time::Instant::now() > deadline {
@@ -689,11 +758,12 @@ impl GitRepo {
                 read_commits += 1;
                 current = header.iter().position(|&b| b == 0x1f).and_then(|i| {
                     let is_merge = header[..i].contains(&b' ');
-                    Some((parse_log_header(&header[i + 1..])?, is_merge))
+                    Some((Oid::from_str(std::str::from_utf8(&header[i + 1..]).ok()?).ok()?, is_merge))
                 });
+                directory = None;
                 continue;
             }
-            let Some((c, is_merge)) = &current else { continue };
+            let Some((c, is_merge)) = current else { continue };
             let changed = String::from_utf8_lossy(t);
             let Some(name) = changed
                 .strip_prefix(prefix.as_str())
@@ -705,13 +775,14 @@ impl GitRepo {
                 walk.touched.insert(name.to_owned());
             }
             if let Some((target, _)) = pending.get(name)
-                && self.entry_id(c.id, &prefix, name) == Some(*target)
+                && let Some(tree) = directory.get_or_insert_with(|| self.subtree(c, path).ok().flatten())
+                && tree.get_name(name).is_some_and(|e| e.id() == *target)
             {
                 pending.remove(name);
-                if *is_merge {
+                if is_merge {
                     walk.recheck.push(name.to_owned());
                 }
-                walk.found.insert(name.to_owned(), c.clone());
+                walk.found.insert(name.to_owned(), c);
             }
         }
         // Stop git early if we have what we need (or timed out).
@@ -720,7 +791,7 @@ impl GitRepo {
     }
 
     /// `git log -1 -- <path>/<name>` for each name, eight at a time.
-    fn lookup_paths(&self, commit: Oid, path: &str, names: &[String]) -> Result<Vec<(String, CommitSummary)>> {
+    fn lookup_paths(&self, commit: Oid, path: &str, names: &[String]) -> Result<Vec<(String, Oid)>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -735,7 +806,7 @@ impl GitRepo {
                         names
                             .iter()
                             .map(|n| {
-                                let latest = git_log_path(git_dir, commit, &format!("{prefix}{n}"), 0, 1)?;
+                                let latest = git_log(git_dir, commit, &format!("{prefix}{n}"), None, 0, 1)?;
                                 Ok(latest.into_iter().next().map(|c| (n.clone(), c)))
                             })
                             .collect::<Result<Vec<_>>>()
@@ -750,12 +821,6 @@ impl GitRepo {
         Ok(lookups.into_iter().flatten().flatten().collect())
     }
 
-    /// The object id of `<prefix><name>` at `commit`.
-    fn entry_id(&self, commit: Oid, prefix: &str, name: &str) -> Option<Oid> {
-        let tree = self.repo.find_commit(commit).ok()?.tree().ok()?;
-        let entry = tree.get_path(Path::new(&format!("{prefix}{name}"))).ok()?;
-        Some(entry.id())
-    }
 
     /// The names of all branches and tags with what they point at (a
     /// commit, or a tag object), read from the refs alone: no object is
@@ -797,16 +862,19 @@ impl GitRepo {
     /// References under `glob`, newest commit first.
     fn refs(&self, glob: &str) -> Result<Vec<RefInfo>> {
         let mut out = Vec::new();
+        // Many can point at the same commit.
+        let mut read: HashMap<Oid, Option<CommitSummary>> = HashMap::new();
         for r in self.repo.references_glob(glob)? {
             let r = r?;
-            let Ok(commit) = r.peel_to_commit() else {
-                continue; // e.g. a tag pointing at a tree
+            let summary = || r.peel_to_commit().ok().map(|c| summarize(&c));
+            let commit = match r.target() {
+                Some(target) => read.entry(target).or_insert_with(summary).clone(),
+                None => summary(),
             };
-            let name = String::from_utf8_lossy(r.shorthand_bytes()).into_owned();
-            out.push(RefInfo {
-                name,
-                commit: summarize(&commit),
-            });
+            // Not e.g. a tag pointing at a tree.
+            if let Some(commit) = commit {
+                out.push(RefInfo { name: String::from_utf8_lossy(r.shorthand_bytes()).into_owned(), commit });
+            }
         }
         out.sort_by_key(|r| std::cmp::Reverse(r.commit.author.time));
         Ok(out)
@@ -879,6 +947,102 @@ pub(crate) mod tests {
                 also: None,
             }
         }
+    }
+
+    /// What's shown of a commit has limits, wherever it comes from.
+    #[test]
+    fn long_texts() {
+        let s = Scratch::new();
+        s.write("a.txt", "a\n");
+        s.write("dir/b.txt", "b\n");
+        let message = format!("  {}\n\nThe body\n{}é\n", "ä ".repeat(4000), "long ".repeat(20_000));
+        s.write(".git/message", &message);
+        let name = "N".repeat(5000);
+        let commit = || {
+            s.git(&["add", "-A"]);
+            let author = format!("--author={name} <{name}@example.com>");
+            s.git(&["commit", "-q", "--allow-empty", "--cleanup=verbatim", &author, "-F", ".git/message"]);
+            Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap()
+        };
+        let id = commit();
+        let repo = s.open();
+        let shown = |c: &CommitSummary| {
+            assert_eq!(c.summary, format!("{}…", "ä ".repeat(MAX_SUBJECT / 2)));
+            assert_eq!(c.author.name, format!("{}…", "N".repeat(MAX_NAME)));
+            assert_eq!(c.author.email, c.author.name);
+        };
+        shown(&repo.commit_summary(id).unwrap());
+        shown(&repo.log(id, "", 0, 1).unwrap()[0]);
+        shown(&repo.log(id, "a.txt", 0, 1).unwrap()[0]);
+        shown(&repo.log_from(id, "", 0, 1, 0).unwrap()[0]);
+        shown(&repo.branches().unwrap()[0].commit);
+        let (found, complete) = repo.last_commits(id, "", 10).unwrap();
+        assert!(complete);
+        shown(&found["a.txt"]);
+        shown(&found["dir"]);
+        let blame = repo.blame(id, "a.txt", GIT_READ_TIMEOUT).unwrap().unwrap();
+        let of = &blame.commits[&id];
+        assert_eq!((of.summary.chars().count(), of.author.chars().count(), of.email.chars().count()), (301, 201, 201));
+        let stamps = repo.commit_stamps(id, None).unwrap();
+        assert_eq!((stamps[0].name.chars().count(), stamps[0].email.chars().count()), (201, 201));
+
+        // The commit itself: what the first line was cut at, and then the
+        // rest, up to a limit.
+        let detail = repo.commit_detail(id).unwrap();
+        shown(&detail.commit);
+        assert!(detail.message.starts_with("  ä ä ") && detail.message.ends_with("lon…"), "{:?}", &detail.message[MAX_MESSAGE - 20..]);
+        assert_eq!(detail.message.len(), MAX_MESSAGE + "…".len());
+        let body = detail.body();
+        assert!(body.starts_with("…ä ä ä"));
+        assert_eq!(body.split_once("\n\n").unwrap().0.chars().filter(|&c| c == 'ä').count(), 4000 - MAX_SUBJECT / 2);
+        assert!(body.contains("ä\n\nThe body\nlong long"));
+
+        // Half a character at the limit isn't shown.
+        s.write(".git/message", &format!("Subject\n\n{}", "é".repeat(MAX_MESSAGE)));
+        let detail = s.open().commit_detail(commit()).unwrap();
+        assert!(detail.message.ends_with("éé…"), "{:?}", detail.message.chars().rev().take(5).collect::<String>());
+        // One with only a long first line, and a common one.
+        s.write(".git/message", &"x".repeat(MAX_SUBJECT + 5));
+        assert_eq!(s.open().commit_detail(commit()).unwrap().body(), "…xxxxx");
+        s.write(".git/message", "Subject\r\n\r\n  Body\r\nmore\n\n");
+        let detail = s.open().commit_detail(commit()).unwrap();
+        assert_eq!((detail.commit.summary.as_str(), detail.body().as_str()), ("Subject", "Body\r\nmore"));
+        assert_eq!(detail.message, "Subject\r\n\r\n  Body\r\nmore");
+    }
+
+    #[test]
+    fn other_encodings() {
+        let s = Scratch::new();
+        let path = s.dir.path().join("message");
+        std::fs::write(&path, b"Gr\xfc\xdfe\n\nF\xfcr alle\n").unwrap();
+        s.git(&["-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--allow-empty", "-F", path.to_str().unwrap()]);
+        let id = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
+        let detail = s.open().commit_detail(id).unwrap();
+        assert_eq!((detail.commit.summary.as_str(), detail.message.as_str()), ("Grüße", "Grüße\n\nFür alle"));
+        // What isn't what it says it is.
+        s.git(&["-c", "i18n.commitEncoding=nonsense", "commit", "-q", "--allow-empty", "-F", path.to_str().unwrap()]);
+        let id = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(s.open().commit_summary(id).unwrap().summary, "Gr\u{fffd}\u{fffd}e");
+    }
+
+    #[test]
+    fn mailmaps() {
+        let s = Scratch::new();
+        let first = s.commit("by ada");
+        s.write(".mailmap", "Ada Lovelace <countess@example.com> <ada@example.com>\n");
+        let mapped = s.commit("a mailmap");
+        let repo = s.open();
+        // Whose commits they are goes by the mailmap, as in the statistics.
+        assert_eq!(repo.commit_stamps(mapped, None).unwrap()[1].email, "countess@example.com");
+        let by = |repo: &GitRepo, tip, email| repo.log_by(tip, "", email, 0, 10).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(by(&repo, mapped, "countess@example.com"), [mapped, first]);
+        assert_eq!(by(&repo, first, "ada@example.com"), [first]);
+        // A huge one isn't used.
+        s.write(".mailmap", &"Ada Lovelace <countess@example.com> <ada@example.com>\n".repeat(10_000));
+        let huge = s.commit("a huge mailmap");
+        let repo = s.open();
+        assert_eq!(repo.commit_stamps(huge, None).unwrap()[2].email, "ada@example.com");
+        assert_eq!(by(&repo, huge, "ada@example.com"), [huge, mapped, first]);
     }
 
     #[test]

@@ -11,6 +11,8 @@ use crate::activity::time;
 use crate::issues::insert_comment;
 use crate::{Core, Error, Issue, Repo, Result, User, invalid, now};
 
+/// Boards a repository or an organization can have, open and closed.
+const MAX_PROJECTS: i64 = 500;
 const MAX_COLUMNS: i64 = 20;
 const MAX_CARDS: i64 = 2500;
 const MAX_NOTE: usize = 2000;
@@ -241,18 +243,34 @@ impl Core {
         Ok(if member { crate::Access::Write } else { crate::Access::None })
     }
 
-    /// A repository's or organization's open or closed projects, recently
-    /// changed first.
-    pub async fn projects(&self, owner: ProjectOwner, open: bool) -> Result<Vec<Project>> {
+    /// `limit` of a repository's or organization's projects from `offset`
+    /// on, open, closed or both: open ones first, recently changed first.
+    pub async fn projects(&self, owner: ProjectOwner, open: Option<bool>, offset: i64, limit: i64) -> Result<Vec<Project>> {
         let (repo, org) = owner.ids();
         Ok(sqlx::query_as(concat!(
             project_select!(),
-            "WHERE (p.repo_id = ?1 OR p.owner_id = ?2) AND (p.closed_at IS NULL) = ?3
-             ORDER BY p.updated_at DESC, p.id DESC"
+            "WHERE (p.repo_id = ?1 OR p.owner_id = ?2) AND (?3 IS NULL OR (p.closed_at IS NULL) = ?3)
+             ORDER BY p.closed_at IS NOT NULL, p.updated_at DESC, p.id DESC LIMIT ?5 OFFSET ?4"
         ))
         .bind(repo)
         .bind(org)
         .bind(open)
+        .bind(offset)
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    /// Numbers and names of the open projects, recently changed first.
+    pub async fn open_projects(&self, owner: ProjectOwner) -> Result<Vec<(i64, String)>> {
+        let (repo, org) = owner.ids();
+        Ok(sqlx::query_as(
+            "SELECT number, title FROM projects WHERE (repo_id = ?1 OR owner_id = ?2) AND closed_at IS NULL
+             ORDER BY updated_at DESC, id DESC LIMIT ?3",
+        )
+        .bind(repo)
+        .bind(org)
+        .bind(MAX_PROJECTS)
         .fetch_all(&self.db)
         .await?)
     }
@@ -284,6 +302,10 @@ impl Core {
     pub async fn create_project(&self, owner: ProjectOwner, user: &User, title: &str, description: &str, kanban: bool) -> Result<Project> {
         validate_project(title, description)?;
         let (repo, org) = owner.ids();
+        let (open, closed) = self.project_counts(owner).await?;
+        if open + closed >= MAX_PROJECTS {
+            return invalid(format!("There can be at most {MAX_PROJECTS} projects here, open and closed. Delete one first."));
+        }
         let mut tx = self.write_tx().await?;
         if let ProjectOwner::Repo(repo) = owner {
             crate::issues::ensure_unarchived(&mut *tx, repo).await?;
@@ -982,7 +1004,9 @@ mod tests {
         assert_eq!((p.number, p.owner(), p.repo_id), (1, acme, None));
         // Numbers are per owner.
         assert_eq!(core.create_project(ProjectOwner::Repo(tool.id), &ada, "Tool", "", true).await.unwrap().number, 1);
-        assert_eq!(core.projects(acme, true).await.unwrap().len(), 1);
+        assert_eq!(core.projects(acme, Some(true), 0, 10).await.unwrap().len(), 1);
+        assert_eq!(core.projects(acme, Some(false), 0, 10).await.unwrap().len(), 0);
+        assert_eq!(core.open_projects(acme).await.unwrap(), [(1, "Launch".to_owned())]);
         assert_eq!(core.project_counts(acme).await.unwrap(), (1, 0));
 
         let todo = core.project_columns(p.id).await.unwrap()[0].id;

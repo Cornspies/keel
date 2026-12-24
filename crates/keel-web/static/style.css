@@ -453,6 +453,13 @@ input:focus, textarea:focus { outline: 2px solid var(--link); outline-offset: -1
 .event .state-dot { margin-right: 4px; }
 .event .label { margin: 0 2px; }
 .event strong { color: var(--text); }
+/* Where a page leaves out some of a long conversation or thread, the text
+   of a comment it doesn't show, and the place a link to the rest goes to. */
+.gap { margin: 0; padding: 8px 16px; border: 1px dashed var(--border); border-radius: var(--radius); text-align: center; }
+.thread .gap { border-width: 0 0 1px; border-radius: 0; }
+.comment [data-left-out] { margin: 0; padding: 16px; font-size: 14px; }
+.thread-comment [data-left-out] { margin: 0; padding: 4px 16px 12px; font-size: 14px; }
+.timeline > #here { margin-bottom: -16px; }
 .comment-form textarea { min-height: 120px; }
 .comment-form .row-actions { justify-content: flex-end; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

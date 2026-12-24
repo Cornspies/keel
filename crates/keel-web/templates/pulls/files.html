@@ -3,6 +3,7 @@
 {% include "repo/header.html" %}
 {% include "pulls/header.html" %}
 {% if outdated > 0 %}<p class="flash">{{ outdated }} outdated {% if outdated == 1 %}comment{% else %}comments{% endif %} shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
+{% if more > 0 %}<p class="flash" data-gap>{{ more }} more {% if more == 1 %}comment{% else %}comments{% endif %} on these changes, shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% include "repo/diff.html" %}
 {% if let Some(diff) = diff %}{% if let Some(ic) = diff.inline %}{% if ic.can_comment %}
 <template id="inline-form-template">

@@ -587,7 +587,16 @@ pub fn run_hook(name: &str) -> Option<i32> {
 fn pre_receive(push: &Push) -> anyhow::Result<Vec<String>> {
     let mut input = std::io::stdin().lock();
     let updates = read_updates(&mut input)?;
-    let refused = push.refusals(&GitRepo::open_from_env()?, &updates)?;
+    // What arrived, which isn't in the repository yet.
+    let checked = match std::env::var_os("GIT_QUARANTINE_PATH") {
+        Some(objects) => keel_git::check_objects(Path::new(&objects)),
+        None => Ok(()), // Nothing had to.
+    };
+    let refused = match checked {
+        Ok(()) => push.refusals(&GitRepo::open_from_env()?, &updates)?,
+        Err(keel_git::Error::Refused(why)) => vec![why],
+        Err(e) => return Err(e.into()),
+    };
     if refused.is_empty() {
         push.note(ASKED, &updates)?;
     } else {

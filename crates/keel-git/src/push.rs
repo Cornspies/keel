@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use git2::Oid;
 
+use crate::read::MAX_MESSAGE;
 use crate::{CommitDetail, GitRepo, Result};
 
 /// Branches and tags (full ref names) and what they point at.
@@ -43,7 +44,8 @@ pub fn ref_changes(before: &Refs, after: &Refs) -> Vec<RefChange> {
 /// What one ref update brought, see [`GitRepo::pushed_commits`].
 #[derive(Clone, Debug, Default)]
 pub struct Pushed {
-    /// The newest of them, oldest first.
+    /// The newest of them, oldest first. If their messages are longer than
+    /// [`MAX_MESSAGE`] together, some have only their first line.
     pub commits: Vec<CommitDetail>,
     /// How many there are.
     pub total: usize,
@@ -118,7 +120,16 @@ impl GitRepo {
                     Some(old) => !self.is_ancestor(old, new)?,
                     None => false,
                 };
-                let mut commits = ids.iter().take(limit).map(|id| self.commit_detail(*id)).collect::<Result<Vec<_>>>()?;
+                let mut room = MAX_MESSAGE;
+                let mut commits = Vec::with_capacity(ids.len().min(limit));
+                for &id in ids.iter().take(limit) {
+                    let mut commit = self.commit_detail(id)?;
+                    if commit.message.len() > room {
+                        commit.message = commit.commit.summary.clone();
+                    }
+                    room = room.saturating_sub(commit.message.len());
+                    commits.push(commit);
+                }
                 commits.reverse();
                 Ok(Pushed { commits, total: ids.len(), forced })
             })

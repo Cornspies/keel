@@ -7,16 +7,20 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect};
-use keel_core::{Access, Comment, InlineAnchor, Issue, PullRequest, PullTips, Repo, User, Verdict, pull_ref};
+use keel_core::{Access, Comment, Entry, Gap, InlineAnchor, Issue, PullRequest, PullTips, Repo, ThreadPlace, User, Verdict, pull_ref};
 use keel_git::{CommitDiff, Conflicts, DiffLineKind, MergeStyle, Mergeability, Oid};
 use serde::Deserialize;
 
 use crate::changes::{self, Commits, DiffView, find_line};
 use crate::error::{AppResult, html};
-use crate::issues::{Conversation, ListQuery, Renderer, conversation, conversation_head, issue_url, list_page, load_issue};
+use crate::issues::{
+    AtQuery, Bodies, Body, Conversation, ListQuery, Reactions, comment_url, conversation, conversation_head, issue_url, list_page,
+    load_issue,
+};
 use crate::render::{datetime, escape, relative_time};
 use crate::repo::{CommitView, RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer};
+use crate::texts::{Renderer, Text};
 use crate::{AppError, AppState, Page};
 
 /// Lines of diff kept with an inline comment for showing it in the
@@ -25,6 +29,8 @@ const HUNK_CONTEXT: usize = 4;
 /// Suggested changes shown as such in one comment. Each repeats the line
 /// commented on.
 const MAX_SUGGESTIONS: usize = 20;
+/// Threads of inline comments shown in a diff.
+const MAX_THREADS: usize = 100;
 
 pub async fn list(
     State(state): State<AppState>,
@@ -494,9 +500,10 @@ pub async fn show(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name, number)): Path<(String, String, i64)>,
+    Query(q): Query<AtQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
-    show_page(&state, viewer, &repo, access, number, None).await
+    show_page(&state, viewer, &repo, access, number, q.id(), None).await
 }
 
 async fn show_page(
@@ -505,6 +512,7 @@ async fn show_page(
     repo: &Repo,
     access: Access,
     number: i64,
+    at: Option<i64>,
     error: Option<String>,
 ) -> AppResult {
     let issue = load_issue(state, repo, number).await?;
@@ -517,9 +525,9 @@ async fn show_page(
         Some(tips) => Some(merge_status(state, repo, &l, tips).await?),
         None => None,
     };
-    let comments = state.core.comments(l.issue.id).await?;
-    let shown = Shown { placed: placed_threads(l.diff.as_deref(), &comments), head: l.head.map(|h| h.to_string()) };
-    let conv = conversation(state, repo, access, &l.issue, viewer.as_ref(), Some(&shown)).await?;
+    let places = state.core.thread_places(l.issue.id).await?;
+    let shown = Shown { placed: placed_threads(l.diff.as_deref(), &places), head: l.head.map(|h| h.to_string()) };
+    let conv = conversation(state, repo, access, &l.issue, viewer.as_ref(), at, Some(&shown)).await?;
     let can_delete_branch = match &viewer {
         Some(user) if l.issue.is_open() => state.core.head_to_delete(&l.issue, &l.pull, user).await?.is_some(),
         _ => false,
@@ -612,7 +620,7 @@ pub async fn apply_suggestion(
     let comment = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
     match state.core.apply_suggestion(&issue, &comment, &user, Some(&f.expected)).await {
         Ok(_) => Ok(Redirect::to(&format!("{}/files", issue_url(&repo, &issue))).into_response()),
-        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await,
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
     }
@@ -743,7 +751,7 @@ pub(crate) struct InlineView {
     pub avatar_url: String,
     pub when: String,
     pub when_full: String,
-    pub body_html: String,
+    pub body: Body,
     pub edited: bool,
     pub edit_url: Option<String>,
     pub delete_url: Option<String>,
@@ -761,6 +769,9 @@ pub(crate) struct ThreadView {
     /// The diff lines the comment was made on: (row class, text).
     pub hunk: Vec<(&'static str, String)>,
     pub comments: Vec<InlineView>,
+    /// Replies that aren't shown, after the first comment and at the end.
+    pub earlier: Option<Gap>,
+    pub later: Option<Gap>,
     pub reply_url: String,
     pub can_reply: bool,
     /// No longer attaches to the current diff.
@@ -770,12 +781,18 @@ pub(crate) struct ThreadView {
     pub in_diff: bool,
 }
 
-/// Renders a comment, showing each suggested change (a ```` ```suggestion ````
-/// block) as a diff from `original`, the commented line: the first
-/// [`MAX_SUGGESTIONS`], and the others as written.
-pub(crate) fn render_with_suggestions(body: &str, original: Option<&str>, render: &dyn Fn(&str) -> String) -> String {
+/// Renders a comment to at most `max` bytes, showing each suggested change
+/// (a ```` ```suggestion ```` block) as a diff from `original`, the
+/// commented line: the first [`MAX_SUGGESTIONS`], and the others as
+/// written. `None` if that's too little.
+pub(crate) fn render_with_suggestions(
+    body: &str,
+    original: Option<&str>,
+    max: usize,
+    render: &dyn Fn(&str, usize) -> Option<String>,
+) -> Option<String> {
     if !body.contains("suggestion") {
-        return render(body);
+        return render(body, max);
     }
     let mut suggestions = 0;
     let mut out = String::new();
@@ -806,7 +823,7 @@ pub(crate) fn render_with_suggestions(body: &str, original: Option<&str>, render
         }
         suggestions += 1;
         if !text.is_empty() {
-            out.push_str(&render(&text.join("\n")));
+            out.push_str(&render(&text.join("\n"), max.checked_sub(out.len())?)?);
             text.clear();
         }
         out.push_str("<div class=\"suggestion\"><div class=\"suggestion-head\">Suggested change</div><table class=\"code diff\"><tbody>");
@@ -822,30 +839,70 @@ pub(crate) fn render_with_suggestions(body: &str, original: Option<&str>, render
         out.push_str("</tbody></table></div>");
     }
     if !text.is_empty() {
-        out.push_str(&render(&text.join("\n")));
+        out.push_str(&render(&text.join("\n"), max.checked_sub(out.len())?)?);
     }
-    out
+    Some(out).filter(|out| out.len() <= max)
 }
 
-/// Groups the inline comments of a pull request into threads, oldest first.
-/// `can_apply`: the viewer may apply suggested changes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn inline_threads(
-    repo: &Repo,
-    issue: &Issue,
-    comments: &[Comment],
-    viewer: Option<&User>,
-    access: Access,
-    can_apply: bool,
-    render: &dyn Fn(&str) -> String,
-    reactions: &crate::issues::Reactions,
-) -> Vec<ThreadView> {
-    let issue_base = format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number);
-    let pull_base = format!("/{}/{}/pull/{}", repo.owner, repo.name, issue.number);
-    let view = |c: &Comment, original: Option<&str>| {
-        let mine = viewer.is_some_and(|v| c.author_id == Some(v.id));
-        let editable = mine || access >= Access::Write;
-        let digest = if can_apply && c.side.as_deref() == Some("new") {
+/// The lines of a comment's diff excerpt: (row class, text).
+fn hunk_lines(hunk: &str) -> impl DoubleEndedIterator<Item = (&'static str, &str)> {
+    hunk.lines().map(|l| match l.as_bytes().first() {
+        Some(b'+') => ("add", &l[1..]),
+        Some(b'-') => ("del", &l[1..]),
+        Some(b'@') => ("hunk", l),
+        _ => ("ctx", l.get(1..).unwrap_or_default()),
+    })
+}
+
+/// The texts of a thread of inline comments, to be rendered.
+pub(crate) fn thread_texts(thread: &Entry) -> impl Iterator<Item = (i64, Text)> {
+    // The line that was commented on is the last of the excerpt.
+    let line = match thread.comment.hunk.as_deref().and_then(|hunk| hunk_lines(hunk).next_back()) {
+        Some(("add" | "ctx", text)) => Some(text.to_owned()),
+        _ => None,
+    };
+    std::iter::once(&thread.comment)
+        .chain(&thread.replies)
+        .filter(|c| !c.text_left_out)
+        .map(move |c| (c.id, Text::OnLine(c.body.clone(), line.clone())))
+}
+
+/// What the threads of inline comments on a page have in common.
+pub(crate) struct Threads<'a> {
+    pub repo: &'a Repo,
+    pub issue: &'a Issue,
+    pub viewer: Option<&'a User>,
+    pub access: Access,
+    /// The viewer may apply suggested changes.
+    pub can_apply: bool,
+    /// What [`thread_texts`] became.
+    pub bodies: &'a Bodies,
+    pub reactions: &'a Reactions,
+}
+
+impl Threads<'_> {
+    /// The comment that starts a thread, and its replies.
+    pub(crate) fn view(&self, thread: &Entry) -> ThreadView {
+        let root = &thread.comment;
+        ThreadView {
+            id: root.id,
+            path: root.path.clone().unwrap_or_default(),
+            hunk: root.hunk.as_deref().map(|hunk| hunk_lines(hunk).map(|(class, text)| (class, text.to_owned())).collect()).unwrap_or_default(),
+            comments: std::iter::once(root).chain(&thread.replies).map(|c| self.comment(c)).collect(),
+            earlier: thread.earlier,
+            later: thread.later,
+            reply_url: format!("{}/comments/{}/reply", issue_url(self.repo, self.issue), root.id),
+            can_reply: self.viewer.is_some() && !self.repo.is_archived(),
+            outdated: false,
+            in_diff: false,
+        }
+    }
+
+    fn comment(&self, c: &Comment) -> InlineView {
+        let issue_base = format!("/{}/{}/issues/{}", self.repo.owner, self.repo.name, self.issue.number);
+        let mine = self.viewer.is_some_and(|v| c.author_id == Some(v.id));
+        let editable = mine || self.access >= Access::Write;
+        let digest = if self.can_apply && c.side.as_deref() == Some("new") {
             keel_core::suggestion_digest(&c.body)
         } else {
             None
@@ -858,51 +915,15 @@ pub(crate) fn inline_threads(
             avatar_url: who.avatar,
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
-            body_html: render_with_suggestions(&c.body, original, render),
+            body: if c.text_left_out { Body::LEFT_OUT } else { self.bodies.of(c.id) },
             edited: c.updated_at > c.created_at,
             edit_url: editable.then(|| format!("{issue_base}/comments/{}/edit", c.id)),
             delete_url: editable.then(|| format!("{issue_base}/comments/{}/delete", c.id)),
-            apply_url: digest.is_some().then(|| format!("{pull_base}/comments/{}/apply", c.id)),
+            apply_url: digest.is_some().then(|| format!("{}/comments/{}/apply", issue_url(self.repo, self.issue), c.id)),
             suggestion_digest: digest.unwrap_or_default(),
-            reactions: reactions.view(Some(c.id)),
+            reactions: self.reactions.view(Some(c.id)),
         }
-    };
-    comments
-        .iter()
-        .filter(|c| c.kind == "inline" && c.reply_to.is_none())
-        .map(|root| {
-            let hunk: Vec<(&'static str, String)> = root
-                .hunk
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .map(|l| match l.as_bytes().first() {
-                    Some(b'+') => ("add", l[1..].to_owned()),
-                    Some(b'-') => ("del", l[1..].to_owned()),
-                    Some(b'@') => ("hunk", l.to_owned()),
-                    _ => ("ctx", l.get(1..).unwrap_or_default().to_owned()),
-                })
-                .collect();
-            // The commented line is the last of the hunk.
-            let original = match hunk.last() {
-                Some((class, text)) if *class != "del" && *class != "hunk" => Some(text.as_str()),
-                _ => None,
-            };
-            ThreadView {
-                id: root.id,
-                path: root.path.clone().unwrap_or_default(),
-                comments: std::iter::once(root)
-                    .chain(comments.iter().filter(|c| c.reply_to == Some(root.id)))
-                    .map(|c| view(c, original))
-                    .collect(),
-                hunk,
-                reply_url: format!("{pull_base}/comments/{}/reply", root.id),
-                can_reply: viewer.is_some() && !repo.is_archived(),
-                outdated: false,
-                in_diff: false,
-            }
-        })
-        .collect()
+    }
 }
 
 /// Where a line of a diff is: the indexes of its file, the hunk in that and
@@ -921,9 +942,9 @@ pub(crate) struct Shown {
 /// Where the inline threads show in `diff`, by the ids of their first
 /// comments. Only those on a version of a file that's still the same, so that
 /// the line still says the same thing.
-fn placed_threads(diff: Option<&CommitDiff>, comments: &[Comment]) -> HashMap<i64, Place> {
+fn placed_threads(diff: Option<&CommitDiff>, threads: &[ThreadPlace]) -> HashMap<i64, Place> {
     let Some(diff) = diff else { return HashMap::new() };
-    let place = |c: &Comment| {
+    let place = |c: &ThreadPlace| {
         let new = c.side.as_deref() == Some("new");
         let fi = diff.position(c.path.as_deref()?, new)?;
         let file = &diff.files[fi];
@@ -933,7 +954,7 @@ fn placed_threads(diff: Option<&CommitDiff>, comments: &[Comment]) -> HashMap<i6
         let (hi, li) = find_line(file, new, u32::try_from(c.line?).ok()?)?;
         Some((c.id, (fi, hi, li)))
     };
-    comments.iter().filter(|c| c.kind == "inline" && c.reply_to.is_none()).filter_map(place).collect()
+    threads.iter().filter_map(place).collect()
 }
 
 #[derive(Template)]
@@ -946,6 +967,8 @@ struct FilesTab<'a> {
     diff: Option<DiffView<'a>>,
     /// Threads that no longer attach to the diff.
     outdated: usize,
+    /// Threads that would, but aren't shown: there are too many.
+    more: usize,
     /// Signed in and not the author: may approve or request changes.
     can_review: bool,
     signed_in: bool,
@@ -956,6 +979,9 @@ struct FilesTab<'a> {
 pub struct FilesQuery {
     /// Row anchor to open a comment form at.
     comment: Option<String>,
+    /// See [`AtQuery`].
+    #[serde(flatten)]
+    at: AtQuery,
 }
 
 pub async fn files(
@@ -972,23 +998,35 @@ pub async fn files(
     let head = l.head.map_or_else(String::new, |h| h.to_string());
     let mut diff = l.diff.as_deref().map(|d| DiffView::new(&format!("/{}/{}", repo.owner, repo.name), &head, d));
 
-    let comments = state.core.comments(l.issue.id).await?;
-    let placed = placed_threads(l.diff.as_deref(), &comments);
+    let places = state.core.thread_places(l.issue.id).await?;
+    let placed = placed_threads(l.diff.as_deref(), &places);
+    let outdated = places.len() - placed.len();
+    // The first ones, and the one that's asked for.
+    let at = q.at.id();
+    let asked = match at {
+        Some(id) => state.core.comment(l.issue.id, id).await?.map(|c| c.reply_to.unwrap_or(c.id)),
+        None => None,
+    };
+    let mut ids: Vec<i64> = placed.keys().copied().collect();
+    ids.sort_by_key(|id| (asked != Some(*id), *id));
+    ids.truncate(MAX_THREADS);
+    let more = placed.len() - ids.len();
+    let threads = state.core.with_replies(l.issue.id, &ids, at).await?;
+    let ids: Vec<i64> = threads.iter().flat_map(|t| std::iter::once(&t.comment).chain(&t.replies)).map(|c| c.id).collect();
+    let reactions = Reactions::load(&state, &repo, &l.issue, &ids, viewer.as_ref()).await?;
     let renderer = Renderer::new(&state, &repo).await?;
-    let render = |body: &str| renderer.render(body);
+    let bodies = Bodies::render(&state, &renderer, threads.iter().flat_map(thread_texts).collect(), at).await?;
     let can_apply = can_apply_suggestions(&state, &repo, &l.issue, viewer.as_ref()).await?;
-    let mut outdated = 0;
-    let reactions = crate::issues::Reactions::load(&state, &repo, &l.issue, viewer.as_ref()).await?;
-    for mut t in inline_threads(&repo, &l.issue, &comments, viewer.as_ref(), access, can_apply, &render, &reactions) {
-        match (&mut diff, placed.get(&t.id)) {
-            (Some(diff), Some(&(fi, hi, li))) => {
-                t.in_diff = true;
-                for c in &mut t.comments {
-                    c.reactions.back = "files";
-                }
-                diff.files[fi].hunks[hi].lines[li].threads.push(t);
+    let views = Threads { repo: &repo, issue: &l.issue, viewer: viewer.as_ref(), access, can_apply, bodies: &bodies, reactions: &reactions };
+    if let Some(diff) = &mut diff {
+        for thread in &threads {
+            let Some(&(file, hunk, line)) = placed.get(&thread.comment.id) else { continue };
+            let mut t = views.view(thread);
+            t.in_diff = true;
+            for c in &mut t.comments {
+                c.reactions.back = "files";
             }
-            _ => outdated += 1,
+            diff.files[file].hunks[hunk].lines[line].threads.push(t);
         }
     }
     if let Some(diff) = &mut diff {
@@ -1009,6 +1047,7 @@ pub async fn files(
         pr,
         conv,
         outdated,
+        more,
     })
 }
 
@@ -1064,7 +1103,7 @@ pub async fn inline_comment(
     };
     let anchor = InlineAnchor { path: f.path, new_side, line: i64::from(f.line), commit_id: head, blob_id, hunk };
     match state.core.add_inline_comment(&l.issue, &user, &anchor, &f.body).await {
-        Ok(id) => Ok(Redirect::to(&format!("{}/files#comment-{id}", issue_url(&repo, &l.issue))).into_response()),
+        Ok(id) => Ok(Redirect::to(&comment_url(&repo, &l.issue, "/files", id)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
     }
@@ -1090,7 +1129,7 @@ pub async fn reply(
     match state.core.reply_inline(&issue, &to, &user, &f.body).await {
         Ok(id) => {
             let tab = if f.back == "files" { "/files" } else { "" };
-            Ok(Redirect::to(&format!("{}{tab}#comment-{id}", issue_url(&repo, &issue))).into_response())
+            Ok(Redirect::to(&comment_url(&repo, &issue, tab, id)).into_response())
         }
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
@@ -1121,7 +1160,7 @@ pub async fn review(
     };
     match result {
         Ok(id) => Ok(Redirect::to(&format!("{}#comment-{id}", issue_url(&repo, &issue))).into_response()),
-        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await,
         Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
         Err(e) => Err(e.into()),
     }
@@ -1164,7 +1203,7 @@ pub async fn merge(
     match state.core.merge_pull(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await {
         Ok(_) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
         Err(keel_core::Error::Invalid(msg) | keel_core::Error::Conflict(msg)) => {
-            show_page(&state, Some(user), &repo, access, number, Some(msg)).await
+            show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1179,7 +1218,7 @@ async fn set_draft(state: AppState, user: User, owner: String, name: String, num
     let issue = load_issue(&state, &repo, number).await?;
     match state.core.set_draft(&repo, &issue, &user, draft).await {
         Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -1213,7 +1252,7 @@ pub async fn auto_merge(
     match state.core.enable_auto_merge(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await {
         Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
         Err(keel_core::Error::Invalid(msg) | keel_core::Error::Conflict(msg)) => {
-            show_page(&state, Some(user), &repo, access, number, Some(msg)).await
+            show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1228,7 +1267,7 @@ pub async fn stop_auto_merge(
     let issue = load_issue(&state, &repo, number).await?;
     match state.core.disable_auto_merge(&repo, &issue, &user).await {
         Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -1239,8 +1278,8 @@ mod tests {
 
     #[test]
     fn suggestions() {
-        let render = |text: &str| format!("<p>{text}</p>");
-        let html = |body: &str| render_with_suggestions(body, Some("<old>"), &render);
+        let render = |text: &str, max: usize| Some(format!("<p>{text}</p>")).filter(|html| html.len() <= max);
+        let html = |body: &str| render_with_suggestions(body, Some("<old>"), 10_000, &render).unwrap();
         assert_eq!(html("A suggestion"), "<p>A suggestion</p>");
         let one = html("Faster:\n```suggestion\nnew\n```\nOr not.");
         assert!(one.starts_with("<p>Faster:</p><div class=\"suggestion\">") && one.ends_with("</div><p>Or not.</p>"), "{one}");
@@ -1249,6 +1288,30 @@ mod tests {
         let many = html(&"```suggestion\nnew\n```\n".repeat(MAX_SUGGESTIONS + 5));
         assert_eq!(many.matches("&lt;old&gt;").count(), MAX_SUGGESTIONS);
         assert_eq!(many.matches("```suggestion").count(), 5);
+        // All of it counts towards the limit.
+        let body = "Faster:\n```suggestion\nnew\n```\nOr not.";
+        let whole = html(body).len();
+        assert!(render_with_suggestions(body, Some("<old>"), whole, &render).is_some());
+        for max in 0..whole {
+            assert_eq!(render_with_suggestions(body, Some("<old>"), max, &render), None, "{max}");
+        }
+    }
+
+    #[test]
+    fn the_line_a_thread_is_about() {
+        let entry = |hunk: Option<&str>| {
+            let comment = Comment { hunk: hunk.map(str::to_owned), ..Comment::default() };
+            Entry { gap: None, comment, replies: Vec::new(), earlier: None, later: None }
+        };
+        let line = |hunk: Option<&str>| match thread_texts(&entry(hunk)).next() {
+            Some((_, Text::OnLine(_, line))) => line,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(line(Some("@@ -1,2 +1,2 @@\n one\n+two")).as_deref(), Some("two"));
+        assert_eq!(line(Some("@@ -1,2 +1,2 @@\n+two\n one")).as_deref(), Some("one"));
+        assert_eq!(line(Some("@@ -1,2 +1,2 @@\n one\n-two")), None, "nothing can be suggested for a line that's gone");
+        assert_eq!((line(Some("@@ -1 +1 @@")), line(Some("")), line(None)), (None, None, None));
+        assert_eq!(hunk_lines("@@ -1 +1 @@\n-a\n+b\n\n c").collect::<Vec<_>>(), [("hunk", "@@ -1 +1 @@"), ("del", "a"), ("add", "b"), ("ctx", ""), ("ctx", "c")]);
     }
 
     #[tokio::test]
@@ -1268,23 +1331,12 @@ mod tests {
         };
         let (first, seen) = diff(None, &[("a", Some(b"1\ntwo\n3\n")), ("b", None)]).await;
         let id = |diff: &CommitDiff, path, new| diff.files[diff.position(path, new).unwrap()].side(new).unwrap();
-        let comment = |id, path: &str, side: &str, line, blob: Oid| Comment {
+        let comment = |id, path: &str, side: &str, line, blob: Oid| ThreadPlace {
             id,
-            issue_id: 1,
-            author_id: None,
-            author: None,
-            kind: "inline".into(),
-            body: "Hm".into(),
-            created_at: 0,
-            updated_at: 0,
             path: Some(path.into()),
             side: Some(side.into()),
             line: Some(line),
-            commit_id: None,
             blob_id: Some(blob.to_string()),
-            hunk: None,
-            reply_to: None,
-            original_author: None,
         };
         let comments = [
             comment(1, "a", "new", 2, id(&seen, "a", true)),
@@ -1295,7 +1347,6 @@ mod tests {
             comment(5, "a", "old", 3, id(&seen, "a", false)),
             comment(6, "a", "new", 9, id(&seen, "a", true)),
             comment(7, "c", "new", 1, id(&seen, "a", true)),
-            Comment { reply_to: Some(1), ..comment(8, "a", "new", 2, id(&seen, "a", true)) },
         ];
         let placed = |diff: &CommitDiff| {
             let mut placed: Vec<_> = placed_threads(Some(diff), &comments).into_iter().collect();
