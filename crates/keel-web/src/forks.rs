@@ -72,21 +72,16 @@ pub async fn create(
     if !state.core.can_create_repo_in(&target, &user).await? {
         return Err(AppError::Forbidden);
     }
-    // In a task of its own, like the copying: forking a large repository
-    // takes a while, and if the browser (or a proxy) stops waiting, the
-    // fork is still watched and in the feed once it's made.
-    let (core, source, actor, fork_name) = (state.core.clone(), repo.clone(), user.clone(), f.name.clone());
-    let forked = tokio::spawn(async move {
-        let fork = core.fork_repo(&source, &target, &fork_name).await?;
-        core.set_watching(actor.id, fork.id, true).await?;
+    let forked = async {
+        let fork = state.core.fork_repo(&repo, &target, &f.name).await?;
+        state.core.set_watching(user.id, fork.id, true).await?;
         // Everyone who can read the fork reads this in the feed, so a
         // private parent isn't named in it.
-        let parent = (!source.is_private).then(|| format!("{}/{}", source.owner, source.name));
-        core.repo_created_event(fork.id, &actor, parent.as_deref()).await?;
+        let parent = (!repo.is_private).then(|| format!("{}/{}", repo.owner, repo.name));
+        state.core.repo_created_event(fork.id, &user, parent.as_deref()).await?;
         Ok::<_, keel_core::Error>(fork)
-    })
-    .await?;
-    match forked {
+    };
+    match forked.await {
         Ok(fork) => Ok(Redirect::to(&format!("/{}/{}", fork.owner, fork.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => html(ForkPage {
             repo: RepoView::new(&state, &repo, access, Some(&user), "code", "").await?,

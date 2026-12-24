@@ -123,33 +123,39 @@ impl Core {
         Ok(())
     }
 
-    /// After commits from repository `from` (e.g. a fork) were merged into
-    /// `to`: lets `to` read the objects that the files changed between
-    /// `base` and `head` point to, if `from` has them.
-    pub(crate) async fn share_lfs_objects(&self, from: i64, to: i64, base: Option<keel_git::Oid>, head: keel_git::Oid) -> Result<()> {
-        if from == to {
-            return Ok(());
+    /// The ids of the objects that commits copied from `fork` to `repo_id`
+    /// point to: those of `head` that `base` doesn't have, every one of
+    /// them, as each can be checked out later. Without looking if `fork`
+    /// has no objects.
+    pub(crate) async fn lfs_files_between(
+        &self,
+        fork: i64,
+        repo_id: i64,
+        base: keel_git::Oid,
+        head: keel_git::Oid,
+    ) -> Result<Vec<String>> {
+        let (any,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM lfs_objects WHERE repo_id = ?1)")
+            .bind(fork)
+            .fetch_one(&self.db)
+            .await?;
+        if !any {
+            return Ok(Vec::new());
         }
-        let oids: Vec<String> = self
-            .git(to, move |g| g.lfs_pointers(&[(base, head)]))
-            .await?
-            .into_iter()
-            .map(|(oid, _)| oid)
-            .collect();
+        let found = self.git(repo_id, move |g| g.lfs_pointers_between(base, head)).await?;
+        Ok(found.into_iter().map(|(oid, _)| oid).collect())
+    }
+
+    /// Takes the objects `oids` from repository `repo_id` again, after
+    /// [`link_from`].
+    pub(crate) async fn unlink_lfs(&self, repo_id: i64, oids: &[String]) -> Result<()> {
         if oids.is_empty() {
             return Ok(());
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at)
-             SELECT ?2, oid, size, ?4 FROM lfs_objects
-             WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?3))",
-        )
-        .bind(from)
-        .bind(to)
-        .bind(serde_json::to_string(&oids).map_err(anyhow::Error::from)?)
-        .bind(now())
-        .execute(&self.db)
-        .await?;
+        sqlx::query("DELETE FROM lfs_objects WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?2))")
+            .bind(repo_id)
+            .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
+            .execute(&self.db)
+            .await?;
         Ok(())
     }
 
@@ -353,6 +359,27 @@ impl Core {
         let (s,): (String,) = sqlx::query_as("SELECT value FROM site_settings WHERE key = 'token_secret'").fetch_one(db).await?;
         Ok(s)
     }
+}
+
+/// Lets repository `to` read those of the objects `oids` that `from` has.
+/// Returns the ids of the ones it couldn't read before.
+pub(crate) async fn link_from(conn: &mut sqlx::SqliteConnection, from: i64, to: i64, oids: &[String]) -> Result<Vec<String>> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let linked: Vec<(String,)> = sqlx::query_as(
+        "INSERT INTO lfs_objects (repo_id, oid, size, created_at)
+         SELECT ?2, oid, size, ?4 FROM lfs_objects
+         WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?3))
+         ON CONFLICT DO NOTHING RETURNING oid",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
+    .bind(now())
+    .fetch_all(conn)
+    .await?;
+    Ok(linked.into_iter().map(|(oid,)| oid).collect())
 }
 
 /// The objects stored in one of the top folders (`<aa>`), and those of its

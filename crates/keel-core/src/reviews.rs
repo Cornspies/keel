@@ -6,7 +6,7 @@ use keel_git::{Identity, Oid, RefChange, replace_line};
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, insert_comment, touch, validate_comment};
 use crate::protection::pinned_head;
-use crate::{Access, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
+use crate::{Access, Behind, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
 
 const MAX_REVIEWERS: usize = 10;
 
@@ -55,6 +55,19 @@ pub struct InlineAnchor {
     pub hunk: String,
 }
 
+/// Longest line of an excerpt that's kept with a comment, in characters. A
+/// line can be megabytes long, and every page with the comment shows it.
+const MAX_HUNK_LINE: usize = 500;
+
+/// `hunk` with its lines cut at [`MAX_HUNK_LINE`].
+fn short_hunk(hunk: &str) -> String {
+    let short = |line: &str| match line.char_indices().nth(MAX_HUNK_LINE) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    };
+    hunk.split('\n').map(short).collect::<Vec<_>>().join("\n")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Approved,
@@ -76,6 +89,16 @@ impl Verdict {
             Self::ChangesRequested => "changes_requested",
         }
     }
+}
+
+/// Somebody's latest verdict on a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewState {
+    /// Their username.
+    pub by: String,
+    pub verdict: Verdict,
+    /// Which commit they looked at, if that's known.
+    pub commit: Option<String>,
 }
 
 impl Core {
@@ -106,7 +129,7 @@ impl Core {
         .bind(anchor.line)
         .bind(anchor.commit_id.to_string())
         .bind(anchor.blob_id.to_string())
-        .bind(&anchor.hunk)
+        .bind(short_hunk(&anchor.hunk))
         .fetch_one(&mut *tx)
         .await?;
         touch(&mut tx, issue.id).await?;
@@ -125,10 +148,11 @@ impl Core {
         let root = to.reply_to.unwrap_or(to.id);
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
+        // The excerpt is only kept with the first comment.
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at,
-                path, side, line, commit_id, blob_id, hunk, reply_to)
-             SELECT issue_id, ?2, 'inline', ?3, ?4, ?4, path, side, line, commit_id, blob_id, hunk, id
+                path, side, line, commit_id, blob_id, reply_to)
+             SELECT issue_id, ?2, 'inline', ?3, ?4, ?4, path, side, line, commit_id, blob_id, id
              FROM comments WHERE id = ?1
              RETURNING id",
         )
@@ -170,10 +194,18 @@ impl Core {
         // The commit reviewed (the branch's current tip, as shown to the
         // reviewer), so branch rules can disregard stale reviews.
         let head = match self.pull(issue.id).await? {
-            Some(pull) => match self.pull_tips(issue, &pull).await?.1 {
-                Some(head) => Some(head.to_string()),
-                None => pinned_head(self, issue.repo_id, issue.number).await?,
-            },
+            Some(pull) => {
+                let tips = self.pull_tips(issue, &pull).await?;
+                // If they can't be copied, what's there is all that can be
+                // reviewed; it won't be merged without them either.
+                if let Some(copying @ Behind::Copying) = &tips.behind {
+                    return conflict(copying.message());
+                }
+                match tips.head {
+                    Some(head) => Some(head.to_string()),
+                    None => pinned_head(self, issue.repo_id, issue.number).await?,
+                }
+            }
             None => None,
         };
         if let Some(expected) = expected_head
@@ -199,10 +231,10 @@ impl Core {
         Ok(id)
     }
 
-    /// Each reviewer's latest verdict, by username.
-    pub async fn review_states(&self, issue_id: i64) -> Result<Vec<(String, Verdict)>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT u.username, c.kind FROM comments c JOIN users u ON u.id = c.author_id
+    /// Each reviewer's latest verdict.
+    pub async fn review_states(&self, issue_id: i64) -> Result<Vec<ReviewState>> {
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT u.username, c.kind, c.commit_id FROM comments c JOIN users u ON u.id = c.author_id
              WHERE c.id IN (SELECT MAX(id) FROM comments
                             WHERE issue_id = ?1 AND kind IN ('approved', 'changes_requested')
                             GROUP BY author_id)
@@ -213,7 +245,7 @@ impl Core {
         .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(user, kind)| Some((user, Verdict::parse(&kind)?)))
+            .filter_map(|(by, kind, commit)| Some(ReviewState { by, verdict: Verdict::parse(&kind)?, commit }))
             .collect())
     }
 }
@@ -421,18 +453,38 @@ mod tests {
         let again = core.reply_inline(&pull, &reply, &bob, "Ok").await.unwrap();
         assert_eq!(core.comment(pull.id, again).await.unwrap().unwrap().reply_to, Some(root.id));
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 3);
+        // The excerpt is stored once.
+        assert_eq!(reply.hunk, root.hunk);
+        let hunks = core.comments(pull.id).await.unwrap().into_iter().map(|c| c.hunk).collect::<Vec<_>>();
+        assert_eq!(hunks, [root.hunk.clone(), None, None]);
 
-        // Deleting the first comment removes its thread.
+        // Without its first comment, the next one starts the thread.
         core.delete_comment(&root).await.unwrap();
+        let left = core.comments(pull.id).await.unwrap();
+        let left: Vec<_> = left.iter().map(|c| (c.id, c.reply_to, c.hunk.as_deref())).collect();
+        assert_eq!(left, [(reply.id, None, root.hunk.as_deref()), (again, Some(reply.id), None)]);
+        for id in [again, reply.id] {
+            let comment = core.comment(pull.id, id).await.unwrap().unwrap();
+            core.delete_comment(&comment).await.unwrap();
+        }
         assert!(core.comments(pull.id).await.unwrap().is_empty());
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 0);
 
+        // Long lines are cut.
+        let long = InlineAnchor { hunk: format!("@@ -1 +1 @@\n-{}\n+short", "ä".repeat(1000)), ..anchor };
+        let id = core.add_inline_comment(&pull, &bob, &long, "Hm").await.unwrap();
+        let cut = core.comment(pull.id, id).await.unwrap().unwrap();
+        assert_eq!(cut.hunk, Some(format!("@@ -1 +1 @@\n-{}…\n+short", "ä".repeat(MAX_HUNK_LINE - 1))));
+        core.delete_comment(&cut).await.unwrap();
+
         // Reviews.
         assert!(core.add_review(&pull, &ada, Verdict::Approved, "", None).await.is_err(), "own pull request");
+        // This one has no commits to look at.
+        let bobs = |verdict| ReviewState { by: "bob".into(), verdict, commit: None };
         core.add_review(&pull, &bob, Verdict::ChangesRequested, "Needs tests", None).await.unwrap();
-        assert_eq!(core.review_states(pull.id).await.unwrap(), [("bob".into(), Verdict::ChangesRequested)]);
+        assert_eq!(core.review_states(pull.id).await.unwrap(), [bobs(Verdict::ChangesRequested)]);
         core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
-        assert_eq!(core.review_states(pull.id).await.unwrap(), [("bob".into(), Verdict::Approved)]);
+        assert_eq!(core.review_states(pull.id).await.unwrap(), [bobs(Verdict::Approved)]);
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 1, "only reviews with text");
 
         // Review requests: only people with write access, not the author;

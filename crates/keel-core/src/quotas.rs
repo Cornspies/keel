@@ -6,19 +6,31 @@ use std::path::Path;
 
 use crate::{Core, Result, User, invalid};
 
-/// Bytes stored for an account's repositories; see
-/// [`Core::storage_used`].
+/// The space that repository `r` takes, without the commits of pull
+/// requests from forks that weren't merged: those count towards the storage
+/// of whoever opened them (see `fork_commits`). They can take less space
+/// than when they were copied, so it's never below 0.
+macro_rules! own_bytes {
+    () => {
+        "MAX(r.disk_bytes - COALESCE((SELECT SUM(c.bytes) FROM pull_copies c WHERE c.repo_id = r.id), 0), 0)"
+    };
+}
+
+/// Bytes stored for an account; see [`Core::storage_used`].
 async fn used_by<'c>(db: impl sqlx::SqliteExecutor<'c>, owner_id: i64) -> Result<u64> {
-    let (used,): (i64,) = sqlx::query_as(
+    let (used,): (i64,) = sqlx::query_as(concat!(
         "SELECT
-            (SELECT COALESCE(SUM(disk_bytes), 0) FROM repositories WHERE owner_id = ?1)
+            (SELECT COALESCE(SUM(",
+        own_bytes!(),
+        "), 0) FROM repositories r WHERE r.owner_id = ?1)
+          + (SELECT COALESCE(SUM(bytes), 0) FROM pull_copies WHERE user_id = ?1)
           + (SELECT COALESCE(SUM(size), 0) FROM (
                 SELECT DISTINCT l.oid, l.size FROM lfs_objects l
                 JOIN repositories r ON r.id = l.repo_id WHERE r.owner_id = ?1))
           + (SELECT COALESCE(SUM(a.size), 0) FROM release_assets a
                 JOIN releases rel ON rel.id = a.release_id
                 JOIN repositories r ON r.id = rel.repo_id WHERE r.owner_id = ?1)",
-    )
+    ))
     .bind(owner_id)
     .fetch_one(db)
     .await?;
@@ -73,8 +85,9 @@ impl Core {
         Ok(())
     }
 
-    /// Bytes stored for an account's repositories: git data and wikis (as
-    /// last measured), Git LFS files and release files.
+    /// Bytes stored for an account: its repositories' git data and wikis (as
+    /// last measured), Git LFS files and release files, and what its pull
+    /// requests brought into other repositories and wasn't merged.
     pub async fn storage_used(&self, owner_id: i64) -> Result<u64> {
         used_by(&self.db, owner_id).await
     }
@@ -158,13 +171,15 @@ impl Core {
     /// Bytes stored for one repository, counted like
     /// [`storage_used`](Self::storage_used).
     pub(crate) async fn repo_storage(&self, repo_id: i64) -> Result<u64> {
-        let (used,): (i64,) = sqlx::query_as(
+        let (used,): (i64,) = sqlx::query_as(concat!(
             "SELECT
-                (SELECT disk_bytes FROM repositories WHERE id = ?1)
+                (SELECT ",
+            own_bytes!(),
+            " FROM repositories r WHERE r.id = ?1)
               + (SELECT COALESCE(SUM(size), 0) FROM lfs_objects WHERE repo_id = ?1)
               + (SELECT COALESCE(SUM(a.size), 0) FROM release_assets a
                     JOIN releases rel ON rel.id = a.release_id WHERE rel.repo_id = ?1)",
-        )
+        ))
         .bind(repo_id)
         .fetch_one(&self.db)
         .await?;

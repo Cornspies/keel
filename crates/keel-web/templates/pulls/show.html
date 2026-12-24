@@ -11,8 +11,8 @@
 <div class="box merge-box">
   {% if !conv.reviews.is_empty() %}
   <ul class="review-states">
-    {% for (who, verdict) in conv.reviews %}
-    <li class="review-{{ verdict }}"><strong>{{ who }}</strong> {% if *verdict == "approved" %}approved these changes{% else %}requested changes{% endif %}</li>
+    {% for r in conv.reviews %}
+    <li class="review-{{ r.state }}"><strong>{{ r.name }}</strong> {% if r.state == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if r.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}</li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -53,14 +53,21 @@
       {% if merge_blocked && auto_merge.is_none() %}<button class="btn" formaction="{{ pr.url }}/auto-merge" title="Merge once the requirements above are met">Enable auto-merge</button>{% endif %}
     </form>
     {% endif %}
-  {% when MergeStatus::Conflicts(files) %}
+  {% when MergeStatus::Conflicts(c) %}
     <div class="merge-status merge-conflict"><strong>Conflicts must be resolved.</strong>
       <span class="muted">Merge {{ pr.base_ref }} into {{ pr.head_label }} locally and push.</span></div>
-    {% if !files.is_empty() %}<ul class="conflicts">{% for f in files %}<li class="mono">{{ f }}</li>{% endfor %}</ul>{% endif %}
+    {% if !c.files.is_empty() %}<ul class="conflicts">{% for f in c.files %}<li class="mono">{{ f }}</li>{% endfor %}{% if c.more > 0 %}<li>and {{ c.more }} more</li>{% endif %}</ul>{% endif %}
   {% when MergeStatus::AlreadyMerged %}
     <div class="merge-status">{{ pr.base_ref }} already contains these commits; this pull request will be marked as merged.</div>
   {% when MergeStatus::BranchMissing %}
     <div class="merge-status merge-conflict">The <span class="branch">{{ pr.head_label }}</span> or <span class="branch">{{ pr.base_ref }}</span> branch no longer exists.</div>
+  {% when MergeStatus::Unrelated %}
+    <div class="merge-status merge-conflict"><strong>The branches have no commit in common.</strong> <span class="muted">So they can’t be merged.</span></div>
+  {% when MergeStatus::Checking %}
+    <div class="merge-status"><strong>Checking for conflicts with {{ pr.base_ref }}.</strong> <span class="muted">Reload the page in a moment.</span></div>
+  {% when MergeStatus::Unknown %}
+    <div class="merge-status merge-conflict"><strong>keel couldn’t check for conflicts with {{ pr.base_ref }}.</strong>
+      <span class="muted">The files both sides changed may be too large. The branches can be merged locally and pushed.</span></div>
   {% endmatch %}
   {% endif %}
   {% if can_set_draft && !conv.draft %}<form method="post" action="{{ pr.url }}/draft" class="merge-footer">Still in progress? <button class="linkish">Convert to draft</button></form>{% endif %}

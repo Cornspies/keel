@@ -28,6 +28,7 @@ mod deploy_keys;
 #[macro_use]
 mod events;
 mod file_edits;
+mod fork_commits;
 mod git_process;
 mod identities;
 mod imports;
@@ -42,6 +43,7 @@ mod names;
 mod notifications;
 mod milestones;
 mod mirrors;
+mod per_repo;
 mod permissions;
 mod profiles;
 mod projects;
@@ -92,6 +94,7 @@ pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror};
 pub use permissions::{Access, OrgRole};
 pub use protection::{BranchRule, MergeCheck, rule_for};
 pub use pushes::{Pusher, Receiving, TokenId, own_program, run_hook};
+pub use fork_commits::{Behind, PullTips};
 pub use git_process::{GitPipes, GitProcess};
 pub use events::Event;
 pub use system::StorageUsage;
@@ -102,7 +105,7 @@ pub use repos::{
     ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, MAX_PINS, MAX_TOPICS, Repo, RepoHeaderStats,
     Stargazer, StateFilter, parse_topics,
 };
-pub use reviews::{InlineAnchor, Verdict, suggestion, suggestion_digest};
+pub use reviews::{InlineAnchor, ReviewState, Verdict, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};
 pub use signatures::{GpgKey, Verification, parse_gpg_key};
 pub use ssh_keys::{SshKey, parse_public_key};
@@ -187,8 +190,15 @@ pub struct Core {
     mirror_wakeup: Arc<tokio::sync::Notify>,
     /// Signalled when an import is queued.
     import_wakeup: Arc<tokio::sync::Notify>,
-    /// Coordinates automatic merges per repository without blocking unrelated ones.
-    auto_merge: Arc<auto_merge::AutoMergeCoordinator>,
+    /// See [`auto_merge::AutoMerge`].
+    auto_merge: Arc<per_repo::PerRepo<auto_merge::AutoMerge>>,
+    /// Commits (of a base and a head branch) that auto-merge couldn't merge
+    /// lately.
+    unmergeable: moka::sync::Cache<(keel_git::Oid, keel_git::Oid), ()>,
+    /// See [`pulls::PullSync`].
+    pull_sync: Arc<per_repo::PerRepo<pulls::PullSync>>,
+    /// See [`fork_commits`].
+    fork_copies: Arc<fork_commits::ForkCopies>,
     /// Commit counts for graphs, by repository id.
     activity_cache: moka::sync::Cache<i64, Arc<insights::RepoActivity>>,
     /// Cached unread notification counts per user id.
@@ -386,6 +396,12 @@ impl Core {
             mirror_wakeup: Arc::default(),
             import_wakeup: Arc::default(),
             auto_merge: Arc::default(),
+            unmergeable: moka::sync::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            pull_sync: Arc::default(),
+            fork_copies: Arc::default(),
             activity_cache: moka::sync::Cache::new(64),
             unread_cache: moka::sync::Cache::builder()
                 .max_capacity(50_000)

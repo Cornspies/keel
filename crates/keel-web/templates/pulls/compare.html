@@ -14,7 +14,7 @@
 
 {% if let Some(n) = notice %}
 <p class="empty">{{ n }}</p>
-{% else if let Some(c) = changes %}
+{% else %}
   {% if let Some((number, url)) = existing %}
   <p class="flash">Pull request <a href="{{ url }}">#{{ number }}</a> for these branches is already open.</p>
   {% else if let Some(why) = refused %}
@@ -39,9 +39,10 @@
   <p class="muted"><a href="/login">Sign in</a> to open a pull request.</p>
   {% endif %}
 
-  <h3>{{ c.commits.len() }} {% if c.commits.len() == 1 %}commit{% else %}commits{% endif %}</h3>
+  {% if !commits.is_empty() %}
+  <h3>{{ commit_count }} {% if commit_count == "1" %}commit{% else %}commits{% endif %}</h3>
   <ul class="card-list commit-list">
-    {% for cm in c.commits %}
+    {% for cm in commits %}
     <li class="card-row">
       <div class="commit-main">
         <a class="commit-summary" href="{{ cm.url }}">{{ cm.summary }}</a>
@@ -51,6 +52,7 @@
     </li>
     {% endfor %}
   </ul>
+  {% endif %}
   {% include "repo/diff.html" %}
 {% endif %}
 {% endblock %}

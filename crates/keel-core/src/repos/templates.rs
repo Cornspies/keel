@@ -40,6 +40,10 @@ impl Core {
                 "sender": self.sender_json(actor).await?,
             });
             self.enqueue_webhooks(repo_id, "repository", action, &payload).await?;
+            // While it was archived, its pull requests stayed as they were.
+            if !archived {
+                self.sync_pulls_soon(repo_id);
+            }
         }
         Ok(())
     }

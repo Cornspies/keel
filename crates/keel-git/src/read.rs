@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 
@@ -13,6 +13,9 @@ use crate::{Error, Result};
 /// request inside a blocking task instead of sharing them.
 pub struct GitRepo {
     pub(crate) repo: Repository,
+    /// Another repository whose objects can be read too (see
+    /// [`open_with`](Self::open_with)).
+    pub(crate) also: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,14 +241,14 @@ pub(crate) fn configure_libgit2() {
 
 impl GitRepo {
     pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self { repo: open_bare(path)? })
+        Ok(Self { repo: open_bare(path)?, also: None })
     }
 
     /// Opens the repository git runs in (`GIT_DIR`), seeing the objects of
     /// a push in progress (`GIT_QUARANTINE_PATH` alternates): for hooks.
     pub fn open_from_env() -> Result<Self> {
         configure_libgit2();
-        Ok(Self { repo: Repository::open_from_env()? })
+        Ok(Self { repo: Repository::open_from_env()?, also: None })
     }
 
     /// Opens `path` so it can also read the objects of the repository at
@@ -254,7 +257,29 @@ impl GitRepo {
     pub fn open_with(path: &Path, other: &Path) -> Result<Self> {
         let repo = open_bare(path)?;
         repo.odb()?.add_disk_alternate(&other.join("objects").to_string_lossy())?;
-        Ok(Self { repo })
+        Ok(Self { repo, also: Some(other.to_owned()) })
+    }
+
+    /// `git` for this repository, which sees the same objects as this
+    /// handle does.
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut cmd = crate::command();
+        cmd.arg("--git-dir").arg(self.repo.path());
+        if let Some(also) = &self.also {
+            // A list with `:` between the folders, unless they're quoted.
+            let mut quoted = b"\"".to_vec();
+            for &b in also.join("objects").as_os_str().as_encoded_bytes() {
+                if matches!(b, b'"' | b'\\') {
+                    quoted.push(b'\\');
+                }
+                quoted.push(b);
+            }
+            quoted.push(b'"');
+            // SAFETY: what the path was encoded as, with ASCII added.
+            let quoted = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(quoted) };
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", quoted);
+        }
+        cmd
     }
 
     pub fn has_branches(&self) -> Result<bool> {
@@ -851,6 +876,7 @@ pub(crate) mod tests {
         pub fn open(&self) -> GitRepo {
             GitRepo {
                 repo: Repository::open(self.dir.path()).unwrap(),
+                also: None,
             }
         }
     }

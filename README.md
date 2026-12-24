@@ -18,7 +18,7 @@ CI is external: trigger builds via webhooks and report results with commit statu
 
 ## Quick start
 
-Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`) on `PATH` at runtime.
+Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`; rebasing pull requests takes `2.40+`) on `PATH` at runtime.
 
 ```sh
 cargo build --release
@@ -56,7 +56,7 @@ Every CLI flag has an environment variable equivalent:
 | `--ssh-host` / `--ssh-port` | `KEEL_SSH_HOST` / `KEEL_SSH_PORT` | `--base-url` host / `--ssh-addr` port |
 | `--closed-registration` | `KEEL_CLOSED_REGISTRATION` | open (also toggleable in `/admin`) |
 | `--site-name` | `KEEL_SITE_NAME` | `keel` |
-| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases) |
+| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases; commits of a pull request from a fork count towards whoever opened it until it's merged) |
 | `--max-repos` | `KEEL_MAX_REPOS` | none; max repositories/orgs per account |
 | `--lfs-max-file-size` | `KEEL_LFS_MAX_FILE_SIZE` | `2048` MiB (also limits release files) |
 | `--max-push-size` | `KEEL_MAX_PUSH_SIZE` | `4096` MiB per push |

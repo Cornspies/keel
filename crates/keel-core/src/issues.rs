@@ -4,7 +4,7 @@
 use sqlx::SqliteConnection;
 
 use crate::activity::{Activity, IssueAction};
-use crate::{Core, Error, Result, User, invalid, now};
+use crate::{Access, Core, Error, Result, User, invalid, now};
 
 const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 65_536;
@@ -52,7 +52,8 @@ pub struct Comment {
     pub author: Option<String>,
     /// `comment`, `inline` (on a line of a pull request's diff), a review
     /// verdict (`approved`, `changes_requested`) or an event: `closed`,
-    /// `reopened`, `merged`, `labeled`, `unlabeled`, `assigned`,
+    /// `reopened`, `merged`, `pushed` or `force_pushed` (new commits in a
+    /// pull request, up to `commit_id`), `labeled`, `unlabeled`, `assigned`,
     /// `unassigned`, `review_requested`, `review_request_removed`,
     /// `milestoned`, `demilestoned` (the body is the label, user or
     /// milestone name), `ready_for_review`, `converted_to_draft`,
@@ -65,8 +66,10 @@ pub struct Comment {
     pub path: Option<String>,
     pub side: Option<String>,
     pub line: Option<i64>,
+    /// Also the commit a review was made at.
     pub commit_id: Option<String>,
     pub blob_id: Option<String>,
+    /// Only of the first comment of a thread; see [`Core::comment`].
     pub hunk: Option<String>,
     /// The inline comment this one replies to.
     pub reply_to: Option<i64>,
@@ -121,11 +124,14 @@ macro_rules! filtered {
 }
 
 macro_rules! comment_select {
-    () => {
-        "SELECT c.id, c.issue_id, c.author_id, u.username AS author, c.kind, c.body,
-            c.created_at, c.updated_at, c.path, c.side, c.line, c.commit_id, c.blob_id, c.hunk, c.reply_to,
-            c.original_author
-         FROM comments c LEFT JOIN users u ON u.id = c.author_id "
+    ($hunk:literal) => {
+        concat!(
+            "SELECT c.id, c.issue_id, c.author_id, u.username AS author, c.kind, c.body,
+                c.created_at, c.updated_at, c.path, c.side, c.line, c.commit_id, c.blob_id, ",
+            $hunk,
+            " AS hunk, c.reply_to, c.original_author
+             FROM comments c LEFT JOIN users u ON u.id = c.author_id "
+        )
     };
 }
 
@@ -328,18 +334,23 @@ impl Core {
     }
 
     pub async fn comments(&self, issue_id: i64) -> Result<Vec<Comment>> {
-        Ok(sqlx::query_as(concat!(comment_select!(), "WHERE c.issue_id = ?1 ORDER BY c.id"))
+        Ok(sqlx::query_as(concat!(comment_select!("c.hunk"), "WHERE c.issue_id = ?1 ORDER BY c.id"))
             .bind(issue_id)
             .fetch_all(&self.db)
             .await?)
     }
 
+    /// One comment; if it's a reply, with the `hunk` of the comment that
+    /// started the thread.
     pub async fn comment(&self, issue_id: i64, comment_id: i64) -> Result<Option<Comment>> {
-        Ok(sqlx::query_as(concat!(comment_select!(), "WHERE c.issue_id = ?1 AND c.id = ?2"))
-            .bind(issue_id)
-            .bind(comment_id)
-            .fetch_optional(&self.db)
-            .await?)
+        Ok(sqlx::query_as(concat!(
+            comment_select!("COALESCE(c.hunk, (SELECT first.hunk FROM comments first WHERE first.id = c.reply_to))"),
+            "WHERE c.issue_id = ?1 AND c.id = ?2"
+        ))
+        .bind(issue_id)
+        .bind(comment_id)
+        .fetch_optional(&self.db)
+        .await?)
     }
 
     pub async fn add_comment(&self, issue: &Issue, author: &User, body: &str) -> Result<i64> {
@@ -351,11 +362,34 @@ impl Core {
         Ok(id)
     }
 
+    /// Whether `user`, who may write to its repository if `writer`, may
+    /// reopen a closed issue or pull request. The author of a pull request
+    /// may only if they closed it: others closed it to refuse it.
+    pub async fn may_reopen(&self, issue: &Issue, user: &User, writer: bool) -> Result<bool> {
+        if writer || !issue.is_author(user) || !issue.is_pull {
+            return Ok(writer || issue.is_author(user));
+        }
+        let closed: Option<(Option<i64>,)> = sqlx::query_as(
+            "SELECT author_id FROM comments WHERE issue_id = ?1 AND kind = 'closed' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(issue.id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(closed.is_none_or(|(by,)| by == Some(user.id)))
+    }
+
     /// Closes or reopens an issue or pull request, recording who did it.
     /// Merged pull requests can't be reopened.
     pub async fn set_issue_open(&self, issue: &Issue, actor: &User, open: bool) -> Result<()> {
         if issue.state == "merged" || issue.is_open() == open {
             return Ok(());
+        }
+        if open && issue.is_pull {
+            let repo = self.repo_by_id(issue.repo_id).await?.ok_or(Error::NotFound)?;
+            let writer = self.access(&repo, Some(actor)).await? >= Access::Write;
+            if !self.may_reopen(issue, actor, writer).await? {
+                return invalid("Only people who can push here can reopen a pull request that somebody else closed.");
+            }
         }
         let next_state = if open { "open" } else { "closed" };
         let mut tx = self.write_tx().await?;
@@ -377,6 +411,13 @@ impl Core {
         tx.commit().await?;
         let action = if open { IssueAction::Reopened } else { IssueAction::Closed };
         self.record(Activity::Issue { issue_id: issue.id, actor: Some(actor.id), action }).await;
+        // While it was closed, nobody looked for new commits.
+        if open && issue.is_pull
+            && let Some(pull) = self.pull(issue.id).await?
+            && let Some(head_repo) = pull.head_repo_id
+        {
+            self.sync_branch_soon(head_repo, pull.head_ref);
+        }
         self.move_cards_of(issue.id, open, Some(actor.id)).await
     }
 
@@ -406,10 +447,31 @@ impl Core {
         Ok(())
     }
 
-    /// Deletes a comment; for an inline comment, with its replies.
+    /// Deletes a comment. If others replied to it on a line of a pull
+    /// request's diff, their thread starts with the first reply from then
+    /// on.
     pub async fn delete_comment(&self, comment: &Comment) -> Result<()> {
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, comment.issue_id).await?;
+        let (first,): (Option<i64>,) = sqlx::query_as("SELECT MIN(id) FROM comments WHERE reply_to = ?1")
+            .bind(comment.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(first) = first {
+            sqlx::query("UPDATE comments SET reply_to = ?2 WHERE reply_to = ?1")
+                .bind(comment.id)
+                .bind(first)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE comments SET reply_to = NULL, hunk = (SELECT c.hunk FROM comments c WHERE c.id = ?1)
+                 WHERE id = ?2",
+            )
+            .bind(comment.id)
+            .bind(first)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("DELETE FROM comments WHERE id = ?1 AND kind IN ('comment', 'inline')")
             .bind(comment.id)
             .execute(&mut *tx)
@@ -476,5 +538,29 @@ mod tests {
         // Deleting the author keeps the issue.
         sqlx::query("DELETE FROM users WHERE id = ?1").bind(bob.id).execute(&core.db).await.unwrap();
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().author, None);
+    }
+
+    #[tokio::test]
+    async fn reopening_pull_requests() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.create_issue(repo.id, &bob, "Issue", "").await.unwrap();
+        core.create_issue(repo.id, &bob, "Pull request", "").await.unwrap();
+        // They need branches; the flag is enough here.
+        sqlx::query("UPDATE issues SET is_pull = 1 WHERE number = 2").execute(&core.db).await.unwrap();
+        // Who closed it, and whether Bob may reopen it.
+        for (number, closer, may) in [(1, &ada, true), (1, &bob, true), (2, &bob, true), (2, &ada, false)] {
+            let issue = async || core.issue(repo.id, number).await.unwrap().unwrap();
+            core.set_issue_open(&issue().await, closer, false).await.unwrap();
+            let closed = issue().await;
+            assert!(!closed.is_open());
+            assert_eq!(core.may_reopen(&closed, &bob, false).await.unwrap(), may);
+            assert_eq!(core.set_issue_open(&closed, &bob, true).await.is_ok(), may, "{number} closed by {}", closer.username);
+            assert_eq!(issue().await.is_open(), may);
+            core.set_issue_open(&issue().await, &ada, true).await.unwrap();
+            assert!(issue().await.is_open());
+        }
     }
 }

@@ -10,10 +10,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use keel_core::{Access, Repo, User};
-use keel_git::{BlobInfo, CommitSummary, DiffLineKind, DiffStatus, EntryKind, GitRepo, Oid, Resolved};
+use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
+use crate::changes::DiffView;
 use crate::error::{AppResult, html};
 use crate::lastcommit::{BACKGROUND_WALK, last_commits_for};
 use crate::render::{self, LinkBase, datetime, human_size, relative_time};
@@ -28,8 +29,7 @@ const LAST_COMMIT_SYNC_WALK: usize = 500;
 const COMMITS_PER_PAGE: usize = 50;
 /// Larger files are offered as a raw download instead of being rendered.
 pub(crate) const MAX_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const DIFF_MAX_FILES: usize = 300;
-pub(crate) const DIFF_MAX_LINES: usize = 10_000;
+
 /// How much of a file or archive is read at a time when it's streamed.
 /// The 4 KiB `ReaderStream` reads by default make a system call, and for
 /// files a turn on the blocking pool, for every 4 KiB sent.
@@ -1149,124 +1149,16 @@ pub async fn commits(
     })
 }
 
-pub(crate) struct LineView {
-    pub class: &'static str,
-    pub old: String,
-    pub new: String,
-    pub content: String,
-    /// Row id, e.g. `file-2-n14` (new line 14) or `file-2-o9` (old line 9).
-    pub anchor: String,
-    /// Where a comment on this line attaches: the side (`new` for added
-    /// and context lines, `old` for removed ones) and line number there.
-    pub side: &'static str,
-    pub line: u32,
-    /// Inline review comments shown below the line (pull requests only).
-    pub threads: Vec<crate::pulls::ThreadView>,
-}
-
-pub(crate) struct HunkView {
-    pub header: String,
-    pub lines: Vec<LineView>,
-}
-
-pub(crate) struct FileView {
-    pub anchor: String,
-    pub path: String,
-    pub old_path: Option<String>,
-    pub status: &'static str,
-    pub status_class: &'static str,
-    pub additions: usize,
-    pub deletions: usize,
-    pub binary: bool,
-    pub collapsed: bool,
-    pub hunks: Vec<HunkView>,
-    pub view_url: Option<String>,
-    /// Blob ids of the two sides.
-    pub old_blob: Option<String>,
-    pub new_blob: Option<String>,
-}
-
-/// View models for a diff; "View file" links point at `rev`.
-pub(crate) fn file_views(base: &str, rev: &str, diff: &keel_git::CommitDiff) -> Vec<FileView> {
-    diff.files
-        .iter()
-        .enumerate()
-        .map(|(i, f)| FileView {
-            anchor: format!("file-{i}"),
-            path: f.path().to_owned(),
-            old_path: (f.status == DiffStatus::Renamed).then(|| f.old_path.clone()).flatten(),
-            status: match f.status {
-                DiffStatus::Added => "added",
-                DiffStatus::Deleted => "deleted",
-                DiffStatus::Modified => "modified",
-                DiffStatus::Renamed => "renamed",
-                DiffStatus::Copied => "copied",
-                DiffStatus::TypeChange => "type changed",
-            },
-            status_class: match f.status {
-                DiffStatus::Added | DiffStatus::Copied => "added",
-                DiffStatus::Deleted => "deleted",
-                DiffStatus::Renamed => "renamed",
-                _ => "modified",
-            },
-            additions: f.additions,
-            deletions: f.deletions,
-            binary: f.binary,
-            collapsed: f.collapsed,
-            view_url: (f.status != DiffStatus::Deleted)
-                .then(|| format!("{base}/blob/{rev}/{}", encode_path(f.path()))),
-            old_blob: f.old_id.map(|id| id.to_string()),
-            new_blob: f.new_id.map(|id| id.to_string()),
-            hunks: f
-                .hunks
-                .iter()
-                .map(|h| HunkView {
-                    header: h.header.clone(),
-                    lines: h.lines.iter().map(|l| line_view(i, l)).collect(),
-                })
-                .collect(),
-        })
-        .collect()
-}
-
-fn line_view(file: usize, l: &keel_git::DiffLine) -> LineView {
-    let (side, line) = match (l.kind, l.old_no, l.new_no) {
-        (DiffLineKind::Removed, Some(old), _) => ("old", old),
-        (DiffLineKind::NoNewline, _, _) => ("", 0),
-        (_, _, Some(new)) => ("new", new),
-        _ => ("", 0),
-    };
-    LineView {
-        class: match l.kind {
-            DiffLineKind::Added => "add",
-            DiffLineKind::Removed => "del",
-            DiffLineKind::Context => "ctx",
-            DiffLineKind::NoNewline => "meta",
-        },
-        old: l.old_no.map(|n| n.to_string()).unwrap_or_default(),
-        new: l.new_no.map(|n| n.to_string()).unwrap_or_default(),
-        content: l.content.clone(),
-        anchor: if side.is_empty() { String::new() } else { format!("file-{file}-{}{line}", &side[..1]) },
-        side,
-        line,
-        threads: Vec::new(),
-    }
-}
-
 #[derive(Template)]
 #[template(path = "repo/commit.html")]
-struct CommitPage {
+struct CommitPage<'a> {
     page: Page,
     repo: RepoView,
     commit: CommitView,
     body: String,
     committer: String,
     parents: Vec<(String, String)>,
-    files: Vec<FileView>,
-    additions: usize,
-    deletions: usize,
-    truncated: bool,
-    inline: Option<crate::pulls::InlineCtx>,
+    diff: Option<DiffView<'a>>,
     checks: Vec<crate::statuses::CheckView>,
 }
 
@@ -1277,17 +1169,13 @@ pub async fn commit(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
-    let (detail, diff, default_branch) = with_git(&state, &repo, move |g| {
+    let (detail, default_branch) = with_git(&state, &repo, move |g| {
         let id = g.resolve_rev(&sha).ok_or(AppError::NotFound)?;
-        Ok((
-            g.commit_detail(id)?,
-            g.diff_commit(id, DIFF_MAX_FILES, DIFF_MAX_LINES)?,
-            g.default_branch()?.unwrap_or_default(),
-        ))
+        Ok((g.commit_detail(id)?, g.default_branch()?.unwrap_or_default()))
     })
     .await?;
-
-    let files = file_views(&base, &detail.commit.id.to_string(), &diff);
+    let first_parent = detail.parents.first();
+    let diff = crate::changes::diff(&state, &repo, &repo, first_parent.map_or(&[], std::slice::from_ref), detail.commit.id).await?;
     let checks = state
         .core
         .statuses(repo.id, &detail.commit.id.to_string())
@@ -1311,11 +1199,7 @@ pub async fn commit(
             .iter()
             .map(|p: &Oid| (p.to_string()[..10].to_owned(), format!("{base}/commit/{p}")))
             .collect(),
-        files,
-        additions: diff.additions,
-        deletions: diff.deletions,
-        truncated: diff.truncated,
-        inline: None,
+        diff: diff.as_deref().map(|d| DiffView::new(&base, &detail.commit.id.to_string(), d)),
     })
 }
 

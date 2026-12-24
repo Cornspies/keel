@@ -7,8 +7,10 @@ use askama::Template;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect};
 use keel_git::{Blame, Oid};
+use tokio::sync::Semaphore;
 
 use crate::error::{AppResult, html};
+use crate::kept::Kept;
 use crate::render::{datetime, relative_time};
 use crate::repo::{Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, crumbs, encode_path, highlighted, load, with_git};
 use crate::session::Viewer;
@@ -143,26 +145,23 @@ pub async fn blame(
     })
 }
 
-/// The blame of `path` at `commit`, cached (commits never change). `None`
-/// if git took too long. Blames run a few at a time, since a long history
-/// keeps a CPU busy, and anyone who can read the repository can ask.
+/// Blames per commit and path. A long history keeps a CPU busy, so they run
+/// a few at a time.
+pub(crate) fn kept() -> Kept<(Oid, String), Arc<Blame>> {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    Kept::new(64 * 1024 * 1024, &Arc::new(Semaphore::new(cores.div_ceil(2))), |(_, path): &(Oid, String), blame: &Arc<Blame>| {
+        let commits: usize = blame.commits.values().map(|c| c.summary.len() + c.author.len() + c.email.len() + 64).sum();
+        path.len() + commits + blame.hunks.iter().map(|h| h.orig_path.len() + 96).sum::<usize>()
+    })
+}
+
+/// The blame of `path` at `commit`. `None` if git took too long, or fails.
 async fn blame_of(state: &AppState, repo: &keel_core::Repo, commit: Oid, path: &str) -> AppResult<Option<Arc<Blame>>> {
-    let key = (commit, path.to_owned());
-    if let Some(hit) = state.blames.get(&key) {
-        return Ok(Some(hit));
-    }
-    let _turn = state.blame_slots.acquire().await.map_err(|e| AppError::Internal(e.into()))?;
-    // Someone else may have just made it.
-    if let Some(hit) = state.blames.get(&key) {
-        return Ok(Some(hit));
-    }
-    let p = path.to_owned();
-    let Some(blame) = with_git(state, repo, move |g| Ok(g.blame(commit, &p, BLAME_TIMEOUT)?)).await? else {
-        return Ok(None);
+    let blame = |g: &keel_git::GitRepo, (commit, path): &(Oid, String)| match g.blame(*commit, path, BLAME_TIMEOUT)? {
+        Some(blame) => Ok(Arc::new(blame)),
+        None => Err(keel_git::Error::TimedOut),
     };
-    let blame = Arc::new(blame);
-    state.blames.insert(key, blame.clone());
-    Ok(Some(blame))
+    state.blames.get(state, repo, repo, (commit, path.to_owned()), blame).await
 }
 
 /// One row per line, with the commit's details on the first line of each

@@ -243,22 +243,28 @@ const STALE_OBJECTS: Duration = Duration::from_secs(24 * 3600);
 
 /// Removes what work that was cut off left in the objects folder of the
 /// repository at `path`: what a push had sent before git was killed, packs
-/// repacking hadn't finished, and the scratch repositories of keel's own
-/// checks (see `edit.rs`). It's of no use to anyone but takes space, which
+/// repacking hadn't finished, commits being copied (see `incoming.rs`), and
+/// the scratch repositories of keel's own checks (see `edit.rs`). It's of
+/// no use to anyone but takes space, which
 /// counts towards the owner's storage. git removes such files when it
 /// collects garbage, which it never does here. Returns how many there were.
 fn remove_leftovers(path: &Path) -> usize {
     let mut removed = 0;
     let objects = path.join("objects");
     let pack = objects.join("pack");
-    for dir in [&objects, &pack] {
+    for dir in [path, &objects, &pack] {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let limit = if name.starts_with(crate::edit::SCRATCH_PREFIX) {
+            let limit = if dir == path {
+                if !name.starts_with(crate::incoming::UNIQUE_PREFIX) {
+                    continue;
+                }
+                STALE_OBJECTS
+            } else if name.starts_with(crate::edit::SCRATCH_PREFIX) {
                 crate::edit::STALE_SCRATCH
-            } else if name.starts_with("tmp_") || (dir == &pack && (name.starts_with(".tmp-") || is_push_keep(&entry.path()))) {
+            } else if name.starts_with("tmp_") || (dir == pack && (name.starts_with(".tmp-") || is_push_keep(&entry.path()))) {
                 STALE_OBJECTS
             } else {
                 continue;
@@ -280,7 +286,16 @@ fn remove_leftovers(path: &Path) -> usize {
 /// for repositories that nothing changes, or can change: lock files in the
 /// way of it, and files that only take space. Returns how many there were.
 pub fn clean_up(path: &Path) -> usize {
-    remove_stale_locks(path) + remove_leftovers(path)
+    remove_stale_locks(path) + remove_leftovers(path) + remove_incoming_refs(path)
+}
+
+/// Removes the refs that keel before 0.28 copied the commits of a pull
+/// request to, and left behind if the browser hung up meanwhile. Nothing
+/// else has them, and they kept the commits.
+fn remove_incoming_refs(path: &Path) -> usize {
+    let Ok(repo) = crate::read::open_bare(path) else { return 0 };
+    let Ok(refs) = repo.references_glob("refs/pull/incoming-*") else { return 0 };
+    refs.flatten().collect::<Vec<_>>().into_iter().filter_map(|mut r| r.delete().ok()).count()
 }
 
 /// Whether `path` is the note that git keeps next to the pack of a push
@@ -398,11 +413,11 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 /// Takes seconds for most repositories and minutes for very large ones;
 /// reading and pushing carry on meanwhile. Does nothing if the repository
 /// is being repacked already.
-pub fn repack_if_due(path: &Path) -> Result<bool> {
+pub fn repack_if_due(path: &Path) -> Result<Repacked> {
     let key = path.to_owned();
     let (free, no_bitmap) = repack_state(|s| (s.running.insert(key.clone()), s.no_bitmap.contains(&key)));
     if !free {
-        return Ok(false);
+        return Ok(Repacked::Nothing);
     }
     struct Done(std::path::PathBuf);
     impl Drop for Done {
@@ -418,7 +433,7 @@ pub fn repack_if_due(path: &Path) -> Result<bool> {
     let loose = loose_objects(path, MAX_LOOSE_OBJECTS + 1) > MAX_LOOSE_OBJECTS;
     let mut all = now.packs > MAX_PACKS || unindexed || (loose && now.packs == 0);
     if !all && !loose {
-        return Ok(false);
+        return Ok(Repacked::Nothing);
     }
     if !all {
         // Only what's loose, leaving the large pack (and its bitmap) as it
@@ -427,13 +442,24 @@ pub fn repack_if_due(path: &Path) -> Result<bool> {
         // Objects nothing refers to stay loose that way.
         all = loose_objects(path, MAX_LOOSE_OBJECTS + 1) > MAX_LOOSE_OBJECTS;
     }
-    if all {
-        repack_all(path)?;
-        if !Packs::of(path).bitmap {
-            repack_state(|s| s.no_bitmap.insert(key));
-        }
+    if !all {
+        return Ok(Repacked::Loose);
     }
-    Ok(true)
+    repack_all(path)?;
+    if !Packs::of(path).bitmap {
+        repack_state(|s| s.no_bitmap.insert(key));
+    }
+    Ok(Repacked::Everything)
+}
+
+/// What [`repack_if_due`] packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repacked {
+    Nothing,
+    /// Only loose objects.
+    Loose,
+    /// Everything: what nothing has referred to for two weeks is gone.
+    Everything,
 }
 
 /// Everything into one pack with a bitmap index (see [`repack_if_due`]).
@@ -600,16 +626,16 @@ mod tests {
 
         // Objects: a few loose ones are left alone.
         assert!(loose_objects(&bare, usize::MAX) > 0);
-        assert!(!repack_if_due(&bare).unwrap());
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
         // A pack without a bitmap index (a large push, an import) is
         // repacked with one, once.
         git(&bare, &["repack", "-a", "-d", "-q", "--no-write-bitmap-index"]).unwrap();
         let packs = Packs::of(&bare);
         assert!(packs.packs == 1 && !packs.bitmap && !packs.shared);
-        assert!(repack_if_due(&bare).unwrap());
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
         assert!(Packs::of(&bare).bitmap);
         assert_eq!(loose_objects(&bare, usize::MAX), 0);
-        assert!(!repack_if_due(&bare).unwrap());
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
 
         // What nothing refers to any more is kept (for two weeks).
         repo.update_ref("refs/heads/gone", None, Some(gone)).unwrap();
@@ -624,8 +650,9 @@ mod tests {
         fork(&bare, &forked).unwrap();
         assert!(!Packs::of(&forked).shared);
         assert!(GitRepo::open(&forked).unwrap().commit_summary(gone).is_err());
-        assert!(repack_if_due(&forked).unwrap());
-        assert!(Packs::of(&forked).bitmap && !repack_if_due(&forked).unwrap());
+        assert_eq!(repack_if_due(&forked).unwrap(), Repacked::Everything);
+        assert!(Packs::of(&forked).bitmap);
+        assert_eq!(repack_if_due(&forked).unwrap(), Repacked::Nothing);
     }
 
     /// Makes the file or folder at `path` (all of it) `age` seconds old.
@@ -673,7 +700,7 @@ mod tests {
             std::fs::write(objects.join("pack").join(name), text).unwrap();
             age(&objects.join("pack").join(name), hours * HOUR);
         }
-        assert!(!repack_if_due(&bare).unwrap(), "nothing to pack");
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
         let left = |dir: &Path| {
             let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
             let mut names: Vec<String> = names.filter(|n| n != "info" && n != "pack").collect();
@@ -682,6 +709,23 @@ mod tests {
         };
         assert_eq!(left(&objects), ["tmp_keel-fsck-XyZ789", "tmp_objdir-incoming-TuV123", "tmp_objdir-incoming-WxY456"]);
         assert_eq!(left(&objects.join("pack")), ["pack-5.keep", "pack-6.keep", "tmp_pack_3"]);
+
+        // Refs of pull requests that were being opened, packed or not.
+        let s = Scratch::new();
+        s.write("x", "1");
+        let first = s.commit("first");
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+        let repo = GitRepo::open(&bare).unwrap();
+        let refs = ["refs/pull/1/head", "refs/pull/incoming-1/head", "refs/pull/incoming-2/head"];
+        for (i, name) in refs.iter().enumerate() {
+            repo.update_ref(name, Some(first), None).unwrap();
+            if i == 1 {
+                git(&bare, &["pack-refs", "--all"]).unwrap();
+            }
+        }
+        assert_eq!(clean_up(&bare), 2);
+        assert_eq!(refs.map(|name| repo.ref_tip(name).is_some()), [true, false, false]);
+        assert_eq!(clean_up(&bare), 0);
     }
 
     #[test]

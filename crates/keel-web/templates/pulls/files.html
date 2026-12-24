@@ -4,7 +4,7 @@
 {% include "pulls/header.html" %}
 {% if outdated > 0 %}<p class="flash">{{ outdated }} outdated {% if outdated == 1 %}comment{% else %}comments{% endif %} shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% include "repo/diff.html" %}
-{% if let Some(ic) = inline %}{% if ic.can_comment %}
+{% if let Some(diff) = diff %}{% if let Some(ic) = diff.inline %}{% if ic.can_comment %}
 <template id="inline-form-template">
   <form method="post" action="{{ ic.post_url }}" class="form inline-form">
     <input type="hidden" name="path"><input type="hidden" name="side"><input type="hidden" name="line">
@@ -13,7 +13,7 @@
     <div class="row-actions"><button type="button" class="btn btn-small suggest-button" data-suggest hidden title="Propose new text for this line, which people who can push may apply">Suggest a change</button> <button type="button" class="btn btn-small" data-cancel>Cancel</button> <button class="btn btn-primary btn-small">Add comment</button></div>
   </form>
 </template>
-{% endif %}{% endif %}
+{% endif %}{% endif %}{% endif %}
 {% if signed_in && conv.state == "open" %}
 <form method="post" action="{{ pr.url }}/review" class="box review-box form" id="review">
   <input type="hidden" name="head" value="{{ head_sha }}">

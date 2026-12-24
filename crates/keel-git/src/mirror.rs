@@ -3,16 +3,15 @@
 //! host pinned to an address the caller checked, and limits on time and
 //! size.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::IpAddr;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 
+use crate::incoming::{Incoming, incoming_bytes};
 use crate::{Error, Result};
 
 const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -76,36 +75,7 @@ fn git(path: &Path, remote: &Remote<'_>) -> Command {
     for (i, (key, value)) in config.iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd
-}
-
-/// Bytes of the packs git is receiving into the repository at `path`.
-fn incoming_bytes(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path.join("objects/pack")) else { return 0 };
-    entries
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp_pack_"))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
-}
-
-fn read_capped_string(mut reader: impl Read, max: usize) -> String {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < max {
-                    let take = n.min(max - out.len());
-                    out.extend_from_slice(&buf[..take]);
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn too_large(max: u64) -> Error {
@@ -123,41 +93,21 @@ fn failure(stderr: &str) -> Error {
 /// size. Returns stdout. What a killed fetch leaves behind goes with its
 /// quarantine (see [`Incoming`]).
 fn run(mut cmd: Command, limit: Duration, watch: Option<(&Path, u64)>) -> Result<String> {
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + limit;
-    // Read output on threads so a chatty git can't block on a full pipe.
-    let stdout = child.stdout.take().expect("piped");
-    let stderr = child.stderr.take().expect("piped");
-    let mut guard = crate::ChildGuard::new(child);
-    let out = std::thread::spawn(move || read_capped_string(stdout, MAX_STDOUT_BYTES));
-    let err = std::thread::spawn(move || read_capped_string(stderr, MAX_STDERR_BYTES));
-    let status = loop {
-        if let Some(status) = guard.ended()? {
-            break status;
-        }
-        if Instant::now() > deadline {
-            guard.kill();
-            let _ = out.join();
-            let _ = err.join();
+    let started = Instant::now();
+    let out = crate::run_watched(&mut cmd, Vec::new(), limit, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, || match watch {
+        Some((path, max)) if incoming_bytes(path) > max => Err(too_large(max)),
+        _ => Ok(()),
+    });
+    let out = match out {
+        Err(Error::Other(_)) if started.elapsed() >= limit => {
             return Err(Error::Other(format!("timed out after {} minutes", limit.as_secs() / 60)));
         }
-        if let Some((path, max)) = watch
-            && incoming_bytes(path) > max
-        {
-            guard.kill();
-            let _ = out.join();
-            let _ = err.join();
-            return Err(too_large(max));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        out => out?,
     };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    if !status.success() {
-        return Err(failure(&err));
+    if !out.status.success() {
+        return Err(failure(&String::from_utf8_lossy(&out.stderr)));
     }
-    Ok(out)
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Makes the bare repository at `path` match the remote's branches and
@@ -187,7 +137,7 @@ pub fn import_fetch(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes
 /// them again.
 fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Option<u64>, patterns: &[&str]) -> Result<()> {
     let ours = matching_refs(path, patterns)?;
-    let incoming = Incoming::create(path)?;
+    let incoming = Incoming::create(path, INCOMING, &[])?;
     let mut fetch = git(&incoming.0, remote);
     fetch
         .args(["fetch", "--quiet", "--no-write-fetch-head", "--no-auto-gc", "--"])
@@ -224,14 +174,7 @@ fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Opti
     Ok(())
 }
 
-/// Where a fetch puts what it brings until it's checked: a repository of
-/// its own at [`INCOMING`] in the one fetched into, with that one's
-/// configuration (its fsck checks) and borrowing its objects, so that git
-/// only asks the remote for what's new. Removed when dropped, or if the
-/// server stopped meanwhile, by the next fetch or
-/// [`remove_leftover_fetch`].
-struct Incoming(PathBuf);
-
+/// The quarantine a fetch uses (see [`Incoming`]).
 const INCOMING: &str = "incoming.git";
 
 /// Removes what a fetch into the repository at `repo` that was cut off
@@ -242,69 +185,6 @@ pub fn remove_leftover_fetch(repo: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(repo.join(INCOMING)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         r => r,
-    }
-}
-
-impl Incoming {
-    fn create(repo: &Path) -> Result<Self> {
-        let dir = repo.join(INCOMING);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
-        let incoming = Self(dir);
-        for sub in ["objects/info", "objects/pack", "refs"] {
-            std::fs::create_dir_all(incoming.0.join(sub))?;
-        }
-        std::fs::copy(repo.join("config"), incoming.0.join("config"))?;
-        std::fs::write(incoming.0.join("HEAD"), "ref: refs/heads/main\n")?;
-        // Relative to incoming.git/objects (git resolves alternates against
-        // the objects directory, not the file's): the repository's objects.
-        std::fs::write(incoming.0.join("objects/info/alternates"), "../../objects\n")?;
-        Ok(incoming)
-    }
-
-    /// The object files git fetched (paths in `objects`) and their sizes,
-    /// in the order they move: loose objects first, and pack indexes last,
-    /// as git looks for packs by their index.
-    fn objects(&self) -> Result<Vec<(PathBuf, u64)>> {
-        let mut found = Vec::new();
-        for dir in std::fs::read_dir(self.0.join("objects"))? {
-            let dir = dir?;
-            let name = dir.file_name().to_string_lossy().into_owned();
-            let loose = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
-            // Not `info`, which has the alternates.
-            if !loose && name != "pack" {
-                continue;
-            }
-            for file in std::fs::read_dir(dir.path())? {
-                let file = file?;
-                if loose || file.file_name().to_string_lossy().starts_with("pack-") {
-                    found.push((Path::new(&name).join(file.file_name()), file.metadata()?.len()));
-                }
-            }
-        }
-        found.sort_by_key(|(path, _)| (path.starts_with("pack"), path.extension().is_some_and(|e| e == "idx")));
-        Ok(found)
-    }
-
-    /// Moves `objects` (see [`objects`](Self::objects)) into the
-    /// repository at `repo`. Ones moved before an error are kept there,
-    /// unused, until repacking drops them.
-    fn move_objects(&self, repo: &Path, objects: &[(PathBuf, u64)]) -> Result<()> {
-        for (path, _) in objects {
-            let to = repo.join("objects").join(path);
-            if let Some(dir) = to.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::rename(self.0.join("objects").join(path), to)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Incoming {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -512,6 +392,25 @@ impl crate::GitRepo {
         Ok(out.into_iter().collect())
     }
 
+    /// The Git LFS pointers in the files of every commit that `head` has
+    /// and `base` doesn't: (oid, size), without duplicates.
+    pub fn lfs_pointers_between(&self, base: git2::Oid, head: git2::Oid) -> Result<Vec<(String, u64)>> {
+        const MAX_LIST: usize = 256 << 20;
+        let mut cmd = self.command();
+        // Without larger files than a pointer can be.
+        cmd.args(["rev-list", "--objects", "--no-object-names", "--filter=object:type=blob", "--filter=blob:limit=1025"]);
+        cmd.arg(head.to_string()).arg(format!("^{base}"));
+        let out = crate::run_bounded(&mut cmd, Duration::from_secs(120), MAX_LIST, 64 << 10)?;
+        if !out.status.success() || out.stdout.len() >= MAX_LIST {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::Other(format!("listing the files of {base}..{head}: {}", why.trim())));
+        }
+        let ids = String::from_utf8_lossy(&out.stdout).lines().map(git2::Oid::from_str).collect::<Result<_, _>>()?;
+        let mut found = std::collections::BTreeMap::new();
+        self.read_pointers(ids, &mut std::collections::HashSet::new(), &mut found)?;
+        Ok(found.into_iter().collect())
+    }
+
     /// Adds the Git LFS pointers among `blobs` not in `seen` (adding them
     /// to it) to `out`. Larger files than a pointer can be aren't read.
     fn read_pointers(
@@ -564,6 +463,9 @@ impl crate::GitRepo {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -657,6 +559,20 @@ mod tests {
         s.git(&["branch", "-q", "-D", "side", "gone"]);
         let found = s.open().lfs_pointers_in_history().unwrap();
         assert_eq!(found, ["a", "b", "c"].map(|c| (c.repeat(64), 1)));
+        // Between two commits: also versions that were replaced again.
+        let commit = |name: &str| git2::Oid::from_str(&s.git(&["rev-parse", name])).unwrap();
+        let first = commit("main~1");
+        s.git(&["checkout", "-q", "-b", "topic", "main"]);
+        for c in ["e", "f"] {
+            s.write("model.bin", &pointer(c));
+            s.commit(c);
+        }
+        let between = |base, head| s.open().lfs_pointers_between(base, head).unwrap();
+        assert_eq!(between(commit("main"), commit("topic")), ["e", "f"].map(|c| (c.repeat(64), 1)));
+        assert_eq!(between(first, commit("topic")), ["b", "e", "f"].map(|c| (c.repeat(64), 1)));
+        assert!(between(commit("topic"), first).is_empty());
+        s.git(&["checkout", "-q", "main"]);
+        s.git(&["branch", "-q", "-D", "topic"]);
         // A copy holds only what's reachable, so all its objects have the same.
         let copy = tempfile::tempdir().unwrap();
         crate::fork(&s.dir.path().join(".git"), &copy.path().join("fork.git")).unwrap();

@@ -206,7 +206,7 @@ document.addEventListener("click", (event) => {
     const form = inlineTemplate.content.firstElementChild.cloneNode(true);
     form.dataset.for = key;
     for (const key of ["path", "side", "line"]) form.elements[key].value = add.dataset[key];
-    if (add.dataset.side === "new") {
+    if (add.dataset.side === "new" && !("cut" in add.dataset)) {
       // The line's text, without the "+" button.
       const code = add.closest("td").cloneNode(true);
       code.querySelector(".add-comment").remove();
@@ -381,3 +381,19 @@ addEventListener("scroll", (event) => {
     if (!(event.target instanceof Node && menu.contains(event.target))) menu.parentElement.open = false;
   }
 }, { capture: true, passive: true });
+
+// A second click on a button whose form is on its way doesn't send it again
+// (the browser would drop the first request, and show the answer to the
+// second: "already merged", say). It can be sent again after a while, in
+// case it was stopped. This comes last, after the scripts that send forms
+// themselves.
+const sent = new WeakMap();
+document.addEventListener("submit", (event) => {
+  if (event.defaultPrevented || event.target.getAttribute("method") !== "post") return;
+  if (event.timeStamp - (sent.get(event.target) ?? -Infinity) < 5000) event.preventDefault();
+  else sent.set(event.target, event.timeStamp);
+});
+addEventListener("pageshow", (event) => {
+  // Back on a page that was left with a form.
+  if (event.persisted) for (const form of document.forms) sent.delete(form);
+});

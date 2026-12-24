@@ -1,6 +1,6 @@
 use git2::{Delta, DiffFindOptions, DiffOptions, Oid, Patch};
 
-use crate::{GitRepo, Result};
+use crate::{EntryKind, GitRepo, Result};
 
 /// git's default `diff.renameLimit`: once added × deleted files are more
 /// than its square, renames are only found where the content is the same.
@@ -9,6 +9,17 @@ const RENAME_LIMIT: usize = 1000;
 /// lines. Diffing one means holding both versions in memory, and a diff
 /// that long isn't read anyway.
 const MAX_DIFF_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Once a diff has compared this much, both versions of each file counted,
+/// it only names the files that follow. Comparing takes memory and time
+/// also where little of it is shown (a file that's one long line, say).
+const MAX_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
+/// Renamed files are only found by similar content if there's no more than
+/// this to read for it.
+const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
+/// Text a diff shows, beside its limit on lines.
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Longer lines are cut off: they're generated files or data.
+const MAX_LINE_BYTES: usize = 4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffStatus {
@@ -35,6 +46,8 @@ pub struct DiffLine {
     pub old_no: Option<u32>,
     pub new_no: Option<u32>,
     pub content: String,
+    /// It's longer than that; `content` ends with how much.
+    pub cut: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -48,14 +61,20 @@ pub struct FileDiff {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
     pub status: DiffStatus,
-    /// Blob ids of the two sides (`None` for an added or deleted side).
+    /// Blob ids of the two sides (`None` for an added or deleted side);
+    /// for a submodule, the commit it's at.
     pub old_id: Option<Oid>,
     pub new_id: Option<Oid>,
+    /// What each side is: a file, an executable one, a link, a submodule.
+    pub old_kind: Option<EntryKind>,
+    pub new_kind: Option<EntryKind>,
     pub additions: usize,
     pub deletions: usize,
     pub binary: bool,
     /// The patch was too large to include; only stats are available.
     pub collapsed: bool,
+    /// Not even those are: too much came before it.
+    pub uncounted: bool,
     pub hunks: Vec<Hunk>,
 }
 
@@ -67,6 +86,23 @@ impl FileDiff {
             .or(self.old_path.as_deref())
             .unwrap_or_default()
     }
+
+    /// The new version (or, not `new`, the old one) of a file, if there is
+    /// one.
+    pub fn side(&self, new: bool) -> Option<Oid> {
+        if new { self.new_id } else { self.old_id }
+    }
+
+    pub fn is_submodule(&self) -> bool {
+        self.new_kind.or(self.old_kind) == Some(EntryKind::Submodule)
+    }
+}
+
+/// What's left of a diff's limits.
+struct Budget {
+    lines: usize,
+    text: usize,
+    compared: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,38 +114,23 @@ pub struct CommitDiff {
     pub truncated: bool,
 }
 
+impl CommitDiff {
+    /// Which of the files is shown as `path` and has a new version (or an
+    /// old one, not `new`): one that became a link is there twice, deleted
+    /// and added.
+    pub fn position(&self, path: &str, new: bool) -> Option<usize> {
+        self.files.iter().position(|f| f.path() == path && f.side(new).is_some())
+    }
+}
+
 impl GitRepo {
-    /// Diff of `commit` against its first parent (or the empty tree for a
-    /// root commit). Rendering huge diffs is what makes code hosts slow, so
-    /// the work is bounded: at most `max_files` files, and once `max_lines`
-    /// diff lines have been collected, further files are reported with
-    /// stats only.
-    pub fn diff_commit(&self, commit: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
-        let parent = self.repo.find_commit(commit)?.parent_ids().next();
-        self.diff_range(parent, commit, max_files, max_lines)
-    }
-
-    /// Diff between two commits (`old` = `None` for the empty tree), with
-    /// the same bounds as [`diff_commit`](Self::diff_commit).
+    /// Diff between two commits (`old` = `None` for the empty tree).
+    /// Rendering huge diffs is what makes code hosts slow, so the work is
+    /// bounded: at most `max_files` files, and once `max_lines` diff lines
+    /// (or [`MAX_TEXT_BYTES`]) have been collected, further files are
+    /// reported with stats only, and in the end not even with those
+    /// ([`MAX_COMPARED_BYTES`]).
     pub fn diff_range(&self, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
-        self.diff_filtered(old, new, max_files, max_lines, None)
-    }
-
-    /// One file of [`diff_range`](Self::diff_range), by its displayed path.
-    /// Renames are detected across the whole diff first, so the file looks
-    /// exactly as it does there.
-    pub fn diff_file(&self, old: Option<Oid>, new: Oid, path: &str, max_lines: usize) -> Result<Option<FileDiff>> {
-        Ok(self.diff_filtered(old, new, 1, max_lines, Some(path))?.files.pop())
-    }
-
-    fn diff_filtered(
-        &self,
-        old: Option<Oid>,
-        new: Oid,
-        max_files: usize,
-        max_lines: usize,
-        only: Option<&str>,
-    ) -> Result<CommitDiff> {
         let new_tree = self.repo.find_commit(new)?.tree()?;
         let old_tree = match old {
             Some(c) => Some(self.repo.find_commit(c)?.tree()?),
@@ -117,13 +138,15 @@ impl GitRepo {
         };
 
         let mut opts = DiffOptions::new();
-        opts.context_lines(3).ignore_submodules(true).max_size(MAX_DIFF_FILE_BYTES as i64);
+        opts.context_lines(3).max_size(MAX_DIFF_FILE_BYTES as i64);
         let mut diff = self
             .repo
             .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))?;
         // Finding renames compares every added file with every deleted
         // one: past git's limit (`diff.renameLimit`), only exact renames,
-        // as git does.
+        // as git does. It reads the files whole, so also if that's a lot.
+        let odb = self.repo.odb()?;
+        let size = |f: git2::DiffFile<'_>| if f.mode() == git2::FileMode::Commit { 0 } else { odb.read_header(f.id()).map_or(0, |(size, _)| size as u64) };
         let (mut added, mut deleted) = (0usize, 0usize);
         for delta in diff.deltas() {
             match delta.status() {
@@ -132,41 +155,41 @@ impl GitRepo {
                 _ => {}
             }
         }
-        // Comparing reads the files whole, so also when one is large.
-        let large = added > 0 && deleted > 0 && {
-            let odb = self.repo.odb()?;
-            let large = |id: Oid| odb.read_header(id).is_ok_and(|(size, _)| size > MAX_DIFF_FILE_BYTES);
-            diff.deltas().any(|delta| match delta.status() {
-                Delta::Added => large(delta.new_file().id()),
-                Delta::Deleted => large(delta.old_file().id()),
-                _ => false,
+        let much = added > 0 && deleted > 0 && (added.saturating_mul(deleted) > RENAME_LIMIT * RENAME_LIMIT || {
+            let mut total = 0u64;
+            diff.deltas().any(|delta| {
+                let size = match delta.status() {
+                    Delta::Added => size(delta.new_file()),
+                    Delta::Deleted => size(delta.old_file()),
+                    _ => 0,
+                };
+                total += size;
+                size > MAX_DIFF_FILE_BYTES as u64 || total > MAX_RENAME_BYTES
             })
-        };
+        });
         let mut find = DiffFindOptions::new();
-        find.renames(true).exact_match_only(large || added.saturating_mul(deleted) > RENAME_LIMIT * RENAME_LIMIT);
+        find.renames(true).exact_match_only(much);
         diff.find_similar(Some(&mut find))?;
 
         let mut out = CommitDiff::default();
-        let mut budget = max_lines;
+        let mut budget = Budget { lines: max_lines, text: MAX_TEXT_BYTES, compared: MAX_COMPARED_BYTES };
         for idx in 0..diff.deltas().len() {
             if out.files.len() == max_files {
                 out.truncated = true;
                 break;
             }
-            if let Some(only) = only {
-                let delta = diff.get_delta(idx).expect("index in range");
-                let shown = match delta.status() {
-                    Delta::Deleted => delta.old_file(),
-                    _ => delta.new_file(),
-                };
-                if shown.path_bytes() != Some(only.as_bytes()) {
-                    continue;
-                }
-            }
-            let Some(patch) = Patch::from_diff(&diff, idx)? else {
-                continue;
+            let delta = diff.get_delta(idx).expect("index in range");
+            // Larger ones aren't compared.
+            let sizes = [size(delta.old_file()), size(delta.new_file())];
+            let compared = if sizes.iter().any(|s| *s > MAX_DIFF_FILE_BYTES as u64) { 0 } else { sizes.iter().sum() };
+            let file = if compared > budget.compared {
+                budget.compared = 0;
+                named_only(&delta)
+            } else {
+                budget.compared -= compared;
+                let Some(patch) = Patch::from_diff(&diff, idx)? else { continue };
+                file_diff(&patch, &mut budget)?
             };
-            let file = file_diff(&patch, &mut budget)?;
             out.additions += file.additions;
             out.deletions += file.deletions;
             out.files.push(file);
@@ -180,8 +203,18 @@ fn path_of(file: git2::DiffFile<'_>) -> Option<String> {
         .map(|p| String::from_utf8_lossy(p).into_owned())
 }
 
-fn file_diff(patch: &Patch<'_>, budget: &mut usize) -> Result<FileDiff> {
-    let delta = patch.delta();
+/// What a side of a change is.
+fn kind(file: &git2::DiffFile<'_>) -> EntryKind {
+    match file.mode() {
+        git2::FileMode::BlobExecutable => EntryKind::Executable,
+        git2::FileMode::Link => EntryKind::Symlink,
+        git2::FileMode::Commit => EntryKind::Submodule,
+        _ => EntryKind::File,
+    }
+}
+
+/// A changed file without its lines or how many changed.
+fn named_only(delta: &git2::DiffDelta<'_>) -> FileDiff {
     let status = match delta.status() {
         Delta::Added | Delta::Untracked => DiffStatus::Added,
         Delta::Deleted => DiffStatus::Deleted,
@@ -190,69 +223,111 @@ fn file_diff(patch: &Patch<'_>, budget: &mut usize) -> Result<FileDiff> {
         Delta::Typechange => DiffStatus::TypeChange,
         _ => DiffStatus::Modified,
     };
-    let old_path = (status != DiffStatus::Added).then(|| path_of(delta.old_file())).flatten();
-    let new_path = (status != DiffStatus::Deleted).then(|| path_of(delta.new_file())).flatten();
-    let (_, additions, deletions) = patch.line_stats()?;
-    let binary = delta.flags().is_binary();
+    let old = (status != DiffStatus::Added).then(|| delta.old_file());
+    let new = (status != DiffStatus::Deleted).then(|| delta.new_file());
+    let id = |f: &git2::DiffFile<'_>| Some(f.id()).filter(|id| !id.is_zero());
+    FileDiff {
+        old_id: old.as_ref().and_then(id),
+        new_id: new.as_ref().and_then(id),
+        old_kind: old.as_ref().map(kind),
+        new_kind: new.as_ref().map(kind),
+        old_path: old.and_then(path_of),
+        new_path: new.and_then(path_of),
+        status,
+        additions: 0,
+        deletions: 0,
+        binary: false,
+        collapsed: true,
+        uncounted: true,
+        hunks: Vec::new(),
+    }
+}
 
-    let total_lines: usize = (0..patch.num_hunks())
-        .map(|h| patch.num_lines_in_hunk(h).unwrap_or(0))
-        .sum();
-    let collapsed = !binary && total_lines > *budget;
-
-    let mut hunks = Vec::new();
-    if !binary && !collapsed {
-        *budget -= total_lines;
-        for h in 0..patch.num_hunks() {
-            let (hunk, n) = patch.hunk(h)?;
-            let mut lines = Vec::with_capacity(n);
-            for l in 0..n {
-                let line = patch.line_in_hunk(h, l)?;
-                let kind = match line.origin() {
-                    '+' => DiffLineKind::Added,
-                    '-' => DiffLineKind::Removed,
-                    ' ' => DiffLineKind::Context,
-                    _ => DiffLineKind::NoNewline,
-                };
-                let content = if kind == DiffLineKind::NoNewline {
-                    "\\ No newline at end of file".to_owned()
-                } else {
-                    let s = String::from_utf8_lossy(line.content());
-                    s.strip_suffix('\n').unwrap_or(&s).to_owned()
-                };
-                lines.push(DiffLine {
-                    kind,
-                    old_no: line.old_lineno(),
-                    new_no: line.new_lineno(),
-                    content,
-                });
-            }
-            hunks.push(Hunk {
-                header: String::from_utf8_lossy(hunk.header()).trim_end().to_owned(),
-                lines,
-            });
-        }
+fn file_diff(patch: &Patch<'_>, budget: &mut Budget) -> Result<FileDiff> {
+    let mut file = named_only(&patch.delta());
+    (_, file.additions, file.deletions) = patch.line_stats()?;
+    file.binary = patch.delta().flags().is_binary();
+    file.uncounted = false;
+    file.collapsed = false;
+    if file.binary {
+        return Ok(file);
     }
 
-    let id = |f: git2::DiffFile<'_>| Some(f.id()).filter(|id| !id.is_zero());
-    Ok(FileDiff {
-        old_id: (status != DiffStatus::Added).then(|| id(delta.old_file())).flatten(),
-        new_id: (status != DiffStatus::Deleted).then(|| id(delta.new_file())).flatten(),
-        old_path,
-        new_path,
-        status,
-        additions,
-        deletions,
-        binary,
-        collapsed,
-        hunks,
-    })
+    let (mut lines, mut text) = (0, 0);
+    for h in 0..patch.num_hunks() {
+        let n = patch.num_lines_in_hunk(h).unwrap_or(0);
+        lines += n;
+        // Not worth counting any further.
+        if lines > budget.lines {
+            break;
+        }
+        for l in 0..n {
+            text += patch.line_in_hunk(h, l)?.content().len().min(MAX_LINE_BYTES);
+        }
+    }
+    if lines > budget.lines || text > budget.text {
+        file.collapsed = true;
+        return Ok(file);
+    }
+    budget.lines -= lines;
+    budget.text -= text;
+
+    for h in 0..patch.num_hunks() {
+        let (hunk, n) = patch.hunk(h)?;
+        let mut lines = Vec::with_capacity(n);
+        for l in 0..n {
+            let line = patch.line_in_hunk(h, l)?;
+            let kind = match line.origin() {
+                '+' => DiffLineKind::Added,
+                '-' => DiffLineKind::Removed,
+                ' ' => DiffLineKind::Context,
+                _ => DiffLineKind::NoNewline,
+            };
+            let (content, cut) = if kind == DiffLineKind::NoNewline {
+                ("\\ No newline at end of file".to_owned(), false)
+            } else {
+                line_text(line.content())
+            };
+            lines.push(DiffLine {
+                kind,
+                old_no: line.old_lineno(),
+                new_no: line.new_lineno(),
+                content,
+                cut,
+            });
+        }
+        file.hunks.push(Hunk {
+            header: line_text(hunk.header()).0.trim_end().to_owned(),
+            lines,
+        });
+    }
+    Ok(file)
+}
+
+/// A line as it's shown: without its end, and cut off if it's very long.
+/// Also returns whether it is.
+fn line_text(line: &[u8]) -> (String, bool) {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    if line.len() <= MAX_LINE_BYTES {
+        return (String::from_utf8_lossy(line).into_owned(), false);
+    }
+    // Not in the middle of a character.
+    let end = (MAX_LINE_BYTES - 3..=MAX_LINE_BYTES).rev().find(|&at| line[at] & 0xc0 != 0x80).unwrap_or(MAX_LINE_BYTES);
+    (format!("{} … ({} more bytes)", String::from_utf8_lossy(&line[..end]), line.len() - end), true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::read::tests::Scratch;
+
+    impl GitRepo {
+        /// The diff of `commit` with its first parent.
+        fn diff_commit(&self, commit: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
+            let parent = self.repo.find_commit(commit)?.parent_ids().next();
+            self.diff_range(parent, commit, max_files, max_lines)
+        }
+    }
 
     #[test]
     fn diff_of_commit() {
@@ -287,9 +362,11 @@ mod tests {
 
         assert!(renamed.old_id.is_some() && renamed.new_id.is_some());
 
-        let one = repo.diff_file(Some(root), c, "new.txt", 1000).unwrap().unwrap();
-        assert_eq!(one.status, DiffStatus::Renamed, "rename detection still applies");
-        assert!(repo.diff_file(Some(root), c, "old.txt", 1000).unwrap().is_none());
+        for new in [true, false] {
+            assert_eq!(d.files[d.position("new.txt", new).unwrap()].status, DiffStatus::Renamed);
+            assert!(d.position("old.txt", new).is_none());
+        }
+        assert!(d.position("bin.dat", true).is_some() && d.position("bin.dat", false).is_none());
 
         let d = repo.diff_commit(c, 1, 1000).unwrap();
         assert!(d.truncated);
@@ -306,5 +383,80 @@ mod tests {
         assert_eq!(d.files.len(), 3, "the others are still shown");
         let d = repo.diff_commit(c, 100, 2).unwrap();
         assert!(d.files.iter().find(|f| f.path() == "a.txt").unwrap().collapsed);
+    }
+
+    #[test]
+    fn long_lines() {
+        let s = Scratch::new();
+        s.write("a", "x");
+        let root = s.commit("root");
+        s.write("short.js", &format!("{}\nend\n", "é".repeat(MAX_LINE_BYTES)));
+        // Together more than is shown, or even compared.
+        let long = "z".repeat(MAX_DIFF_FILE_BYTES - 1);
+        for i in 0..40 {
+            s.write(&format!("long/{i:02}"), &format!("{i:02}{long}")[..MAX_DIFF_FILE_BYTES - 1]);
+        }
+        for i in 0..3 {
+            s.write(&format!("text/{i}"), &"a line of a hundred bytes or so, with some words in it, to make it that long, as they often are.\n".repeat(20_000));
+        }
+        let c = s.commit("much");
+        let repo = s.open();
+        let d = repo.diff_range(Some(root), c, 300, 1_000_000).unwrap();
+        assert_eq!(d.files.len(), 44);
+        let text: usize = d.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.content.len()).sum();
+        assert!(text <= MAX_TEXT_BYTES + 44 * 100, "{text}");
+        let long: Vec<_> = d.files.iter().filter(|f| f.path().starts_with("long/")).collect();
+        assert!(long[0].hunks[0].lines[0].content.ends_with(" more bytes)") && long[0].additions == 1);
+        assert_eq!(long.iter().filter(|f| f.uncounted).count(), 40 - 16, "16 × 4 MiB are compared");
+        let short = d.files.iter().find(|f| f.path() == "short.js").unwrap();
+        assert!(short.uncounted, "nothing is, after those");
+
+        s.write("other.js", &format!("{}\nend\n", "é".repeat(MAX_LINE_BYTES)));
+        let d = repo.diff_commit(s.commit("one more"), 300, 100).unwrap();
+        let lines = &d.files[0].hunks[0].lines;
+        let line = &lines[0].content;
+        assert_eq!(line.strip_suffix(&format!(" … ({MAX_LINE_BYTES} more bytes)")).map(|l| l.chars().all(|c| c == 'é')), Some(true), "{}", &line[line.len() - 40..]);
+        assert_eq!(lines[1].content, "end");
+        assert!(lines[0].cut && !lines[1].cut);
+        assert_eq!(line_text("ab\n".as_bytes()), ("ab".into(), false));
+        assert_eq!(line_text(&vec![b'a'; MAX_LINE_BYTES]).0.len(), MAX_LINE_BYTES);
+        let odd = format!("{}é!", "a".repeat(MAX_LINE_BYTES - 1));
+        assert_eq!(line_text(odd.as_bytes()), (format!("{} … (3 more bytes)", "a".repeat(MAX_LINE_BYTES - 1)), true));
+    }
+
+    #[test]
+    fn kinds_of_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let s = Scratch::new();
+        let path = |name: &str| s.dir.path().join(name);
+        let submodule = |commit: &str| {
+            s.git(&["add", "-A"]);
+            s.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{commit},vendor/lib")]);
+            s.git(&["commit", "-q", "-m", "x"]);
+            Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap()
+        };
+        s.write("run.sh", "echo hi\n");
+        s.write("file", "text\n");
+        let old = submodule(&"1".repeat(40));
+        std::fs::set_permissions(path("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(path("file")).unwrap();
+        symlink("/etc/passwd", path("file")).unwrap();
+        let new = submodule(&"2".repeat(40));
+        let repo = s.open();
+        let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
+        let of = |name: &str| d.files.iter().filter(|f| f.path() == name).collect::<Vec<_>>();
+        let lib = of("vendor/lib")[0];
+        assert!(lib.is_submodule() && lib.status == DiffStatus::Modified);
+        let lines: Vec<&str> = lib.hunks[0].lines.iter().map(|l| l.content.as_str()).collect();
+        assert_eq!(lines, [format!("Subproject commit {}", "1".repeat(40)), format!("Subproject commit {}", "2".repeat(40))]);
+        let run = of("run.sh")[0];
+        assert_eq!((run.old_kind, run.new_kind), (Some(EntryKind::File), Some(EntryKind::Executable)));
+        assert!(run.hunks.is_empty() && run.old_id == run.new_id);
+        // One deleted and one added, with the same name.
+        assert_eq!(of("file").len(), 2);
+        let link = &d.files[d.position("file", true).unwrap()];
+        assert_eq!((link.status, link.new_kind), (DiffStatus::Added, Some(EntryKind::Symlink)));
+        let file = &d.files[d.position("file", false).unwrap()];
+        assert_eq!((file.status, file.old_kind, file.side(true)), (DiffStatus::Deleted, Some(EntryKind::File), None));
     }
 }

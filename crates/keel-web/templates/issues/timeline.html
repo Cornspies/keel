@@ -22,9 +22,16 @@
   {% else if item.kind == "approved" || item.kind == "changes_requested" %}
   <div class="event event-{{ item.kind }}" id="comment-{{ item.id }}">
     <span class="state-dot state-{{ item.kind }}" aria-hidden="true"></span>
-    <a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+    <a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}
   </div>
   {% if !item.body_html.is_empty() %}<div class="box comment review-comment"><article class="markdown comment-body">{{ item.body_html|safe }}</article>{% let r = item.reactions %}{% include "issues/reactions.html" %}</div>{% endif %}
+  {% else if item.kind == "pushed" || item.kind == "force_pushed" %}
+  <div class="event" id="event-{{ item.id }}">
+    <span class="state-dot state-label" aria-hidden="true"></span>
+    {% if item.by_nobody %}{% if item.kind == "pushed" %}New commits were pushed{% else %}The branch was replaced with a force push{% endif %}
+    {% else %}<a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "pushed" %}pushed new commits{% else %}replaced the branch with a force push{% endif %}{% endif %}{% if let Some((short, url)) = item.commit %}, now at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %}
+    <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+  </div>
   {% else if item.kind == "labeled" || item.kind == "unlabeled" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-label" aria-hidden="true"></span>
@@ -73,7 +80,8 @@
   {% else if item.kind == "auto_merge_enabled" || item.kind == "auto_merge_disabled" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-review" aria-hidden="true"></span>
-    <a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "auto_merge_enabled" %}enabled{% else %}disabled{% endif %} auto-merge
+    {% if item.by_nobody && item.kind == "auto_merge_disabled" %}Auto-merge was disabled
+    {% else %}<a class="author-link" href="{{ item.author_url }}">{{ item.author }}</a> {% if item.kind == "auto_merge_enabled" %}enabled{% else %}disabled{% endif %} auto-merge{% endif %}
     <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   {% else %}

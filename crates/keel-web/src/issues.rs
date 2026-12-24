@@ -1,7 +1,7 @@
 //! Issue pages. The list, the timeline and the comment handlers are shared
 //! with pull requests, which are issues with extra data.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use askama::Template;
 use axum::Form;
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::error::{AppResult, html};
 use crate::labels::LabelView;
 use crate::milestones::milestone_url;
-use crate::pulls::{ThreadView, inline_threads};
+use crate::pulls::{Shown, ThreadView, inline_threads};
 use crate::render::{LinkBase, datetime, markdown_with_refs, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer};
@@ -179,6 +179,12 @@ pub(crate) struct TimelineItem {
     /// For board events: the column, and the one it moved from.
     pub column: String,
     pub from_column: String,
+    /// For reviews and new commits: the short id of the commit, and its page.
+    pub commit: Option<(String, String)>,
+    /// For reviews: there are newer commits since.
+    pub outdated: bool,
+    /// For events: who it was isn't known, or it was keel itself.
+    pub by_nobody: bool,
     pub reactions: ReactionsView,
 }
 
@@ -187,6 +193,8 @@ pub(crate) struct ReviewerView {
     pub name: String,
     /// `requested`, `approved` or `changes_requested`.
     pub state: &'static str,
+    /// There are newer commits since.
+    pub outdated: bool,
 }
 
 /// Everything the conversation partial (`issues/conversation.html`) needs.
@@ -213,6 +221,9 @@ pub(crate) struct Conversation {
     pub archived: bool,
     /// Author or a writer.
     pub can_close: bool,
+    /// The same, but not the author if somebody else closed their pull
+    /// request.
+    pub can_reopen: bool,
     pub can_edit: bool,
     pub is_pull: bool,
     pub base_url: String,
@@ -225,7 +236,7 @@ pub(crate) struct Conversation {
     /// Whether the viewer gets notified, and why (signed in only).
     pub subscription: Option<keel_core::Subscription>,
     /// Pull requests: each reviewer's latest verdict.
-    pub reviews: Vec<(String, &'static str)>,
+    pub reviews: Vec<ReviewerView>,
     /// Pull requests: requested reviewers and those who reviewed.
     pub reviewers: Vec<ReviewerView>,
     /// May ask people to review (writers and the author).
@@ -271,16 +282,15 @@ impl Renderer {
     }
 }
 
-/// Builds the conversation of an issue or pull request for `viewer`.
-/// `placed` holds the inline threads that still attach to the current
-/// diff; the others are shown as outdated.
+/// Builds the conversation of an issue or pull request for `viewer`. For a
+/// pull request, `shown` says which comments and reviews are outdated.
 pub(crate) async fn conversation(
     state: &AppState,
     repo: &Repo,
     access: Access,
     issue: &Issue,
     viewer: Option<&User>,
-    placed: Option<&HashSet<i64>>,
+    shown: Option<&Shown>,
 ) -> AppResult<Conversation> {
     let base_url = format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number);
     let subscription = match viewer {
@@ -336,6 +346,9 @@ pub(crate) async fn conversation(
         target_url: String::new(),
         column: String::new(),
         from_column: String::new(),
+        commit: None,
+        outdated: false,
+        by_nobody: false,
         reactions: reactions.view(None),
     }];
     // The organization's boards are for its members.
@@ -345,11 +358,16 @@ pub(crate) async fn conversation(
         None => Access::None,
     };
     let comments = state.core.comments(issue.id).await?;
-    let can_apply = crate::pulls::viewer_can_apply(state, repo, issue, viewer).await?;
+    // Whether there are newer commits than one that was reviewed.
+    let outdated = |commit: Option<&String>| {
+        let newest = shown.and_then(|s| s.head.as_ref());
+        newest.is_some() && commit.is_some() && commit != newest
+    };
+    let can_apply = crate::pulls::can_apply_suggestions(state, repo, issue, viewer).await?;
     let mut threads: HashMap<i64, ThreadView> = inline_threads(repo, issue, &comments, viewer, access, can_apply, &render, &reactions)
         .into_iter()
         .map(|mut t| {
-            t.outdated = placed.is_some_and(|p| !p.contains(&t.id));
+            t.outdated = shown.is_some_and(|s| !s.placed.contains_key(&t.id));
             (t.id, t)
         })
         .collect();
@@ -374,8 +392,16 @@ pub(crate) async fn conversation(
                 None => format!("/{}/{}/projects/{number}", repo.owner, repo.name),
             }
         });
+        let review = matches!(c.kind.as_str(), "approved" | "changes_requested");
         timeline.push(TimelineItem {
             id: c.id,
+            commit: c
+                .commit_id
+                .as_ref()
+                .filter(|_| review || matches!(c.kind.as_str(), "pushed" | "force_pushed"))
+                .map(|id| (id.chars().take(10).collect(), format!("/{}/{}/commit/{id}", repo.owner, repo.name))),
+            outdated: review && outdated(c.commit_id.as_ref()),
+            by_nobody: c.author.is_none() && c.original_author.is_none(),
             author: who.name,
             author_url: who.url,
             avatar_url: who.avatar,
@@ -428,25 +454,22 @@ pub(crate) async fn conversation(
     } else {
         (Vec::new(), Vec::new())
     };
-    let reviews: Vec<(String, &'static str)> = if issue.is_pull {
-        state
-            .core
-            .review_states(issue.id)
-            .await?
-            .into_iter()
-            .map(|(user, v)| (user, v.as_str()))
-            .collect()
-    } else {
-        Vec::new()
+    let states = if issue.is_pull { state.core.review_states(issue.id).await? } else { Vec::new() };
+    let review = |s: &keel_core::ReviewState| ReviewerView {
+        name: s.by.clone(),
+        state: s.verdict.as_str(),
+        outdated: outdated(s.commit.as_ref()),
     };
     let requested = if issue.is_pull { state.core.review_requests(issue.id).await? } else { Vec::new() };
-    let mut reviewers: Vec<ReviewerView> =
-        requested.iter().map(|(_, name)| ReviewerView { name: name.clone(), state: "requested" }).collect();
-    for (name, verdict) in &reviews {
-        if !reviewers.iter().any(|r| r.name == *name) {
-            reviewers.push(ReviewerView { name: name.clone(), state: verdict });
-        }
-    }
+    let mut reviewers: Vec<ReviewerView> = requested
+        .iter()
+        .map(|(_, name)| ReviewerView { name: name.clone(), state: "requested", outdated: false })
+        .collect();
+    reviewers.extend(states.iter().filter(|s| !requested.iter().any(|(_, name)| *name == s.by)).map(review));
+    let can_reopen = match viewer {
+        Some(v) if !issue.is_open() && !repo.is_archived() => state.core.may_reopen(issue, v, writer).await?,
+        _ => false,
+    };
     let can_request_review = issue.is_pull && issue.is_open() && (writer || is_author);
     let reviewer_choices = if can_request_review {
         state
@@ -527,6 +550,7 @@ pub(crate) async fn conversation(
         project_choices,
         archived: repo.is_archived(),
         can_close: is_author || writer,
+        can_reopen,
         can_edit: is_author || writer,
         is_pull: issue.is_pull,
         base_url,
@@ -536,7 +560,7 @@ pub(crate) async fn conversation(
         label_choices,
         assignee_choices,
         subscription,
-        reviews,
+        reviews: states.iter().map(review).collect(),
         reviewers,
         can_request_review,
         reviewer_choices,
@@ -578,7 +602,8 @@ pub(crate) async fn conversation_head(
         projects: Vec::new(),
         project_choices: Vec::new(),
         archived: repo.is_archived(),
-        can_close: is_author || writer,
+        can_close: false,
+        can_reopen: false,
         can_edit: is_author || writer,
         is_pull: issue.is_pull,
         base_url: format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number),
@@ -1058,8 +1083,11 @@ pub async fn comment(
         "reopen" => Some(true),
         _ => None,
     };
-    if state_change.is_some() && !can_close {
-        return Err(AppError::Forbidden);
+    match state_change {
+        Some(false) if !can_close => return Err(AppError::Forbidden),
+        // Before the comment that comes with it is added.
+        Some(true) if !state.core.may_reopen(&issue, &user, access >= Access::Write).await? => return Err(AppError::Forbidden),
+        _ => {}
     }
     let anchor = if has_body {
         match state.core.add_comment(&issue, &user, &f.body).await {

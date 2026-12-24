@@ -690,6 +690,7 @@ pub async fn in_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{Scratch, scratch_state};
 
     fn find_all(line: &str, needle: &str) -> Vec<(usize, usize)> {
         Text::new(needle).find(line)
@@ -757,19 +758,10 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
     }
 
-    /// A directory deleted when dropped.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn scans_stop_when_cancelled() {
-        let dir = Scratch(std::env::temp_dir().join(format!("keel-search-test-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
+        let dir = Scratch::new("search-test");
         keel_git::create_bare(&dir.0, "main").unwrap();
         let g = GitRepo::open(&dir.0).unwrap();
         let who = keel_git::Identity::new("Ada", "ada@example.com");
@@ -791,17 +783,6 @@ mod tests {
         assert_eq!(run(&flag), (true, 0, 0), "nothing more is read");
     }
 
-    /// A server's state in a scratch directory, with ada's public
-    /// repository holding `files` on main.
-    async fn scratch_state(dir: &Scratch, files: &[(&str, &str)]) -> (AppState, Repo) {
-        let core = keel_core::Core::open(keel_core::Config { data_dir: dir.0.clone(), ..Default::default() }).await.unwrap();
-        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
-        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
-        let changes: Vec<_> = files.iter().map(|(path, text)| (*path, Some(text.as_bytes()))).collect();
-        let who = keel_git::Identity::new("Ada", "ada@example.com");
-        GitRepo::open(&core.repo_path(&repo)).unwrap().commit_files("main", None, &changes, "files", &who).unwrap();
-        (AppState::build(core), repo)
-    }
 
     /// Polls `f` once, without waiting for it.
     async fn poll_once<F: Future>(f: &mut std::pin::Pin<Box<F>>) -> std::task::Poll<F::Output> {
@@ -865,9 +846,7 @@ mod tests {
         // over would read many files at once.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
         runtime.block_on(async {
-            let dir = Scratch(std::env::temp_dir().join(format!("keel-search-slots-{}", std::process::id())));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            let (state, repo) = scratch_state(&dir, &[("a.txt", "needle\n")]).await;
+            let (state, repo, _dir) = scratch_state("search-slots", &[("a.txt", "needle\n")]).await;
             let m = Matcher::parse("needle", false).unwrap();
             // In the repository, reading every file (it isn't indexed yet).
             let rev = search_rev(&state, &m, &repo, "main".into());
@@ -881,9 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn searches_without_candidates_wait_for_no_slot() {
-        let dir = Scratch(std::env::temp_dir().join(format!("keel-search-none-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        let (state, repo) = scratch_state(&dir, &[("a.txt", "needle\n")]).await;
+        let (state, repo, _dir) = scratch_state("search-none", &[("a.txt", "needle\n")]).await;
         index_repo(&state, state.search.as_ref().unwrap(), repo.id, true).await.unwrap();
         let m = Matcher::parse("haystack", false).unwrap();
         // Every slot taken by long scans: a search the index says has nothing

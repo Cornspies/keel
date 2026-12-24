@@ -276,10 +276,11 @@ pub async fn system(State(state): State<AppState>, SignedIn(user): SignedIn) -> 
     let caches = vec![
         cache("Highlighted files", state.highlighted.entry_count(), Some((state.highlighted.weighted_size(), 128 << 20))),
         cache("Rendered Markdown", state.markdown.entry_count(), Some((state.markdown.weighted_size(), 32 << 20))),
-        cache("Blame", state.blames.entry_count(), Some((state.blames.weighted_size(), 64 << 20))),
+        cache("Diffs", state.comparisons.diffs.count(), Some(state.comparisons.diffs.size())),
+        cache("Merge checks", state.comparisons.merges.count(), Some(state.comparisons.merges.size())),
+        cache("Blame", state.blames.count(), Some(state.blames.size())),
         cache("Last commits", state.last_commits.entry_count(), None),
         cache("Languages", state.languages.entry_count(), None),
-        cache("Merge checks", state.mergeability.entry_count(), None),
     ];
 
     html(SystemPage {

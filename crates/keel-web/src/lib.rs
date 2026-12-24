@@ -8,6 +8,7 @@ mod assets;
 mod calendar;
 mod deploy_keys;
 mod blame;
+mod changes;
 mod edit;
 mod error;
 mod explore;
@@ -19,6 +20,7 @@ mod import;
 mod insights;
 mod issue_search;
 mod issues;
+mod kept;
 mod labels;
 mod lastcommit;
 mod lfs;
@@ -51,7 +53,7 @@ mod wiki;
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -62,6 +64,7 @@ use axum::routing::{get, post};
 use keel_core::{Core, User};
 use keel_git::{CommitSummary, Oid};
 use moka::sync::Cache;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{And, Predicate, SizeAbove};
@@ -129,12 +132,10 @@ pub struct Inner {
     languages: Cache<Oid, Arc<Vec<repo_side::Language>>>,
     /// The newest commit that changed a path, per (commit, path).
     latest_commits: Cache<(Oid, String), Arc<CommitSummary>>,
-    /// The commits and diff of a pull request or comparison, per (base, head).
-    pull_diffs: Cache<(Oid, Oid), Arc<(Vec<CommitSummary>, keel_git::CommitDiff)>>,
+    /// What pull requests, comparisons and commits change.
+    comparisons: changes::Comparisons,
     /// Blame per (commit, path).
-    blames: Cache<(Oid, String), Arc<keel_git::Blame>>,
-    /// Limits how many blames run at once.
-    blame_slots: tokio::sync::Semaphore,
+    blames: kept::Kept<(Oid, String), Arc<keel_git::Blame>>,
     /// Limits how many searches read files at once (see `search`).
     scan_slots: Arc<tokio::sync::Semaphore>,
     /// The single sign-on provider, if configured.
@@ -142,8 +143,7 @@ pub struct Inner {
     /// Fetches images for [`images`], a few at a time.
     image_client: reqwest::Client,
     image_slots: Arc<tokio::sync::Semaphore>,
-    /// Merge result per (base, head); `None` if head is already merged.
-    mergeability: Cache<(Oid, Oid), Option<keel_git::Mergeability>>,
+
     /// Unread notifications per user id, looked up with the session on each
     /// request so that page headers can show it.
     unread: Cache<i64, i64>,
@@ -224,25 +224,10 @@ impl AppState {
                     (k.1.len() + v.summary.len() + v.author.name.len() + v.author.email.len() + 128).min(u32::MAX as usize) as u32
                 })
                 .build(),
-            pull_diffs: Cache::builder()
-                .max_capacity(mib(64))
-                .weigher(|_, v: &Arc<(Vec<CommitSummary>, keel_git::CommitDiff)>| {
-                    let commits: usize = v.0.iter().map(|c| c.summary.len() + 200).sum();
-                    let lines: usize =
-                        v.1.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.content.len() + 64).sum();
-                    (commits + lines + v.1.files.len() * 256).min(u32::MAX as usize) as u32
-                })
-                .build(),
-            blames: Cache::builder()
-                .max_capacity(mib(64))
-                .weigher(|_, v: &Arc<keel_git::Blame>| {
-                    let commits: usize = v.commits.values().map(|c| c.summary.len() + c.author.len() + c.email.len() + 64).sum();
-                    (v.hunks.iter().map(|h| h.orig_path.len() + 96).sum::<usize>() + commits).min(u32::MAX as usize) as u32
-                })
-                .build(),
-            blame_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
+            comparisons: changes::Comparisons::new(),
+            blames: blame::kept(),
             scan_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
-            mergeability: Cache::new(10_000),
+
             unread: Cache::new(100_000),
             started: std::time::Instant::now(),
             storage: tokio::sync::Mutex::new(None),
@@ -308,6 +293,7 @@ impl Page {
 }
 
 pub fn router(state: AppState) -> Router {
+    let finish = middleware::from_fn_with_state(Arc::new(Semaphore::new(MAX_ABANDONED)), finish_changes);
     let web = Router::new()
         .route("/", get(pages::home))
         .route("/login", get(pages::login_form).post(pages::login))
@@ -522,6 +508,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/collaborators/{user}/remove", post(repo::remove_collaborator))
         .fallback(|| async { AppError::NotFound })
         .layer(middleware::from_fn_with_state(state.clone(), web_guard))
+        .layer(finish.clone())
         .layer(compression());
 
     // Git traffic is already compressed and must not get browser headers.
@@ -543,6 +530,7 @@ pub fn router(state: AppState) -> Router {
     // The API authenticates with tokens only, so needs no CSRF check.
     let api = api::routes()
         .layer(middleware::from_fn_with_state(state.clone(), api_headers))
+        .layer(finish)
         .layer(compression());
 
     web.merge(git)
@@ -550,6 +538,52 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), track))
         .with_state(state)
         .layer(TraceLayer::new_for_http())
+}
+
+/// Changes that go on at once though nobody waits for them any more. With
+/// more than this somebody does it on purpose, to have the server do more
+/// than they keep connections open for.
+const MAX_ABANDONED: usize = 100;
+
+/// Goes on with requests that change something if the client goes away (a
+/// second click, a closed tab): hyper then drops them at whatever they wait
+/// for, which would leave a merge half done, say. Not for git, which leaves
+/// nothing behind when it's stopped, and mustn't go on for nobody.
+async fn finish_changes(State(abandoned): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
+    if req.method() == Method::GET || req.method() == Method::HEAD {
+        return next.run(req).await;
+    }
+    let turn = Arc::new(Mutex::new(None));
+    let (held, change) = (turn.clone(), next.run(req));
+    let task = tokio::spawn(async move {
+        let _held = held;
+        change.await
+    });
+    let mut change = Change { task, abandoned, turn };
+    match (&mut change.task).await {
+        Ok(res) => res,
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+/// Dropped when it's done, or its client went away.
+struct Change {
+    task: tokio::task::JoinHandle<Response>,
+    abandoned: Arc<Semaphore>,
+    /// Goes back when the task ends.
+    turn: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        if self.task.is_finished() {
+            return;
+        }
+        match self.abandoned.clone().try_acquire_owned() {
+            Ok(turn) => *self.turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn),
+            Err(_) => self.task.abort(),
+        }
+    }
 }
 
 /// For git, Git LFS and the other endpoints without page headers: browsers
@@ -789,8 +823,39 @@ fn same_origin(req: &Request, base_url: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A directory deleted when dropped.
+    pub(crate) struct Scratch(pub std::path::PathBuf);
+
+    impl Scratch {
+        /// Not there yet. Each test takes another `name`.
+        pub(crate) fn new(name: &str) -> Self {
+            let dir = Self(std::env::temp_dir().join(format!("keel-{name}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            dir
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A server's state in a scratch directory, with ada's public
+    /// repository holding `files` on main.
+    pub(crate) async fn scratch_state(name: &str, files: &[(&str, &str)]) -> (AppState, keel_core::Repo, Scratch) {
+        let dir = Scratch::new(name);
+        let core = Core::open(keel_core::Config { data_dir: dir.0.clone(), ..Default::default() }).await.unwrap();
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let changes: Vec<_> = files.iter().map(|(path, text)| (*path, Some(text.as_bytes()))).collect();
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap().commit_files("main", None, &changes, "files", &who).unwrap();
+        (AppState::build(core), repo, dir)
+    }
 
     #[test]
     fn only_text_is_compressed() {
@@ -799,6 +864,41 @@ mod tests {
         }
         for other in ["application/gzip", "application/zip", "application/octet-stream", "image/png", "application/pdf", ""] {
             assert!(!is_text(other), "{other}");
+        }
+    }
+
+    /// What changes something is finished if the client goes away, unless
+    /// that's done a lot, and a page isn't.
+    #[tokio::test]
+    async fn clients_that_go_away() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        let (begun, mut beginnings) = tokio::sync::mpsc::unbounded_channel();
+        let (done, mut ends) = tokio::sync::mpsc::unbounded_channel();
+        let slow = move |method: Method| async move {
+            begun.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            done.send(method).unwrap();
+        };
+        let abandoned = Arc::new(Semaphore::new(1));
+        let finish = middleware::from_fn_with_state(abandoned.clone(), finish_changes);
+        let app = Router::new().route("/", get(slow.clone()).post(slow)).layer(finish);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut requests = async |methods: &[&str]| {
+            for method in methods {
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!("{method} / HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+                beginnings.recv().await.unwrap();
+            }
+        };
+        for _ in 0..2 {
+            requests(&["GET", "POST", "POST", "GET"]).await;
+            assert_eq!(ends.recv().await, Some(Method::POST));
+            assert!(tokio::time::timeout(Duration::from_millis(400), ends.recv()).await.is_err(), "only one");
+            assert_eq!(abandoned.available_permits(), 1);
         }
     }
 

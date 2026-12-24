@@ -679,24 +679,15 @@ async fn create_repo_in(state: &AppState, user: &User, owner: &User, body: NewRe
     if !state.core.can_create_repo_in(owner, user).await? {
         return Err(error(StatusCode::FORBIDDEN, format!("You can't create repositories in {}", owner.username)));
     }
-    // In a task of its own, as on the web form: a client that goes away
-    // mustn't leave a plain repository where it asked for a mirror, or one
-    // missing from the feed.
-    let (core, actor, owner) = (state.core.clone(), user.clone(), owner.clone());
-    let r = tokio::spawn(async move {
-        let r = match body.mirror_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            Some(url) => {
-                let interval = body.mirror_interval.unwrap_or(28_800);
-                let (user, pass) = (&body.mirror_username, &body.mirror_password);
-                core.create_mirror(&owner, &body.name, &body.description, body.private, url, user, pass, interval).await?
-            }
-            None => core.create_repo(&owner, &body.name, &body.description, body.private).await?,
-        };
-        core.repo_created_event(r.id, &actor, None).await?;
-        Ok::<_, keel_core::Error>(r)
-    })
-    .await
-    .map_err(AppError::from)??;
+    let r = match body.mirror_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        Some(url) => {
+            let interval = body.mirror_interval.unwrap_or(28_800);
+            let (name, pass) = (&body.mirror_username, &body.mirror_password);
+            state.core.create_mirror(owner, &body.name, &body.description, body.private, url, name, pass, interval).await?
+        }
+        None => state.core.create_repo(owner, &body.name, &body.description, body.private).await?,
+    };
+    state.core.repo_created_event(r.id, user, None).await?;
     Ok((StatusCode::CREATED, Json(repo_value(state, &r).await?)).into_response())
 }
 
@@ -732,16 +723,9 @@ async fn generate(
     if !template.is_template {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("{owner}/{name} is not a template repository")));
     }
-    // As in create_repo_in.
-    let (core, actor) = (state.core.clone(), user.clone());
-    let r = tokio::spawn(async move {
-        let (all, private) = (body.include_all_branches, body.private);
-        let r = core.generate_repo(&template, &actor, &target, &body.name, &body.description, private, all).await?;
-        core.repo_created_event(r.id, &actor, None).await?;
-        Ok::<_, keel_core::Error>(r)
-    })
-    .await
-    .map_err(AppError::from)??;
+    let (all, private) = (body.include_all_branches, body.private);
+    let r = state.core.generate_repo(&template, user, &target, &body.name, &body.description, private, all).await?;
+    state.core.repo_created_event(r.id, user, None).await?;
     Ok((StatusCode::CREATED, Json(repo_value(&state, &r).await?)).into_response())
 }
 
@@ -2005,8 +1989,12 @@ async fn pull(
     if i.is_open()
         && let Some(p) = state.core.pull(i.id).await?
     {
-        let head = state.core.pull_tips(&i, &p).await?.1.map(|h| h.to_string());
+        let head = state.core.pull_tips(&i, &p).await?.head.map(|h| h.to_string());
         let check = state.core.merge_check(&r, &i, &p, head.as_deref()).await?;
+        // What `sha` and `commit_id` of a merge or review are compared with.
+        if let Some(head) = &head {
+            v["head"]["sha"] = json!(head);
+        }
         v["approvals"] = json!(check.approvals);
         v["required_approvals"] = json!(check.required());
         v["merge_blocked_by"] = json!(check.blocked());

@@ -312,11 +312,13 @@ echo "fast" >"$W/fast.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Add 
 echo "faster" >>"$W/fast.txt" && git -C "$W" commit -qam "Make it faster"
 git -C "$W" push -q "$ADA_HTTP" feature/fast
 check "compare shows commits" contains "$(curl -s "$B/ada/engine/compare/main...feature/fast")" "Make it faster"
-check "bob opens a pull request" is "$(post "$T/bob" /ada/engine/pulls base=main head=feature/fast title="Fast path" body="Speeds things up")" 303
+check "readers can't open one for somebody else's branch" contains "$(curl -s -b "$T/bob" -H "$O" -d "base=main&head=feature/fast&title=x" "$B/ada/engine/pulls")" "Only people who can push to ada/engine can open"
+check "and are told so before" contains "$(curl -s -b "$T/bob" "$B/ada/engine/compare/main...feature/fast")" "push them to a fork"
+check "ada opens a pull request" is "$(post "$T/ada" /ada/engine/pulls base=main head=feature/fast title="Fast path" body="Speeds things up")" 303
 PR=$(curl -s "$B/ada/engine/pulls" | grep -o 'href="/ada/engine/pull/[0-9]*"' | head -1 | grep -o '[0-9]*')
 check "pull request page" contains "$(curl -s "$B/ada/engine/pull/$PR")" "wants to merge 2 commits"
 check "files tab" contains "$(curl -s "$B/ada/engine/pull/$PR/files")" "fast.txt"
-check "duplicate pull request is refused" contains "$(curl -s -b "$T/bob" -H "$O" -d "base=main&head=feature/fast&title=x" "$B/ada/engine/pulls")" "already open"
+check "duplicate pull request is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "base=main&head=feature/fast&title=x" "$B/ada/engine/pulls")" "already open"
 check "issue URL redirects to pull" is "$(status "$B/ada/engine/issues/$PR")" 303
 check "pull ref is fetchable" git -C "$T/c1" fetch -q origin "refs/pull/$PR/head"
 check "pushing to pull refs is refused" bash -c "! git -C '$W' push -q '$ADA_HTTP' HEAD:refs/pull/$PR/head"
@@ -340,6 +342,10 @@ check "open conflicting pull request" is "$(post "$T/ada" /ada/engine/pulls base
 PR2=$((PR + 1))
 check "conflicts are reported" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PR2")" "README.md"
 check "conflicting merge is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d style=merge "$B/ada/engine/pull/$PR2/merge")" "Merging failed"
+git -C "$W" push -q "$ADA_HTTP" "$(git -C "$W" commit-tree -m "Another start" "HEAD^{tree}"):refs/heads/apart"
+check "branches with nothing in common compare" contains "$(curl -s -b "$T/ada" "$B/ada/engine/compare/main...apart")" "Another start"
+check "but can't be merged" contains "$(curl -s -b "$T/ada" -H "$O" -d "base=main&head=apart&title=x" "$B/ada/engine/pulls")" "have no commit in common"
+git -C "$W" push -q "$ADA_HTTP" :apart
 
 git -C "$W" checkout -q -b manual && echo "manual" >"$W/manual.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Manual"
 git -C "$W" push -q "$ADA_HTTP" manual
@@ -397,6 +403,12 @@ check "pull request names the fork's branch" contains "$(curl -s "$B/ada/engine/
 echo "more" >>"$T/fork/bob.txt" && $BOB_GIT commit -qam "More from bob"
 $BOB_GIT push -q origin HEAD:topic
 check "pushing to the fork updates the pull request" eventually_contains "$B/ada/engine/pull/$FPR/commits" "More from bob"
+check "and its conversation says who did" eventually_contains "$B/ada/engine/pull/$FPR" "bob</a> pushed new commits"
+check "ada closes it" is "$(post "$T/ada" /ada/engine/issues/$FPR/comments action=close)" 303
+check "it still shows its changes" contains "$(curl -s "$B/ada/engine/pull/$FPR/files")" "from bob"
+check "bob, whom she refused, can't reopen it" is "$(post "$T/bob" /ada/engine/issues/$FPR/comments action=reopen body=Please)" 403
+check "nor is it offered" bash -c "! curl -s -b '$T/bob' '$B/ada/engine/pull/$FPR' | grep -q 'value=\"reopen\"'"
+check "ada can" is "$(post "$T/ada" /ada/engine/issues/$FPR/comments action=reopen)" 303
 check "the fork's commits are fetchable from the base" git -C "$T/c1" fetch -q origin "refs/pull/$FPR/head"
 EVE_ID=$(curl -s "$B/api/v1/users/eve" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
 post "$T/bob" /bob/secret/collaborators username=eve role=read >/dev/null
@@ -445,16 +457,27 @@ check "reply shows in the diff" contains "$(curl -s "$B/ada/engine/pull/$FPR/fil
 check "authors can't approve their own pull request" is "$(post "$T/bob" /ada/engine/pull/$FPR/review verdict=approve)" 400
 check "request changes" is "$(post "$T/ada" /ada/engine/pull/$FPR/review verdict=request_changes body="Needs a test")" 303
 check "review is in the conversation" contains "$(curl -s "$B/ada/engine/pull/$FPR")" "requested changes"
+review_is() { # <outdated|current>: what ada's review is shown as
+    local shown; shown=$(curl -s "$B/ada/engine/pull/$FPR" | grep '<strong>ada</strong> ')
+    if grep -q "newer commits since" <<<"$shown"; then [ "$1" = outdated ]; else [ -n "$shown" ] && [ "$1" = current ]; fi
+}
+check "it's about the newest commit" review_is current
 echo "changed" >"$T/fork/bob.txt" && $BOB_GIT commit -qam "Change bob.txt"
 $BOB_GIT push -q origin HEAD:topic
-check "changing the line outdates the comment" eventually_contains "$B/ada/engine/pull/$FPR" "Outdated"
+check "changing the line outdates the comment" eventually_contains "$B/ada/engine/pull/$FPR" 'class="thread outdated"'
+check "and the review" review_is outdated
 check "approve" is "$(post "$T/ada" /ada/engine/pull/$FPR/review verdict=approve)" 303
 check "approval shows in the merge box" contains "$(curl -s "$B/ada/engine/pull/$FPR")" "approved these changes"
+check "for the newest commit" review_is current
+chmod +x "$T/fork/bob.txt" && $BOB_GIT commit -qam "Change bob.txt" --amend
+$BOB_GIT push -qf origin HEAD:topic
+check "force pushes are announced as such" eventually_contains "$B/ada/engine/pull/$FPR" "bob</a> replaced the branch with a force push"
+check "files that become executable say so" contains "$(curl -s "$B/ada/engine/pull/$FPR/files")" '<span class="badge">executable</span>'
 check "merge the fork's pull request" is "$(post "$T/ada" /ada/engine/pull/$FPR/merge style=merge delete_branch=on)" 303
 check "it is merged" contains "$(curl -s "$B/ada/engine/pull/$FPR")" "merged 3 commits into"
 check "main has the fork's change" is "$(curl -s "$B/ada/engine/raw/main/bob.txt")" changed
-# ada is the site admin (the first account), so may delete the fork's branch.
-check "fork branch was deleted" is "$(git ls-remote "$BOB_FORK" refs/heads/topic 2>/dev/null | wc -l)" 0
+# ada is the site admin (the first account), but nobody gave her the fork.
+check "the fork's branch is bob's to delete" is "$(git ls-remote "$BOB_FORK" refs/heads/topic 2>/dev/null | wc -l)" 1
 
 echo "== webhooks"
 # A receiver that saves each request's event, signature and body, and

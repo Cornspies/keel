@@ -1,7 +1,6 @@
 //! Draft pull requests, and merging automatically once nothing blocks it.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use keel_git::MergeStyle;
 
@@ -9,39 +8,13 @@ use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
-/// Per-repository auto-merge mutex and coalesced trigger state, so
-/// concurrent pushes/checks on one repository serialize and coalesce into
-/// at most one trailing pass without blocking unrelated repositories.
+/// Merging the pull requests of a repository automatically.
 #[derive(Default)]
-pub(crate) struct AutoMergeCoordinator {
-    slots: Mutex<HashMap<i64, Weak<RepoAutoMerge>>>,
-}
-
-#[derive(Default)]
-struct RepoAutoMerge {
-    mutex: tokio::sync::Mutex<()>,
-    state: Mutex<TriggerState>,
-}
-
-#[derive(Default)]
-struct TriggerState {
-    running: bool,
-    dirty: bool,
-}
-
-impl AutoMergeCoordinator {
-    fn slot(&self, repo_id: i64) -> Arc<RepoAutoMerge> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slots.get(&repo_id).and_then(Weak::upgrade) {
-            return existing;
-        }
-        if slots.len() > 64 {
-            slots.retain(|_, w| w.strong_count() > 0);
-        }
-        let slot = Arc::new(RepoAutoMerge::default());
-        slots.insert(repo_id, Arc::downgrade(&slot));
-        slot
-    }
+pub(crate) struct AutoMerge {
+    /// One pass at a time.
+    pass: tokio::sync::Mutex<()>,
+    /// A pass is wanted that hasn't begun yet.
+    wanted: AtomicBool,
 }
 
 pub fn style_name(style: MergeStyle) -> &'static str {
@@ -123,7 +96,11 @@ impl Core {
         if pull.is_draft {
             return invalid("Drafts can't be merged automatically; mark it ready for review first.");
         }
-        let (Some(_), Some(head)) = self.pull_tips(issue, &pull).await? else {
+        let tips = self.pull_tips(issue, &pull).await?;
+        if let Some(behind) = &tips.behind {
+            return conflict(behind.message());
+        }
+        let (Some(_), Some(head)) = (tips.base, tips.head) else {
             return invalid("A branch is missing.");
         };
         let head_str = head.to_string();
@@ -180,30 +157,19 @@ impl Core {
     }
 
     /// Checks the auto-merge pull requests into `repo_id` again soon, in
-    /// the background (coalescing concurrent triggers into one trailing pass).
+    /// the background. However often it's asked meanwhile, that's once.
     pub(crate) fn auto_merge_soon(&self, repo_id: i64) {
-        let slot = self.auto_merge.slot(repo_id);
-        {
-            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.running {
-                state.dirty = true;
-                return;
-            }
-            state.running = true;
+        let merging = self.auto_merge.of(repo_id);
+        if merging.wanted.swap(true, Ordering::SeqCst) {
+            return;
         }
         let core = self.clone();
         tokio::spawn(async move {
-            loop {
-                if let Err(e) = core.run_auto_merge(repo_id).await {
-                    tracing::warn!(repo = repo_id, "auto-merge failed: {e}");
-                }
-                let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.dirty {
-                    state.dirty = false;
-                    continue;
-                }
-                state.running = false;
-                break;
+            let _pass = merging.pass.lock().await;
+            // From now on, what changes may come too late for this pass.
+            merging.wanted.store(false, Ordering::SeqCst);
+            if let Err(e) = core.auto_merge_pass(repo_id).await {
+                tracing::warn!(repo = repo_id, "auto-merge failed: {e}");
             }
         });
     }
@@ -213,52 +179,62 @@ impl Core {
     /// reviews or conflicts) stay as they are; auto-merge turns off if
     /// whoever turned it on can't merge any more or the head changed.
     pub async fn run_auto_merge(&self, repo_id: i64) -> Result<()> {
-        let slot = self.auto_merge.slot(repo_id);
-        let _one_at_a_time = slot.mutex.lock().await;
-        let waiting: Vec<(i64, i64, String, bool, Option<String>)> = sqlx::query_as(
-            "SELECT i.number, p.auto_merge_by, p.auto_merge_style, p.auto_merge_delete, p.auto_merge_head
-             FROM pull_requests p JOIN issues i ON i.id = p.issue_id
+        let merging = self.auto_merge.of(repo_id);
+        let _pass = merging.pass.lock().await;
+        self.auto_merge_pass(repo_id).await
+    }
+
+    async fn auto_merge_pass(&self, repo_id: i64) -> Result<()> {
+        let waiting: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT i.number, p.auto_merge_by FROM pull_requests p JOIN issues i ON i.id = p.issue_id
              WHERE i.repo_id = ?1 AND i.state = 'open' AND p.auto_merge_by IS NOT NULL AND NOT p.is_draft
              ORDER BY i.number",
         )
         .bind(repo_id)
         .fetch_all(&self.db)
         .await?;
-        if waiting.is_empty() {
+        for (number, by) in waiting {
+            // One that fails doesn't keep the others from it.
+            if let Err(e) = self.try_auto_merge(repo_id, number, by).await {
+                tracing::warn!(repo = repo_id, "merging pull request #{number} automatically failed: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges pull request `number` as the user `by`, who turned auto-merge
+    /// on, if nothing speaks against it any more.
+    async fn try_auto_merge(&self, repo_id: i64, number: i64, by: i64) -> Result<()> {
+        let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
+        let Some(issue) = self.issue(repo_id, number).await? else { return Ok(()) };
+        let user = match self.user_by_id(by).await?.filter(|u| !u.disabled) {
+            Some(user) if self.access(&repo, Some(&user)).await? >= Access::Write => user,
+            _ => return self.stop_auto_merge(&issue, None).await,
+        };
+        let Some(pull) = self.pull(issue.id).await? else { return Ok(()) };
+        let tips = self.pull_tips(&issue, &pull).await?;
+        // With newer commits than were copied, it's stopped once those are.
+        let (Some(base), Some(head), None) = (tips.base, tips.head, &tips.behind) else { return Ok(()) };
+        let head_str = head.to_string();
+        if pull.auto_merge_head.as_ref() != Some(&head_str) {
+            return self.stop_auto_merge(&issue, None).await;
+        }
+        if self.unmergeable.contains_key(&(base, head))
+            || self.merge_check(&repo, &issue, &pull, Some(&head_str)).await?.blocked().is_some()
+        {
             return Ok(());
         }
-        let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
-        for (number, by, style, delete_branch, auto_merge_head) in waiting {
-            let Some(issue) = self.issue(repo_id, number).await? else { continue };
-            let user = self.user_by_id(by).await?.filter(|u| !u.disabled);
-            let Some(user) = user else {
-                self.stop_auto_merge(&issue, None).await?;
-                continue;
-            };
-            if self.access(&repo, Some(&user)).await? < Access::Write {
-                self.stop_auto_merge(&issue, None).await?;
-                continue;
+        let style = parse_style(&pull.auto_merge_style).unwrap_or(MergeStyle::Merge);
+        match self.merge_pull(&repo, &issue, &user, style, pull.auto_merge_delete, Some(&head_str)).await {
+            Ok(_) => tracing::info!("auto-merged {}/{}#{number}", repo.owner, repo.name),
+            Err(Error::Invalid(why)) => tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name),
+            // Conflicts, or the branches moved meanwhile: a push tries
+            // again, but not every check and review until then.
+            Err(Error::Conflict(why)) => {
+                tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name);
+                self.unmergeable.insert((base, head), ());
             }
-            let Some(pull) = self.pull(issue.id).await? else { continue };
-            let (Some(_), Some(head)) = self.pull_tips(&issue, &pull).await? else { continue };
-            let head = head.to_string();
-            if auto_merge_head.as_deref() != Some(head.as_str()) {
-                self.stop_auto_merge(&issue, None).await?;
-                continue;
-            }
-            if self.merge_check(&repo, &issue, &pull, Some(&head)).await?.blocked().is_some() {
-                continue;
-            }
-            let style = parse_style(&style).unwrap_or(MergeStyle::Merge);
-            match self.merge_pull(&repo, &issue, &user, style, delete_branch, Some(&head)).await {
-                Ok(_) => tracing::info!("auto-merged {}/{}#{number}", repo.owner, repo.name),
-                // Conflicts, or the branches moved meanwhile: a later push
-                // tries again.
-                Err(Error::Invalid(why) | Error::Conflict(why)) => {
-                    tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name);
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         }
         Ok(())
     }

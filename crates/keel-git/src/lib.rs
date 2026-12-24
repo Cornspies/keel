@@ -10,6 +10,8 @@ mod blame;
 mod diff;
 mod edit;
 mod files;
+mod incoming;
+mod memory;
 mod merge;
 mod mirror;
 mod push;
@@ -27,13 +29,15 @@ pub use read::{
 };
 pub use edit::{FileChange, replace_line};
 pub use files::{FileChanges, FileRef, cat_blob_command};
-pub use merge::{Identity, MergeStyle, Mergeability, Signer};
+pub use incoming::copy_commits;
+pub use memory::{limit_memory, process_limit, total_memory};
+pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, parse_lfs_pointer, remove_leftover_fetch};
 pub use push::{Pushed, RefChange, Refs, ref_changes};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;
-pub use store::{backup, clean_up, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
+pub use store::{Repacked, backup, clean_up, create_bare, fork, pack_refs_if_due, repack_if_due, run_maintenance};
 pub use transport::{Service, git_command};
 
 pub use git2::Oid;
@@ -175,39 +179,68 @@ pub(crate) fn run_bounded(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<BoundedOutput> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    run_watched(cmd, Vec::new(), timeout, max_stdout, max_stderr, || Ok(()))
+}
+
+/// Like [`run_bounded`], with `input` as its stdin, and only for as long as
+/// `check`, which is asked about ten times a second, returns no error.
+pub(crate) fn run_watched(
+    cmd: &mut std::process::Command,
+    input: Vec<u8>,
+    timeout: std::time::Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<BoundedOutput> {
+    use std::process::Stdio;
+    cmd.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
+    limit_memory(child.id());
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let mut guard = ChildGuard::new(child);
     let deadline = std::time::Instant::now() + timeout;
+    let in_handle = stdin.map(|mut stdin| {
+        // Fails if git ends before reading it all; its status says why.
+        std::thread::spawn(move || drop(std::io::Write::write_all(&mut stdin, &input)))
+    });
     let out_handle = std::thread::spawn(move || read_capped_bytes(stdout, max_stdout));
     let err_handle = std::thread::spawn(move || read_capped_bytes(stderr, max_stderr));
     let mut backoff = std::time::Duration::from_millis(1);
     let max_sleep = std::time::Duration::from_millis(25);
-    let status = loop {
+    let mut checked = std::time::Instant::now();
+    let ended = loop {
         if let Some(status) = guard.ended()? {
-            break status;
+            break Ok(status);
         }
         if std::time::Instant::now() > deadline {
-            guard.kill();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err(Error::Other("git command timed out".into()));
+            break Err(Error::TimedOut);
+        }
+        if checked.elapsed() > std::time::Duration::from_millis(100) {
+            checked = std::time::Instant::now();
+            if let Err(e) = check() {
+                break Err(e);
+            }
         }
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(max_sleep);
     };
+    // Whatever is left of it, so that the threads end.
+    guard.kill();
+    if let Some(handle) = in_handle {
+        let _ = handle.join();
+    }
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
-    Ok(BoundedOutput { status, stdout, stderr })
+    Ok(BoundedOutput { status: ended?, stdout, stderr })
 }
 
 /// Whether `name` can be a branch name.
@@ -228,10 +261,17 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    /// git took longer than it's given.
+    #[error("git command timed out")]
+    TimedOut,
     /// Why commits can't be rebased (conflicts, merge commits); fine to
     /// show.
     #[error("{0}")]
     Rebase(String),
+    /// Why something isn't copied: it's larger than there is room for; fine
+    /// to show.
+    #[error("{0}")]
+    TooLarge(String),
     /// Why git would refuse a file keel was to commit, as it refuses it in
     /// a push (an unsafe `.gitmodules`, say); fine to show.
     #[error("{0}")]

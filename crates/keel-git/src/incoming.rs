@@ -1,0 +1,251 @@
+//! What comes into a repository from outside of a push (what a mirror
+//! fetches, commits copied from a fork) goes into a quarantine first, and
+//! moves in once everything is there and is known to be fine.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use git2::Oid;
+
+use crate::{Error, GitRepo, Result};
+
+/// A repository of its own in the one that something comes into, with that
+/// one's configuration (its fsck checks) and borrowing its objects, so
+/// that only what's new comes in. Removed when dropped. If keel stopped
+/// meanwhile, [`clean_up`](crate::clean_up) removes it.
+pub(crate) struct Incoming(pub(crate) PathBuf);
+
+impl Incoming {
+    /// Makes one called `name` in the repository at `repo`. It borrows the
+    /// objects of the repositories `others` too.
+    pub(crate) fn create(repo: &Path, name: &str, others: &[&Path]) -> Result<Self> {
+        let dir = repo.join(name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let incoming = Self(dir);
+        for sub in ["objects/info", "objects/pack", "refs"] {
+            std::fs::create_dir_all(incoming.0.join(sub))?;
+        }
+        std::fs::copy(repo.join("config"), incoming.0.join("config"))?;
+        std::fs::write(incoming.0.join("HEAD"), "ref: refs/heads/main\n")?;
+        // Relative to its own objects folder (git resolves alternates
+        // against that, not the file's): the repository's objects.
+        let mut alternates = b"../../objects\n".to_vec();
+        for other in others {
+            alternates.extend_from_slice(std::path::absolute(other.join("objects"))?.as_os_str().as_encoded_bytes());
+            alternates.push(b'\n');
+        }
+        std::fs::write(incoming.0.join("objects/info/alternates"), alternates)?;
+        Ok(incoming)
+    }
+
+    /// [`create`](Self::create) with a name that no other has.
+    pub(crate) fn unique(repo: &Path, others: &[&Path]) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::create(repo, &format!("{UNIQUE_PREFIX}{}-{number}.git", std::process::id()), others)
+    }
+
+    /// The object files that came in (paths in `objects`) and their sizes,
+    /// in the order they move: loose objects first, and pack indexes last,
+    /// as git looks for packs by their index.
+    pub(crate) fn objects(&self) -> Result<Vec<(PathBuf, u64)>> {
+        let mut found = Vec::new();
+        for dir in std::fs::read_dir(self.0.join("objects"))? {
+            let dir = dir?;
+            let name = dir.file_name().to_string_lossy().into_owned();
+            let loose = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            // Not `info`, which has the alternates.
+            if !loose && name != "pack" {
+                continue;
+            }
+            for file in std::fs::read_dir(dir.path())? {
+                let file = file?;
+                if loose || file.file_name().to_string_lossy().starts_with("pack-") {
+                    found.push((Path::new(&name).join(file.file_name()), file.metadata()?.len()));
+                }
+            }
+        }
+        found.sort_by_key(|(path, _)| (path.starts_with("pack"), path.extension().is_some_and(|e| e == "idx")));
+        Ok(found)
+    }
+
+    /// Moves `objects` (see [`objects`](Self::objects)) into the
+    /// repository at `repo`. Ones moved before an error are kept there,
+    /// unused, until repacking drops them.
+    pub(crate) fn move_objects(&self, repo: &Path, objects: &[(PathBuf, u64)]) -> Result<()> {
+        for (path, _) in objects {
+            let to = repo.join("objects").join(path);
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::rename(self.0.join("objects").join(path), to)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Bytes of the packs git is writing into the repository at `path`.
+pub(crate) fn incoming_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path.join("objects/pack")) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp_pack_"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// What those with a [unique](Incoming::unique) name are called: this, a
+/// number of their own, and `.git`.
+pub(crate) const UNIQUE_PREFIX: &str = "incoming-";
+
+/// Copies the commit `tip` of the repository at `from` (a fork, say), with
+/// all of its history and files, into the repository at `into`, except for
+/// what's on that one's branches and tags or part of its commits `known`.
+/// Changes no refs: until one points at it, what was copied is only kept
+/// for some time (see [`repack_if_due`](crate::repack_if_due)).
+///
+/// Fails, having changed nothing, if it's more than `max_bytes` or takes
+/// longer than `limit`. Returns how much space it takes.
+///
+/// git packs the objects as they are stored in `from`, where they were
+/// checked when they arrived: nothing is unpacked and checked again, as a
+/// fetch would, which takes any amount of memory for files that compress
+/// well.
+pub fn copy_commits(from: &Path, into: &Path, tip: Oid, known: &[Oid], max_bytes: Option<u64>, limit: Duration) -> Result<u64> {
+    let incoming = Incoming::unique(into, &[from])?;
+    let repo = GitRepo::open(into)?;
+    let mut have: Vec<Oid> = repo.refs_snapshot()?.into_values().chain(known.iter().copied()).collect();
+    have.sort_unstable();
+    have.dedup();
+    let mut revs = format!("{tip}\n");
+    for id in have {
+        revs.push_str(&format!("^{id}\n"));
+    }
+    let too_large = |max: u64| Error::TooLarge(format!("they take more than {} MiB", max >> 20));
+    let mut cmd = crate::command();
+    cmd.arg("--git-dir").arg(&incoming.0);
+    // Files that aren't in a pack yet are read whole, unless they are larger
+    // than this: then they are streamed.
+    cmd.args(["-c", "core.bigFileThreshold=1m"]);
+    // As they are stored: without looking for new ways to compress them.
+    cmd.args(["pack-objects", "--revs", "--quiet", "--non-empty", "--delta-base-offset", "--window=0", "--threads=1"])
+        .arg(incoming.0.join("objects/pack/pack"));
+    let out = crate::run_watched(&mut cmd, revs.into_bytes(), limit, 64 * 1024, 64 * 1024, || match max_bytes {
+        Some(max) if incoming_bytes(&incoming.0) > max => Err(too_large(max)),
+        _ => Ok(()),
+    })?;
+    if !out.status.success() {
+        return Err(Error::Other(format!("git pack-objects: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let objects = incoming.objects()?;
+    // As file systems do, which give each file whole blocks: many small
+    // copies take more than their contents.
+    let bytes = objects.iter().map(|(_, len)| len.next_multiple_of(4096)).sum::<u64>();
+    if let Some(max) = max_bytes
+        && bytes > max
+    {
+        return Err(too_large(max));
+    }
+    incoming.move_objects(into, &objects)?;
+    GitRepo::open(into)?.repo.find_commit(tip)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read::tests::Scratch;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn copying_from_a_fork() {
+        let s = Scratch::new();
+        s.write("a.txt", "base\n");
+        s.commit("base");
+        let root = tempfile::tempdir().unwrap();
+        // git reads alternates line by line, and `#` starts a comment.
+        let (base, fork) = (root.path().join("base.git"), root.path().join("#a: \"fork\".git"));
+        crate::store::fork(&s.dir.path().join(".git"), &base).unwrap();
+        crate::store::fork(&base, &fork).unwrap();
+        let push = |to: &Path, refs: &str| s.git(&["push", "-q", "-f", to.to_str().unwrap(), refs]);
+        s.git(&["checkout", "-q", "-b", "topic"]);
+        s.write("dir/b.txt", &"some text\n".repeat(1000));
+        let first = s.commit("first");
+        s.write("dir/b.txt", &"other text\n".repeat(1000));
+        let second = s.commit("second");
+        push(&fork, "topic");
+        // The base has moved on meanwhile, to what the fork doesn't know.
+        s.git(&["checkout", "-q", "main"]);
+        s.write("c.txt", "main\n");
+        s.commit("main moves");
+        push(&base, "main");
+
+        let known = |id: Oid| GitRepo::open(&base).unwrap().repo.find_commit(id).is_ok();
+        let quarantines = || std::fs::read_dir(&base).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(UNIQUE_PREFIX)).count();
+        let err = copy_commits(&fork, &base, second, &[], Some(100), MINUTE).unwrap_err();
+        assert!(matches!(&err, Error::TooLarge(_)), "{err}");
+        assert!(!known(first) && !known(second) && quarantines() == 0);
+
+        let refs = GitRepo::open(&base).unwrap().refs_snapshot().unwrap();
+        let bytes = copy_commits(&fork, &base, second, &[], Some(1 << 20), MINUTE).unwrap();
+        assert!([2, 3].map(|files| files * 4096).contains(&bytes), "{bytes}: a pack, its index, and maybe the reverse one");
+        assert!(known(first) && known(second) && quarantines() == 0);
+        assert_eq!(GitRepo::open(&base).unwrap().refs_snapshot().unwrap(), refs);
+        // It's complete: nothing is borrowed from the fork.
+        let check = crate::command().arg("--git-dir").arg(&base).args(["fsck", "--strict", "--connectivity-only", "--no-dangling", &second.to_string()]).output().unwrap();
+        assert!(check.status.success(), "{check:?}");
+
+        // What takes that space is only there for the ref.
+        let taken = || GitRepo::open(&base).unwrap().bytes_only_in("refs/pull/1/head").unwrap();
+        assert_eq!(taken(), 0, "there's no such ref");
+        GitRepo::open(&base).unwrap().update_ref("refs/pull/1/head", Some(second), None).unwrap();
+        assert!((300..bytes).contains(&taken()), "{} of {bytes}, which counts whole files", taken());
+
+        // What's known isn't copied again, and nor is what's on a branch.
+        assert_eq!(copy_commits(&fork, &base, first, &[second], None, MINUTE).unwrap(), 0);
+        s.git(&["checkout", "-q", "topic"]);
+        s.write("dir/b.txt", "short\n");
+        let third = s.commit("third");
+        push(&fork, "topic");
+        let bytes = copy_commits(&fork, &base, third, &[second], None, MINUTE).unwrap();
+        assert!((1..=3 * 4096).contains(&bytes), "{bytes}");
+        push(&base, "topic");
+        assert_eq!(copy_commits(&fork, &base, third, &[], None, MINUTE).unwrap(), 0);
+        assert_eq!(taken(), 0, "it's on a branch now");
+        assert!(copy_commits(&fork, &base, Oid::from_str(&"12".repeat(20)).unwrap(), &[], None, MINUTE).is_err());
+        assert_eq!(quarantines(), 0);
+    }
+
+    /// Files that compress to next to nothing are copied without being
+    /// unpacked.
+    #[test]
+    fn copying_takes_little_memory_and_time() {
+        let s = Scratch::new();
+        s.write("a.txt", "base\n");
+        s.commit("base");
+        let root = tempfile::tempdir().unwrap();
+        let (base, fork) = (root.path().join("base.git"), root.path().join("fork.git"));
+        crate::store::fork(&s.dir.path().join(".git"), &base).unwrap();
+        crate::store::fork(&base, &fork).unwrap();
+        for i in 0..4 {
+            let mut data = vec![0u8; 40 << 20];
+            data[0] = i;
+            std::fs::write(s.dir.path().join(format!("{i}.bin")), data).unwrap();
+        }
+        let tip = s.commit("large");
+        s.git(&["push", "-q", fork.to_str().unwrap(), "main"]);
+        let bytes = copy_commits(&fork, &base, tip, &[], Some(1 << 20), MINUTE).unwrap();
+        assert!(bytes < 500_000, "{bytes}");
+        assert!(GitRepo::open(&base).unwrap().repo.find_commit(tip).is_ok());
+    }
+}

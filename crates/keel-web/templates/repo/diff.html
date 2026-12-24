@@ -1,16 +1,19 @@
+{% if let Some(diff) = diff %}
 <p class="diff-summary">
-  Showing <strong>{{ files.len() }} changed {% if files.len() == 1 %}file{% else %}files{% endif %}</strong>
-  with <span class="additions">{{ additions }} addition{% if additions != 1 %}s{% endif %}</span> and <span class="deletions">{{ deletions }} deletion{% if deletions != 1 %}s{% endif %}</span>.
-  {% if truncated %}<span class="muted">Some files were left out because the change is very large.</span>{% endif %}
+  Showing <strong>{{ diff.files.len() }} changed {% if diff.files.len() == 1 %}file{% else %}files{% endif %}</strong>
+  with <span class="additions">{{ diff.additions }} addition{% if diff.additions != 1 %}s{% endif %}</span> and <span class="deletions">{{ diff.deletions }} deletion{% if diff.deletions != 1 %}s{% endif %}</span>.
+  {% if diff.truncated %}<span class="muted">Some files were left out because the change is very large.</span>
+  {% else if diff.uncounted %}<span class="muted">Not all files were compared because the change is very large.</span>{% endif %}
 </p>
 
-{% for f in files %}
+{% for f in diff.files %}
 <div class="box diff-file" id="{{ f.anchor }}">
   <div class="box-head file-head">
     <span class="diff-status diff-{{ f.status_class }}">{{ f.status }}</span>
     <span class="mono">{% if let Some(old) = f.old_path %}{{ old }} → {% endif %}{{ f.path }}</span>
+    {% if let Some(kind) = f.kind %}<span class="badge">{{ kind }}</span>{% endif %}
     <span class="row-end">
-    <span class="small"><span class="additions">+{{ f.additions }}</span> <span class="deletions">−{{ f.deletions }}</span></span>
+    {% if !f.uncounted %}<span class="small"><span class="additions">+{{ f.additions }}</span> <span class="deletions">−{{ f.deletions }}</span></span>{% endif %}
     {% if let Some(u) = f.view_url %}<a class="btn btn-small" href="{{ u }}">View file</a>{% endif %}
     </span>
   </div>
@@ -22,16 +25,16 @@
   <p class="blob-note">No content changes.</p>
   {% else %}
   <div class="code-scroll">
-    <table class="code diff{% if inline.is_some() %} reviewable{% endif %}">
+    <table class="code diff{% if diff.inline.is_some() %} reviewable{% endif %}">
       <tbody>
       {% for h in f.hunks %}
         <tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="lc">{{ h.header }}</td></tr>
         {% for l in h.lines %}
-        <tr class="{{ l.class }}"{% if !l.anchor.is_empty() %} id="{{ l.anchor }}"{% endif %}><td class="ln">{{ l.old }}</td><td class="ln">{{ l.new }}</td><td class="lc">{% if let Some(ic) = inline %}{% if ic.can_comment && !l.side.is_empty() %}<a class="add-comment" href="?comment={{ l.anchor }}#{{ l.anchor }}" data-path="{{ f.path }}" data-side="{{ l.side }}" data-line="{{ l.line }}" title="Comment on this line" aria-label="Comment on line {{ l.line }}">+</a>{% endif %}{% endif %}{{ l.content }}</td></tr>
+        <tr class="{{ l.class }}"{% if !l.anchor.is_empty() %} id="{{ l.anchor }}"{% endif %}><td class="ln">{% if let Some(n) = l.old %}{{ n }}{% endif %}</td><td class="ln">{% if let Some(n) = l.new %}{{ n }}{% endif %}</td><td class="lc">{% if let Some(ic) = diff.inline %}{% if ic.can_comment && !l.side.is_empty() %}<a class="add-comment" href="?comment={{ l.anchor }}#{{ l.anchor }}" data-path="{{ f.path }}" data-side="{{ l.side }}" data-line="{{ l.line }}"{% if l.cut %} data-cut{% endif %} title="Comment on this line" aria-label="Comment on line {{ l.line }}">+</a>{% endif %}{% endif %}{{ l.content }}</td></tr>
         {% for t in l.threads %}
         <tr class="thread-row"><td colspan="3">{% include "pulls/thread.html" %}</td></tr>
         {% endfor %}
-        {% if let Some(ic) = inline %}{% if ic.can_comment && !l.anchor.is_empty() && ic.form_at == l.anchor %}
+        {% if let Some(ic) = diff.inline %}{% if ic.can_comment && !l.anchor.is_empty() && ic.form_at == l.anchor %}
         <tr class="thread-row"><td colspan="3">{% include "pulls/inline_form.html" %}</td></tr>
         {% endif %}{% endif %}
         {% endfor %}
@@ -42,3 +45,6 @@
   {% endif %}
 </div>
 {% endfor %}
+{% else %}
+<p class="empty">The changes can’t be shown. They may be too much to compare.</p>
+{% endif %}

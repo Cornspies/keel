@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use keel_git::Repacked;
+
 use crate::labels::insert_default_labels;
 use crate::{Core, Error, Result, User, invalid, now, validate_repo_name};
 
@@ -504,10 +506,17 @@ impl Core {
             if let Err(e) = core.measure_repo(repo_id).await {
                 tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
             }
-            if !changes.is_empty() {
+            let branches: Vec<String> =
+                changes.iter().filter_map(|c| c.name.strip_prefix("refs/heads/")).map(str::to_owned).collect();
+            let known = !changes.is_empty();
+            if known {
                 core.record(crate::Activity::Push { repo_id, pusher, changes }).await;
             }
-            if let Err(e) = core.sync_pulls(repo_id, pusher).await {
+            let synced = match known {
+                true => core.sync_branches(repo_id, pusher, branches).await,
+                false => core.sync_pulls(repo_id, pusher).await,
+            };
+            if let Err(e) = synced {
                 tracing::warn!(repo = repo_id, "updating pull requests failed: {e}");
             }
             core.emit(crate::RepoEvent::Pushed { repo_id });
@@ -527,13 +536,25 @@ impl Core {
         let started = std::time::Instant::now();
         // `7.git`, or `7.wiki.git` for its wiki.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        match tokio::task::spawn_blocking(move || keel_git::repack_if_due(&path)).await {
-            Ok(Ok(false)) => return,
-            Ok(Ok(true)) => tracing::info!(repo = repo_id, "repacked {name} in {:.1?}", started.elapsed()),
-            Ok(Err(e)) => tracing::warn!(repo = repo_id, "repacking {name} failed: {e}"),
-            Err(e) => tracing::warn!(repo = repo_id, "repacking {name} failed: {e}"),
+        let is_repo = path == self.config.repo_path(repo_id);
+        let packed = tokio::task::spawn_blocking(move || keel_git::repack_if_due(&path)).await;
+        let packed = match packed.map_err(anyhow::Error::from).and_then(|packed| Ok(packed?)) {
+            Ok(Repacked::Nothing) => Repacked::Nothing,
+            Ok(packed) => {
+                tracing::info!(repo = repo_id, "repacked {name} in {:.1?}", started.elapsed());
+                packed
+            }
+            Err(e) => {
+                tracing::warn!(repo = repo_id, "repacking {name} failed: {e:#}");
+                Repacked::Loose
+            }
+        };
+        if is_repo && let Err(e) = self.recount_copies(repo_id, packed).await {
+            tracing::warn!(repo = repo_id, "measuring the commits of pull requests failed: {e}");
         }
-        if let Err(e) = self.measure_repo(repo_id).await {
+        if packed != Repacked::Nothing
+            && let Err(e) = self.measure_repo(repo_id).await
+        {
             tracing::warn!(repo = repo_id, "measuring disk usage failed: {e}");
         }
     }
@@ -560,11 +581,17 @@ impl Core {
 
     /// Brings every repository's packs and refs into shape (see
     /// [`keel_git::repack_if_due`]), one after the other: those from
-    /// before keel did that after pushes, and those nobody pushes to.
+    /// before keel did that after pushes, and those nobody pushes to. Also
+    /// their pull requests, for pushes that keel was stopped after.
     /// Returns how many there are. Meant to run in the background after
     /// starting.
     pub async fn tidy_repos(&self) -> Result<usize> {
         let ids = self.all_repo_ids().await?;
+        for &id in &ids {
+            if let Err(e) = self.sync_pulls(id, None).await {
+                tracing::warn!(repo = id, "updating pull requests failed: {e}");
+            }
+        }
         for &id in &ids {
             let mut paths = vec![self.config.repo_path(id)];
             if self.has_wiki(id) {
