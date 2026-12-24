@@ -127,6 +127,10 @@ pub struct Inner {
     last_commit_slots: tokio::sync::Semaphore,
     /// Languages per commit, for repositories' front pages.
     languages: Cache<Oid, Arc<Vec<repo_side::Language>>>,
+    /// The newest commit that changed a path, per (commit, path).
+    latest_commits: Cache<(Oid, String), Arc<CommitSummary>>,
+    /// The commits and diff of a pull request or comparison, per (base, head).
+    pull_diffs: Cache<(Oid, Oid), Arc<(Vec<CommitSummary>, keel_git::CommitDiff)>>,
     /// Blame per (commit, path).
     blames: Cache<(Oid, String), Arc<keel_git::Blame>>,
     /// Limits how many blames run at once.
@@ -214,6 +218,21 @@ impl AppState {
             last_commit_jobs: std::sync::Mutex::default(),
             last_commit_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2))),
             languages: Cache::new(10_000),
+            latest_commits: Cache::builder()
+                .max_capacity(mib(8))
+                .weigher(|k: &(Oid, String), v: &Arc<CommitSummary>| {
+                    (k.1.len() + v.summary.len() + v.author.name.len() + v.author.email.len() + 128).min(u32::MAX as usize) as u32
+                })
+                .build(),
+            pull_diffs: Cache::builder()
+                .max_capacity(mib(64))
+                .weigher(|_, v: &Arc<(Vec<CommitSummary>, keel_git::CommitDiff)>| {
+                    let commits: usize = v.0.iter().map(|c| c.summary.len() + 200).sum();
+                    let lines: usize =
+                        v.1.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.content.len() + 64).sum();
+                    (commits + lines + v.1.files.len() * 256).min(u32::MAX as usize) as u32
+                })
+                .build(),
             blames: Cache::builder()
                 .max_capacity(mib(64))
                 .weigher(|_, v: &Arc<keel_git::Blame>| {

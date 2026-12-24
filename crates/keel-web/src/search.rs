@@ -604,10 +604,7 @@ pub async fn global(State(state): State<AppState>, Viewer(viewer): Viewer, Query
     let searched = matcher.is_some() && problem.is_none();
     let (results, truncated) = match (&matcher, searched) {
         (Some(Ok(m)), true) => {
-            let mut repos = Vec::new();
-            for id in state.core.visible_repo_ids(viewer.as_ref()).await? {
-                repos.extend(state.core.repo_by_id(id).await?);
-            }
+            let repos = state.core.visible_repos(viewer.as_ref()).await?;
             run_search(&state, m, repos).await?
         }
         _ => (Vec::new(), false),

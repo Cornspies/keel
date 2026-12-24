@@ -548,6 +548,55 @@ pub(crate) async fn conversation(
     })
 }
 
+/// Only what a page's head shows of a [`Conversation`], for the pages of a
+/// pull request that don't show its timeline or sidebar.
+pub(crate) async fn conversation_head(
+    state: &AppState,
+    repo: &Repo,
+    access: Access,
+    issue: &Issue,
+    viewer: Option<&User>,
+) -> AppResult<Conversation> {
+    if let Some(v) = viewer
+        && state.core.mark_issue_read(v.id, issue.id).await?
+    {
+        state.refresh_unread(v.id).await?;
+    }
+    let writer = access >= Access::Write;
+    let is_author = !repo.is_archived() && viewer.is_some_and(|v| issue.is_author(v));
+    Ok(Conversation {
+        number: issue.number,
+        title: issue.title.clone(),
+        state: issue.state.clone(),
+        draft: issue.is_draft && issue.is_open(),
+        author: author_name(&issue.author, &issue.original_author),
+        author_url: person(&issue.author, &issue.original_author).url,
+        opened: relative_time(issue.created_at),
+        comment_count: issue.comment_count,
+        timeline: Vec::new(),
+        can_comment: viewer.is_some() && !repo.is_archived(),
+        projects: Vec::new(),
+        project_choices: Vec::new(),
+        archived: repo.is_archived(),
+        can_close: is_author || writer,
+        can_edit: is_author || writer,
+        is_pull: issue.is_pull,
+        base_url: format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        can_triage: writer,
+        label_choices: Vec::new(),
+        assignee_choices: Vec::new(),
+        subscription: None,
+        reviews: Vec::new(),
+        reviewers: Vec::new(),
+        can_request_review: false,
+        reviewer_choices: Vec::new(),
+        milestone: None,
+        milestone_choices: Vec::new(),
+    })
+}
+
 /// Loads an issue or pull request by number (either kind).
 pub(crate) async fn load_issue(state: &AppState, repo: &Repo, number: i64) -> AppResult<Issue> {
     state.core.issue(repo.id, number).await?.ok_or(AppError::NotFound)

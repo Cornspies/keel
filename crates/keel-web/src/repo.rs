@@ -89,6 +89,20 @@ pub(crate) async fn with_git<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&GitRepo::open(&path)?)).await?
 }
 
+/// The newest commit that changed `path` as of `commit`, which never
+/// changes: finding it starts a `git log`, so it's kept.
+fn latest_commit(st: &AppState, g: &GitRepo, commit: Oid, path: &str) -> AppResult<Option<CommitSummary>> {
+    let key = (commit, path.to_owned());
+    if let Some(hit) = st.latest_commits.get(&key) {
+        return Ok(Some((*hit).clone()));
+    }
+    let found = g.log(commit, path, 0, 1)?.into_iter().next();
+    if let Some(c) = &found {
+        st.latest_commits.insert(key, Arc::new(c.clone()));
+    }
+    Ok(found)
+}
+
 /// Like [`with_git`], but `repo` can also read the objects of `other` (a
 /// fork, for comparing across repositories).
 pub(crate) async fn with_git_pair<T: Send + 'static>(
@@ -494,7 +508,7 @@ async fn render_tree(
             return Ok(TreeData::File(resolved));
         };
 
-        let latest = g.log(resolved.commit, &resolved.path, 0, 1)?.into_iter().next();
+        let latest = latest_commit(&st, g, resolved.commit, &resolved.path)?;
 
         let readme_entry = entries.iter().find(|e| {
             matches!(e.kind, EntryKind::File | EntryKind::Executable)
@@ -795,7 +809,7 @@ pub async fn blob(
             // Not read, so not counted.
             None => 0,
         };
-        let latest = g.log(r.commit, &r.path, 0, 1)?.into_iter().next();
+        let latest = latest_commit(&st, g, r.commit, &r.path)?;
         let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
         Ok(Ok((r, filename, blob, needs_highlight, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, RefNames::load(&st, g, &link_base, "tree")?, lfs, image, tree)))

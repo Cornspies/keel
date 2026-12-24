@@ -1,6 +1,7 @@
 //! Pull request pages: comparing branches, opening, reviewing and merging.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use askama::Template;
 use axum::Form;
@@ -11,7 +12,7 @@ use keel_git::{DiffLineKind, MergeStyle, Mergeability, Oid};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::issues::{Conversation, ListQuery, Renderer, conversation, issue_url, list_page, load_issue};
+use crate::issues::{Conversation, ListQuery, Renderer, conversation, conversation_head, issue_url, list_page, load_issue};
 use crate::render::{datetime, escape, relative_time};
 use crate::repo::{
     CommitView, DIFF_MAX_FILES, DIFF_MAX_LINES, FileView, RepoView, encode_path, file_views, load, with_git,
@@ -47,20 +48,28 @@ struct Changes {
 /// `head` may be a commit of `head_repo` (a fork) that `repo` doesn't have.
 async fn changes(state: &AppState, repo: &Repo, head_repo: &Repo, base: Oid, head: Oid) -> AppResult<Changes> {
     let url = format!("/{}/{}", head_repo.owner, head_repo.name);
-    let (commits, diff) = with_git_pair(state, repo, head_repo, move |g| {
-        let merge_base = g.merge_base(base, head)?;
-        Ok((
-            g.commits_between(base, head, MAX_COMMITS)?,
-            g.diff_range(merge_base, head, DIFF_MAX_FILES, DIFF_MAX_LINES)?,
-        ))
-    })
-    .await?;
+    let found = match state.pull_diffs.get(&(base, head)) {
+        Some(hit) => hit,
+        None => {
+            let found = with_git_pair(state, repo, head_repo, move |g| {
+                let merge_base = g.merge_base(base, head)?;
+                Ok(Arc::new((
+                    g.commits_between(base, head, MAX_COMMITS)?,
+                    g.diff_range(merge_base, head, DIFF_MAX_FILES, DIFF_MAX_LINES)?,
+                )))
+            })
+            .await?;
+            state.pull_diffs.insert((base, head), found.clone());
+            found
+        }
+    };
+    let (commits, diff) = &*found;
     let mut commits: Vec<CommitView> = commits.iter().map(|c| CommitView::new(&url, c)).collect();
     crate::signatures::attach(state, head_repo, &mut commits.iter_mut().collect::<Vec<_>>()).await?;
     crate::repo::link_authors(state, &format!("{url}/commits/{head}"), &mut commits.iter_mut().collect::<Vec<_>>()).await?;
     Ok(Changes {
         commits,
-        files: file_views(&url, &head.to_string(), &diff),
+        files: file_views(&url, &head.to_string(), diff),
         additions: diff.additions,
         deletions: diff.deletions,
         truncated: diff.truncated,
@@ -756,7 +765,7 @@ pub async fn commits(
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let l = load_pull(&state, &repo, number).await?;
     let (pr, changes) = header(&state, &repo, viewer.as_ref(), &l, "commits").await?;
-    let conv = conversation(&state, &repo, access, &l.issue, viewer.as_ref(), None).await?;
+    let conv = conversation_head(&state, &repo, access, &l.issue, viewer.as_ref()).await?;
     html(CommitsTab {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "pulls", "").await?,
         page: Page::new(&state, viewer, format!("Commits · Pull request #{number}")),
@@ -1022,7 +1031,7 @@ pub async fn files(
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let l = load_pull(&state, &repo, number).await?;
     let (pr, changes) = header(&state, &repo, viewer.as_ref(), &l, "files").await?;
-    let conv = conversation(&state, &repo, access, &l.issue, viewer.as_ref(), None).await?;
+    let conv = conversation_head(&state, &repo, access, &l.issue, viewer.as_ref()).await?;
     let mut c = changes.unwrap_or(Changes {
         commits: Vec::new(),
         files: Vec::new(),

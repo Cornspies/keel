@@ -414,18 +414,14 @@ impl Core {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    /// Ids of all repositories `viewer` can read.
-    pub async fn visible_repo_ids(&self, viewer: Option<&User>) -> Result<Vec<i64>> {
-        let rows: Vec<(i64,)> = sqlx::query_as(concat!(
-            "SELECT r.id FROM repositories r WHERE ?1 = ?1 AND ",
-            visible_to!()
-        ))
-        .bind(0)
-        .bind(viewer.map_or(-1, |u| u.id))
-        .bind(viewer.is_some_and(|u| u.is_admin))
-        .fetch_all(&self.db)
-        .await?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+    /// All repositories `viewer` can read.
+    pub async fn visible_repos(&self, viewer: Option<&User>) -> Result<Vec<Repo>> {
+        Ok(sqlx::query_as(concat!(repo_select!(), "WHERE ?1 = ?1 AND ", visible_to!()))
+            .bind(0)
+            .bind(viewer.map_or(-1, |u| u.id))
+            .bind(viewer.is_some_and(|u| u.is_admin))
+            .fetch_all(&self.db)
+            .await?)
     }
 
     pub async fn recent_public_repos(&self, limit: i64) -> Result<Vec<Repo>> {
@@ -967,8 +963,8 @@ mod tests {
         assert_eq!(core.repos_of(ada.id, Some(&bob)).await.unwrap().len(), 1);
         assert_eq!(core.repos_of(ada.id, Some(&ada)).await.unwrap().len(), 2);
         assert_eq!(core.recent_public_repos(10).await.unwrap().len(), 2);
-        assert_eq!(core.visible_repo_ids(None).await.unwrap().len(), 2);
-        assert_eq!(core.visible_repo_ids(Some(&ada)).await.unwrap().len(), 3);
+        assert_eq!(core.visible_repos(None).await.unwrap().len(), 2);
+        assert_eq!(core.visible_repos(Some(&ada)).await.unwrap().len(), 3);
         assert_eq!(core.all_repo_ids().await.unwrap().len(), 3);
 
         core.update_repo(secret.id, "now public", false).await.unwrap();

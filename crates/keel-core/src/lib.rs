@@ -288,6 +288,12 @@ impl Core {
             .pragma("mmap_size", "268435456");
         let db = SqlitePoolOptions::new()
             .max_connections(16)
+            // The database is a local file: there's no server that could
+            // have hung up, and the test costs each query another trip to
+            // the connection's thread. Kept connections keep their cache.
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&db).await?;
