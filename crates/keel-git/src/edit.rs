@@ -108,6 +108,7 @@ fn fsck_file(git_dir: &std::path::Path, path: &[u8], content: &[u8]) -> Result<(
     scratch.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let scratch = scratch.tempdir_in(git_dir.join("objects"))?;
     let mut init = git2::RepositoryInitOptions::new();
+    crate::read::configure_libgit2();
     let repo = git2::Repository::init_opts(scratch.path(), init.bare(true).external_template(false))?;
     let checked_out = as_checked_out(content);
     for data in std::iter::once(content).chain(checked_out.as_deref()) {
@@ -261,7 +262,7 @@ impl GitRepo {
         fsck_file(self.repo.path(), path.as_bytes(), &content)?;
         let new_blob = self.repo.blob(&content)?;
         let new_tree = git2::build::TreeUpdateBuilder::new()
-            .upsert(path, new_blob, mode)
+            .upsert(path, new_blob, mode)?
             .create_updated(&self.repo, &tree)?;
         let new_tree = self.repo.find_tree(new_tree)?;
         let sig = git2::Signature::now(who.name, who.email)?;
@@ -333,8 +334,8 @@ impl GitRepo {
         let mut update = git2::build::TreeUpdateBuilder::new();
         for c in changes {
             match c.content {
-                Some(data) => update.upsert(c.path, self.repo.blob(data)?, mode(c.mode_of)),
-                None => update.remove(c.path),
+                Some(data) => update.upsert(c.path, self.repo.blob(data)?, mode(c.mode_of))?,
+                None => update.remove(c.path)?,
             };
         }
         let tree = self.repo.find_tree(update.create_updated(&self.repo, &base)?)?;

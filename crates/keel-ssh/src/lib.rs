@@ -121,18 +121,17 @@ pub async fn serve(core: Core, addr: SocketAddr) -> anyhow::Result<()> {
 
 /// Serves the connections `listener` accepts.
 async fn run(core: Core, key: PrivateKey, listener: TcpListener, limits: Limits) -> Infallible {
-    let config = Arc::new(russh::server::Config {
-        server_id: SshId::Standard("SSH-2.0-keel".into()),
-        methods: MethodSet::from(&[MethodKind::PublicKey][..]),
-        keys: vec![key],
-        auth_rejection_time: Duration::from_millis(500),
-        // OpenSSH probes with "none" first; don't make every login slow.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        inactivity_timeout: Some(Duration::from_secs(600)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        nodelay: true,
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.server_id = SshId::Standard("SSH-2.0-keel".into());
+    config.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+    config.keys = vec![key];
+    config.auth_rejection_time = Duration::from_millis(500);
+    // OpenSSH probes with "none" first; don't make every login slow.
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.inactivity_timeout = Some(Duration::from_secs(600));
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.nodelay = true;
+    let config = Arc::new(config);
     let connections = Arc::new(Semaphore::new(limits.connections));
     let addresses = Shares::new(limits.connections_per_address);
     let accounts = Shares::new(limits.connections_per_account);
@@ -1635,8 +1634,9 @@ mod tests {
     /// Signs in with a client that never makes room for anything the server
     /// sends on its channels (a zero window), so nothing it's told arrives.
     async fn sign_in_not_reading(addr: SocketAddr, key: &Arc<PrivateKey>) -> russh::client::Handle<Client> {
-        let config = Arc::new(russh::client::Config { window_size: 0, ..Default::default() });
-        let mut ssh = russh::client::connect(config, addr, Client).await.unwrap();
+        let mut config = russh::client::Config::default();
+        config.window_size = 0;
+        let mut ssh = russh::client::connect(Arc::new(config), addr, Client).await.unwrap();
         let key = russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None);
         assert!(ssh.authenticate_publickey("git", key).await.unwrap().success());
         ssh

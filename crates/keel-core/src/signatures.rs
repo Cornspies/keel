@@ -122,11 +122,10 @@ fn latest_self_signature(key: &SignedPublicKey) -> Option<&Signature> {
         .max_by_key(|s| created_at(s))
 }
 
-/// When the primary key expires, if it does (an expiry of 0 is never).
+/// When the primary key expires, if it does.
 fn primary_expiry(key: &SignedPublicKey) -> Option<i64> {
-    let created = i64::from(key.primary_key.created_at().as_secs());
-    let after = latest_self_signature(key)?.key_expiration_time()?.as_secs();
-    (after > 0).then(|| created + i64::from(after))
+    let after = latest_self_signature(key)?.key_expiration_time()?.as_secs()?;
+    Some(i64::from(key.primary_key.created_at().as_secs()) + i64::from(after))
 }
 
 /// Whether the primary key may make signatures: yes, unless its latest
@@ -162,8 +161,8 @@ fn subkey_state(sub: &SignedPublicSubKey, at: i64) -> SubkeyState {
         return SubkeyState::Unusable;
     }
     let created = i64::from(sub.key.created_at().as_secs());
-    match binding.key_expiration_time().map(|d| i64::from(d.as_secs())) {
-        Some(d) if d > 0 && at > created + d => SubkeyState::Expired,
+    match binding.key_expiration_time().and_then(|d| d.as_secs()) {
+        Some(d) if at > created + i64::from(d) => SubkeyState::Expired,
         _ => SubkeyState::Usable,
     }
 }
@@ -610,11 +609,10 @@ fn check(
                 return unverified("invalid", "GPG", key_id, Some(owner));
             };
             let at = i64::from(created.as_secs());
-            if let Some(exp) = sig.signature.signature_expiration_time() {
-                let secs = i64::from(exp.as_secs());
-                if secs > 0 && at.saturating_add(secs) < current {
-                    return unverified("expired_signature", "GPG", key_id, Some(owner));
-                }
+            if let Some(secs) = sig.signature.signature_expiration_time().and_then(|d| d.as_secs())
+                && at.saturating_add(i64::from(secs)) < current
+            {
+                return unverified("expired_signature", "GPG", key_id, Some(owner));
             }
             // By the key as it is now (keys stored by older versions have
             // an expiry taken from any self-signature, not the latest).

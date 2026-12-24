@@ -82,8 +82,7 @@ pub fn parse_public_key(line: &str) -> Result<ParsedKey> {
 /// The size of an RSA key in bits, as `ssh-keygen -l` gives it: its
 /// modulus's (ssh-key's `key_size` rounds up to whole bytes).
 pub(crate) fn rsa_bits(key: &ssh_key::public::RsaPublicKey) -> usize {
-    let n = key.n().as_positive_bytes().unwrap_or_default();
-    let n = &n[n.iter().take_while(|&&b| b == 0).count()..];
+    let n = key.n().as_bytes();
     n.first().map_or(0, |&top| n.len() * 8 - top.leading_zeros() as usize)
 }
 

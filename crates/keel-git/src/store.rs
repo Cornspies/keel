@@ -41,12 +41,13 @@ pub fn create_bare(path: &Path, default_branch: &str) -> Result<()> {
     if path.exists() {
         return Err(Error::Other(format!("{} already exists", path.display())));
     }
+    crate::read::configure_libgit2();
     let repo = git2::Repository::init_opts(
         path,
         git2::RepositoryInitOptions::new()
             .bare(true)
             .no_reinit(true)
-            .initial_head(default_branch),
+            .initial_head(default_branch)?,
     )?;
     drop(repo);
     apply_config(path)?;
@@ -79,11 +80,11 @@ pub fn fork(src: &Path, dst: &Path) -> Result<()> {
         )));
     }
     let finish = || -> Result<()> {
-        let repo = git2::Repository::open_bare(dst)?;
+        let repo = crate::read::open_bare(dst)?;
         // The fork shouldn't know where its parent lives on disk.
         repo.remote_delete("origin")?;
         // An empty source has no branch for clone to copy HEAD from.
-        let source_head = git2::Repository::open_bare(src)?
+        let source_head = crate::read::open_bare(src)?
             .find_reference("HEAD")?
             .symbolic_target()?
             .map(str::to_owned);
@@ -331,7 +332,7 @@ fn repack_all(path: &Path) -> Result<()> {
 /// Writes keel's repository config; also brings repositories created by
 /// older versions up to date.
 fn apply_config(path: &Path) -> Result<()> {
-    let mut config = git2::Repository::open_bare(path)?.config()?.open_level(git2::ConfigLevel::Local)?;
+    let mut config = crate::read::open_bare(path)?.config()?.open_level(git2::ConfigLevel::Local)?;
     for (key, value) in REPO_CONFIG {
         if config.get_string(key).ok().as_deref() != Some(value) {
             config.set_str(key, value)?;

@@ -244,7 +244,7 @@ fn fetch_refs(path: &Path, remote: &Remote<'_>, limit: Duration, max_bytes: Opti
     // the next one tries again.
     if let Some(branch) = branch
         && branch.starts_with("refs/heads/")
-        && let Ok(repo) = git2::Repository::open_bare(path)
+        && let Ok(repo) = crate::read::open_bare(path)
         && repo.find_reference(&branch).is_ok()
     {
         let _ = repo.set_head(&branch);
@@ -343,7 +343,7 @@ type RawRefs = std::collections::BTreeMap<Vec<u8>, git2::Oid>;
 /// The refs of the repository at `path` that match `patterns`, and what
 /// they point at.
 fn matching_refs(path: &Path, patterns: &[&str]) -> Result<RawRefs> {
-    let repo = git2::Repository::open_bare(path)?;
+    let repo = crate::read::open_bare(path)?;
     let mut refs = RawRefs::new();
     for pattern in patterns {
         for r in repo.references_glob(pattern)? {

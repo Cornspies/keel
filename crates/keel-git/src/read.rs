@@ -213,9 +213,16 @@ fn entry_kind(entry: &git2::TreeEntry<'_>) -> EntryKind {
     }
 }
 
-/// libgit2's settings for the whole process, made before the first
-/// repository is opened.
-fn configure_libgit2() {
+/// Opens the bare repository at `path`, with [`configure_libgit2`] done.
+pub(crate) fn open_bare(path: &Path) -> Result<Repository> {
+    configure_libgit2();
+    Ok(Repository::open_bare(path)?)
+}
+
+/// libgit2's settings for the whole process. Call it before anything that
+/// opens or creates a repository: they may only be made while no other
+/// thread reads objects.
+pub(crate) fn configure_libgit2() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // By default libgit2 hashes every object it reads, to compare with
@@ -223,16 +230,15 @@ fn configure_libgit2() {
         // here: objects are checked as they arrive (`receive.fsckObjects`
         // and its siblings), and damage on disk fails to decompress.
         // Without it, reading files and walking history take 20-35% less.
-        git2::opts::strict_hash_verification(false);
+        // SAFETY: no thread reads objects yet. Whoever opens a repository
+        // comes through here first, and waits until this is done.
+        unsafe { git2::opts::strict_hash_verification(false) };
     });
 }
 
 impl GitRepo {
     pub fn open(path: &Path) -> Result<Self> {
-        configure_libgit2();
-        Ok(Self {
-            repo: Repository::open_bare(path)?,
-        })
+        Ok(Self { repo: open_bare(path)? })
     }
 
     /// Opens the repository git runs in (`GIT_DIR`), seeing the objects of
@@ -246,8 +252,7 @@ impl GitRepo {
     /// `other` (e.g. a fork), for comparing across repositories without
     /// copying anything. Only this handle sees them; nothing is written.
     pub fn open_with(path: &Path, other: &Path) -> Result<Self> {
-        configure_libgit2();
-        let repo = Repository::open_bare(path)?;
+        let repo = open_bare(path)?;
         repo.odb()?.add_disk_alternate(&other.join("objects").to_string_lossy())?;
         Ok(Self { repo })
     }
@@ -290,7 +295,8 @@ impl GitRepo {
         let mut names = Vec::new();
         for branch in self.repo.branches(Some(git2::BranchType::Local))? {
             let (branch, _) = branch?;
-            if let Some(name) = branch.name()? {
+            // Names that aren't UTF-8 can't be shown or linked to.
+            if let Ok(name) = branch.name() {
                 names.push(name.to_owned());
             }
         }
