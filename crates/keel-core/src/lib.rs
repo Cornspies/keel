@@ -561,6 +561,7 @@ impl Core {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
             let mut started = true;
+            let packing = Arc::new(tokio::sync::Mutex::new(()));
             loop {
                 // The first one comes at once.
                 interval.tick().await;
@@ -589,15 +590,17 @@ impl Core {
                 if let Err(e) = sqlx::query("PRAGMA optimize").execute(&core.db).await {
                     tracing::warn!("PRAGMA optimize: {e}");
                 }
-                if std::mem::take(&mut started) {
-                    // Repositories from before keel kept them in shape after
-                    // pushes, and those nobody pushes to. This can take
-                    // longer than the time until the next round.
+                // Can take longer than the time until the next round, which
+                // then leaves it out.
+                let started = std::mem::take(&mut started);
+                if let Ok(turn) = packing.clone().try_lock_owned() {
                     let core = core.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = core.tidy_repos().await {
+                        let done = if started { core.tidy_repos().await } else { core.pack_repos().await };
+                        if let Err(e) = done {
                             tracing::warn!("tidying repositories: {e}");
                         }
+                        drop(turn);
                     });
                 }
             }

@@ -102,8 +102,9 @@ Takes a hot consistent copy of `keel.db`, repos, wikis, LFS, release assets, key
 ```yaml
 scrape_configs:
   - job_name: keel
+    scheme: https
     authorization: { credentials: "<token>" }
-    static_configs: [{ targets: ["git.example.com:3000"] }]
+    static_configs: [{ targets: ["git.example.com"] }]
 ```
 
 ## Reverse proxy (nginx)
@@ -111,22 +112,33 @@ scrape_configs:
 keel ignores `X-Forwarded-For`, so enforce per-IP HTTP rate limits at your proxy:
 
 ```nginx
-limit_req_zone $binary_remote_addr zone=keel_login:10m rate=10r/m;
-map $http_authorization $keel_basic { "~^Basic " $binary_remote_addr; default ""; }
-limit_req_zone $keel_basic zone=keel_git:10m rate=60r/m;
-map $uri $keel_git_addr { "~/(info/refs|git-upload-pack|git-receive-pack)$" $binary_remote_addr; default ""; }
-limit_conn_zone $keel_git_addr zone=keel_git_conn:10m;
-limit_req_zone $binary_remote_addr zone=keel_all:10m rate=20r/s;
+# Whom requests count for: an IPv4 address, or an IPv6 network (/64), as every line has one.
+# Those listed here with a 1 have no limits, e.g. CI servers: `192.0.2.10 1;`
+geo $keel_unlimited { default 0; }
+map $keel_unlimited$binary_remote_addr $keel_client {
+    "~^1" "";
+    "~(?s)^0(.{8}).{8}$" $1;
+    default $binary_remote_addr;
+}
+map $request_method $keel_sign_in { POST $keel_client; default ""; }
+limit_req_zone $keel_sign_in zone=keel_login:10m rate=10r/m;
+map $http_authorization $keel_basic { "~*^\s*basic" $keel_client; default ""; }
+limit_req_zone $keel_basic zone=keel_git:10m rate=300r/m;
+map $uri $keel_git_client { "~/(info/refs|git-upload-pack|git-receive-pack)$" $keel_client; default ""; }
+limit_conn_zone $keel_git_client zone=keel_git_conn:10m;
+limit_req_zone $keel_client zone=keel_all:10m rate=20r/s;
 limit_req_status 429;
-limit_conn_zone $binary_remote_addr zone=keel_conn:10m;
+limit_conn_zone $keel_client zone=keel_conn:10m;
 limit_conn_status 429;
 
 server {
-    listen 443 ssl http2;              # nginx 1.25.1+: `listen 443 ssl; http2 on;`
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;                          # before nginx 1.25.1: `listen 443 ssl http2;`
+    http2_max_concurrent_streams 30;   # browsers wait with the rest instead of being refused
     server_name git.example.com;
     ssl_certificate     /etc/letsencrypt/live/git.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/git.example.com/privkey.pem;
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     client_max_body_size 0;
     proxy_http_version 1.1;
@@ -139,23 +151,25 @@ server {
     limit_conn keel_conn 64;
 
     location ~ ^/(login|login/2fa|register|password/forgot|password/reset)$ {
-        limit_req zone=keel_login burst=5 nodelay;
-        limit_req zone=keel_all burst=100 nodelay;
+        limit_req zone=keel_login burst=10 delay=5;
+        limit_req zone=keel_all burst=500 delay=100;
         proxy_pass http://127.0.0.1:3000;
     }
 
     location / {
-        limit_req zone=keel_git burst=60 nodelay;
+        limit_req zone=keel_git burst=300 delay=60;
         limit_conn keel_git_conn 16;
         limit_conn keel_conn 64;
-        limit_req zone=keel_all burst=100 nodelay;
+        limit_req zone=keel_all burst=500 delay=100;
         proxy_pass http://127.0.0.1:3000;
     }
 }
-server { listen 80; server_name git.example.com; return 301 https://$host$request_uri; }
+server { listen 80; listen [::]:80; server_name git.example.com; return 301 https://$host$request_uri; }
 ```
 
-To exempt CI runners from `keel_git_conn`, add `geo $keel_git_limited { default 1; 192.0.2.10 0; }` before `map`. Ensure open file limits allow at least `4096` descriptors (`LimitNOFILE=` under systemd; keel tries to raise `RLIMIT_NOFILE` up to `65536` on startup).
+What goes over a limit waits for its turn first, and is refused with `429` only once too much is waiting. Every clone, fetch or push of a private repository over HTTPS takes two or three requests with credentials (5 a second after the first 60), and every Git LFS file and picture one request (20 a second after the first 100). People behind one address share these limits. keel sends `Strict-Transport-Security` itself if its base URL begins with `https://`.
+
+Ensure open file limits allow at least `4096` descriptors (`LimitNOFILE=` under systemd; keel tries to raise `RLIMIT_NOFILE` up to `65536` on startup).
 
 ## JSON API
 
@@ -214,7 +228,7 @@ scripts/
 - **Rendering & caching**: askama SSR templates (no JS build step; small progressive JS for UX), brotli compression (quality 4 dynamic, max quality static), object-ID-keyed Moka caches, bounded syntax highlighting (256 KiB, max 500 bytes/line), display (2 MiB / 50k lines, blame 20k lines), diffs (300 files / 10k lines), and web uploads (25 MiB/file, 100 MiB total). Markdown that would take too long to format is shown as it was written. Browsers may keep pages, so that Back shows them at once and with what was typed there, but not to another account, and none with passwords or secrets (settings, admin, signing in).
 - **Long conversations & lists**: an issue or pull request with more than 120 comments and events shows its first 20 and last 80, and links to those between; at most 2,500 comments and 100 labels per issue, 1,000 labels and 1,000 milestones per repository, and 500 project boards per repository or organization. Profiles and organizations list 30 repositories and 100 people per page. Where counting somebody's contributions takes long, their calendar is up to five minutes old. Pages are made and sent in parts; while very many large ones are being sent, further ones are answered with `503` and `Retry-After`.
 - **Large folders & many branches**: a folder's page and `/contents` list 1,000 entries at a time, `/branches` 100 branches and tags (with a filter), and menus the 100 newest. A repository can have 100,000 branches and tags. Pushes with a folder of more than about 350,000 files (its list takes over 16 MiB) are refused. Diffs look at the first 10,000 changed files, language statistics at the first 100,000 files; a commit with more than 800,000 has no archive and isn't in the search over all repositories, nor is a repository with far more text than its size on disk suggests. A wiki can have 20,000 files, a repository 50 issue templates.
-- **Git & maintenance**: smart HTTP/SSH stream directly to `git upload-pack`/`receive-pack` with constant memory. A fetch stops when its client leaves; a push that was sent completely takes effect and is recorded either way. Partial clones can leave out files (`blob:none`, `blob:limit`, `object:type`) or files and folders (`tree:0`). All git processes together get half of the memory (at least 512 MiB): if they need more, the largest of whoever has the most is stopped, and its client told so. Files larger than 1/32 of the memory (at most 512 MiB) are stored whole instead of as differences. Two repositories are copied at a time for forks and templates, one per account. Pushes of more than 20 branches and tags are summarized in the activity feed, and webhooks get at most 100 `push` events per push. Background maintenance packs `>32` loose refs, builds bitmaps, packs `>2000` loose objects (or 32 MiB of them) / `>16` packs, prunes unreferenced objects after 2 weeks, updates commit-graph Bloom filters, and removes stale lock files and other leftovers of interrupted git processes (also on start and every 6 h).
+- **Git & maintenance**: smart HTTP/SSH stream directly to `git upload-pack`/`receive-pack` with constant memory. A fetch stops when its client leaves; a push that was sent completely takes effect and is recorded either way. Partial clones can leave out files (`blob:none`, `blob:limit`, `object:type`) or files and folders (`tree:0`). All git processes together get half of the memory (at least 512 MiB): if they need more, the largest of whoever has the most is stopped, and its client told so. Files larger than 1/32 of the memory (at most 512 MiB) are stored whole instead of as differences. Two repositories are copied at a time for forks and templates, one per account. Pushes of more than 20 branches and tags are summarized in the activity feed, and webhooks get at most 100 `push` events per push. Background maintenance packs `>32` loose refs, builds bitmaps, packs `>2000` loose objects (or 32 MiB of them) / `>16` packs, updates commit-graph Bloom filters, and removes stale lock files and other leftovers of interrupted git processes (also on start and every 6 h). Commits and files that no branch, tag, or pull request contains any more are looked for once a week and deleted two weeks after they're found, or within about ten minutes if somebody asks for it (**Settings → Removed commits**, after a forced push that takes a leaked password out, say).
 - **Reads & search**: libgit2 for trees/blobs/diffs; Bloom-filtered `git log` for path history, and deep history. The last commit of each entry of a folder (of up to 10,000) comes from a cache (updated incrementally after pushes, persisted in SQLite); a page looks for missing ones for up to 2 s, and the rest follows in the background. Default branches are trigram-indexed in Tantivy; non-default branches diff against the index. A code search looks at the 1,000 files that fit best, and says so if there are more. Searches for words in issues read every title and text that the viewer can see, for at most 5 s.
 - **Pull requests & mirrors**: `refs/pull/<n>/head` snapshots (read via alternates beforehand); `git merge-tree --write-tree` + CAS `git update-ref` merges/rebases without working trees. Pull mirrors fetch into quarantine before atomic swap; push mirrors retry with backoff.
 - **Mirrors & imports**: from and to servers that speak git's smart HTTP protocol (not plain file hosting), with every version of up to 500,000 Git LFS files. 4 pull mirrors, 4 push mirrors, and 3 imports are worked on at once, one of each per account (organizations count towards whoever created them), and those of other accounts come first. A mirror that takes longer than an hour goes on when it's its turn again; an import ends there and keeps what it has. A server that says nothing for a minute, or sends large files slower than 256 KiB/s, isn't waited for. Imported issues, comments, and releases name their authors with the server they're on (`octo@github.com`).

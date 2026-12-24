@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use git2::{ObjectType, Oid};
 
@@ -104,14 +104,17 @@ impl Incoming {
 
     /// Moves `objects` (see [`objects`](Self::objects)) into the
     /// repository at `repo`. Ones moved before an error are kept there,
-    /// unused, until repacking drops them.
+    /// unused, until repacking drops them. They're new there, so that it
+    /// doesn't take them for old ones before anything refers to them.
     pub(crate) fn move_objects(&self, repo: &Path, objects: &[(PathBuf, u64)]) -> Result<()> {
         for (path, _) in objects {
             let to = repo.join("objects").join(path);
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::rename(self.0.join("objects").join(path), to)?;
+            let from = self.0.join("objects").join(path);
+            std::fs::File::open(&from)?.set_modified(SystemTime::now())?;
+            std::fs::rename(from, to)?;
         }
         Ok(())
     }

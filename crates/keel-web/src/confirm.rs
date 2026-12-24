@@ -134,6 +134,7 @@ mod tests {
             ("/org/acme/settings/hooks", &[("url", "https://example.com/hook")]),
             ("/ada/x/transfer", &[("new_owner", "acme"), ("confirm", "ada/x")]),
             ("/ada/x/delete", &[("confirm", "ada/x")]),
+            ("/ada/x/settings/unused", &[]),
             ("/org/acme/members", &[("username", "bob"), ("role", "owner")]),
             ("/org/acme/delete", &[]),
         ] {

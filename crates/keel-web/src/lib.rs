@@ -400,6 +400,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/branches", get(repo::refs))
         .route("/{owner}/{repo}/settings", get(repo::settings).post(repo::update_settings))
         .route("/{owner}/{repo}/delete", post(repo::delete))
+        .route("/{owner}/{repo}/settings/unused", post(repo::delete_unused))
         .route("/{owner}/{repo}/rename", post(repo::rename))
         .route("/{owner}/{repo}/settings/mirror", post(repo::update_mirror))
         .route("/{owner}/{repo}/settings/mirror/stop", post(repo::stop_mirroring))

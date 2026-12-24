@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::labels::insert_default_labels;
 use crate::{Core, Error, Reservation, Result, User, invalid, now, validate_repo_name};
@@ -533,35 +534,81 @@ impl Core {
         Ok(())
     }
 
-    /// Brings every repository's packs and refs into shape (see
-    /// [`keel_git::repack_if_due`]), one after the other: those from
-    /// before keel did that after pushes, and those nobody pushes to. Also
-    /// their pull requests, for pushes that keel was stopped after.
-    /// Returns how many there are. Meant to run in the background after
-    /// starting.
-    pub async fn tidy_repos(&self) -> Result<usize> {
-        let ids = self.all_repo_ids().await?;
-        for &id in &ids {
+    /// Updates the pull requests of all repositories, for pushes that keel
+    /// was stopped after, and [packs](Self::pack_repos) them. Meant to run
+    /// in the background after starting.
+    pub(crate) async fn tidy_repos(&self) -> Result<()> {
+        for id in self.all_repo_ids().await? {
             if let Err(e) = self.sync_pulls(id, None).await {
                 tracing::warn!(repo = id, "updating pull requests failed: {e}");
             }
         }
-        for &id in &ids {
-            let mut paths = vec![self.config.repo_path(id)];
-            if self.has_wiki(id) {
-                paths.push(self.wiki_path(id));
-            }
-            for path in paths {
+        self.pack_repos().await
+    }
+
+    /// Brings every repository's packs and refs into shape (see
+    /// [`keel_git::repack_if_due`]), one after the other: pushes do that as
+    /// well, but not everything is pushed to.
+    pub(crate) async fn pack_repos(&self) -> Result<()> {
+        for id in self.all_repo_ids().await? {
+            for path in self.git_folders(id) {
                 let refs = path.clone();
                 match tokio::task::spawn_blocking(move || keel_git::pack_refs_if_due(&refs)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => tracing::warn!(repo = id, "packing refs failed: {e}"),
                     Err(e) => tracing::warn!(repo = id, "packing refs failed: {e}"),
                 }
-                self.repack(id, path).await;
+                self.repack(id, path.clone()).await;
+                // Asked for before keel was started again.
+                self.delete_unused_later(id, path);
             }
         }
-        Ok(ids.len())
+        Ok(())
+    }
+
+    /// The folder of a repository, and of its wiki if it has one.
+    fn git_folders(&self, repo_id: i64) -> Vec<PathBuf> {
+        let mut folders = vec![self.config.repo_path(repo_id)];
+        if self.has_wiki(repo_id) {
+            folders.push(self.wiki_path(repo_id));
+        }
+        folders
+    }
+
+    /// Deletes the commits and files that nothing in a repository and its
+    /// wiki refers to any more, in about ten minutes (see
+    /// [`keel_git::delete_unused_soon`]). Otherwise they're kept for weeks.
+    pub async fn delete_unused(&self, repo: &Repo) -> Result<()> {
+        for path in self.git_folders(repo.id) {
+            let at = path.clone();
+            tokio::task::spawn_blocking(move || keel_git::delete_unused_soon(&at)).await.map_err(anyhow::Error::from)??;
+            self.delete_unused_later(repo.id, path);
+        }
+        Ok(())
+    }
+
+    /// How long ago somebody asked for that, if it's still to be done.
+    pub fn deleting_unused(&self, repo: &Repo) -> Option<Duration> {
+        let asked = self.git_folders(repo.id).iter().filter_map(|path| keel_git::deleting_unused_since(path)).min()?;
+        Some(asked.elapsed().unwrap_or_default())
+    }
+
+    /// Waits for the time to do it, if it's to be done.
+    fn delete_unused_later(&self, repo_id: i64, path: PathBuf) {
+        if keel_git::deleting_unused_since(&path).is_none() {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            // Again if the repository was just being packed, say. Later
+            // rounds of upkeep try it too.
+            for _ in 0..5 {
+                let Some(since) = keel_git::deleting_unused_since(&path) else { break };
+                let left = keel_git::SETTLED.saturating_sub(since.elapsed().unwrap_or_default());
+                tokio::time::sleep(left.max(Duration::from_secs(60))).await;
+                core.repack(repo_id, path.clone()).await;
+            }
+        });
     }
 
     /// The repository at `owner/name`, or the one that was there before a
@@ -1438,6 +1485,50 @@ mod tests {
         assert_eq!((left().await.0, left().await.1), (2, 0));
         assert!(core.repo_by_id(big.id).await.unwrap().is_none());
         assert!(matches!(core.delete_repo(&big).await, Err(Error::NotFound)));
+    }
+
+    /// What a forced push replaced can be deleted without waiting for
+    /// weeks, from a wiki as well.
+    #[tokio::test]
+    async fn unused_commits_are_deleted_when_somebody_asks() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        let kept = work.tip();
+        let secret = work.commit("secret", "hunter2");
+        core.ensure_wiki(repo.id).await.unwrap();
+        for path in [core.repo_path(&repo), core.wiki_path(repo.id)] {
+            for refs in ["main", "+main~1:main"] {
+                work.git(&["push", "-q", path.to_str().unwrap(), refs]);
+            }
+        }
+        let there = |path: PathBuf| {
+            let repo = keel_git::GitRepo::open(&path).unwrap();
+            (repo.commit_summary(secret).is_ok(), repo.commit_summary(kept).is_ok())
+        };
+        fn age(path: &std::path::Path, by: Duration) {
+            if path.is_dir() {
+                std::fs::read_dir(path).unwrap().for_each(|entry| age(&entry.unwrap().path(), by));
+            } else {
+                std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - by).unwrap();
+            }
+        }
+        // They were pushed an hour ago.
+        core.git_folders(repo.id).iter().for_each(|path| age(path, Duration::from_secs(3600)));
+        assert!(core.deleting_unused(&repo).is_none());
+        core.delete_unused(&repo).await.unwrap();
+        core.pack_repos().await.unwrap();
+        assert!(core.deleting_unused(&repo).is_some(), "it takes a while");
+        for path in core.git_folders(repo.id) {
+            assert_eq!(there(path.clone()), (true, true));
+            age(&path, keel_git::SETTLED);
+        }
+        core.pack_repos().await.unwrap();
+        assert!(core.deleting_unused(&repo).is_none());
+        for path in core.git_folders(repo.id) {
+            assert_eq!(there(path), (false, true));
+        }
     }
 
     #[tokio::test]

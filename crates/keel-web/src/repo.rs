@@ -1456,6 +1456,10 @@ struct SettingsPage {
     /// How often it syncs.
     every: &'static str,
     intervals: &'static [(i64, &'static str)],
+    /// What nothing refers to any more is being deleted, or that was tried
+    /// for longer than it takes.
+    deleting_unused: bool,
+    deleting_failed: bool,
     /// Git LFS files and their total size, if any.
     lfs: Option<(i64, String)>,
     lfs_locks: Vec<(keel_core::LfsLock, String)>,
@@ -1502,6 +1506,10 @@ async fn settings_page(state: &AppState, user: User, repo: &Repo, refused: Refus
     settings_page_with(state, user, repo, refused, None).await
 }
 
+/// Commits that nothing refers to are deleted by then, also from large
+/// repositories, or it failed.
+const DELETING_TAKES: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+
 async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: Refused, moved: Option<String>) -> AppResult {
     let default_branch = with_git(state, repo, |g| Ok(g.default_branch()?.unwrap_or_default())).await?;
     let collaborators = state
@@ -1517,6 +1525,7 @@ async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: 
     transfer_targets.retain(|t| *t != repo.owner);
     let mirror = state.core.mirror(repo.id).await?;
     let every = keel_core::MIRROR_INTERVALS.iter().find(|(secs, _)| mirror.as_ref().is_some_and(|m| m.interval_secs == *secs));
+    let asked = state.core.deleting_unused(repo);
     html(SettingsPage {
         repo: RepoView::new(state, repo, Access::Admin, Some(&user), "settings", &default_branch).await?,
         page: Page::new(state, Some(user), format!("Settings · {}/{}", repo.owner, repo.name)),
@@ -1546,6 +1555,8 @@ async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: 
         owned_by_org,
         transfer_targets,
         intervals: keel_core::MIRROR_INTERVALS,
+        deleting_unused: asked.is_some_and(|ago| ago < DELETING_TAKES),
+        deleting_failed: asked.is_some_and(|ago| ago >= DELETING_TAKES),
         lfs: match state.core.lfs_usage(repo.id).await? {
             (0, _) => None,
             (n, bytes) => Some((n, crate::render::human_size(bytes as usize))),
@@ -1721,6 +1732,17 @@ pub async fn delete(
     }
     state.core.delete_repo(&repo).await?;
     Ok(Redirect::to(&format!("/{}", repo.owner)).into_response())
+}
+
+/// Deletes the commits that nothing refers to any more, soon.
+pub async fn delete_unused(
+    State(state): State<AppState>,
+    Path((owner, name)): Path<(String, String)>,
+    Confirmed(user, _): Confirmed<bytes::Bytes>,
+) -> AppResult {
+    let repo = writable(&state, &user, &owner, &name).await?;
+    state.core.delete_unused(&repo).await?;
+    Ok(Redirect::to(&format!("/{}/{}/settings#removed-commits", repo.owner, repo.name)).into_response())
 }
 
 #[derive(Clone, Deserialize)]
@@ -2011,6 +2033,64 @@ mod tests {
         let sub = async |page| tree(State(state.clone()), Viewer(None), Path(("ada".into(), "x".into(), "main/sub".into())), Query(TreeQuery { page })).await;
         assert!(!text(sub(Some(1)).await).await.contains(r#"class="pager""#));
         assert!(matches!(sub(Some(2)).await, Err(AppError::NotFound)));
+    }
+
+    /// A commit that a forced push replaced can be opened until it's
+    /// deleted, which administrators can have done soon.
+    #[tokio::test]
+    async fn removed_commits() {
+        let site = crate::tests::Site::start("removed", |_| ()).await;
+        let repo = site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let path = site.state.core.repo_path(&repo);
+        let commit = |content: &str| {
+            let blob = git(&path, &["hash-object", "-w", "--stdin"], content);
+            let tree = git(&path, &["mktree"], &format!("100644 blob {blob}\tconfig\n"));
+            git(&path, &["commit-tree", &tree, "-m", "Configure"], "")
+        };
+        let secret = commit("password: hunter2");
+        git(&path, &["update-ref", "refs/heads/main", &commit("password: read from the environment")], "");
+        fn age(path: &std::path::Path, by: std::time::Duration) {
+            if path.is_dir() {
+                std::fs::read_dir(path).unwrap().for_each(|entry| age(&entry.unwrap().path(), by));
+            } else {
+                std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - by).unwrap();
+            }
+        }
+        age(&path, std::time::Duration::from_secs(3600));
+        let mut anybody = site.browser();
+        let mut answers = async || {
+            let mut found = Vec::new();
+            for page in ["ada/x/commit/", "ada/x/tree/", "api/v1/repos/ada/x/commits/"] {
+                found.push(anybody.get(&format!("/{page}{secret}")).await.status);
+            }
+            for page in ["raw", "blob", "blame"] {
+                found.push(anybody.get(&format!("/ada/x/{page}/{secret}/config")).await.status);
+            }
+            found
+        };
+        assert_eq!(answers().await, [200; 6]);
+
+        assert_eq!(site.signed_in("bob", 0).await.post("/ada/x/settings/unused", &[]).await.status, 403);
+        let mut ada = site.signed_in("ada", 0).await;
+        ada.get("/ada/x/settings").await.has(&["Removed commits", "Delete them now"]);
+        assert_eq!(ada.post("/ada/x/settings/unused", &[]).await.to(), "/ada/x/settings#removed-commits");
+        let page = ada.get("/ada/x/settings").await;
+        page.has(&["They’re being deleted"]);
+        assert!(!page.text.contains("Delete them now"));
+        keel_git::repack_if_due(&path).unwrap();
+        assert_eq!(answers().await, [200; 6], "not at once");
+        // It doesn't seem to work, and can be asked for again.
+        age(&path, DELETING_TAKES);
+        ada.get("/ada/x/settings").await.has(&["They couldn’t be deleted so far", "Delete them now"]);
+        assert_eq!(ada.post("/ada/x/settings/unused", &[]).await.status, 303);
+        ada.get("/ada/x/settings").await.has(&["They’re being deleted"]);
+
+        // Ten minutes later.
+        age(&path, keel_git::SETTLED);
+        keel_git::repack_if_due(&path).unwrap();
+        assert_eq!(answers().await, [404; 6]);
+        assert_eq!(anybody.get("/ada/x/blob/main/config").await.status, 200);
+        ada.get("/ada/x/settings").await.has(&["Delete them now"]);
     }
 
     #[tokio::test]

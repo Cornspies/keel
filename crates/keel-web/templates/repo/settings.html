@@ -137,6 +137,19 @@
     </form>
     {% endif %}
   </div>
+  <div class="box danger-zone" id="removed-commits">
+    <h3>Removed commits</h3>
+    <p>Commits that no branch, tag or pull request contains any more, after a forced push for example, are deleted two to four weeks later. Until then, whoever can see this repository can open them if they know the commit’s id.</p>
+    <p class="hint">Change passwords and keys that were pushed in any case: others may have copies.</p>
+    {% if deleting_unused %}
+    <p class="flash">They’re being deleted, which takes about ten minutes.</p>
+    {% else %}
+    {% if deleting_failed %}<p class="flash flash-error">They couldn’t be deleted so far. That’s tried again every few hours; the server’s log says why it failed.</p>{% endif %}
+    <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/unused" class="form">
+      <button class="btn btn-danger">Delete them now</button>
+    </form>
+    {% endif %}
+  </div>
   <div class="box danger-zone">
     <h3>Transfer</h3>
     <p>Move <strong>{{ repo.owner }}/{{ repo.name }}</strong> to {% if transfer_targets.is_empty() %}your account or an organization you belong to (none available).{% else %}your account or an organization you belong to (old URL redirects).{% endif %}</p>

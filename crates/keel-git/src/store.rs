@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::mirror::{RawRefs, matching_refs};
 use crate::transport::sparing;
@@ -263,7 +263,7 @@ fn remove_stale_locks(path: &Path) -> usize {
 /// How long ago the file at `path` last changed; for a folder, anything in
 /// it. Links aren't followed. `None` if that can't be told.
 fn unchanged_for(path: &Path) -> Option<Duration> {
-    let mut newest = std::time::UNIX_EPOCH;
+    let mut newest = UNIX_EPOCH;
     let mut paths = vec![path.to_owned()];
     while let Some(path) = paths.pop() {
         let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -373,21 +373,23 @@ fn too_loose(path: &Path) -> bool {
     objects > MAX_LOOSE_OBJECTS || bytes > MAX_LOOSE_BYTES
 }
 
+/// The repository's loose objects: what's in `objects/3f`, say, not
+/// `objects/pack` or `objects/info`.
+fn loose_files(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let list = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    list(path.join("objects"))
+        .filter(|dir| dir.file_name().to_str().is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit())))
+        .flat_map(move |dir| list(dir.path()))
+        .map(|file| file.path())
+}
+
 /// How many loose objects the repository at `path` has, and their size,
 /// counted until there are too many.
 fn loose_objects(path: &Path) -> (usize, u64) {
     let (mut objects, mut bytes) = (0, 0);
-    let Ok(dirs) = std::fs::read_dir(path.join("objects")) else { return (0, 0) };
-    for dir in dirs.flatten() {
-        // `objects/3f`, not `objects/pack` or `objects/info`.
-        let name = dir.file_name();
-        if name.len() != 2 || !name.to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit())) {
-            continue;
-        }
-        for file in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-            objects += 1;
-            bytes += file.metadata().map_or(0, |m| m.len());
-        }
+    for file in loose_files(path) {
+        objects += 1;
+        bytes += std::fs::metadata(file).map_or(0, |m| m.len());
         if objects > MAX_LOOSE_OBJECTS || bytes > MAX_LOOSE_BYTES {
             break;
         }
@@ -458,11 +460,12 @@ fn repack_state<T>(f: impl FnOnce(&mut RepackState) -> T) -> T {
 ///   their own,
 /// - more than [`MAX_PACKS`] packs become one again.
 ///
-/// Objects nothing refers to any more go into a pack of their own (a
-/// "cruft pack") and are deleted two weeks after they were last written,
-/// as `git gc` does: what a push or an edit that's still under way just
-/// wrote is never taken away from it. What interrupted pushes, repacking
-/// and checks left behind is removed each time.
+/// Objects that nothing refers to any more (the commits that a forced push
+/// replaced, say) are looked for once a week. They're set aside in a pack
+/// of their own (a "cruft pack") whenever everything is packed, and deleted
+/// two weeks after that, or soon if somebody asks for it (see
+/// [`delete_unused_soon`]). What interrupted pushes, repacking and checks
+/// left behind is removed each time.
 ///
 /// Takes seconds for most repositories and minutes for very large ones;
 /// reading and pushing carry on meanwhile. Does nothing if the repository
@@ -503,12 +506,27 @@ pub fn repack_if_due(path: &Path) -> Result<Repacked> {
 }
 
 fn pack_objects_if_due(path: &Path, no_bitmap: bool) -> Result<Repacked> {
+    if let Some(asked) = deleting_unused_since(path)
+        && asked.elapsed().is_ok_and(|ago| ago >= SETTLED)
+        && !arriving_since_before(path, asked)
+    {
+        delete_unused(path, asked)?;
+        return Ok(Repacked::Everything);
+    }
     let now = Packs::of(path);
     let unindexed = now.packs > 0 && !now.bitmap && !now.shared && !no_bitmap;
     let loose = too_loose(path);
     let mut all = now.packs > MAX_PACKS || unindexed || (loose && now.packs == 0);
     if !all && !loose {
-        return Ok(Repacked::Nothing);
+        let searched = unchanged_for(&path.join(SEARCHED));
+        if searched.is_some_and(|ago| ago < SEARCH_EVERY) || (now.packs == 0 && loose_objects(path).0 == 0) {
+            return Ok(Repacked::Nothing);
+        }
+        if !has_unused(path)? {
+            std::fs::write(path.join(SEARCHED), "")?;
+            return Ok(Repacked::Nothing);
+        }
+        all = true;
     }
     if !all {
         // Only what's loose, leaving the large pack (and its bitmap) as it
@@ -524,19 +542,129 @@ fn pack_objects_if_due(path: &Path, no_bitmap: bool) -> Result<Repacked> {
     Ok(Repacked::Everything)
 }
 
+/// How often a repository is searched for objects that nothing refers to,
+/// and how long they're kept once they were found and set aside.
+const SEARCH_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
+const UNUSED_KEPT: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// This file in the repository's folder is as old as the last search.
+const SEARCHED: &str = "keel-searched";
+
+/// And this one says since when somebody wants them deleted.
+const UNWANTED: &str = "keel-delete-unused";
+
+/// How long that waits. What pushes and edits wrote before somebody asked
+/// is referred to by then, or never will be.
+pub const SETTLED: Duration = Duration::from_secs(600);
+
+/// Has the objects of the repository at `path` that nothing refers to
+/// any more deleted by the first [`repack_if_due`] after [`SETTLED`], also
+/// if packing failed lately.
+pub fn delete_unused_soon(path: &Path) -> Result<()> {
+    repack_state(|s| s.failed.remove(path));
+    Ok(std::fs::write(path.join(UNWANTED), "")?)
+}
+
+/// Since when that's to happen, if it is.
+pub fn deleting_unused_since(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path.join(UNWANTED)).ok()?.modified().ok()
+}
+
+/// Whether a push is still under way that began before `asked`: what it
+/// wrote first is as old as what's to be deleted, and nothing refers to it
+/// yet.
+fn arriving_since_before(path: &Path, asked: SystemTime) -> bool {
+    std::fs::read_dir(path.join("objects")).into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("tmp_objdir-")
+            && entry.metadata().and_then(|m| m.created().or(m.modified())).is_ok_and(|began| began < asked)
+    })
+}
+
+/// Whether nothing refers to some objects that aren't set aside yet, or
+/// that were long enough.
+fn has_unused(path: &Path) -> Result<bool> {
+    let (set_aside, since) = set_aside(path);
+    if since.is_some_and(|since| since.elapsed().is_ok_and(|ago| ago > UNUSED_KEPT)) {
+        return Ok(true);
+    }
+    // First: what a push adds in between is in use.
+    let all = git_output(path, &["cat-file", "--batch-all-objects", "--batch-check=."])?;
+    let all = all.iter().filter(|&&b| b == b'\n').count();
+    let used = git_output(path, &["rev-list", "--count", "--objects", "--all", "--use-bitmap-index"])?;
+    let used: usize = String::from_utf8_lossy(&used).trim().parse().map_err(|_| Error::Other("git rev-list: no number".into()))?;
+    Ok(all > used + set_aside)
+}
+
+/// How many objects are set aside, and since when the first of them.
+fn set_aside(path: &Path) -> (usize, Option<SystemTime>) {
+    let (mut objects, mut first) = (0, None);
+    for entry in std::fs::read_dir(path.join("objects/pack")).into_iter().flatten().flatten() {
+        // A header of 12 bytes, a time for each object, and two checksums.
+        if entry.path().extension().is_some_and(|x| x == "mtimes")
+            && let Ok(file) = std::fs::read(entry.path())
+            && let Some(times) = file.get(12..file.len().saturating_sub(40))
+        {
+            let times = times.as_chunks().0.iter().map(|t| u32::from_be_bytes(*t));
+            objects += times.len();
+            first = first.into_iter().chain(times.min()).min();
+        }
+    }
+    (objects, first.map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())))
+}
+
+/// Deletes what nothing refers to and was written before `asked`. That's
+/// told by its time, so what was set aside is deleted as well.
+fn delete_unused(path: &Path, asked: SystemTime) -> Result<()> {
+    let secs = asked.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let before = format!("@{secs} +0000");
+    repack(path, &["--cruft", &format!("--cruft-expiration={before}"), "-d", "--write-bitmap-index", "-q"])?;
+    // Packing leaves loose objects alone that are to be deleted.
+    git(path, &["prune", &format!("--expire={before}")], REPACK_TIME)?;
+    // Unless somebody asked again.
+    if deleting_unused_since(path) == Some(asked) {
+        std::fs::remove_file(path.join(UNWANTED))?;
+    }
+    Ok(std::fs::write(path.join(SEARCHED), "")?)
+}
+
+/// Makes all objects new that aren't set aside. git deletes what nothing
+/// refers to by its age: that begins when it's set aside this way, not when
+/// it was written, which can be long before a push replaced it.
+fn renew(path: &Path) {
+    let renew = |file: &Path| {
+        let now = SystemTime::now();
+        // It may just have been packed or deleted.
+        let _ = std::fs::File::open(file).and_then(|f| f.set_modified(now));
+    };
+    for entry in std::fs::read_dir(path.join("objects/pack")).into_iter().flatten().flatten() {
+        let file = entry.path();
+        if file.extension().is_some_and(|x| x == "pack") && !file.with_extension("mtimes").exists() {
+            renew(&file);
+        }
+    }
+    loose_files(path).for_each(|file| renew(&file));
+}
+
 /// What [`repack_if_due`] packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repacked {
     Nothing,
     /// Only loose objects.
     Loose,
-    /// Everything: what nothing has referred to for two weeks is gone.
+    /// Everything: what was set aside two weeks ago is gone.
     Everything,
 }
 
 /// Everything into one pack with a bitmap index (see [`repack_if_due`]).
 fn repack_all(path: &Path) -> Result<()> {
-    repack(path, &["--cruft", "--cruft-expiration=2.weeks.ago", "-d", "--write-bitmap-index", "-q"])
+    // Not what's to be deleted soon: only new objects are kept then.
+    if deleting_unused_since(path).is_none() {
+        renew(path);
+    }
+    let before = SystemTime::now() - UNUSED_KEPT;
+    let before = before.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    repack(path, &["--cruft", &format!("--cruft-expiration=@{before} +0000"), "-d", "--write-bitmap-index", "-q"])?;
+    Ok(std::fs::write(path.join(SEARCHED), "")?)
 }
 
 fn repack(path: &Path, args: &[&str]) -> Result<()> {
@@ -576,7 +704,16 @@ fn fix_unborn_head(path: &Path) -> Result<()> {
 
 /// Runs git in the repository at `path`, for as long as `limit` at most.
 fn git(path: &Path, args: &[&str], limit: Duration) -> Result<()> {
-    let out = crate::run_bounded(crate::command().arg("-C").arg(path).args(args), limit, 64 << 10, 64 << 10)?;
+    run(path, args, limit, 0).map(|_| ())
+}
+
+/// What git writes about the repository at `path`, up to 32 MiB of it.
+fn git_output(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    run(path, args, STEP_TIME, 32 << 20)
+}
+
+fn run(path: &Path, args: &[&str], limit: Duration, max: usize) -> Result<Vec<u8>> {
+    let out = crate::run_bounded(crate::command().arg("-C").arg(path).args(args), limit, max, 64 << 10)?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git {}: {}",
@@ -584,7 +721,7 @@ fn git(path: &Path, args: &[&str], limit: Duration) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(())
+    Ok(out.stdout)
 }
 
 #[cfg(test)]
@@ -821,8 +958,142 @@ mod tests {
                 self::age(&entry.unwrap().path(), age);
             }
         }
-        let then = std::time::SystemTime::now() - Duration::from_secs(age);
+        let then = SystemTime::now() - Duration::from_secs(age);
         std::fs::File::open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    /// Pushes a commit to a branch of its own in `bare`, and deletes the
+    /// branch after `then`.
+    fn dropped(s: &Scratch, bare: &Path, name: &str, then: impl FnOnce()) -> git2::Oid {
+        s.write("secret", name);
+        let commit = s.commit(name);
+        s.git(&["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/gone"]);
+        s.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        then();
+        GitRepo::open(bare).unwrap().update_ref("refs/heads/gone", None, Some(commit)).unwrap();
+        commit
+    }
+
+    fn exists(bare: &Path, commit: git2::Oid) -> bool {
+        GitRepo::open(bare).unwrap().commit_summary(commit).is_ok()
+    }
+
+    /// What nothing refers to any more is found within a week, whether it's
+    /// loose or packed, and deleted two weeks after that.
+    #[test]
+    fn what_nothing_refers_to_goes() {
+        const DAY: u64 = 24 * 3600;
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        let s = Scratch::new();
+        s.write("a", "1");
+        let kept = s.commit("kept");
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        // Objects may be older than two weeks already: that doesn't count.
+        let one = dropped(&s, &bare, "one", || ());
+        age(&bare.join("objects"), 20 * DAY);
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
+        assert!(exists(&bare, one) && loose_objects(&bare).0 == 0);
+        let (objects, since) = set_aside(&bare);
+        assert!(objects == 3 && since.unwrap().elapsed().unwrap() < Duration::from_secs(60), "{objects} {since:?}");
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
+
+        // A week later there's nothing else. That objects are there twice
+        // doesn't matter.
+        age(&bare.join(SEARCHED), 8 * DAY);
+        s.write("a", "2");
+        s.commit("kept too");
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+        repack(&bare, &["-a", "-q"]).unwrap();
+        assert_eq!((loose_objects(&bare).0, Packs::of(&bare).packs), (3, 3));
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
+        assert!(unchanged_for(&bare.join(SEARCHED)).unwrap() < Duration::from_secs(60), "it was searched");
+
+        // What comes later has to wait for the next search.
+        let two = dropped(&s, &bare, "two", || repack(&bare, &["-d", "-q", "--no-write-bitmap-index"]).unwrap());
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
+        age(&bare.join(SEARCHED), 8 * DAY);
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
+        assert!(exists(&bare, one) && exists(&bare, two) && set_aside(&bare).0 == 6);
+
+        // The time of each is kept: the older ones go before the others.
+        let bare = root.path().join("s.git");
+        create_bare(&bare, "main").unwrap();
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+        let one = dropped(&s, &bare, "one", || ());
+        age(&bare.join("objects"), 15 * DAY);
+        repack(&bare, &["--cruft", "--cruft-expiration=never", "-d", "-q", "--write-bitmap-index"]).unwrap();
+        assert!(set_aside(&bare).1.unwrap().elapsed().unwrap() > UNUSED_KEPT);
+        std::fs::write(bare.join(SEARCHED), "").unwrap();
+        let two = dropped(&s, &bare, "two", || ());
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing);
+        age(&bare.join(SEARCHED), 7 * DAY);
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
+        assert!(!exists(&bare, one) && exists(&bare, two) && exists(&bare, kept));
+        assert_eq!(set_aside(&bare).0, 3);
+        git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+    }
+
+    /// Or as soon as somebody asks for it, except for what's new.
+    #[test]
+    fn deleting_what_nothing_refers_to() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        let s = Scratch::new();
+        s.write("a", "1");
+        let kept = s.commit("kept");
+        s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+        // One is set aside already, one is in a pack, and one is loose.
+        let aside = dropped(&s, &bare, "aside", || ());
+        repack_all(&bare).unwrap();
+        let packed = dropped(&s, &bare, "packed", || repack(&bare, &["-d", "-q", "--no-write-bitmap-index"]).unwrap());
+        let loose = dropped(&s, &bare, "loose", || ());
+        let before: HashSet<PathBuf> = loose_files(&bare).collect();
+        let new = dropped(&s, &bare, "new", || ());
+
+        assert!(deleting_unused_since(&bare).is_none());
+        delete_unused_soon(&bare).unwrap();
+        assert!(deleting_unused_since(&bare).is_some());
+        // Pushes that began before are waited for.
+        let minute = Duration::from_secs(60);
+        assert!(!arriving_since_before(&bare, SystemTime::now() + minute));
+        let arriving = bare.join("objects/tmp_objdir-incoming-AbC123");
+        std::fs::create_dir(&arriving).unwrap();
+        assert!(arriving_since_before(&bare, SystemTime::now() + minute));
+        assert!(!arriving_since_before(&bare, SystemTime::now() - minute), "only for those");
+        std::fs::remove_dir(&arriving).unwrap();
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Nothing, "not at once");
+        assert!([aside, packed, loose, new].iter().all(|c| exists(&bare, *c)));
+
+        // Somebody asked a moment after those, and before the last one.
+        let asked = SystemTime::now() + Duration::from_secs(60);
+        let set = |file: &Path, time| std::fs::File::open(file).unwrap().set_modified(time).unwrap();
+        set(&bare.join(UNWANTED), asked);
+        for file in loose_files(&bare).filter(|f| !before.contains(f)) {
+            set(&file, asked + Duration::from_secs(60));
+        }
+        delete_unused(&bare, deleting_unused_since(&bare).unwrap()).unwrap();
+        for (commit, there) in [(aside, false), (packed, false), (loose, false), (new, true), (kept, true)] {
+            assert_eq!(exists(&bare, commit), there);
+        }
+        assert_eq!(GitRepo::open(&bare).unwrap().branch_tip("main"), Some(kept));
+        assert!(deleting_unused_since(&bare).is_none());
+        git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+
+        // It's done by itself ten minutes later, also if everything was
+        // packed meanwhile.
+        let last = dropped(&s, &bare, "last", || ());
+        delete_unused_soon(&bare).unwrap();
+        age(&bare.join("objects"), SETTLED.as_secs() + 2);
+        repack_all(&bare).unwrap();
+        assert!(exists(&bare, last) && loose_objects(&bare).0 == 0);
+        age(&bare.join("objects"), SETTLED.as_secs() + 2);
+        age(&bare.join(UNWANTED), SETTLED.as_secs() + 1);
+        assert_eq!(repack_if_due(&bare).unwrap(), Repacked::Everything);
+        assert!(!exists(&bare, last) && exists(&bare, kept) && deleting_unused_since(&bare).is_none());
     }
 
     #[test]

@@ -37,9 +37,10 @@ const OPENING_WAITS: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 
 /// Commits that nothing refers to any more are gone this many seconds
-/// after they were copied, once everything was packed again (see
+/// after they were copied, once everything was packed again: they're found
+/// within a week, set aside for two, and deleted within another one (see
 /// [`keel_git::repack_if_due`]).
-const LEFTOVERS_KEPT: i64 = 15 * 86_400;
+const LEFTOVERS_KEPT: i64 = 29 * 86_400;
 
 /// Where the branches of an open pull request are, as far as the repository
 /// it's for has their commits.

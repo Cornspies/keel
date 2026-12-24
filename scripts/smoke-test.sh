@@ -910,8 +910,10 @@ check "a wrong one doesn't do" contains "$(share "&confirm_password=wrong")" "Yo
 check "bob is what he was" is "$(role)" write
 check "the right one does" is "$(share "&confirm_password=password-ada")$(role)" admin
 check "for ten minutes" is "$(post "$T/ada" /ada/engine/collaborators username=bob role=write)$(role)" 303write
+check "removed commits can be deleted at once" is "$(post "$T/ada" /ada/secret/settings/unused x=1)" 303
+check "which takes a while" contains "$(curl -s -b "$T/ada" "$B/ada/secret/settings")" "They’re being deleted"
 ten_minutes_later
-for path in /ada/engine/settings/keys /ada/engine/settings/push-mirrors /ada/engine/settings/hooks /org/acme/settings/hooks /ada/engine/transfer /ada/engine/delete /org/acme/members /org/acme/delete; do
+for path in /ada/engine/settings/keys /ada/engine/settings/push-mirrors /ada/engine/settings/hooks /org/acme/settings/hooks /ada/engine/settings/unused /ada/engine/transfer /ada/engine/delete /org/acme/members /org/acme/delete; do
     check "so do changes at $path" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B$path")" "Confirm it’s you"
 done
 check "taking access away doesn't" is "$(post "$T/ada" "/ada/engine/collaborators/$EVE_ID/remove" x=1)" 303
