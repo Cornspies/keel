@@ -10,6 +10,7 @@
       <li><span class="side-icon side-icon-eye" aria-hidden="true"></span><span><strong>{{ repo.watchers }}</strong> watching</span></li>
       <li><span class="side-icon side-icon-fork" aria-hidden="true"></span><a href="/{{ repo.owner }}/{{ repo.name }}/forks"><strong>{{ repo.fork_count }}</strong> fork{% if repo.fork_count != 1 %}s{% endif %}</a></li>
     </ul>
+    {% include "repo/leave.html" %}
   </section>
 
   <section>

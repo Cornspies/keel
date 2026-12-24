@@ -105,6 +105,11 @@ impl Core {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        let what = format!(
+            "The access token “{}” was just created for your account on {}. Whoever has it can use your repositories.",
+            token.name, self.config.site_name
+        );
+        self.tell_owner_of_access(user_id, "An access token was created for your account", &what).await;
         Ok((token, secret))
     }
 
@@ -189,9 +194,14 @@ struct TokenAuthRow {
 impl TokenAuthRow {
     /// Who the token acts as, and what it may do.
     fn grants(mut self) -> (User, TokenRights) {
+        // A key signs in with all of its owner's access. So a token that
+        // doesn't have it all can't add any: one from before its owner
+        // became an administrator, say.
+        let everything = self.site_admin || !self.user.is_admin;
         self.user.is_admin &= self.site_admin;
         // Changing keys is a change: never for a read-only token.
-        (self.user, TokenRights { write: self.can_write, manage_keys: self.manage_keys && self.can_write })
+        let manage_keys = self.manage_keys && self.can_write && everything;
+        (self.user, TokenRights { write: self.can_write, manage_keys })
     }
 }
 
@@ -251,6 +261,15 @@ mod tests {
         assert!(core.authenticate_token(&admin).await.unwrap().unwrap().0.is_admin);
         // Others can't ask for it.
         assert!(core.create_token(bob.id, "x", true, true, false, None).await.is_err());
+        // A token from before somebody became an administrator doesn't get
+        // them more: a key it adds would sign in as one.
+        let (_, keys) = core.create_token(bob.id, "keys", true, false, true, None).await.unwrap();
+        assert!(core.authenticate_token(&keys).await.unwrap().unwrap().1.manage_keys);
+        core.set_site_admin(&bob, true).await.unwrap();
+        let (user, rights) = core.authenticate_token(&keys).await.unwrap().unwrap();
+        assert_eq!((user.is_admin, rights), (false, TokenRights { write: true, manage_keys: false }));
+        core.set_site_admin(&bob, false).await.unwrap();
+        assert!(core.authenticate_token(&keys).await.unwrap().unwrap().1.manage_keys);
         // A private repository is out of an everyday token's reach.
         let secret = core.create_repo(&bob, "secret", "", true).await.unwrap();
         let (u, _) = core.authenticate_token(&everyday).await.unwrap().unwrap();

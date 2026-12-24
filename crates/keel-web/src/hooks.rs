@@ -6,6 +6,7 @@ use axum::extract::{Path, RawForm, State};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Delivery, HookOwner, Repo, User, WEBHOOK_EVENTS, Webhook};
 
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::labels::form_values;
 use crate::render::{datetime, relative_time};
@@ -319,7 +320,7 @@ pub async fn repo_index(State(s): State<AppState>, SignedIn(u): SignedIn, Path((
     index(s, u, scope).await
 }
 
-pub async fn repo_create(State(s): State<AppState>, SignedIn(u): SignedIn, Path((o, n)): RepoPath, RawForm(b): RawForm) -> AppResult {
+pub async fn repo_create(State(s): State<AppState>, Path((o, n)): RepoPath, Confirmed(u, RawForm(b)): Confirmed<RawForm>) -> AppResult {
     let scope = repo_scope(&s, &u, &o, &n).await?;
     create(s, u, scope, &b).await
 }
@@ -331,9 +332,8 @@ pub async fn repo_show(State(s): State<AppState>, SignedIn(u): SignedIn, Path((o
 
 pub async fn repo_update(
     State(s): State<AppState>,
-    SignedIn(u): SignedIn,
     Path((o, n, id)): RepoHookPath,
-    RawForm(b): RawForm,
+    Confirmed(u, RawForm(b)): Confirmed<RawForm>,
 ) -> AppResult {
     let scope = repo_scope(&s, &u, &o, &n).await?;
     update(s, u, scope, id, &b).await
@@ -363,7 +363,7 @@ pub async fn org_index(State(s): State<AppState>, SignedIn(u): SignedIn, Path(or
     index(s, u, scope).await
 }
 
-pub async fn org_create(State(s): State<AppState>, SignedIn(u): SignedIn, Path(org): Path<String>, RawForm(b): RawForm) -> AppResult {
+pub async fn org_create(State(s): State<AppState>, Path(org): Path<String>, Confirmed(u, RawForm(b)): Confirmed<RawForm>) -> AppResult {
     let scope = org_scope(&s, &u, &org).await?;
     create(s, u, scope, &b).await
 }
@@ -375,9 +375,8 @@ pub async fn org_show(State(s): State<AppState>, SignedIn(u): SignedIn, Path((or
 
 pub async fn org_update(
     State(s): State<AppState>,
-    SignedIn(u): SignedIn,
     Path((org, id)): Path<(String, i64)>,
-    RawForm(b): RawForm,
+    Confirmed(u, RawForm(b)): Confirmed<RawForm>,
 ) -> AppResult {
     let scope = org_scope(&s, &u, &org).await?;
     update(s, u, scope, id, &b).await

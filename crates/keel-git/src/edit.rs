@@ -583,7 +583,7 @@ mod tests {
         let repo = s.open();
         let who = Identity::new("Ada", "ada@example.com").signed_by(&Fake);
         let commit = repo.commit_files("main", Some(tip), &[("b.txt", Some(b"b"))], "Add b", &who).unwrap();
-        let found = repo.signed_commits(&[commit]).unwrap();
+        let (found, _) = repo.signed_commits(&[commit]).unwrap();
         assert_eq!(found.len(), 1);
         // The signature covers the commit as git checks it: without itself.
         assert_eq!(found[0].signature, crate::Signer::sign(&Fake, &found[0].payload).unwrap().into_bytes());

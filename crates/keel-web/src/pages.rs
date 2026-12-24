@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::render::{date, relative_time};
-use crate::session::{SignedIn, Viewer, clear_cookie, safe_next, set_cookie, token_from};
+use crate::session::{self, SignedIn, Viewer, clear_cookie, known_from, next_or_back, safe_next, token_from};
 use crate::{AppError, AppState, Page};
 
 pub(crate) struct RepoCard {
@@ -53,12 +53,16 @@ struct HomePage {
     page: Page,
     first_run: bool,
     mine: Vec<RepoCard>,
+    /// There are more than those.
+    more_mine: bool,
     recent: Vec<RepoCard>,
     feed: Vec<crate::feed::EventView>,
     older_url: Option<String>,
 }
 
 const FEED_PAGE: i64 = 30;
+/// How many of somebody's repositories their home page lists.
+const MINE_SHOWN: usize = 100;
 
 #[derive(Deserialize)]
 pub struct FeedQuery {
@@ -67,10 +71,12 @@ pub struct FeedQuery {
 }
 
 pub async fn home(State(state): State<AppState>, Viewer(viewer): Viewer, Query(q): Query<FeedQuery>) -> AppResult {
-    let mine = match &viewer {
-        Some(u) => cards(&state.core.repos_for(u).await?),
+    let mut mine = match &viewer {
+        Some(u) => cards(&state.core.repos_for(u, MINE_SHOWN as i64 + 1).await?),
         None => Vec::new(),
     };
+    let more_mine = mine.len() > MINE_SHOWN;
+    mine.truncate(MINE_SHOWN);
     let (feed, older_url) = match &viewer {
         Some(u) => {
             let mut events = state.core.feed(u, q.before, FEED_PAGE + 1).await?;
@@ -88,6 +94,7 @@ pub async fn home(State(state): State<AppState>, Viewer(viewer): Viewer, Query(q
         page: Page::new(&state, viewer, site),
         first_run,
         mine,
+        more_mine,
         recent,
         feed,
         older_url,
@@ -111,9 +118,10 @@ pub struct NextQuery {
 pub async fn login_form(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
+    headers: HeaderMap,
     Query(q): Query<NextQuery>,
 ) -> AppResult {
-    let next = safe_next(q.next.as_deref());
+    let next = next_or_back(&state, &headers, q.next.as_deref());
     if viewer.is_some() {
         return Ok(Redirect::to(&next).into_response());
     }
@@ -132,10 +140,10 @@ pub struct LoginForm {
     next: Option<String>,
 }
 
-pub async fn login(State(state): State<AppState>, Form(f): Form<LoginForm>) -> AppResult {
+pub async fn login(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<LoginForm>) -> AppResult {
     let next = safe_next(f.next.as_deref());
-    let error = match state.core.authenticate(&f.login, &f.password).await {
-        Ok(Some(user)) => return crate::twofactor::sign_in(&state, &user, &next).await,
+    let error = match state.core.authenticate_from(known_from(&state, &headers), &f.login, &f.password).await {
+        Ok(Some(user)) => return crate::twofactor::sign_in(&state, &user, Some(crate::now()), &next).await,
         Ok(None) => "Incorrect username or password.".to_owned(),
         // Too many wrong passwords, or too many sign-ins at once; the
         // message says what to do.
@@ -168,6 +176,7 @@ struct RegisterPage {
     /// The first account needs the setup code from the server's log.
     needs_code: bool,
     allowed: bool,
+    next: String,
 }
 
 async fn register_page(
@@ -175,6 +184,7 @@ async fn register_page(
     error: Option<String>,
     username: String,
     email: String,
+    next: String,
 ) -> AppResult {
     let first_user = !state.core.has_users().await?;
     html(RegisterPage {
@@ -185,14 +195,21 @@ async fn register_page(
         first_user,
         needs_code: state.core.setup_code().await?.is_some(),
         allowed: first_user || state.core.registration_open(),
+        next,
     })
 }
 
-pub async fn register_form(State(state): State<AppState>, Viewer(viewer): Viewer) -> AppResult {
+pub async fn register_form(
+    State(state): State<AppState>,
+    Viewer(viewer): Viewer,
+    headers: HeaderMap,
+    Query(q): Query<NextQuery>,
+) -> AppResult {
+    let next = next_or_back(&state, &headers, q.next.as_deref());
     if viewer.is_some() {
-        return Ok(Redirect::to("/").into_response());
+        return Ok(Redirect::to(&next).into_response());
     }
-    register_page(&state, None, String::new(), String::new()).await
+    register_page(&state, None, String::new(), String::new(), next).await
 }
 
 #[derive(Deserialize)]
@@ -203,21 +220,18 @@ pub struct RegisterForm {
     /// For the first account.
     #[serde(default)]
     setup_code: String,
+    next: Option<String>,
 }
 
 pub async fn register(State(state): State<AppState>, Form(f): Form<RegisterForm>) -> AppResult {
+    let next = safe_next(f.next.as_deref());
     match state.core.register_with_code(f.username.trim(), &f.email, &f.password, &f.setup_code).await {
         Ok(user) => {
             state.core.send_verification(&user).await?;
-            let token = state.core.create_session(user.id).await?;
-            Ok((
-                [(header::SET_COOKIE, set_cookie(&state, &token))],
-                Redirect::to("/"),
-            )
-                .into_response())
+            Ok(session::start(&state, &user, Some(crate::now()), &next).await?)
         }
         Err(keel_core::Error::Invalid(msg)) => {
-            register_page(&state, Some(msg), f.username, f.email).await
+            register_page(&state, Some(msg), f.username, f.email, next).await
         }
         Err(e) => Err(e.into()),
     }

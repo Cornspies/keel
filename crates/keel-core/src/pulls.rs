@@ -690,7 +690,7 @@ impl Core {
             _ => Vec::new(),
         };
         let base_ref = pull.base_ref.clone();
-        let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
+        let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
         let merged = self
             .git(repo.id, move |g| {
                 let who = Identity::new(&name, &email).signed_by(&*signer);
@@ -1396,6 +1396,12 @@ pub(crate) mod tests {
         assert!(v.verified, "{v:?}");
         assert_eq!(v.made_on.as_deref(), Some("keel"));
         assert_eq!(v.describe(), format!("Made on keel and signed with its key {}.", v.key));
+        assert_eq!(v.by, Some(crate::Committer { name: "ada".into(), account: true }));
+        // With another address since, the commit still says who made it.
+        core.set_email(&ada, "lovelace@example.com").await.unwrap();
+        let v = verification(edited).await.unwrap();
+        assert_eq!(v.by, Some(crate::Committer { name: "ada".into(), account: false }));
+        core.set_email(&ada, "ada@example.com").await.unwrap();
 
         // A rule requiring verified commits: a merge commit would bring the
         // pull request's unsigned ones; a squash is one new, signed commit.

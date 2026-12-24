@@ -56,24 +56,36 @@ impl Core {
         if claims.subject.is_empty() {
             return invalid("The provider didn't say who signed in.");
         }
-        if let Some(user) = self.identity_user(&claims.issuer, &claims.subject).await? {
+        let email = claims.email.trim();
+        if let Some(mut user) = self.identity_user(&claims.issuer, &claims.subject).await? {
             if user.disabled {
                 return invalid("This account is disabled.");
             }
+            // It may not have vouched for the address from the beginning.
+            if claims.email_verified && !user.email_verified && user.email.eq_ignore_ascii_case(email) {
+                let verified = sqlx::query("UPDATE users SET email_verified_at = ?3 WHERE id = ?1 AND email = ?2")
+                    .bind(user.id)
+                    .bind(email)
+                    .bind(now())
+                    .execute(&self.db)
+                    .await?;
+                user.email_verified = verified.rows_affected() == 1;
+            }
             return Ok(SsoOutcome::Linked(user));
         }
-        let email = claims.email.trim();
-        if let Some(user) = self.user_by_email(email).await? {
+        if let Some(user) = Self::user_by_email(&self.db, email).await? {
             // Taking the provider's word for the address would make every
             // account only as safe as its `email_verified`: opt-in, and
             // never for administrators, nor accounts with two-factor
             // authentication, which would be connected before the second
             // step.
             if !(link_by_email && claims.email_verified && user.email_verified && !user.is_admin && !user.totp_enabled) {
-                return invalid(format!(
-                    "An account with the address {email} exists. Sign in to it with its password, \
-                     then connect it in Settings → Security."
-                ));
+                let how = if user.has_password() {
+                    "Sign in to it with its password"
+                } else {
+                    "It has no password yet: choose one with “Forgot your password?”"
+                };
+                return invalid(format!("An account with the address {email} exists. {how}, then connect it in Settings → Security."));
             }
             if user.disabled {
                 return invalid("This account is disabled.");
@@ -90,18 +102,22 @@ impl Core {
         if validate_email(email).is_err() {
             return invalid("The provider didn't give an email address, which accounts need.");
         }
-        let user = self.create_sso_user(&claims.username, email, claims.email_verified).await?;
-        self.insert_identity(user.id, claims).await?;
+        // Both or neither: without its identity, nobody could sign in to
+        // the account, and the address would be taken.
+        let mut tx = self.write_tx().await?;
+        let user = Self::create_sso_user(&mut tx, &claims.username, email, claims.email_verified).await?;
+        Self::insert_identity(&mut *tx, user.id, claims).await?;
+        tx.commit().await?;
         Ok(SsoOutcome::Created(user))
     }
 
-    async fn user_by_email(&self, email: &str) -> Result<Option<User>> {
+    async fn user_by_email<'c>(db: impl sqlx::SqliteExecutor<'c>, email: &str) -> Result<Option<User>> {
         if email.is_empty() {
             return Ok(None);
         }
         Ok(sqlx::query_as::<_, User>(concat!("SELECT ", user_columns!(), " FROM users WHERE kind = 'user' AND email = ?1"))
             .bind(email)
-            .fetch_optional(&self.db)
+            .fetch_optional(db)
             .await?)
     }
 
@@ -142,35 +158,20 @@ impl Core {
     /// them about it: it's a new way into their account, so they should hear
     /// of it if it wasn't them.
     pub async fn link_identity(&self, user: &User, claims: &Claims) -> Result<()> {
-        self.insert_identity(user.id, claims).await?;
-        self.notify_identity_linked(user, claims).await
-    }
-
-    async fn notify_identity_linked(&self, user: &User, claims: &Claims) -> Result<()> {
+        Self::insert_identity(&self.db, user.id, claims).await?;
         let site = &self.config.site_name;
         let provider = self.config.oidc.as_ref().map_or("single sign-on", |o| o.name.as_str());
         let who = if claims.email.trim().is_empty() { String::new() } else { format!(" ({})", claims.email.trim()) };
-        let body = format!(
-            "Hi {name},\n\nYour account on {site} was just connected to an account at {provider}{who}. \
-             Signing in with {provider} now signs in to your account.\n\n\
-             If this wasn't you, sign in, disconnect it under Settings → Security, change your password \
-             and turn on two-factor authentication:\n\n{base}/settings/security\n",
-            name = user.username,
-            base = self.config.base_url,
+        let what = format!(
+            "Your account on {site} was just connected to an account at {provider}{who}. \
+             Signing in with {provider} now signs in to your account."
         );
-        self.queue_mail_with(
-            &user.email,
-            &format!("[{site}] {provider} was connected to your account"),
-            &body,
-            None,
-            crate::mail::PRIORITY_TRANSACTIONAL,
-            Some(user.id),
-            None,
-        )
-        .await
+        let otherwise = "sign in, disconnect it, change your password and turn on two-factor authentication";
+        self.tell_owner(user, &format!("{provider} was connected to your account"), &what, otherwise, "/settings/security").await;
+        Ok(())
     }
 
-    async fn insert_identity(&self, user_id: i64, claims: &Claims) -> Result<()> {
+    async fn insert_identity<'c>(db: impl sqlx::SqliteExecutor<'c>, user_id: i64, claims: &Claims) -> Result<()> {
         let done = sqlx::query(
             "INSERT INTO external_identities (user_id, issuer, subject, email, created_at, last_used_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?5
@@ -181,7 +182,7 @@ impl Core {
         .bind(&claims.subject)
         .bind(claims.email.trim())
         .bind(now())
-        .execute(&self.db)
+        .execute(db)
         .await;
         match done {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -220,7 +221,7 @@ impl Core {
     }
 
     /// An account without a password, named after `hint` (made unique).
-    async fn create_sso_user(&self, hint: &str, email: &str, verified: bool) -> Result<User> {
+    async fn create_sso_user(conn: &mut sqlx::SqliteConnection, hint: &str, email: &str, verified: bool) -> Result<User> {
         let base = username_base(hint, email);
         for n in 1..=100 {
             let name = if n == 1 { base.clone() } else { format!("{}-{n}", &base[..base.len().min(35)]) };
@@ -236,11 +237,11 @@ impl Core {
             .bind(email)
             .bind(now())
             .bind(verified)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *conn)
             .await;
             match inserted {
                 Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                    if self.user_by_email(email).await?.is_some() {
+                    if Self::user_by_email(&mut *conn, email).await?.is_some() {
                         return invalid("An account with that email already exists.");
                     }
                 }
@@ -313,6 +314,26 @@ mod tests {
         let again = core.sso_sign_in(&claims("1", "sam@example.com", true, "sam"), false, false).await.unwrap();
         assert!(matches!(&again, SsoOutcome::Linked(u) if u.id == sam.id));
 
+        // The provider may vouch for the address only later.
+        let unsure = core.sso_sign_in(&claims("9", "tom@example.com", false, "tom"), false, false).await.unwrap();
+        assert!(!unsure.user().email_verified);
+        let other = core.sso_sign_in(&claims("9", "else@example.com", true, "tom"), false, false).await.unwrap();
+        assert!(!other.user().email_verified, "not for another address");
+        let sure = core.sso_sign_in(&claims("9", "TOM@example.com", true, "tom"), false, false).await.unwrap();
+        assert!(sure.user().email_verified && core.user_by_name("tom").await.unwrap().unwrap().email_verified);
+
+        // An account without what signs in to it isn't left behind.
+        sqlx::query("CREATE TRIGGER gone BEFORE INSERT ON external_identities BEGIN SELECT RAISE(ABORT, 'gone'); END")
+            .execute(&core.db)
+            .await
+            .unwrap();
+        assert!(core.sso_sign_in(&claims("10", "kim@example.com", true, "kim"), false, false).await.is_err());
+        assert!(core.user_by_name("kim").await.unwrap().is_none());
+        sqlx::query("DROP TRIGGER gone").execute(&core.db).await.unwrap();
+        // Whoever has only single sign-on is told what helps.
+        let clash = core.sso_sign_in(&claims("11", "sam@example.com", true, "sam"), false, false).await.unwrap_err();
+        assert!(clash.to_string().contains("Forgot your password?"), "{clash}");
+
         // Same address: linked only if allowed, both sides verified it, and
         // it isn't an administrator's or protected by two-factor
         // authentication.
@@ -321,7 +342,8 @@ mod tests {
             let core = &core;
             async move { core.sso_sign_in(&c, false, allowed).await }
         };
-        assert!(by_email("2", "bob@example.com", true, true).await.is_err(), "bob's isn't verified");
+        let clash = by_email("2", "bob@example.com", true, true).await.unwrap_err();
+        assert!(clash.to_string().contains("Sign in to it with its password"), "bob's isn't verified: {clash}");
         sqlx::query("UPDATE users SET email_verified_at = 1").execute(&core.db).await.unwrap();
         assert!(by_email("2", "bob@example.com", false, true).await.is_err(), "the provider's isn't");
         assert!(by_email("2", "bob@example.com", true, false).await.is_err(), "not without --oidc-link-by-email");

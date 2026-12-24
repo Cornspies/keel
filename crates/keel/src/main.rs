@@ -93,6 +93,7 @@ struct ServeArgs {
     max_push_size: u64,
 
     /// Storage quota per account in MiB (admins exempt) [default: none].
+    /// Organizations have their own, so set --max-repos too.
     #[arg(long, env = "KEEL_QUOTA")]
     quota: Option<u64>,
 
@@ -359,7 +360,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             args.http_addr.port()
         );
     }
-    if config.open_registration && (config.quota_bytes.is_none() || config.max_repos.is_none()) {
+    if config.quota_bytes.is_some() && config.max_repos.is_none() {
+        tracing::warn!(
+            "--quota doesn't limit much without --max-repos: organizations have a quota of their own, \
+             and accounts can create any number of them"
+        );
+    } else if config.open_registration && (config.quota_bytes.is_none() || config.max_repos.is_none()) {
         tracing::warn!(
             "anyone can sign up, and accounts have no --quota or --max-repos limit: \
              consider --closed-registration, or set both"

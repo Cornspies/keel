@@ -62,7 +62,8 @@
       <img class="avatar" src="/avatars/{{ p.username }}" width="40" height="40" alt="">
       <span>{% if !p.full_name.is_empty() %}<strong>{{ p.full_name }}</strong> <span class="muted">{{ p.username }}</span>{% else %}<strong>{{ p.username }}</strong>{% endif %}</span>
     </a>
-    <span class="badge">{% if p.is_owner %}Owner{% else %}Member{% endif %}</span>
+    <div class="row-actions"><span class="badge">{% if p.is_owner %}Owner{% else %}Member{% endif %}</span>
+      {% if let Some(id) = p.leave %}<form method="post" action="/org/{{ head.name }}/members/{{ id }}/remove"><button class="btn btn-small">Leave</button></form>{% endif %}</div>
   </li>
   {% endfor %}
 </ul>

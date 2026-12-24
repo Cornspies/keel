@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="narrow">
+  <h1>Confirm it’s you</h1>
+  <p>Changes like this one can’t be undone, or last after you sign out. {{ page.site_name }} won’t ask again for ten minutes.</p>
+  {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if page.has_password %}
+  <form method="post" action="{{ action }}" class="form">
+    {% for (name, value) in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}<input type="hidden" name="confirm_back" value="{{ back }}">
+    <input autocomplete="username" value="{{ username }}" hidden>
+    <label>Your password <input name="confirm_password" type="password" autocomplete="current-password" required autofocus></label>
+    {% if page.totp_enabled %}<label>Authenticator or recovery code <input name="confirm_code" autocomplete="one-time-code" required></label>
+    {% endif %}<button class="btn btn-primary">Confirm</button>
+  </form>
+  {% else if let Some(name) = page.sso_name %}
+  <p><a class="btn btn-primary btn-block" href="/login/oidc?confirm=1&amp;next={{ back|urlencode }}">Sign in with {{ name }} again</a></p>
+  <p class="muted">Then fill in the form once more.</p>
+  {% else %}
+  <p>Your account has no password yet: <a href="/password/forgot">choose one</a> first.</p>
+  {% endif %}
+  <p class="muted"><a href="{{ back }}">Cancel</a></p>
+</div>
+{% endblock %}

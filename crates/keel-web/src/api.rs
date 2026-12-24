@@ -146,7 +146,7 @@ impl From<keel_core::Error> for ApiError {
 impl From<AppError> for ApiError {
     fn from(e: AppError) -> Self {
         match e {
-            AppError::NotFound => not_found_error(),
+            AppError::NotFound | AppError::NotAPage => not_found_error(),
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
             AppError::BadRequest(msg) | AppError::TooLarge(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
@@ -452,8 +452,8 @@ async fn my_ssh_keys(State(state): State<AppState>, caller: Caller) -> ApiResult
 }
 
 async fn my_ssh_key(State(state): State<AppState>, caller: Caller, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let keys = state.core.ssh_keys(caller.user()?.id).await?;
-    keys.iter().find(|k| k.id == id).map(|k| Json(ssh_key_value(k))).ok_or_else(not_found_error)
+    let key = state.core.ssh_key(caller.user()?.id, id).await?.ok_or_else(not_found_error)?;
+    Ok(Json(ssh_key_value(&key)))
 }
 
 #[derive(Deserialize)]
@@ -572,8 +572,8 @@ async fn my_gpg_keys(State(state): State<AppState>, caller: Caller) -> ApiResult
 }
 
 async fn my_gpg_key(State(state): State<AppState>, caller: Caller, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let keys = state.core.gpg_keys(caller.user()?.id).await?;
-    keys.iter().find(|k| k.id == id).map(|k| Json(gpg_key_value(k))).ok_or_else(not_found_error)
+    let key = state.core.gpg_key(caller.user()?.id, id).await?.ok_or_else(not_found_error)?;
+    Ok(Json(gpg_key_value(&key)))
 }
 
 #[derive(Deserialize)]
@@ -663,7 +663,9 @@ async fn my_repos(
     Q(paging): Q<Paging>,
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult {
-    let repos = state.core.repos_for(caller.user()?).await?;
+    // One more than up to the end of this page, to see whether there are more.
+    let needed = paging.offset().saturating_add(paging.per_page()).saturating_add(1);
+    let repos = state.core.repos_for(caller.user()?, needed).await?;
     repo_list(&state, repos, &paging, &uri).await
 }
 

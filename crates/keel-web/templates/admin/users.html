@@ -58,8 +58,10 @@
   <label>Username <input name="username" value="{{ new_username }}" required autocomplete="off"></label>
   <label>Email <input type="email" name="email" value="{{ new_email }}" required autocomplete="off"></label>
   <label>Password <span class="hint">At least 8 characters.</span> <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
-  {% if page.has_password %}<label>Your password <input name="confirm_password" type="password" autocomplete="current-password" required></label>
-  {% else %}<p class="hint">Confirmed for 10 minutes after signing in with {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}.</p>
+  {% if page.has_password %}{% if let Some(user) = page.viewer %}<input autocomplete="username" value="{{ user.username }}" hidden>
+  {% endif %}<label>Your password <input name="confirm_password" type="password" autocomplete="current-password" required></label>
+  {% else if let Some(name) = page.sso_name %}<p class="hint">Works for ten minutes after signing in: <a href="/login/oidc?confirm=1">sign in with {{ name }} again</a>.</p>
+  {% else %}<p class="hint">Your account has no password yet: <a href="/password/forgot">choose one</a> first.</p>
   {% endif %}{% if page.totp_enabled %}<label>Authenticator or recovery code <input name="code" autocomplete="one-time-code" required></label>{% endif %}
   <button class="btn btn-primary">Create account</button>
 </form>

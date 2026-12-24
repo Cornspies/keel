@@ -24,6 +24,15 @@ const PUSH_RETRY_SECS: &[i64] = &[60, 300, 1800, 7200, 21_600];
 /// After a failure, try again within this long at the latest.
 const RETRY_SECS: i64 = 3600;
 
+/// SQL for a mirror or push mirror `m` that runs: not while its repository
+/// is archived, nor once the account that owns it is disabled.
+macro_rules! syncs {
+    () => {
+        "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id
+                 WHERE r.id = m.repo_id AND r.archived_at IS NULL AND u.disabled_at IS NULL)"
+    };
+}
+
 /// Where a mirror fetches from or pushes to, with credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MirrorRemote {
@@ -293,16 +302,15 @@ impl Core {
     /// Claims the mirror most overdue for a sync, if any.
     pub async fn claim_mirror(&self) -> Result<Option<i64>> {
         let now = now();
-        let row: Option<(i64,)> = sqlx::query_as(
+        let row: Option<(i64,)> = sqlx::query_as(concat!(
             "UPDATE mirrors SET next_sync_at = ?1 + 3600
              WHERE repo_id = (
-                 SELECT repo_id FROM mirrors m
-                 WHERE m.next_sync_at <= ?1
-                   AND EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)
-                 ORDER BY m.next_sync_at LIMIT 1
+                 SELECT repo_id FROM mirrors m WHERE m.next_sync_at <= ?1 AND ",
+            syncs!(),
+            "    ORDER BY m.next_sync_at LIMIT 1
              )
              RETURNING repo_id",
-        )
+        ))
         .bind(now)
         .fetch_optional(&self.db)
         .await?;
@@ -311,10 +319,7 @@ impl Core {
 
     /// When the next mirror is due.
     pub async fn next_mirror_due(&self) -> Result<Option<i64>> {
-        let (t,): (Option<i64>,) = sqlx::query_as(
-            "SELECT MIN(next_sync_at) FROM mirrors m
-             WHERE EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)",
-        )
+        let (t,): (Option<i64>,) = sqlx::query_as(concat!("SELECT MIN(next_sync_at) FROM mirrors m WHERE ", syncs!()))
         .fetch_one(&self.db)
         .await?;
         Ok(t)
@@ -528,12 +533,13 @@ impl Core {
     pub async fn claim_push_mirror(&self) -> Result<Option<(i64, i64)>> {
         let now = now();
         // Not pending while it runs, so changes meanwhile make it pending again.
-        Ok(sqlx::query_as(
+        Ok(sqlx::query_as(concat!(
             "UPDATE push_mirrors SET pending = 0, next_attempt_at = ?1 + 1800
-             WHERE id = (SELECT id FROM push_mirrors WHERE pending = 1 AND next_attempt_at <= ?1
-                         ORDER BY next_attempt_at LIMIT 1)
+             WHERE id = (SELECT id FROM push_mirrors m WHERE m.pending = 1 AND m.next_attempt_at <= ?1 AND ",
+            syncs!(),
+            "            ORDER BY m.next_attempt_at LIMIT 1)
              RETURNING id, repo_id",
-        )
+        ))
         .bind(now)
         .fetch_optional(&self.db)
         .await?)
@@ -621,11 +627,13 @@ impl Core {
 
     /// When the next pull or push mirror is due.
     pub async fn next_mirror_work(&self) -> Result<Option<i64>> {
-        let (t,): (Option<i64>,) = sqlx::query_as(
-            "SELECT MIN(t) FROM (SELECT MIN(next_sync_at) AS t FROM mirrors m
-                                   WHERE EXISTS (SELECT 1 FROM repositories r WHERE r.id = m.repo_id AND r.archived_at IS NULL)
-                                 UNION ALL SELECT MIN(next_attempt_at) FROM push_mirrors WHERE pending = 1)",
-        )
+        let (t,): (Option<i64>,) = sqlx::query_as(concat!(
+            "SELECT MIN(t) FROM (SELECT MIN(m.next_sync_at) AS t FROM mirrors m WHERE ",
+            syncs!(),
+            " UNION ALL SELECT MIN(m.next_attempt_at) FROM push_mirrors m WHERE m.pending = 1 AND ",
+            syncs!(),
+            ")",
+        ))
         .fetch_one(&self.db)
         .await?;
         Ok(t)
@@ -672,6 +680,29 @@ mod tests {
         for bad in ["git@github.com:a/b.git", "file:///etc", "/srv/repo.git", "ssh://h/x", "https://", "https://h/a b"] {
             assert!(parse_mirror_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn mirrors_of_disabled_accounts_stop() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let [from, to] = [core.create_repo(&bob, "from", "", false).await.unwrap(), core.create_repo(&bob, "to", "", false).await.unwrap()];
+        for (sql, repo) in [
+            ("INSERT INTO mirrors (repo_id, url, interval_secs, next_sync_at, created_at) VALUES (?1, 'https://x/y', 3600, 5, 5)", &from),
+            ("INSERT INTO push_mirrors (repo_id, url, pending, next_attempt_at, created_at) VALUES (?1, 'https://x/y', 1, 5, 5)", &to),
+        ] {
+            sqlx::query(sql).bind(repo.id).execute(&core.db).await.unwrap();
+        }
+        assert_eq!((core.next_mirror_due().await.unwrap(), core.next_mirror_work().await.unwrap()), (Some(5), Some(5)));
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        assert_eq!((core.next_mirror_due().await.unwrap(), core.next_mirror_work().await.unwrap()), (None, None));
+        assert_eq!((core.claim_mirror().await.unwrap(), core.claim_push_mirror().await.unwrap()), (None, None));
+        // They go on when it's enabled again.
+        core.set_disabled(&ada, &bob, false).await.unwrap();
+        assert_eq!(core.next_mirror_work().await.unwrap(), Some(5));
+        assert_eq!(core.claim_mirror().await.unwrap(), Some(from.id));
+        assert_eq!(core.claim_push_mirror().await.unwrap().map(|(_, repo)| repo), Some(to.id));
     }
 
     #[tokio::test]

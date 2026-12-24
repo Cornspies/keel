@@ -168,14 +168,16 @@ impl Core {
         self.secrets.open(purpose, stored)
     }
 
-    /// Encrypts secrets stored before encryption existed. Returns how many.
+    /// Encrypts secrets stored before encryption existed (or signs them, if
+    /// they needn't be read back). Returns how many.
     pub(crate) async fn encrypt_plain_secrets(&self) -> Result<usize> {
         Ok(encrypt_column!(self, Purpose::Totp, "users", "id", "totp_secret")
             + encrypt_column!(self, Purpose::Totp, "users", "id", "totp_pending")
             + encrypt_column!(self, Purpose::Webhook, "webhooks", "id", "secret")
             + encrypt_column!(self, Purpose::Mirror, "mirrors", "repo_id", "password")
             + encrypt_column!(self, Purpose::PushMirror, "push_mirrors", "id", "password")
-            + encrypt_column!(self, Purpose::Import, "imports", "repo_id", "token"))
+            + encrypt_column!(self, Purpose::Import, "imports", "repo_id", "token")
+            + self.sign_plain_recovery_codes().await?)
     }
 }
 

@@ -7,12 +7,12 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use base64::Engine;
-use keel_core::{SecondStep, User, totp_uri};
+use keel_core::{OtherAccess, SecondStep, User, totp_uri};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::session::{SignedIn, cookie, cookie_name, safe_next, set_cookie, site_cookie};
-use crate::{AppState, Page};
+use crate::session::{SignedIn, confirmed, cookie, cookie_name, login_url, safe_next, site_cookie};
+use crate::{AppState, Page, session};
 
 const COOKIE: &str = "keel_2fa";
 
@@ -24,13 +24,14 @@ fn challenge_token<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a s
     cookie(headers, &cookie_name(state, COOKIE))
 }
 
-/// After the password was right: signs in, or asks for the second factor.
-pub(crate) async fn sign_in(state: &AppState, user: &User, next: &str) -> AppResult {
+/// After the first step (the password, or single sign-on): signs in, or
+/// asks for the second factor. `confirmed` is when they showed at it that
+/// they're the account's owner, if that's known.
+pub(crate) async fn sign_in(state: &AppState, user: &User, confirmed: Option<i64>, next: &str) -> AppResult {
     if !user.totp_enabled {
-        let token = state.core.create_session(user.id).await?;
-        return Ok(([(header::SET_COOKIE, set_cookie(state, &token))], Redirect::to(next)).into_response());
+        return Ok(session::start(state, user, confirmed, next).await?);
     }
-    let token = state.core.start_login_challenge(user.id).await?;
+    let token = state.core.start_login_challenge(user, confirmed).await?;
     let to = format!("/login/2fa?next={}", form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>());
     Ok(([(header::SET_COOKIE, challenge_cookie(state, &token, 600))], Redirect::to(&to)).into_response())
 }
@@ -53,18 +54,15 @@ pub struct NextQuery {
 }
 
 pub async fn second_form(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<NextQuery>) -> AppResult {
+    let next = safe_next(q.next.as_deref());
     let valid = match challenge_token(&state, &headers) {
         Some(t) => state.core.login_challenge_valid(t).await?,
         None => false,
     };
     if !valid {
-        return Ok(Redirect::to("/login").into_response());
+        return Ok(Redirect::to(&login_url(&next)).into_response());
     }
-    html(SecondStepPage {
-        page: Page::new(&state, None, "Two-factor authentication"),
-        next: safe_next(q.next.as_deref()),
-        error: None,
-    })
+    html(SecondStepPage { page: Page::new(&state, None, "Two-factor authentication"), next, error: None })
 }
 
 #[derive(Deserialize)]
@@ -76,17 +74,15 @@ pub struct CodeForm {
 pub async fn second(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<CodeForm>) -> AppResult {
     let next = safe_next(f.next.as_deref());
     let Some(token) = challenge_token(&state, &headers) else {
-        return Ok(Redirect::to("/login").into_response());
+        return Ok(Redirect::to(&login_url(&next)).into_response());
     };
     let error = match state.core.complete_login_challenge(token, &f.code).await? {
-        SecondStep::SignedIn(user) => {
-            let session = state.core.create_session(user.id).await?;
-            let mut res = Redirect::to(&next).into_response();
-            res.headers_mut().append(header::SET_COOKIE, set_cookie(&state, &session));
+        SecondStep::SignedIn(user, confirmed) => {
+            let mut res = session::start(&state, &user, confirmed, &next).await?;
             res.headers_mut().append(header::SET_COOKIE, challenge_cookie(&state, "", 0));
             return Ok(res);
         }
-        SecondStep::Expired => return Ok(Redirect::to("/login").into_response()),
+        SecondStep::Expired => return Ok(Redirect::to(&login_url(&next)).into_response()),
         SecondStep::WrongCode => "That code isn't right. Try the current one from your app, or a recovery code.",
         SecondStep::Locked => "Too many wrong codes. Wait 15 minutes and try again.",
     };
@@ -113,8 +109,10 @@ struct SecurityPage {
     codes: Vec<String>,
     codes_left: i64,
     error: Option<String>,
+    notice: Option<&'static str>,
     /// With single sign-on: the provider, and how the account is connected.
     sso: Option<SsoView>,
+    other: OtherAccess,
 }
 
 pub(crate) struct SsoView {
@@ -136,7 +134,15 @@ fn qr_data_uri(text: &str) -> String {
     format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg))
 }
 
-async fn security_page(state: &AppState, user: User, codes: Vec<String>, error: Option<String>) -> AppResult {
+/// What the security page says about what just happened.
+#[derive(Default)]
+struct Said {
+    codes: Vec<String>,
+    error: Option<String>,
+    notice: Option<&'static str>,
+}
+
+async fn security_page(state: &AppState, user: User, said: Said) -> AppResult {
     // The user's flag may predate what just happened.
     let fresh = state.core.user_by_id(user.id).await?.unwrap_or(user);
     let setup = if fresh.totp_enabled {
@@ -161,16 +167,58 @@ async fn security_page(state: &AppState, user: User, codes: Vec<String>, error: 
         sso,
         enabled: fresh.totp_enabled,
         codes_left: state.core.recovery_codes_left(fresh.id).await?,
+        other: state.core.other_access(fresh.id).await?,
         page: Page::new(state, Some(fresh), "Security"),
         nav: "security",
         setup,
-        codes,
-        error,
+        codes: said.codes,
+        error: said.error,
+        notice: said.notice,
     })
 }
 
-pub async fn security(State(state): State<AppState>, SignedIn(user): SignedIn) -> AppResult {
-    security_page(&state, user, Vec::new(), None).await
+#[derive(Deserialize)]
+pub struct SavedQuery {
+    saved: Option<String>,
+}
+
+pub async fn security(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<SavedQuery>) -> AppResult {
+    let notice = match q.saved.as_deref() {
+        Some("reset") => Some(
+            "Your password was changed. The access tokens and keys below still work: if you chose a new password because \
+             somebody else may have been in your account, remove those that you don't know.",
+        ),
+        Some("reset-removed") => Some(
+            "Your password was set. Nobody had shown before that this email address is theirs, so the access tokens, keys, \
+             connected sign-ins and two-factor authentication that the account had were removed.",
+        ),
+        Some("removed") => Some("All access tokens, SSH keys and GPG keys were removed."),
+        Some("sso") => Some("Your account is connected: you can sign in with it now."),
+        Some("sso-off") => Some("Your account isn't connected any more."),
+        _ => None,
+    };
+    security_page(&state, user, Said { notice, ..Said::default() }).await
+}
+
+/// `POST /settings/security/remove-access`: removes all access tokens and
+/// keys, as anyone signed in could one by one.
+pub async fn remove_access(State(state): State<AppState>, SignedIn(user): SignedIn) -> AppResult {
+    state.core.remove_other_access(user.id).await?;
+    Ok(Redirect::to("/settings/security?saved=removed").into_response())
+}
+
+/// Back to the security page, or what's wrong.
+async fn done(state: &AppState, user: User, result: keel_core::Result<()>) -> AppResult {
+    match result {
+        Ok(()) => Ok(Redirect::to("/settings/security").into_response()),
+        Err(keel_core::Error::Invalid(msg)) => refused(state, user, msg).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The security page saying why a change to it wasn't made.
+pub(crate) async fn refused(state: &AppState, user: User, why: String) -> AppResult {
+    security_page(state, user, Said { error: Some(why), ..Said::default() }).await
 }
 
 #[derive(Deserialize)]
@@ -182,17 +230,8 @@ pub struct SetupForm {
 }
 
 pub async fn setup(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<SetupForm>) -> AppResult {
-    if let Some(refused) = confirmed_strong(&state, &user, &headers, &f.password, &f.code).await? {
-        return Ok(refused);
-    }
-    if !user.totp_enabled {
-        match state.core.begin_totp_setup(&user).await {
-            // Invalid: it was turned on in the meantime.
-            Ok(_) | Err(keel_core::Error::Invalid(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(Redirect::to("/settings/security").into_response())
+    let begun = confirmed(&state, &user, &headers, &f.password, &f.code, state.core.begin_totp_setup(&user)).await;
+    done(&state, user, begun.map(drop)).await
 }
 
 #[derive(Deserialize)]
@@ -203,14 +242,16 @@ pub struct EnableForm {
 }
 
 pub async fn enable(State(state): State<AppState>, SignedIn(user): SignedIn, headers: HeaderMap, Form(f): Form<EnableForm>) -> AppResult {
-    // `f.code` is the new TOTP code being enrolled, so pass `""` here; if 2FA
-    // were somehow already active, this rejects before reaching `enable_totp`.
-    if let Some(refused) = confirmed_strong(&state, &user, &headers, &f.password, "").await? {
-        return Ok(refused);
-    }
-    match state.core.enable_totp(&user, &f.code).await {
-        Ok(codes) => security_page(&state, user, codes, None).await,
-        Err(keel_core::Error::Invalid(msg)) => security_page(&state, user, Vec::new(), Some(msg)).await,
+    // `f.code` is the new authenticator's, so there's none to confirm this
+    // with: refused if two-factor authentication is on after all.
+    show_codes(&state, &user, confirmed(&state, &user, &headers, &f.password, "", state.core.enable_totp(&user, &f.code)).await).await
+}
+
+/// The security page with new recovery codes, which are shown only once.
+async fn show_codes(state: &AppState, user: &User, codes: keel_core::Result<Vec<String>>) -> AppResult {
+    match codes {
+        Ok(codes) => security_page(state, user.clone(), Said { codes, ..Said::default() }).await,
+        Err(keel_core::Error::Invalid(msg)) => refused(state, user.clone(), msg).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -225,27 +266,6 @@ pub struct SecondFactorForm {
     code: String,
 }
 
-/// [`confirmed`], and a code from the authenticator app or a recovery code.
-async fn confirmed_both(state: &AppState, user: &User, headers: &HeaderMap, f: &SecondFactorForm) -> AppResult<Option<axum::response::Response>> {
-    confirmed_strong(state, user, headers, &f.password, &f.code).await
-}
-
-/// Confirms a sensitive security-page change using [`session::confirm_strong`],
-/// returning `Some(security_page_with_error)` when confirmation fails.
-pub(crate) async fn confirmed_strong(
-    state: &AppState,
-    user: &User,
-    headers: &HeaderMap,
-    password: &str,
-    code: &str,
-) -> AppResult<Option<axum::response::Response>> {
-    match crate::session::confirm_strong(state, user, headers, password, code).await {
-        Ok(()) => Ok(None),
-        Err(keel_core::Error::Invalid(msg)) => Ok(Some(security_page(state, user.clone(), Vec::new(), Some(msg)).await?)),
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub async fn disable(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
@@ -255,11 +275,8 @@ pub async fn disable(
     if !user.totp_enabled {
         return Ok(Redirect::to("/settings/security").into_response());
     }
-    if let Some(refused) = confirmed_both(&state, &user, &headers, &f).await? {
-        return Ok(refused);
-    }
-    state.core.disable_totp(user.id).await?;
-    Ok(Redirect::to("/settings/security").into_response())
+    let off = confirmed(&state, &user, &headers, &f.password, &f.code, state.core.disable_totp(user.id)).await;
+    done(&state, user, off).await
 }
 
 pub async fn recovery(
@@ -271,9 +288,31 @@ pub async fn recovery(
     if !user.totp_enabled {
         return Ok(Redirect::to("/settings/security").into_response());
     }
-    if let Some(refused) = confirmed_both(&state, &user, &headers, &f).await? {
-        return Ok(refused);
+    show_codes(&state, &user, confirmed(&state, &user, &headers, &f.password, &f.code, state.core.new_recovery_codes(user.id)).await).await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::Site;
+
+    #[tokio::test]
+    async fn access_besides_the_password() {
+        let site = Site::start("other-access", |_| ()).await;
+        let (core, bob) = (&site.state.core, site.user("bob").await);
+        let mut browser = site.signed_in("bob", 9999).await;
+        browser.get("/settings/security").await.has(&["You have none."]);
+        let mut tokens = Vec::new();
+        for name in ["a", "b"] {
+            tokens.push(core.create_token(bob.id, name, true, false, false, None).await.unwrap().1);
+        }
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICfostx/oKp+O+xjcX255z9zQFvnoQ+vdTuFIYxBV87f";
+        core.add_ssh_key(bob.id, "laptop", key).await.unwrap();
+        browser.get("/settings/security?saved=reset").await.has(&["2 access tokens</a>", "1 SSH key</a>", "0 GPG keys</a>", "still work"]);
+        assert_eq!(browser.post("/settings/security/remove-access", &[]).await.to(), "/settings/security?saved=removed");
+        browser.get("/settings/security?saved=removed").await.has(&["You have none.", "were removed."]);
+        assert_eq!(core.other_access(bob.id).await.unwrap(), Default::default());
+        for token in tokens {
+            assert!(core.authenticate_token(&token).await.unwrap().is_none());
+        }
     }
-    let codes = state.core.new_recovery_codes(user.id).await?;
-    security_page(&state, user, codes, None).await
 }

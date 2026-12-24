@@ -6,9 +6,11 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect};
+use bytes::Bytes;
 use keel_core::{OrgRole, Repo, User};
 use serde::Deserialize;
 
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::pages::{ProfileQuery, RepoCard, RepoFilter};
 use crate::session::SignedIn;
@@ -47,14 +49,13 @@ pub async fn create(State(state): State<AppState>, SignedIn(user): SignedIn, For
     }
 }
 
+async fn org_called(state: &AppState, name: &str) -> AppResult<User> {
+    state.core.user_by_name(name).await?.filter(User::is_org).ok_or(AppError::NotFound)
+}
+
 /// The organization, if `user` owns it (or is a site admin).
 pub(crate) async fn owned_org(state: &AppState, user: &User, name: &str) -> AppResult<User> {
-    let org = state
-        .core
-        .user_by_name(name)
-        .await?
-        .filter(User::is_org)
-        .ok_or(AppError::NotFound)?;
+    let org = org_called(state, name).await?;
     let role = state.core.org_role(org.id, user.id).await?;
     if role != Some(OrgRole::Owner) && !user.is_admin {
         return Err(AppError::Forbidden);
@@ -110,9 +111,8 @@ pub struct MemberForm {
 
 pub async fn set_member(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path(name): Path<String>,
-    Form(f): Form<MemberForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<MemberForm>>,
 ) -> AppResult {
     let org = owned_org(&state, &user, &name).await?;
     let role = OrgRole::parse(&f.role).ok_or_else(|| AppError::BadRequest("Unknown role".into()))?;
@@ -128,7 +128,8 @@ pub async fn remove_member(
     SignedIn(user): SignedIn,
     Path((name, member_id)): Path<(String, i64)>,
 ) -> AppResult {
-    let org = owned_org(&state, &user, &name).await?;
+    // Anybody can leave.
+    let org = if member_id == user.id { org_called(&state, &name).await? } else { owned_org(&state, &user, &name).await? };
     match state.core.remove_org_member(&org, member_id).await {
         Ok(()) if member_id == user.id => Ok(Redirect::to(&format!("/{}", org.username)).into_response()),
         Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
@@ -137,7 +138,7 @@ pub async fn remove_member(
     }
 }
 
-pub async fn delete(State(state): State<AppState>, SignedIn(user): SignedIn, Path(name): Path<String>) -> AppResult {
+pub async fn delete(State(state): State<AppState>, Path(name): Path<String>, Confirmed(user, _): Confirmed<Bytes>) -> AppResult {
     let org = owned_org(&state, &user, &name).await?;
     match state.core.delete_org(&org).await {
         Ok(()) => Ok(Redirect::to("/").into_response()),
@@ -203,6 +204,8 @@ pub(crate) struct PersonRow {
     pub username: String,
     pub full_name: String,
     pub is_owner: bool,
+    /// The viewer, who can leave: their id.
+    pub leave: Option<i64>,
 }
 
 /// How often a language or topic comes up among the repositories.
@@ -276,7 +279,8 @@ pub(crate) async fn profile(state: &AppState, viewer: Option<User>, org: User, q
             }
             for (u, role) in members {
                 let full_name = if tab == "people" { state.core.profile(u.id).await?.full_name } else { String::new() };
-                page.people.push(PersonRow { username: u.username, full_name, is_owner: role == OrgRole::Owner });
+                let leave = viewer.is_some_and(|v| v.id == u.id).then_some(u.id);
+                page.people.push(PersonRow { username: u.username, full_name, is_owner: role == OrgRole::Owner, leave });
             }
             if tab == "overview" {
                 overview(state, &org, viewer, &mut page).await?;
@@ -327,6 +331,48 @@ fn top(mut all: Vec<(String, &'static str, usize)>) -> Vec<Tally> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Site;
+
+    #[tokio::test]
+    async fn leaving() {
+        let site = Site::start("leaving", |_| ()).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        core.set_org_member(&org, "bob", OrgRole::Member).await.unwrap();
+        let theirs = core.create_repo(&org, "x", "", true).await.unwrap();
+        let hers = core.create_repo(&ada, "y", "", true).await.unwrap();
+        core.set_collaborator(&hers, "bob", keel_core::Access::Write).await.unwrap();
+        let members = async || core.org_members(org.id).await.unwrap().len();
+
+        let mut browser = site.signed_in("bob", 9999).await;
+        let button = format!(r#"action="/org/acme/members/{}/remove""#, bob.id);
+        let page = browser.get("/acme?tab=people").await;
+        page.has(&[&button]);
+        assert_eq!(page.text.matches("/remove\"").count(), 1, "only for themselves");
+        assert!(!site.browser().get("/acme?tab=people").await.text.contains("Leave"));
+        // Nobody else, though.
+        assert_eq!(browser.post(&format!("/org/acme/members/{}/remove", ada.id), &[]).await.status, 403);
+        assert_eq!(members().await, 2);
+        assert_eq!(browser.post(&format!("/org/acme/members/{}/remove", bob.id), &[]).await.to(), "/acme");
+        assert_eq!(members().await, 1);
+        assert_eq!(browser.get("/acme/x").await.status, 404);
+        // An organization keeps somebody who can manage it.
+        let mut owner = site.signed_in("ada", 9999).await;
+        owner.post(&format!("/org/acme/members/{}/remove", ada.id), &[]).await.has(&["flash-error"]);
+        assert_eq!(members().await, 1);
+
+        // The same for repositories.
+        let leave = format!("/ada/y/collaborators/{}/remove", bob.id);
+        browser.get("/ada/y").await.has(&["You’re a collaborator here.", &format!(r#"action="{leave}""#)]);
+        assert!(!owner.get("/ada/y").await.text.contains("Leave"));
+        assert_eq!(browser.post(&format!("/ada/y/collaborators/{}/remove", ada.id), &[]).await.status, 403);
+        assert_eq!(browser.post(&leave, &[]).await.to(), "/", "they can't see it any more");
+        assert_eq!(browser.get("/ada/y").await.status, 404);
+        assert!(core.collaborators(hers.id).await.unwrap().is_empty());
+        core.set_collaborator(&theirs, "bob", keel_core::Access::Read).await.unwrap();
+        browser.get("/acme/x").await.has(&["You’re a collaborator here."]);
+    }
 
     #[test]
     fn tallies() {

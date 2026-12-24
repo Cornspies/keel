@@ -177,10 +177,11 @@ impl Core {
         let mut tx = self.write_tx().await?;
         self.check_org_limit_in(&mut *tx, creator).await?;
         let inserted = sqlx::query_as::<_, (i64,)>(
-            "INSERT INTO users (username, kind, created_at) VALUES (?1, 'org', ?2) RETURNING id",
+            "INSERT INTO users (username, kind, created_at, creator_id) VALUES (?1, 'org', ?2, ?3) RETURNING id",
         )
         .bind(name)
         .bind(now())
+        .bind(creator.id)
         .fetch_one(&mut *tx)
         .await;
         let (org_id,) = match inserted {
@@ -363,7 +364,7 @@ mod tests {
         assert_eq!(core.collaborators(secret.id).await.unwrap().len(), 1);
         assert_eq!(core.repos_of(ada.id, Some(&bob)).await.unwrap().len(), 2);
         assert_eq!(core.repos_of(ada.id, Some(&eve)).await.unwrap().len(), 1);
-        assert_eq!(core.repos_for(&bob).await.unwrap().len(), 1);
+        assert_eq!(core.repos_for(&bob, 10).await.unwrap().len(), 1);
         core.remove_collaborator(secret.id, bob.id).await.unwrap();
         assert_eq!(a(&secret, Some(&bob)).await, Access::None);
 

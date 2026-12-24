@@ -56,8 +56,8 @@ Every CLI flag has an environment variable equivalent:
 | `--ssh-host` / `--ssh-port` | `KEEL_SSH_HOST` / `KEEL_SSH_PORT` | `--base-url` host / `--ssh-addr` port |
 | `--closed-registration` | `KEEL_CLOSED_REGISTRATION` | open (also toggleable in `/admin`) |
 | `--site-name` | `KEEL_SITE_NAME` | `keel` |
-| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases; commits of a pull request from a fork count towards whoever opened it until it's merged) |
-| `--max-repos` | `KEEL_MAX_REPOS` | none; max repositories/orgs per account |
+| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases; commits of a pull request from a fork count towards whoever opened it until it's merged); organizations have one of their own, so set `--max-repos` too |
+| `--max-repos` | `KEEL_MAX_REPOS` | none; max repositories per account or organization, and organizations an account can create (they count for it whoever owns them later) |
 | `--lfs-max-file-size` | `KEEL_LFS_MAX_FILE_SIZE` | `2048` MiB (also limits release files) |
 | `--max-push-size` | `KEEL_MAX_PUSH_SIZE` | `4096` MiB per push |
 | `--webhook-allow-private` | `KEEL_WEBHOOK_ALLOW_PRIVATE` | off; blocks loopback/private targets on hooks/mirrors/imports |
@@ -86,7 +86,7 @@ KEEL_OIDC_CLIENT_SECRET='…' ./keel serve --base-url https://git.example.com \
     --oidc-issuer https://id.example.com/realms/main --oidc-client-id keel --oidc-name "Example ID"
 ```
 
-Sign-in order: (1) linked account, (2) matching email verified on both sides if `--oidc-link-by-email` is set (only turn on if the provider's `email_verified` is trusted; skips admins and 2FA accounts), (3) new passwordless account if sign-up is open or `--oidc-allow-signup` is set. Uses PKCE over HTTPS (or `http://localhost` for testing). Passwordless OIDC users confirm sensitive changes within 10 minutes of login or after setting a password.
+Sign-in order: (1) linked account, (2) matching email verified on both sides if `--oidc-link-by-email` is set (only turn on if the provider's `email_verified` is trusted; skips admins and 2FA accounts), (3) new passwordless account if sign-up is open or `--oidc-allow-signup` is set. Uses PKCE over HTTPS (or `http://localhost` for testing). Passwordless OIDC users confirm sensitive changes by signing in at the provider again (`prompt=login`), which counts for 10 minutes, or set a password.
 
 ## Backups & monitoring
 
@@ -217,7 +217,7 @@ scripts/
 - **Git & maintenance**: smart HTTP/SSH stream directly to `git upload-pack`/`receive-pack` with constant memory. A fetch stops when its client leaves; a push that was sent completely takes effect and is recorded either way. Pushes of more than 20 branches and tags are summarized in the activity feed, and webhooks get at most 100 `push` events per push. Background maintenance packs `>32` loose refs, builds bitmaps, packs `>2000` loose objects / `>16` packs, prunes unreferenced objects after 2 weeks, updates commit-graph Bloom filters, and removes stale lock files and other leftovers of interrupted git processes (also on start and every 6 h).
 - **Reads & search**: libgit2 for trees/blobs/diffs; Bloom-filtered `git log` for path history, and deep history. The last commit of each entry of a folder (of up to 10,000) comes from a cache (updated incrementally after pushes, persisted in SQLite); a page looks for missing ones for up to 2 s, and the rest follows in the background. Default branches are trigram-indexed in Tantivy; non-default branches diff against the index.
 - **Pull requests & mirrors**: `refs/pull/<n>/head` snapshots (read via alternates beforehand); `git merge-tree --write-tree` + CAS `git update-ref` merges/rebases without working trees. Pull mirrors fetch into quarantine before atomic swap; push mirrors retry with backoff and transfer LFS objects.
-- **Server signing**: browser edits, suggestions, wiki edits, merges, squashes, and rebases are signed by `data/signing_ed25519_key` (`GET /signing-key.pub`):
+- **Server signing**: browser edits, suggestions, wiki edits, merges, squashes, and rebases are signed by `data/signing_ed25519_key` (`GET /signing-key.pub`). With mail on, they have the account's address only once it's verified, before that `<id>+<name>@users.noreply.<host>`. Commit lists name whose signature it is if that's not the author:
 
 ```sh
 echo "* namespaces=\"git\" $(curl -s https://git.example.com/signing-key.pub)" >> ~/.ssh/allowed_signers
@@ -239,11 +239,13 @@ git -c gpg.ssh.allowedSignersFile=~/.ssh/allowed_signers verify-commit HEAD
 
 ## Security
 
-- **Passwords & lockout**: Argon2id (bounded 1 hash/CPU + wait queue), locked out after 10 wrong attempts in 15 minutes; account disabled/password reset revokes sessions, challenges, tokens, and pending low-priority mail.
-- **Sessions & tokens**: 256-bit random tokens stored as SHA-256 hashes; `HttpOnly; SameSite=Lax` cookies (`__Host-` on HTTPS). PATs are shown once, hashed, scoped (`write`, `admin`, `keys`), and optionally expire. API accepts tokens only.
-- **2FA & confirmation**: RFC 6238 TOTP + 10 hashed single-use recovery codes (10 failures / 15 min lock). Sensitive settings, 2FA, OIDC, and admin actions require current password + 2FA confirmation. With 2FA on, HTTP git rejects passwords.
+- **Passwords & lockout**: Argon2id (bounded 1 hash/CPU + wait queue), locked out after 10 wrong attempts in 15 minutes. Browsers that signed in before (`keel_known` cookie, a year) have attempts of their own, so strangers can lock an account out of new browsers and of HTTP git with a password, but not of those, nor of tokens and SSH. A password reset ends a lockout.
+- **Password resets**: a new password ends all sessions, pending sign-ins, and reset links. Access tokens and keys stay: after a reset, keel says how many there are and offers to remove them all. If the address was never verified, somebody else may have made the account, so the reset removes its tokens, keys, connected sign-ins, and 2FA. Disabling an account also stops its tokens, keys, deploy keys, mirrors, and waiting mail.
+- **Sessions & tokens**: 256-bit random tokens stored as SHA-256 hashes; `HttpOnly; SameSite=Lax` cookies (`__Host-` on HTTPS). PATs are shown once, hashed, scoped (`write`, `admin`, `keys`), and optionally expire. API accepts tokens only. An account can have 100 SSH and 100 GPG keys.
+- **2FA & confirmation**: RFC 6238 TOTP + 10 hashed single-use recovery codes (10 failures / 15 min lock). Sensitive settings, 2FA, OIDC, and admin actions require current password + 2FA confirmation. What gives lasting access or can't be undone (collaborators, members, deploy keys, webhooks, push mirrors, transfers, deletions) asks for it unless that was in the last 10 minutes. With 2FA on, HTTP git rejects passwords.
 - **CSRF & redirects**: checks `Sec-Fetch-Site`, `Origin`, or `Referer`; HTTPS rejects HTTP origins. Login redirects allow sanitized local paths only.
-- **Mail links**: single-use SHA-256 tokens placed in URL fragment (`#token=`) to stay out of HTTP logs; generic forgot-password response avoids account enumeration.
+- **Mail links**: single-use SHA-256 tokens placed in URL fragment (`#token=`) to stay out of HTTP logs; generic forgot-password response avoids account enumeration. Verification links only work signed in to the account they're for. An account gets 3 links a minute apart, then one per hour (resets) or day (verification); unverified addresses get 10 a day per mailbox, and 200 an hour altogether.
+- **Notices & notifications**: owners hear at their verified address of new tokens and keys, a changed password or address, and changed 2FA or single sign-on. An account causes at most 200 notification emails an hour, and gets at most 30.
 - **Storage & encryption**: DB secrets AES-256-GCM encrypted with `secret.key`; `data/` enforced `0700` and `keel.db*` `0600` at startup. Private repos return `404` (web/API) or `401` (git) to unauthorized users and withhold commits/forks/redirects.
 - **Content & proxy isolation**: strict CSP; raw/LFS files served sandboxed with `X-Content-Type-Options: nosniff`; external Markdown images proxied via HMAC-signed `/_image` (max 10 MiB).
 - **SSRF & hooks**: webhooks (HMAC-SHA256 signed), mirrors, and imports block private/reserved/blocked CIDRs after DNS resolution (`http.curloptResolve` pinned for git), forbid redirects/proxies, and sanitize `.git*` paths and `.gitmodules`/`.gitattributes` via git validation. Repository hooks never run.

@@ -3,26 +3,116 @@
 //! notification emails.
 //!
 //! Notification emails only go to verified addresses, so nobody can sign up
-//! with someone else's address and have keel mail them.
+//! with someone else's address and have keel mail them. What does go there
+//! are links to verify the address or to reset the password, and only a few:
+//! see [`Core::email_token`].
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::auth::{hash_password, hash_token, new_token};
+use crate::users::validate_password;
 use crate::{Core, Error, Issue, Repo, Result, User, invalid, now};
 
 /// Higher priority ensures password reset, verification, and invite mail isn't
 /// starved behind bulk notification mail.
-pub(crate) const PRIORITY_TRANSACTIONAL: i64 = 10;
+const PRIORITY_TRANSACTIONAL: i64 = 10;
 
 /// Retry delays after each failed attempt; then the mail is given up.
 const RETRY_DELAYS: &[i64] = &[60, 300, 1800, 7200];
 const LEASE_SECS: i64 = 300;
-const VERIFY_TTL: i64 = 7 * 86_400;
-const RESET_TTL: i64 = 3600;
-/// How long an invitation's link to choose a password works.
-const INVITE_TTL: i64 = 7 * 86_400;
-/// At most one verification or reset mail per account in this many seconds.
+const HOUR: i64 = 3600;
+const DAY: i64 = 86_400;
+/// An account gets this many links of a kind at an address, this many
+/// seconds apart, and more only every so often ([`Link::apart`]).
+const LINKS_AT_FIRST: i64 = 3;
 const RESEND_AFTER: i64 = 60;
+/// Links that accounts whose address isn't verified get in a day: each of
+/// them, whatever the address, and all of them together at one mailbox.
+const UNVERIFIED_PER_DAY: i64 = 10;
+/// And at any address in an hour, so that mail servers don't take this one
+/// for a spammer's.
+const UNVERIFIED_PER_HOUR: i64 = 200;
+/// Notification emails in an hour that somebody causes, and that somebody
+/// gets.
+const CAUSED_PER_HOUR: u32 = 200;
+const NOTIFIED_PER_HOUR: u32 = 30;
+/// Emails in an hour that somebody gets about changes to their account.
+const WARNED_PER_HOUR: u32 = 20;
 /// Longest comment quoted in a notification email.
 const MAX_QUOTE: usize = 4000;
+
+/// What a link by email does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Verify,
+    Reset,
+    /// A reset link too, for an account that an administrator just made.
+    Invite,
+}
+
+impl Link {
+    fn purpose(self) -> &'static str {
+        match self {
+            Self::Verify => "verify",
+            Self::Reset | Self::Invite => "reset",
+        }
+    }
+
+    /// How long it works.
+    fn ttl(self) -> i64 {
+        match self {
+            Self::Reset => HOUR,
+            Self::Verify | Self::Invite => 7 * DAY,
+        }
+    }
+
+    /// How long after the first few until the next one: never longer than
+    /// it works, so its owner always has one that does, whoever keeps
+    /// asking for more.
+    fn apart(self) -> i64 {
+        match self {
+            Self::Reset | Self::Invite => HOUR,
+            Self::Verify => DAY,
+        }
+    }
+}
+
+const BAD_RESET_LINK: &str = "This link is invalid or has expired. Request a new one.";
+const BAD_VERIFY_LINK: &str =
+    "This link is invalid or has expired. You can request a new one in your account settings.";
+
+/// What [`Core::count_mail`] counts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Counted {
+    /// Notifications that an account caused.
+    CausedBy,
+    /// Notifications to an account.
+    NotifiedOf,
+    /// Emails about changes to an account.
+    Warned,
+    /// Links that weren't sent as there were too many on this server.
+    LinksRefused,
+}
+
+/// The mailbox that mail to `email` probably arrives in, to count what it
+/// gets: at many providers, `ada+keel@` and `a.d.a@` are `ada@` too.
+fn mailbox(email: &str) -> String {
+    let email = email.to_lowercase();
+    match email.split_once('@') {
+        Some((name, host)) => format!("{}@{host}", name.split('+').next().unwrap_or_default().replace('.', "")),
+        None => email,
+    }
+}
+
+/// What a notification email is about.
+struct About<'a> {
+    repo_id: i64,
+    /// Who caused it: it isn't sent any more once their account is disabled.
+    actor_id: Option<i64>,
+    /// The conversation's Message-ID.
+    thread: &'a str,
+}
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Mail {
@@ -52,43 +142,81 @@ impl Core {
         self.config.mail.is_some()
     }
 
-    /// The host part for Message-IDs.
-    fn mail_domain(&self) -> String {
+    /// The host part for Message-IDs, and for addresses that stand for
+    /// accounts.
+    pub(crate) fn mail_domain(&self) -> String {
         let rest = self.config.base_url.split_once("://").map_or(&*self.config.base_url, |(_, r)| r);
         rest.split(['/', ':']).next().filter(|h| !h.is_empty()).unwrap_or("keel").to_owned()
     }
 
-    /// Queues a message (dropped if mail isn't configured).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn queue_mail_with(
+    /// Queues a message to `to` (dropped if mail isn't configured): a
+    /// notification `about` something, or one that goes before those. Once
+    /// it's committed, the worker hears of it with `mail_wakeup`.
+    async fn insert_mail<'c>(
         &self,
-        to: &str,
+        db: impl sqlx::SqliteExecutor<'c>,
+        to: &User,
         subject: &str,
         body: &str,
-        thread: Option<&str>,
-        priority: i64,
-        user_id: Option<i64>,
-        repo_id: Option<i64>,
+        about: Option<About<'_>>,
     ) -> Result<()> {
-        if !self.mail_enabled() || to.is_empty() {
+        if !self.mail_enabled() || to.email.is_empty() {
             return Ok(());
         }
         sqlx::query(
-            "INSERT INTO mail_outbox (to_addr, subject, body, thread, priority, user_id, repo_id, next_attempt_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            "INSERT INTO mail_outbox (to_addr, subject, body, thread, priority, user_id, repo_id, actor_id, next_attempt_at,
+                created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
         )
-        .bind(to)
+        .bind(&to.email)
         .bind(subject)
         .bind(body)
-        .bind(thread)
-        .bind(priority)
-        .bind(user_id)
-        .bind(repo_id)
+        .bind(about.as_ref().map(|a| a.thread))
+        .bind(if about.is_some() { 0 } else { PRIORITY_TRANSACTIONAL })
+        .bind(to.id)
+        .bind(about.as_ref().map(|a| a.repo_id))
+        .bind(about.as_ref().and_then(|a| a.actor_id))
         .bind(now())
-        .execute(&self.db)
+        .execute(db)
         .await?;
-        self.mail_wakeup.notify_one();
         Ok(())
+    }
+
+    /// Counts another mail of a kind, for an account. Returns how many that
+    /// makes in this hour, which starts with the first of them.
+    fn count_mail(&self, what: Counted, user_id: i64) -> u32 {
+        let count: Arc<AtomicU32> = self.mail_counts.get_with((what, user_id), Arc::default);
+        count.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    }
+
+    /// Emails an account's owner about a change to who can use it, in case
+    /// it wasn't them: `what` happened, and what to do `otherwise` at
+    /// `path`. Only at an address that's known to be theirs, and not
+    /// endlessly, as whoever has the account can do such things all day.
+    ///
+    /// The change is made already, so if this fails, it's only logged.
+    pub(crate) async fn tell_owner(&self, user: &User, subject: &str, what: &str, otherwise: &str, path: &str) {
+        if !self.mail_enabled() || !user.email_verified || self.count_mail(Counted::Warned, user.id) > WARNED_PER_HOUR {
+            return;
+        }
+        let (site, base) = (&self.config.site_name, &self.config.base_url);
+        let body = format!("Hi {},\n\n{what}\n\nIf this wasn't you, {otherwise}:\n\n{base}{path}\n", user.username);
+        match self.insert_mail(&self.db, user, &format!("[{site}] {subject}"), &body, None).await {
+            Ok(()) => self.mail_wakeup.notify_one(),
+            Err(e) => tracing::warn!("telling {} about their account: {e}", user.username),
+        }
+    }
+
+    /// [`tell_owner`](Self::tell_owner) of a key or an access token that
+    /// was added.
+    pub(crate) async fn tell_owner_of_access(&self, user_id: i64, subject: &str, what: &str) {
+        let user = match self.user_by_id(user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => return,
+            Err(e) => return tracing::warn!("telling somebody about their account: {e}"),
+        };
+        let otherwise = "change your password, and remove the keys and access tokens that aren't yours";
+        self.tell_owner(&user, subject, what, otherwise, "/settings/security").await;
     }
 
     /// Drops notification mail still waiting to go to someone who can no
@@ -192,41 +320,78 @@ impl Core {
             now() - 7 * 86_400,
         )
         .await?;
-        sqlx::query("DELETE FROM email_tokens WHERE expires_at < ?1").bind(now()).execute(&self.db).await?;
+        // Not on their first day: they count for how many are sent.
+        sqlx::query("DELETE FROM email_tokens WHERE expires_at < ?1 AND created_at < ?2")
+            .bind(now())
+            .bind(now() - DAY)
+            .execute(&self.db)
+            .await?;
         Ok(())
     }
 
     // -- Links by email -----------------------------------------------------
 
-    /// Creates a single-use link token, unless one was sent very recently.
-    async fn email_token(&self, user: &User, purpose: &str, ttl: i64) -> Result<Option<String>> {
+    /// Makes a token for a link to `user`, which works once, or `None` if
+    /// they, or others at that mailbox, were sent enough of them. Anybody
+    /// can ask for these: by signing up with somebody else's address, or by
+    /// knowing an address that has an account.
+    async fn email_token(&self, conn: &mut sqlx::SqliteConnection, user: &User, link: Link) -> Result<Option<String>> {
         let current = now();
-        let mut tx = self.write_tx().await?;
-        let (recent,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = ?2 AND created_at > ?3",
+        let (sent, last): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(created_at) FROM email_tokens
+             WHERE user_id = ?1 AND purpose = ?2 AND created_at > ?3 AND lower(email) = lower(?4)",
         )
         .bind(user.id)
-        .bind(purpose)
-        .bind(current - RESEND_AFTER)
-        .fetch_one(&mut *tx)
+        .bind(link.purpose())
+        .bind(current - DAY)
+        .bind(&user.email)
+        .fetch_one(&mut *conn)
         .await?;
-        if recent > 0 {
+        let apart = if sent < LINKS_AT_FIRST { RESEND_AFTER } else { link.apart() };
+        if last.is_some_and(|t| t > current - apart) {
             return Ok(None);
+        }
+        // Whoever verified their address keeps getting reset links there.
+        let mailbox = if user.email_verified || link == Link::Invite { String::new() } else { mailbox(&user.email) };
+        if !mailbox.is_empty() {
+            let (account, address, all): (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND created_at > ?3),
+                        (SELECT COUNT(*) FROM email_tokens WHERE mailbox = ?2 AND created_at > ?3),
+                        (SELECT COUNT(*) FROM email_tokens WHERE mailbox != '' AND created_at > ?4)",
+            )
+            .bind(user.id)
+            .bind(&mailbox)
+            .bind(current - DAY)
+            .bind(current - HOUR)
+            .fetch_one(&mut *conn)
+            .await?;
+            if account >= UNVERIFIED_PER_DAY || address >= UNVERIFIED_PER_DAY {
+                return Ok(None);
+            }
+            if all >= UNVERIFIED_PER_HOUR {
+                if self.count_mail(Counted::LinksRefused, 0) == 1 {
+                    tracing::warn!(
+                        "{all} links were emailed to addresses that aren't verified in the last hour, the most keel sends: \
+                         are strangers signing up in large numbers?"
+                    );
+                }
+                return Ok(None);
+            }
         }
         let token = new_token()?;
         sqlx::query(
-            "INSERT INTO email_tokens (token_hash, user_id, purpose, email, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO email_tokens (token_hash, user_id, purpose, email, mailbox, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(hash_token(&token))
         .bind(user.id)
-        .bind(purpose)
+        .bind(link.purpose())
         .bind(&user.email)
+        .bind(mailbox)
         .bind(current)
-        .bind(current + ttl)
-        .execute(&mut *tx)
+        .bind(current + link.ttl())
+        .execute(&mut *conn)
         .await?;
-        tx.commit().await?;
         Ok(Some(token))
     }
 
@@ -234,7 +399,8 @@ impl Core {
     /// to their current address and the account is active.
     async fn token_user(&self, token: &str, purpose: &str) -> Result<Option<User>> {
         let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT user_id, email FROM email_tokens WHERE token_hash = ?1 AND purpose = ?2 AND expires_at > ?3",
+            "SELECT user_id, email FROM email_tokens
+             WHERE token_hash = ?1 AND purpose = ?2 AND used_at IS NULL AND expires_at > ?3",
         )
         .bind(hash_token(token))
         .bind(purpose)
@@ -246,43 +412,48 @@ impl Core {
     }
 
     /// Emails a link that verifies the user's address. Returns whether one
-    /// was sent (not if mail is off, or one was sent a moment ago).
+    /// was sent (not if mail is off, or enough were sent lately).
     pub async fn send_verification(&self, user: &User) -> Result<bool> {
         if !self.mail_enabled() || user.email_verified || user.is_org() || user.disabled {
             return Ok(false);
         }
-        let Some(token) = self.email_token(user, "verify", VERIFY_TTL).await? else {
+        let mut tx = self.write_tx().await?;
+        let Some(token) = self.email_token(&mut tx, user, Link::Verify).await? else {
             return Ok(false);
         };
         let site = &self.config.site_name;
         let body = format!(
             "Hi {name},\n\nVerify your email address on {site}:\n\n\
              {base}/email/verify#token={token}\n\n\
-             Valid for 7 days. Ignore this if you didn't request it.\n",
+             Valid for 7 days, for the account {name}. Ignore this if that isn't yours.\n",
             name = user.username,
             base = self.config.base_url,
         );
-        self.queue_mail_with(&user.email, &format!("[{site}] Verify your email address"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await?;
+        self.insert_mail(&mut *tx, user, &format!("[{site}] Verify your email address"), &body, None).await?;
+        tx.commit().await?;
+        self.mail_wakeup.notify_one();
         Ok(true)
     }
 
-    /// Marks the address a verification link was sent to as verified.
-    pub async fn verify_email(&self, token: &str) -> Result<User> {
+    /// Marks `user`'s address as verified, with the link that was sent
+    /// there. They're signed in: somebody may have signed up with an address
+    /// that isn't theirs, and its owner's click mustn't make it so.
+    pub async fn verify_email(&self, user: &User, token: &str) -> Result<User> {
         let current = now();
         let mut tx = self.write_tx().await?;
         let row: Option<(i64, String)> = sqlx::query_as(
-            "DELETE FROM email_tokens
-             WHERE token_hash = ?1 AND purpose = 'verify' AND expires_at > ?2
-             RETURNING user_id, email",
+            "SELECT user_id, email FROM email_tokens
+             WHERE token_hash = ?1 AND purpose = 'verify' AND used_at IS NULL AND expires_at > ?2",
         )
         .bind(hash_token(token))
         .bind(current)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, email)) = row else {
-            return invalid("This link is invalid or has expired. You can request a new one in your account settings.");
-        };
-        let updated = sqlx::query(
+        let Some((user_id, email)) = row else { return invalid(BAD_VERIFY_LINK) };
+        if user_id != user.id {
+            return invalid(format!("This link is for another account, not for {}. Sign in to that one to use it.", user.username));
+        }
+        let verified = sqlx::query(
             "UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?2)
              WHERE id = ?1 AND lower(email) = lower(?3) AND disabled_at IS NULL",
         )
@@ -291,11 +462,23 @@ impl Core {
         .bind(&email)
         .execute(&mut *tx)
         .await?;
-        if updated.rows_affected() == 0 {
-            return invalid("This link is invalid or has expired. You can request a new one in your account settings.");
+        if verified.rows_affected() == 0 {
+            return invalid(BAD_VERIFY_LINK);
         }
+        Self::use_email_token(&mut tx, token).await?;
         tx.commit().await?;
         self.user_by_id(user_id).await?.ok_or(Error::NotFound)
+    }
+
+    /// Ends a link, which is kept for a while as it counts for how many are
+    /// sent.
+    async fn use_email_token(conn: &mut sqlx::SqliteConnection, token: &str) -> Result<()> {
+        sqlx::query("UPDATE email_tokens SET used_at = ?2 WHERE token_hash = ?1")
+            .bind(hash_token(token))
+            .bind(now())
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 
     /// Emails a password reset link to the account with this address, if
@@ -314,7 +497,8 @@ impl Core {
         .fetch_optional(&self.db)
         .await?;
         let Some(user) = user else { return Ok(()) };
-        let Some(token) = self.email_token(&user, "reset", RESET_TTL).await? else {
+        let mut tx = self.write_tx().await?;
+        let Some(token) = self.email_token(&mut tx, &user, Link::Reset).await? else {
             return Ok(());
         };
         let site = &self.config.site_name;
@@ -325,7 +509,10 @@ impl Core {
             name = user.username,
             base = self.config.base_url,
         );
-        self.queue_mail_with(&user.email, &format!("[{site}] Reset your password"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await
+        self.insert_mail(&mut *tx, &user, &format!("[{site}] Reset your password"), &body, None).await?;
+        tx.commit().await?;
+        self.mail_wakeup.notify_one();
+        Ok(())
     }
 
     /// Creates an account for someone else and emails them a link to choose
@@ -337,9 +524,13 @@ impl Core {
         if !self.mail_enabled() {
             return invalid("Invitations are sent by email, which isn't set up on this server (--smtp-url).");
         }
-        let user = self.insert_user(username, email, &new_token()?, true).await?;
+        let new = self.new_account(username, email, &new_token()?).await?;
+        // The account and its link, or neither: without one, nobody could
+        // use the other.
+        let mut tx = self.write_tx().await?;
+        let user = self.insert_user_in(&mut tx, &new, true).await?;
         let token = self
-            .email_token(&user, "reset", INVITE_TTL)
+            .email_token(&mut tx, &user, Link::Invite)
             .await?
             .ok_or_else(|| Error::Invalid("The invitation couldn't be made; try again in a minute.".into()))?;
         let site = &self.config.site_name;
@@ -351,7 +542,9 @@ impl Core {
             inviter = inviter.username,
             base = self.config.base_url,
         );
-        self.queue_mail_with(&user.email, &format!("[{site}] You're invited"), &body, None, PRIORITY_TRANSACTIONAL, Some(user.id), None).await?;
+        self.insert_mail(&mut *tx, &user, &format!("[{site}] You're invited"), &body, None).await?;
+        tx.commit().await?;
+        self.mail_wakeup.notify_one();
         Ok(user)
     }
 
@@ -360,55 +553,65 @@ impl Core {
         Ok(self.token_user(token, "reset").await?.is_some())
     }
 
-    /// Sets a new password with a reset link, signs out all sessions and
-    /// returns the user (who also proved they receive mail there).
-    pub async fn reset_password(&self, token: &str, new: &str) -> Result<User> {
-        if new.chars().count() < 8 {
-            return invalid("Passwords must be at least 8 characters long.");
-        }
-        if new.len() > crate::users::MAX_PASSWORD_INPUT {
-            return invalid("Passwords must be at most 1024 bytes long.");
-        }
+    /// Sets a new password with a reset link and signs out all sessions.
+    /// Returns the user (who also proved they receive mail there), and
+    /// whether everything else that gave access to the account was removed.
+    ///
+    /// It is if nobody had shown before that the address is theirs: then it
+    /// may be a stranger who signed up with it, added a key or an access
+    /// token, and waited for its owner to come and take the account over.
+    /// Otherwise they'd be the owner's own.
+    pub async fn reset_password(&self, token: &str, new: &str) -> Result<(User, bool)> {
+        validate_password(new)?;
         if self.token_user(token, "reset").await?.is_none() {
-            return invalid("This link is invalid or has expired. Request a new one.");
+            return invalid(BAD_RESET_LINK);
         }
         let hash = hash_password(new.to_owned()).await?;
         let current = now();
         let mut tx = self.write_tx().await?;
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "DELETE FROM email_tokens
-             WHERE token_hash = ?1 AND purpose = 'reset' AND expires_at > ?2
-             RETURNING user_id, email",
+        let row: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT u.id, u.email_verified_at IS NOT NULL FROM email_tokens t JOIN users u ON u.id = t.user_id
+             WHERE t.token_hash = ?1 AND t.purpose = 'reset' AND t.used_at IS NULL AND t.expires_at > ?2
+               AND lower(u.email) = lower(t.email) AND u.disabled_at IS NULL",
         )
         .bind(hash_token(token))
         .bind(current)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, email)) = row else {
-            return invalid("This link is invalid or has expired. Request a new one.");
-        };
-        let updated = sqlx::query(
-            "UPDATE users
-             SET password_hash = ?2, email_verified_at = COALESCE(email_verified_at, ?3)
-             WHERE id = ?1 AND lower(email) = lower(?4) AND disabled_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(hash)
-        .bind(current)
-        .bind(&email)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
-            return invalid("This link is invalid or has expired. Request a new one.");
-        }
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?1").bind(user_id).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM login_challenges WHERE user_id = ?1").bind(user_id).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'")
+        let Some((user_id, verified)) = row else { return invalid(BAD_RESET_LINK) };
+        sqlx::query("UPDATE users SET password_hash = ?2, email_verified_at = COALESCE(email_verified_at, ?3) WHERE id = ?1")
             .bind(user_id)
+            .bind(hash)
+            .bind(current)
             .execute(&mut *tx)
             .await?;
+        let mut removed = 0;
+        if !verified {
+            removed += Self::remove_other_access_in(&mut tx, user_id).await?;
+            for sql in [
+                "DELETE FROM external_identities WHERE user_id = ?1",
+                "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0
+                 WHERE id = ?1 AND (totp_secret IS NOT NULL OR totp_pending IS NOT NULL)",
+                "DELETE FROM recovery_codes WHERE user_id = ?1",
+            ] {
+                removed += sqlx::query(sql).bind(user_id).execute(&mut *tx).await?.rows_affected();
+            }
+        }
+        // This link too.
+        Self::end_sign_ins(&mut tx, user_id).await?;
         tx.commit().await?;
-        self.user_by_id(user_id).await?.ok_or(Error::NotFound)
+        self.forget_login_failures(user_id);
+        let user = self.user_by_id(user_id).await?.ok_or(Error::NotFound)?;
+        if verified {
+            self.tell_of_new_password(&user).await;
+        }
+        Ok((user, removed > 0))
+    }
+
+    pub(crate) async fn tell_of_new_password(&self, user: &User) {
+        let what = format!("The password of your account on {} was just changed.", self.config.site_name);
+        let otherwise = "choose another one with a link by email, and then remove the keys and access tokens that aren't yours";
+        self.tell_owner(user, "Your password was changed", &what, otherwise, "/password/forgot").await;
     }
 
     pub async fn set_email_notifications(&self, user_id: i64, setting: &str) -> Result<()> {
@@ -433,7 +636,7 @@ impl Core {
         repo: &Repo,
         issue: &Issue,
         reason: &str,
-        actor: Option<&str>,
+        actor: Option<&User>,
         activity: &str,
         text: &str,
     ) -> Result<()> {
@@ -443,6 +646,22 @@ impl Core {
             _ => false,
         };
         if !wanted || !user.email_verified || !self.mail_enabled() {
+            return Ok(());
+        }
+        // Signing up is free, and so are comments that mention others: what
+        // comes of them must neither fill their mailboxes nor have mail
+        // servers take this one for a spammer's.
+        if let Some(actor) = actor {
+            let caused = self.count_mail(Counted::CausedBy, actor.id);
+            if caused == CAUSED_PER_HOUR + 1 {
+                tracing::warn!("{} caused {CAUSED_PER_HOUR} notification emails; no more are sent for an hour", actor.username);
+            }
+            if caused > CAUSED_PER_HOUR {
+                return Ok(());
+            }
+        }
+        let nth = self.count_mail(Counted::NotifiedOf, user.id);
+        if nth > NOTIFIED_PER_HOUR {
             return Ok(());
         }
         let full = format!("{}/{}", repo.owner, repo.name);
@@ -456,17 +675,25 @@ impl Core {
         let body = format!(
             "{who} {activity} {what} #{n} in {full}: {title}\n{quote}\n\n-- \nView it: {url}\n\
              You're receiving this because {why}. Unsubscribe from this {what} on its page,\n\
-             or change your email settings: {base}/settings/notifications\n",
-            who = actor.unwrap_or("Someone"),
+             or change your email settings: {base}/settings/notifications\n{last}",
+            who = actor.map_or("Someone", |a| a.username.as_str()),
             n = issue.number,
             title = issue.title,
             quote = if quote.is_empty() { String::new() } else { format!("\n{quote}") },
             why = reason_phrase(reason, &full),
             base = self.config.base_url,
+            last = if nth == NOTIFIED_PER_HOUR {
+                format!("There were many in the last hour. What else comes is only in your inbox for now: {}/notifications\n", self.config.base_url)
+            } else {
+                String::new()
+            },
         );
         let subject = format!("[{full}] {} (#{})", issue.title, issue.number);
         let thread = format!("<{full}/{kind}/{}@{}>", issue.number, self.mail_domain());
-        self.queue_mail_with(&user.email, &subject, &body, Some(&thread), 0, Some(user.id), Some(repo.id)).await
+        let about = About { repo_id: repo.id, actor_id: actor.map(|a| a.id), thread: &thread };
+        self.insert_mail(&self.db, user, &subject, &body, Some(about)).await?;
+        self.mail_wakeup.notify_one();
+        Ok(())
     }
 }
 
@@ -495,7 +722,7 @@ mod tests {
         for name in names {
             let user = core.register(name, &format!("{name}@example.com"), "password1").await.unwrap();
             sqlx::query("UPDATE users SET email_verified_at = 1 WHERE id = ?1").bind(user.id).execute(&core.db).await.unwrap();
-            out.push(user);
+            out.push(core.user_by_id(user.id).await.unwrap().unwrap());
         }
         let Ok(users) = out.try_into() else { unreachable!() };
         users
@@ -526,13 +753,22 @@ mod tests {
         assert_eq!(mail[0].to_addr, "ada@example.com");
         let token = token_in(&mail[0].body);
         core.finish_mail(&mail[0], Ok(()), false).await.unwrap();
-        assert!(core.verify_email("nonsense").await.is_err());
-        assert!(core.verify_email(&token).await.unwrap().email_verified);
-        assert!(core.verify_email(&token).await.is_err(), "single use");
+        // Only signed in to the account it's for: Bob mustn't make an address
+        // of his somebody else's.
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        assert!(core.verify_email(&bob, &token).await.unwrap_err().to_string().contains("for another account"));
+        assert!(core.verify_email(&ada, "nonsense").await.is_err());
+        assert!(core.verify_email(&ada, &token).await.unwrap().email_verified);
+        assert!(core.verify_email(&ada, &token).await.is_err(), "single use");
 
-        // Changing the address needs verifying again.
-        core.change_email(&ada, "password1", "lovelace@example.com").await.unwrap();
+        // Changing the address needs verifying again. The owner hears of it
+        // at the old one.
+        core.set_email(&ada, "lovelace@example.com").await.unwrap();
         assert!(!core.user_by_id(ada.id).await.unwrap().unwrap().email_verified);
+        let mail = core.claim_mail(10).await.unwrap();
+        assert_eq!((mail.len(), mail[0].to_addr.as_str()), (1, "ada@example.com"));
+        assert!(mail[0].body.contains("changed to lovelace@example.com"), "{}", mail[0].body);
+        core.finish_mail(&mail[0], Ok(()), false).await.unwrap();
 
         // Resets: nothing is revealed about unknown addresses.
         core.request_password_reset("nobody@example.com").await.unwrap();
@@ -540,11 +776,12 @@ mod tests {
         let mail = core.claim_mail(10).await.unwrap();
         assert_eq!(mail.len(), 1);
         let token = token_in(&mail[0].body);
-        let session = core.create_session(ada.id).await.unwrap();
+        let session = core.create_session(&ada, None).await.unwrap();
         assert!(core.reset_token_valid(&token).await.unwrap());
         assert!(core.reset_password(&token, "short").await.is_err());
-        let user = core.reset_password(&token, "a new password").await.unwrap();
+        let (user, removed) = core.reset_password(&token, "a new password").await.unwrap();
         assert!(user.email_verified, "the reset proved the address");
+        assert!(!removed, "there was nothing to remove");
         assert!(core.session_user(&session).await.unwrap().is_none(), "signed out");
         assert!(core.authenticate("ada", "a new password").await.unwrap().is_some());
         assert!(!core.reset_token_valid(&token).await.unwrap());
@@ -556,12 +793,237 @@ mod tests {
         core.finish_mail(&m, Err("550 no such user".into()), true).await.unwrap();
         assert_eq!(core.next_mail_due().await.unwrap(), None);
 
-        // Changing the password ends reset links sent before it.
+        // Changing the password ends reset links sent before it, but they
+        // still count for how many are sent.
+        core.request_password_reset("lovelace@example.com").await.unwrap();
+        assert!(core.claim_mail(10).await.unwrap().is_empty(), "not again right away");
+        an_hour_passes(&core).await;
         core.request_password_reset("lovelace@example.com").await.unwrap();
         let earlier = token_in(&core.claim_mail(10).await.unwrap()[0].body);
         assert!(core.reset_token_valid(&earlier).await.unwrap());
-        core.change_password(&user, "a new password", "another password").await.unwrap();
+        core.set_password(user.id, "another password").await.unwrap();
         assert!(!core.reset_token_valid(&earlier).await.unwrap());
+        assert!(core.reset_password(&earlier, "one more password").await.is_err());
+        let mail = core.claim_mail(10).await.unwrap();
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].subject.contains("Your password was changed"), "{}", mail[0].subject);
+        core.request_password_reset("lovelace@example.com").await.unwrap();
+        assert!(core.claim_mail(10).await.unwrap().is_empty(), "the one that doesn't work any more counts");
+    }
+
+    /// Makes the links sent an hour older.
+    async fn an_hour_passes(core: &Core) {
+        sqlx::query("UPDATE email_tokens SET created_at = created_at - 3601").execute(&core.db).await.unwrap();
+    }
+
+    /// How many links are waiting to be sent, which this takes.
+    async fn links(core: &Core) -> usize {
+        core.claim_mail(1000).await.unwrap().iter().filter(|m| m.body.contains("#token=")).count()
+    }
+
+    #[tokio::test]
+    async fn links_to_one_address() {
+        let (core, _dir) = mail_core().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let a_minute = || async {
+            sqlx::query("UPDATE email_tokens SET created_at = created_at - 61").execute(&core.db).await.unwrap();
+        };
+        // A few verification links a minute apart, and then one a day: they
+        // work for a week.
+        for _ in 0..3 {
+            assert!(core.send_verification(&ada).await.unwrap());
+            assert!(!core.send_verification(&ada).await.unwrap());
+            a_minute().await;
+        }
+        for _ in 0..20 {
+            assert!(!core.send_verification(&ada).await.unwrap());
+            an_hour_passes(&core).await;
+        }
+        for _ in 0..4 {
+            an_hour_passes(&core).await;
+        }
+        assert!(core.send_verification(&ada).await.unwrap());
+        assert_eq!(links(&core).await, 4);
+
+        // An address that was entered instead of a mistyped one gets its
+        // link at once...
+        core.set_email(&ada, "lovelace@example.com").await.unwrap();
+        let ada = core.user_by_id(ada.id).await.unwrap().unwrap();
+        assert!(core.send_verification(&ada).await.unwrap());
+        // ...but not endlessly, whatever the addresses are.
+        let mut sent = 0;
+        for n in 0..30 {
+            core.set_email(&ada, &format!("ada{n}@example.com")).await.unwrap();
+            let ada = core.user_by_id(ada.id).await.unwrap().unwrap();
+            sent += i64::from(core.send_verification(&ada).await.unwrap());
+        }
+        assert_eq!(sent, UNVERIFIED_PER_DAY - 2);
+
+        // Somebody who verified their address always gets a link that works,
+        // once an hour, whoever asks for them.
+        let [bob] = verified(&core, ["bob"]).await;
+        links(&core).await;
+        for n in 0..40 {
+            core.request_password_reset(&bob.email).await.unwrap();
+            assert_eq!(links(&core).await, 1, "the {n}th hour");
+            core.request_password_reset(&bob.email).await.unwrap();
+            a_minute().await;
+            core.request_password_reset(&bob.email).await.unwrap();
+            // While there are few of them, a minute later.
+            assert_eq!(links(&core).await, usize::from(n == 0));
+            an_hour_passes(&core).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn links_to_strangers() {
+        let (core, _dir) = mail_core().await;
+        let [_, bob] = verified(&core, ["ada", "bob"]).await;
+        // Somebody signs up with one mailbox again and again.
+        let mut sent = 0;
+        for n in 0..15 {
+            let user = core.register(&format!("s{n}"), &format!("Victim+{n}@example.com"), "password1").await.unwrap();
+            sent += i64::from(core.send_verification(&user).await.unwrap());
+            core.request_password_reset(&user.email).await.unwrap();
+        }
+        assert_eq!(links(&core).await as i64, UNVERIFIED_PER_DAY);
+        assert_eq!(sent, UNVERIFIED_PER_DAY / 2);
+        // A site can't be made to mail hundreds of strangers either.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO email_tokens (token_hash, user_id, purpose, email, mailbox, created_at, expires_at)
+             SELECT CAST(i AS BLOB), 1, 'verify', 'x' || i, 'x' || i, ?1, ?1 + 999999 FROM n",
+        )
+        .bind(now())
+        .bind(UNVERIFIED_PER_HOUR - UNVERIFIED_PER_DAY)
+        .execute(&core.db)
+        .await
+        .unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        assert!(!core.send_verification(&eve).await.unwrap());
+        // Its own people get theirs, and so do those who are invited.
+        core.request_password_reset(&bob.email).await.unwrap();
+        core.invite_user(&bob, "sam", "sam@example.com").await.unwrap();
+        assert_eq!(links(&core).await, 2);
+        an_hour_passes(&core).await;
+        assert!(core.send_verification(&eve).await.unwrap());
+
+        // Pruning keeps those that count.
+        let count = async || sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM email_tokens").fetch_one(&core.db).await.unwrap().0;
+        let before = count().await;
+        sqlx::query("UPDATE email_tokens SET expires_at = 1").execute(&core.db).await.unwrap();
+        core.prune_mail().await.unwrap();
+        assert_eq!(count().await, before);
+        sqlx::query("UPDATE email_tokens SET created_at = created_at - 90000").execute(&core.db).await.unwrap();
+        core.prune_mail().await.unwrap();
+        assert_eq!(count().await, 0);
+    }
+
+    #[test]
+    fn mailboxes() {
+        for same in ["ada@example.com", "Ada@Example.com", "ada+keel@example.com", "a.da+x+y@example.com"] {
+            assert_eq!(mailbox(same), "ada@example.com");
+        }
+        assert_eq!(mailbox("ada@mail.example.com"), "ada@mail.example.com");
+    }
+
+    #[tokio::test]
+    async fn accounts_made_with_someone_elses_address() {
+        let (core, _dir) = mail_core().await;
+        core.register("sysop", "sysop@example.com", "password1").await.unwrap();
+        let key = |last: &str| format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICfostx/oKp+O+xjcX255z9zQFvnoQ+vdTuFIYxBV8{last}");
+        let access = async |user: &User| -> (usize, usize, usize, bool) {
+            let user = core.user_by_id(user.id).await.unwrap().unwrap();
+            let keys = core.ssh_keys(user.id).await.unwrap().len();
+            (core.tokens(user.id).await.unwrap().len(), keys, core.identities(user.id).await.unwrap().len(), user.totp_enabled)
+        };
+        let claims = |subject: &str| crate::Claims { issuer: "id".into(), subject: subject.into(), ..Default::default() };
+        let give = async |user: &User, last: &str| {
+            core.create_token(user.id, "ci", true, false, false, None).await.unwrap();
+            core.add_ssh_key(user.id, "laptop", &key(last)).await.unwrap();
+            core.link_identity(user, &claims(last)).await.unwrap();
+            sqlx::query("UPDATE users SET totp_secret = 'x' WHERE id = ?1").bind(user.id).execute(&core.db).await.unwrap();
+        };
+        let reset = async |user: &User| {
+            core.request_password_reset(&user.email).await.unwrap();
+            let mail = core.claim_mail(100).await.unwrap();
+            let token = token_in(&mail.iter().find(|m| m.body.contains("/password/reset#")).unwrap().body);
+            core.reset_password(&token, "a new password").await.unwrap()
+        };
+        // Whoever got the mail has the account now, and only they: a
+        // stranger may have made it and waited for them.
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        give(&ada, "7f").await;
+        assert_eq!(access(&ada).await, (1, 1, 1, true));
+        assert!(core.claim_mail(100).await.unwrap().is_empty(), "nothing goes to an address that may be somebody else's");
+        let (user, removed) = reset(&ada).await;
+        assert!(removed && user.email_verified && !user.totp_enabled);
+        assert_eq!(access(&ada).await, (0, 0, 0, false));
+        assert!(core.claim_mail(100).await.unwrap().is_empty());
+
+        // What somebody added to an account that's surely theirs stays, but
+        // they hear of all of it.
+        let [bob] = verified(&core, ["bob"]).await;
+        give(&bob, "7f").await;
+        let mail: Vec<String> = core.claim_mail(100).await.unwrap().into_iter().map(|m| m.subject).collect();
+        assert_eq!(mail.len(), 3, "{mail:?}");
+        for what in ["An access token was created", "An SSH key was added", "single sign-on was connected"] {
+            assert!(mail.iter().any(|m| m.contains(what)), "{mail:?}");
+        }
+        let (user, removed) = reset(&bob).await;
+        assert!(!removed && user.totp_enabled);
+        assert_eq!(access(&bob).await, (1, 1, 1, true));
+        core.disable_totp(bob.id).await.unwrap();
+        core.disable_totp(bob.id).await.unwrap();
+        let mail: Vec<String> = core.claim_mail(100).await.unwrap().into_iter().map(|m| m.subject).collect();
+        assert!(matches!(&mail[..], [a, b] if a.contains("password was changed") && b.contains("Two-factor")), "{mail:?}");
+        // They can remove what they don't know. How they sign in stays.
+        core.create_token(ada.id, "hers", false, false, false, None).await.unwrap();
+        core.remove_other_access(bob.id).await.unwrap();
+        assert_eq!(access(&bob).await, (0, 0, 1, false));
+        assert_eq!(core.other_access(bob.id).await.unwrap(), crate::OtherAccess::default());
+        assert_eq!(core.other_access(ada.id).await.unwrap(), crate::OtherAccess { tokens: 1, ..Default::default() });
+        core.add_ssh_key(bob.id, "laptop", &key("7f")).await.unwrap();
+        // Not all day, if somebody adds and removes them over and over.
+        for _ in 0..2 * WARNED_PER_HOUR {
+            let id = core.ssh_keys(bob.id).await.unwrap()[0].id;
+            core.delete_ssh_key(bob.id, id).await.unwrap();
+            core.add_ssh_key(bob.id, "laptop", &key("7f")).await.unwrap();
+        }
+        assert!(core.claim_mail(100).await.unwrap().len() < WARNED_PER_HOUR as usize);
+    }
+
+    /// Commits made here for somebody who didn't show that the address of
+    /// their account is theirs.
+    #[tokio::test]
+    async fn commits_without_a_verified_address() {
+        let (core, _dir) = mail_core().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let commit = async |user: &User, text: &str| {
+            let file = crate::FileWrite { path: "a".into(), content: Some(text.into()), from: None, new: false };
+            let edit = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "Change".into(), files: vec![file] };
+            core.commit_file_edit(&repo, user, edit).await.unwrap().1
+        };
+        let first = commit(&ada, "1").await;
+        sqlx::query("UPDATE users SET email_verified_at = 1 WHERE id = ?1").bind(ada.id).execute(&core.db).await.unwrap();
+        let second = commit(&core.user_by_id(ada.id).await.unwrap().unwrap(), "2").await;
+        let g = keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap();
+        let made_up = format!("{}+ada@users.noreply.localhost", ada.id);
+        for (id, email) in [(first, made_up.as_str()), (second, "ada@example.com")] {
+            let c = g.commit_summary(id).unwrap();
+            assert_eq!((c.author.name.as_str(), c.author.email.as_str()), ("ada", email));
+            assert_eq!(core.commit_authors(&[email]).await.unwrap()[email], "ada");
+        }
+        // Both are surely ada's, also once the address changed.
+        core.set_email(&ada, "lovelace@example.com").await.unwrap();
+        let found = core.verify_commits(repo.id, vec![first, second]).await.unwrap();
+        for id in [first, second] {
+            let by = found[&id].by.as_ref().unwrap();
+            assert!(found[&id].verified && by.name == "ada", "{:?}", found[&id]);
+        }
+        assert!(found[&first].by.as_ref().unwrap().account);
+        assert!(core.commit_authors(&["ada@example.com", "lovelace@example.com"]).await.unwrap().is_empty(), "nobody showed that they're theirs");
     }
 
     #[tokio::test]
@@ -580,7 +1042,7 @@ mod tests {
         assert_eq!(mail[0].to_addr, "bob@example.com");
         assert!(mail[0].body.contains("ada made you an account") && mail[0].body.contains("/password/reset#token="));
         let token = token_in(&mail[0].body);
-        let bob = core.reset_password(&token, "bobs own password").await.unwrap();
+        let (bob, _) = core.reset_password(&token, "bobs own password").await.unwrap();
         assert!(bob.email_verified, "choosing the password proved the address");
         assert!(core.authenticate("bob", "bobs own password").await.unwrap().is_some());
     }
@@ -613,6 +1075,52 @@ mod tests {
         assert_eq!(mail.iter().map(|m| m.to_addr.as_str()).collect::<Vec<_>>(), ["bob@example.com"]);
         assert!(mail[0].body.contains("Thanks @bob"));
         assert!(mail[0].body.contains("because you were mentioned"), "the strongest reason");
+    }
+
+    #[tokio::test]
+    async fn notification_emails_have_limits() {
+        let (core, _dir) = mail_core().await;
+        let [ada, bob, eve] = verified(&core, ["ada", "bob", "eve"]).await;
+        let repo = core.create_repo(&eve, "spam", "", false).await.unwrap();
+        let issue = core.create_issue(repo.id, &eve, "Buy", "@bob").await.unwrap();
+        for _ in 0..2 * NOTIFIED_PER_HOUR {
+            core.add_comment(&issue, &eve, "Now, @bob").await.unwrap();
+        }
+        // The last one says so, and the inbox still has it all.
+        let mail = core.claim_mail(1000).await.unwrap();
+        assert_eq!(mail.len(), NOTIFIED_PER_HOUR as usize);
+        let says = |m: &Mail| m.body.contains("only in your inbox for now: http");
+        assert!(says(mail.last().unwrap()) && mail.iter().filter(|m| says(m)).count() == 1);
+        assert_eq!(core.unread_notifications(bob.id).await.unwrap(), 1);
+
+        // Whoever causes a lot of it reaches fewer and fewer people.
+        for n in 0..CAUSED_PER_HOUR {
+            sqlx::query("INSERT INTO users (username, email, created_at, email_verified_at) VALUES (?1, ?1 || '@example.com', 0, 1)")
+                .bind(format!("u{n}"))
+                .execute(&core.db)
+                .await
+                .unwrap();
+        }
+        let all: Vec<String> = (0..CAUSED_PER_HOUR).map(|n| format!("@u{n}")).collect();
+        for some in all.chunks(40) {
+            core.add_comment(&issue, &eve, &some.join(" ")).await.unwrap();
+        }
+        let waiting = || async {
+            let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mail_outbox WHERE status = 'pending' AND to_addr LIKE 'u%'")
+                .fetch_one(&core.db)
+                .await
+                .unwrap();
+            n
+        };
+        // Those that Bob didn't get any more counted too.
+        let left = i64::from(CAUSED_PER_HOUR - 2 * NOTIFIED_PER_HOUR - 1);
+        assert_eq!(waiting().await, left);
+        // Others aren't affected, and an administrator can stop it.
+        let other = core.create_issue(repo.id, &bob, "Stop", "@u0").await.unwrap();
+        assert_eq!(waiting().await, left + 1);
+        core.set_disabled(&ada, &eve, true).await.unwrap();
+        assert_eq!(waiting().await, 1);
+        assert_eq!(other.author_id, Some(bob.id));
     }
 
     #[tokio::test]

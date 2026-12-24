@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::auth::{HASH_WAIT_TIMEOUT, hash_password, hash_token, new_token, verify_password};
-use crate::{Core, Result, invalid, now, validate_email, validate_username};
+use crate::auth::{HASH_WAIT_TIMEOUT, TOO_MANY_SIGN_INS, hash_password, hash_token, new_token, verify_password};
+use crate::{Core, Error, Result, invalid, now, validate_email, validate_username};
 
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+/// Why a sign-in ends that was right when it began.
+pub(crate) const ACCOUNT_CHANGED: &str = "This account was just changed. Sign in again.";
+
 /// 80 random bits in four groups from an alphabet without look-alikes, e.g.
 /// `K7QM-2XDR-9WFA-HC3P`.
 fn new_setup_code() -> Result<String> {
@@ -36,14 +39,26 @@ fn login_failure_key(raw: &str) -> [u8; 32] {
     Sha256::digest(raw.as_bytes()).into()
 }
 
-/// Whose sign-ins count together.
-#[derive(Clone, Copy)]
-enum LoginKey {
+/// Whose tries count together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LoginKey {
     /// An account, whichever of its name and email signs in: its id.
     Account(i64),
     /// A name or email without an account: SHA-256 of it with ASCII letters
     /// lowercased, the only ones SQLite folds when looking it up.
     Unknown([u8; 32]),
+    /// A browser that signed in to the account before, or is signed in to
+    /// it. Everybody can give wrong passwords for an account, as names are
+    /// public; that way it doesn't keep its owner out.
+    Known([u8; 32]),
+}
+
+impl LoginKey {
+    /// For the browser that has `secret`, trying `what` (a password, say:
+    /// getting one right mustn't give tries at the other back).
+    pub(crate) fn known(what: &str, secret: &str) -> Self {
+        Self::Known(login_failure_key(&format!("{what} {secret}")))
+    }
 }
 
 /// The sign-ins with a password for one account or unknown name.
@@ -106,10 +121,13 @@ fn make_room<K>(map: &mut HashMap<K, Attempts>, next: &mut usize, cap: usize, no
 /// each, all Argon2id checks. The other names do for a whole batch at
 /// once, so in a large one that's about eleven checks a name. Refusing new
 /// names when full instead would tell them apart at the first try.
+///
+/// Browsers known to an account are kept with the accounts: it takes the
+/// account's password to become one.
 #[derive(Default)]
 pub(crate) struct LoginFailures {
-    accounts: HashMap<i64, Attempts>,
-    unknown: HashMap<[u8; 32], Attempts>,
+    accounts: HashMap<LoginKey, Attempts>,
+    unknown: HashMap<LoginKey, Attempts>,
     /// Sizes at which to make room again; see [`make_room`].
     next_accounts: usize,
     next_unknown: usize,
@@ -127,19 +145,33 @@ enum Turn {
 }
 
 impl LoginFailures {
-    fn attempts(&mut self, key: LoginKey, now: i64) -> &mut Attempts {
+    /// The map that `key` is in, and when to make room there.
+    fn map(&mut self, key: LoginKey) -> (&mut HashMap<LoginKey, Attempts>, &mut usize) {
         match key {
-            LoginKey::Account(id) => {
-                if !self.accounts.contains_key(&id) {
-                    make_room(&mut self.accounts, &mut self.next_accounts, usize::MAX, now);
-                }
-                self.accounts.entry(id).or_default()
+            LoginKey::Account(_) | LoginKey::Known(_) => (&mut self.accounts, &mut self.next_accounts),
+            LoginKey::Unknown(_) => (&mut self.unknown, &mut self.next_unknown),
+        }
+    }
+
+    fn attempts(&mut self, key: LoginKey, now: i64) -> &mut Attempts {
+        let cap = if matches!(key, LoginKey::Unknown(_)) { MAX_UNKNOWN_LOGINS } else { usize::MAX };
+        let (map, next) = self.map(key);
+        if !map.contains_key(&key) {
+            make_room(map, next, cap, now);
+        }
+        map.entry(key).or_default()
+    }
+
+    /// Gives `key` all tries back, for a password that's new.
+    fn forget(&mut self, key: LoginKey) {
+        let (map, _) = self.map(key);
+        if let Some(a) = map.get_mut(&key) {
+            a.failed.clear();
+            if let Some(done) = &a.done {
+                done.notify_waiters();
             }
-            LoginKey::Unknown(name) => {
-                if !self.unknown.contains_key(&name) {
-                    make_room(&mut self.unknown, &mut self.next_unknown, MAX_UNKNOWN_LOGINS, now);
-                }
-                self.unknown.entry(name).or_default()
+            if !a.busy() {
+                map.remove(&key);
             }
         }
     }
@@ -166,12 +198,9 @@ impl LoginFailures {
     /// Ends a sign-in holding one of `key`'s tries: `Some(right)` once its
     /// password was checked, `None` if it couldn't be.
     fn finish(&mut self, key: LoginKey, right: Option<bool>, now: i64) {
-        let a = match key {
-            LoginKey::Account(id) => self.accounts.get_mut(&id),
-            LoginKey::Unknown(name) => self.unknown.get_mut(&name),
-        };
+        let (map, _) = self.map(key);
         // Always there: entries are kept while busy.
-        let Some(a) = a else { return };
+        let Some(a) = map.get_mut(&key) else { return };
         a.checking = a.checking.saturating_sub(1);
         a.failed.retain(|&t| t > now - LOGIN_WINDOW_SECS);
         match right {
@@ -190,10 +219,7 @@ impl LoginFailures {
             }
         }
         if a.idle(now) {
-            match key {
-                LoginKey::Account(id) => self.accounts.remove(&id),
-                LoginKey::Unknown(name) => self.unknown.remove(&name),
-            };
+            map.remove(&key);
         }
     }
 
@@ -205,10 +231,10 @@ impl LoginFailures {
     }
 }
 
-/// A try held while a sign-in's password is checked; see
-/// [`LoginFailures`]. Dropped before [`checked`](Self::checked), say
-/// because the check failed or the request ended, it's given back.
-struct LoginTry<'a> {
+/// A try held while a password or code is checked; see [`LoginFailures`].
+/// Dropped before [`checked`](Self::checked), say because the check failed
+/// or the request ended, it's given back.
+pub(crate) struct LoginTry<'a> {
     failures: &'a std::sync::Mutex<LoginFailures>,
     key: LoginKey,
     right: Option<bool>,
@@ -232,7 +258,7 @@ impl<'a> LoginTry<'a> {
                 }
                 // Not the message above: their passwords may well be right.
                 Turn::Wait(_) if tokio::time::Instant::now() >= deadline => {
-                    return invalid("Too many sign-ins at once; try again in a moment.");
+                    return invalid(TOO_MANY_SIGN_INS);
                 }
                 // Then looks again, also when the time is up.
                 Turn::Wait(done) => {
@@ -242,8 +268,8 @@ impl<'a> LoginTry<'a> {
         }
     }
 
-    /// Records how the check went: a wrong password counts.
-    fn checked(mut self, right: bool) {
+    /// Records how the check went: a wrong password or code counts.
+    pub(crate) fn checked(mut self, right: bool) {
         self.right = Some(right);
     }
 }
@@ -293,6 +319,39 @@ impl User {
     pub fn has_password(&self) -> bool {
         !self.password_hash.is_empty()
     }
+
+    /// The hash of the password `self` was read with, to see whether it's
+    /// still that one.
+    pub(crate) fn password_hash(&self) -> &str {
+        &self.password_hash
+    }
+}
+
+/// How many keys and tokens there are that sign in to an account, or sign in
+/// its name, whatever its password is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct OtherAccess {
+    pub tokens: i64,
+    pub ssh_keys: i64,
+    pub gpg_keys: i64,
+}
+
+/// Whether `new` can be a password.
+pub(crate) fn validate_password(new: &str) -> Result<()> {
+    if new.chars().count() < 8 {
+        return invalid("Passwords must be at least 8 characters long.");
+    }
+    if new.len() > MAX_PASSWORD_INPUT {
+        return invalid("Passwords must be at most 1024 bytes long.");
+    }
+    Ok(())
+}
+
+/// What an account is created with, checked; see [`Core::new_account`].
+pub(crate) struct NewAccount<'a> {
+    username: &'a str,
+    email: &'a str,
+    password_hash: String,
 }
 
 /// The theme choices: follow the system, or always light or dark.
@@ -379,54 +438,65 @@ impl Core {
 
     /// Creates an account; `by_admin` even when registration is closed.
     pub(crate) async fn insert_user(&self, username: &str, email: &str, password: &str, by_admin: bool) -> Result<User> {
+        let new = self.new_account(username, email, password).await?;
+        let mut tx = self.write_tx().await?;
+        let user = self.insert_user_in(&mut tx, &new, by_admin).await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    /// Checks what an account is to be created with, before the transaction
+    /// that does it: hashing takes a while.
+    pub(crate) async fn new_account<'a>(&self, username: &'a str, email: &'a str, password: &str) -> Result<NewAccount<'a>> {
         validate_username(username)?;
         let email = validate_email(email)?;
-        if password.chars().count() < 8 {
-            return invalid("Passwords must be at least 8 characters long.");
-        }
-        if password.len() > MAX_PASSWORD_INPUT {
-            return invalid("Passwords must be at most 1024 bytes long.");
-        }
+        validate_password(password)?;
+        Ok(NewAccount { username, email, password_hash: hash_password(password.to_owned()).await? })
+    }
 
-        let hash = hash_password(password.to_owned()).await?;
-        let mut tx = self.write_tx().await?;
+    pub(crate) async fn insert_user_in(&self, conn: &mut sqlx::SqliteConnection, new: &NewAccount<'_>, by_admin: bool) -> Result<User> {
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE kind = 'user'")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
         if count > 0 && !by_admin && !self.registration_open() {
             return invalid("Registration is closed.");
         }
         let taken: Option<(String,)> =
             sqlx::query_as("SELECT username FROM users WHERE username = ?1 OR email = ?2")
-                .bind(username)
-                .bind(email)
-                .fetch_optional(&mut *tx)
+                .bind(new.username)
+                .bind(new.email)
+                .fetch_optional(&mut *conn)
                 .await?;
         if let Some((existing,)) = taken {
-            return invalid(if existing.eq_ignore_ascii_case(username) {
+            return invalid(if existing.eq_ignore_ascii_case(new.username) {
                 "That username is taken."
             } else {
                 "An account with that email already exists."
             });
         }
-        let user = sqlx::query_as::<_, User>(concat!(
+        Ok(sqlx::query_as::<_, User>(concat!(
             "INSERT INTO users (username, email, password_hash, is_admin, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5) RETURNING ",
             user_columns!()
         ))
-        .bind(username)
-        .bind(email)
-        .bind(hash)
+        .bind(new.username)
+        .bind(new.email)
+        .bind(&new.password_hash)
         .bind(count == 0)
         .bind(now())
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(user)
+        .fetch_one(&mut *conn)
+        .await?)
     }
 
     /// Checks a username (or email) and password.
     pub async fn authenticate(&self, login: &str, password: &str) -> Result<Option<User>> {
+        self.authenticate_from(None, login, password).await
+    }
+
+    /// [`authenticate`](Self::authenticate) for a browser that may have
+    /// signed in before: `device` is what it got from
+    /// [`device_token`](Self::device_token) then.
+    pub async fn authenticate_from(&self, device: Option<&str>, login: &str, password: &str) -> Result<Option<User>> {
         let trimmed = login.trim();
         // Empty or too long to be anyone's: wrong without a lookup, and not
         // remembered, since such requests cost nothing to send.
@@ -447,7 +517,7 @@ impl Core {
         // locking one spelling out (say with a Kelvin sign for "k", which
         // Unicode lowercases) would tell whether another has an account.
         let key = match &user {
-            Some(u) => LoginKey::Account(u.id),
+            Some(u) => device.and_then(|d| self.known_device(u, d)).unwrap_or(LoginKey::Account(u.id)),
             None => LoginKey::Unknown(login_failure_key(&trimmed.to_ascii_lowercase())),
         };
         // Taken before running Argon2id, so parallel guesses can't get past
@@ -472,6 +542,29 @@ impl Core {
         Ok(user.filter(|_| ok))
     }
 
+    /// For a browser that just signed in to `user`'s account, to keep for
+    /// the next time: with it, it has tries of its own
+    /// ([`LoginKey::Known`]). It doesn't sign in, and works until the
+    /// password changes.
+    pub fn device_token(&self, user: &User) -> Result<String> {
+        let nonce = new_token()?;
+        Ok(format!("{}.{nonce}.{}", user.id, self.device_signature(user, &nonce)))
+    }
+
+    fn device_signature(&self, user: &User, nonce: &str) -> String {
+        let signed = format!("{} {nonce} {}", user.id, user.password_hash);
+        crate::sign(&self.derived_secret("browsers that signed in"), signed.as_bytes()).trim_start_matches("sha256=").to_owned()
+    }
+
+    /// Whose tries count for a browser with `token`, if it got that from
+    /// signing in to `user`'s account.
+    fn known_device(&self, user: &User, token: &str) -> Option<LoginKey> {
+        let (id, rest) = token.split_once('.')?;
+        let (nonce, signature) = rest.split_once('.')?;
+        let made = id == user.id.to_string() && crate::totp::same(signature, &self.device_signature(user, nonce));
+        made.then(|| LoginKey::known("sign-in", nonce))
+    }
+
     pub async fn user_by_name(&self, username: &str) -> Result<Option<User>> {
         Ok(sqlx::query_as::<_, User>(concat!(
             "SELECT ",
@@ -483,105 +576,156 @@ impl Core {
         .await?)
     }
 
-    /// Changes a password after checking the current one, and signs out all
-    /// sessions; the caller should start a new one for the current browser.
-    pub async fn change_password(&self, user: &User, current: &str, new: &str) -> Result<()> {
-        if !self.confirm_password(user, current).await? {
-            return invalid("Your current password is incorrect.");
-        }
-        self.set_password(user.id, new).await
-    }
-
     /// Whether `password` is a signed-in user's, before a sensitive change.
-    /// Wrong ones count like failed sign-ins, so a stolen session can't be
-    /// used to guess it.
-    pub async fn confirm_password(&self, user: &User, password: &str) -> Result<bool> {
-        Ok(self.authenticate(&user.username, password).await?.is_some_and(|u| u.id == user.id))
+    /// Their `session` has tries of its own ([`LoginKey::Known`]), so a
+    /// stolen one can't be used to guess it.
+    pub async fn confirm_password(&self, user: &User, session: &str, password: &str) -> Result<bool> {
+        // As it is now, not when the request began.
+        let user = self.user_by_id(user.id).await?.filter(|u| u.has_password() && !u.disabled);
+        let Some(user) = user.filter(|_| password.len() <= MAX_PASSWORD_INPUT) else { return Ok(false) };
+        let attempt = self.login_try(LoginKey::known("password", session)).await?;
+        let right = verify_password(password.to_owned(), user.password_hash).await?;
+        attempt.checked(right);
+        Ok(right)
     }
 
-    /// Sets a password, signs out all sessions, and ends pending second
-    /// sign-in steps and reset links.
-    pub(crate) async fn set_password(&self, user_id: i64, new: &str) -> Result<()> {
-        if new.chars().count() < 8 {
-            return invalid("Passwords must be at least 8 characters long.");
-        }
-        if new.len() > MAX_PASSWORD_INPUT {
-            return invalid("Passwords must be at most 1024 bytes long.");
-        }
+    /// Takes one of `key`'s tries, or fails with what to tell the person.
+    pub(crate) async fn login_try(&self, key: LoginKey) -> Result<LoginTry<'_>> {
+        LoginTry::take(&self.login_failures, key, LOGIN_WAIT).await
+    }
+
+    /// Gives an account whose password was changed all its tries back:
+    /// those wrong ones were for another.
+    pub(crate) fn forget_login_failures(&self, user_id: i64) {
+        self.login_failures.lock().unwrap_or_else(|e| e.into_inner()).forget(LoginKey::Account(user_id));
+    }
+
+    /// Sets a password, the first for an account made with single sign-on,
+    /// signs out all sessions, and ends pending second sign-in steps and
+    /// reset links. Callers confirm that it's the owner, and start a new
+    /// session for their browser with the user that this returns.
+    pub async fn set_password(&self, user_id: i64, new: &str) -> Result<User> {
+        validate_password(new)?;
         let hash = hash_password(new.to_owned()).await?;
         let mut tx = self.write_tx().await?;
-        sqlx::query("UPDATE users SET password_hash = ?2 WHERE id = ?1")
-            .bind(user_id)
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        // A second sign-in step started with the old password.
-        sqlx::query("DELETE FROM login_challenges WHERE user_id = ?1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        // Reset links sent earlier stop working.
-        sqlx::query("DELETE FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        let user = sqlx::query_as::<_, User>(concat!(
+            "UPDATE users SET password_hash = ?2 WHERE id = ?1 AND kind = 'user' RETURNING ",
+            user_columns!()
+        ))
+        .bind(user_id)
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(user) = user else { return Err(Error::NotFound) };
+        Self::end_sign_ins(&mut tx, user_id).await?;
         tx.commit().await?;
+        self.forget_login_failures(user_id);
+        self.tell_of_new_password(&user).await;
+        Ok(user)
+    }
+
+    /// Signs an account out everywhere, and ends what a sign-in or a new
+    /// password could still come of.
+    pub(crate) async fn end_sign_ins(conn: &mut sqlx::SqliteConnection, user_id: i64) -> Result<()> {
+        for sql in [
+            "DELETE FROM sessions WHERE user_id = ?1",
+            "DELETE FROM login_challenges WHERE user_id = ?1",
+            // Kept for a while, as they count for how many are sent.
+            "UPDATE email_tokens SET used_at = unixepoch() WHERE user_id = ?1 AND purpose = 'reset' AND used_at IS NULL",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
+        }
         Ok(())
     }
 
-    /// Sets the first password of an account made with single sign-on
-    /// (callers confirm it's its owner), and signs out all sessions.
-    pub async fn set_first_password(&self, user: &User, new: &str) -> Result<()> {
-        if user.has_password() {
-            return invalid("This account has a password already; change it with the current one.");
-        }
-        self.set_password(user.id, new).await
+    pub async fn other_access(&self, user_id: i64) -> Result<OtherAccess> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM access_tokens WHERE user_id = ?1) AS tokens,
+                    (SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?1) AS ssh_keys,
+                    (SELECT COUNT(*) FROM gpg_keys WHERE user_id = ?1) AS gpg_keys",
+        )
+        .bind(user_id)
+        .fetch_one(&self.db)
+        .await?)
     }
 
-    /// When the session `token` started, if it's valid: signing in again
-    /// is how accounts without a password confirm sensitive changes.
-    pub async fn session_started(&self, token: &str) -> Result<Option<i64>> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT created_at FROM sessions WHERE token_hash = ?1 AND expires_at > ?2")
+    /// Removes them all, for an owner who doesn't know whose they are.
+    pub async fn remove_other_access(&self, user_id: i64) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        Self::remove_other_access_in(&mut tx, user_id).await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// Returns how many there were.
+    pub(crate) async fn remove_other_access_in(conn: &mut sqlx::SqliteConnection, user_id: i64) -> Result<u64> {
+        let mut removed = 0;
+        for sql in [
+            "DELETE FROM access_tokens WHERE user_id = ?1",
+            "DELETE FROM ssh_keys WHERE user_id = ?1",
+            "DELETE FROM gpg_keys WHERE user_id = ?1",
+        ] {
+            removed += sqlx::query(sql).bind(user_id).execute(&mut *conn).await?.rows_affected();
+        }
+        Ok(removed)
+    }
+
+    /// When whoever has the session `token` last showed that they're the
+    /// account's owner, if it's valid and they did.
+    pub async fn confirmed_at(&self, token: &str) -> Result<Option<i64>> {
+        let row: Option<(Option<i64>,)> = sqlx::query_as("SELECT confirmed_at FROM sessions WHERE token_hash = ?1 AND expires_at > ?2")
             .bind(hash_token(token))
             .bind(now())
             .fetch_optional(&self.db)
             .await?;
-        Ok(row.map(|(t,)| t))
+        Ok(row.and_then(|(t,)| t))
     }
 
-    /// Changes the email address, which then needs verifying again, after
-    /// checking the password: password resets go to the new address.
-    pub async fn change_email(&self, user: &User, password: &str, email: &str) -> Result<()> {
-        if !self.confirm_password(user, password).await? {
-            return invalid("Your password is incorrect.");
-        }
-        self.set_email(user, email).await
+    /// Records that whoever has the session `token` just showed that.
+    pub async fn session_confirmed(&self, token: &str) -> Result<()> {
+        sqlx::query("UPDATE sessions SET confirmed_at = ?2 WHERE token_hash = ?1")
+            .bind(hash_token(token))
+            .bind(now())
+            .execute(&self.db)
+            .await?;
+        Ok(())
     }
 
-    /// [`change_email`](Self::change_email) without the password, for
-    /// callers that confirmed the owner another way.
+    /// Changes the email address, which then needs verifying again. Callers
+    /// confirm that it's the owner: password resets go to the new address.
+    /// If it isn't, the owner hears of it at the old one.
     pub async fn set_email(&self, user: &User, email: &str) -> Result<()> {
-        let user_id = user.id;
         let email = validate_email(email)?;
+        let mut tx = self.write_tx().await?;
+        let before: Option<User> = sqlx::query_as(concat!("SELECT ", user_columns!(), " FROM users WHERE id = ?1 AND kind = 'user'"))
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(before) = before else { return Err(Error::NotFound) };
         let result = sqlx::query(
             "UPDATE users SET email = ?2,
                 email_verified_at = CASE WHEN email = ?2 THEN email_verified_at END
              WHERE id = ?1",
         )
-            .bind(user_id)
-            .bind(email)
-            .execute(&self.db)
-            .await;
+        .bind(user.id)
+        .bind(email)
+        .execute(&mut *tx)
+        .await;
         match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                invalid("An account with that email already exists.")
+                return invalid("An account with that email already exists.");
             }
-            r => r.map(|_| ()).map_err(Into::into),
+            r => r?,
+        };
+        tx.commit().await?;
+        if !before.email.eq_ignore_ascii_case(email) {
+            let what = format!(
+                "The email address of your account on {} was just changed to {email}. Links to choose a new password go there now.",
+                self.config.site_name
+            );
+            let otherwise = "sign in, change it back and change your password. If you can't sign in any more, ask an administrator for help";
+            self.tell_owner(&before, "Your email address was changed", &what, otherwise, "/settings/account").await;
         }
+        Ok(())
     }
 
     pub async fn has_users(&self) -> Result<bool> {
@@ -603,19 +747,29 @@ impl Core {
     }
 
     /// Starts a session and returns the token to put in the cookie.
-    pub async fn create_session(&self, user_id: i64) -> Result<String> {
+    /// `confirmed` is when they showed that they're the account's owner.
+    ///
+    /// Fails if the password was changed or the account disabled since
+    /// `user` was read, with the password that was checked: that signed out
+    /// all sessions, so this one mustn't outlast it.
+    pub async fn create_session(&self, user: &User, confirmed: Option<i64>) -> Result<String> {
         let token = new_token()?;
         let now = now();
-        sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
+        let started = sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, confirmed_at)
+             SELECT ?1, id, ?4, ?5, ?6 FROM users WHERE id = ?2 AND password_hash = ?3 AND disabled_at IS NULL",
         )
         .bind(hash_token(&token))
-        .bind(user_id)
+        .bind(user.id)
+        .bind(&user.password_hash)
         .bind(now)
         .bind(now + SESSION_TTL_SECS)
+        .bind(confirmed)
         .execute(&self.db)
         .await?;
+        if started.rows_affected() == 0 {
+            return invalid(ACCOUNT_CHANGED);
+        }
         Ok(token)
     }
 
@@ -680,24 +834,94 @@ mod tests {
         let user = core.authenticate("ada@example.com", "correct horse").await.unwrap().unwrap();
         assert_eq!(user.id, ada.id);
 
-        let token = core.create_session(ada.id).await.unwrap();
+        let token = core.create_session(&ada, None).await.unwrap();
         assert_eq!(core.session_user(&token).await.unwrap().unwrap().id, ada.id);
         core.delete_session(&token).await.unwrap();
         assert!(core.session_user(&token).await.unwrap().is_none());
 
-        let token = core.create_session(ada.id).await.unwrap();
-        assert!(core.change_password(&ada, "wrong", "new password").await.is_err());
-        assert!(core.change_password(&ada, "correct horse", "short").await.is_err());
-        core.change_password(&ada, "correct horse", "new password").await.unwrap();
+        let token = core.create_session(&ada, None).await.unwrap();
+        assert!(core.set_password(ada.id, "short").await.is_err());
+        let changed = core.set_password(ada.id, "new password").await.unwrap();
         assert!(core.session_user(&token).await.unwrap().is_none(), "sessions revoked");
         assert!(core.authenticate("ada", "new password").await.unwrap().is_some());
+        // Nor does a sign-in go on that was right with the password before,
+        // or before the account was disabled.
+        let err = core.create_session(&ada, None).await.unwrap_err();
+        assert!(err.to_string().contains("Sign in again"), "{err}");
+        core.create_session(&changed, None).await.unwrap();
+        sqlx::query("UPDATE users SET disabled_at = 1 WHERE id = ?1").bind(bob.id).execute(&core.db).await.unwrap();
+        assert!(core.create_session(&bob, None).await.is_err());
 
-        let err = core.change_email(&ada, "wrong", "lovelace@example.com").await.unwrap_err();
-        assert!(err.to_string().contains("password is incorrect"), "{err}");
-        assert_eq!(core.user_by_id(ada.id).await.unwrap().unwrap().email, "ada@example.com");
-        assert!(core.change_email(&ada, "new password", "bob@example.com").await.is_err());
-        core.change_email(&ada, "new password", "lovelace@example.com").await.unwrap();
+        assert!(core.set_email(&ada, "bob@example.com").await.is_err());
+        core.set_email(&ada, "lovelace@example.com").await.unwrap();
         assert!(core.authenticate("lovelace@example.com", "new password").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn confirming_with_the_password() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        // When a session was last confirmed is remembered with it.
+        let one = core.create_session(&ada, None).await.unwrap();
+        let two = core.create_session(&ada, Some(5)).await.unwrap();
+        assert_eq!((core.confirmed_at(&one).await.unwrap(), core.confirmed_at(&two).await.unwrap()), (None, Some(5)));
+        core.session_confirmed(&one).await.unwrap();
+        assert!(core.confirmed_at(&one).await.unwrap().is_some_and(|t| t >= crate::now() - 60));
+        assert_eq!(core.confirmed_at(&two).await.unwrap(), Some(5));
+        assert_eq!(core.confirmed_at("nonsense").await.unwrap(), None);
+
+        // Wrong passwords for the account, which anyone can give, don't
+        // keep whoever is signed in from confirming.
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(core.authenticate("ada", "wrong").await.unwrap().is_none());
+        }
+        assert!(core.authenticate("ada", "correct horse").await.is_err());
+        assert!(core.confirm_password(&ada, &one, "correct horse").await.unwrap());
+        // But a stolen session can't be used to guess the password either.
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(!core.confirm_password(&ada, &one, "wrong").await.unwrap());
+        }
+        assert!(core.confirm_password(&ada, &one, "correct horse").await.is_err());
+        assert!(core.confirm_password(&ada, &two, "correct horse").await.unwrap());
+        // As it is now, not when the user was read.
+        core.set_password(ada.id, "new password").await.unwrap();
+        assert!(!core.confirm_password(&ada, &two, "correct horse").await.unwrap());
+        assert!(core.confirm_password(&ada, &two, "new password").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn browsers_known_to_an_account_have_their_own_tries() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "correct horse").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "battery staple").await.unwrap();
+        let known = core.device_token(&ada).unwrap();
+        let sign_in = async |device: &str, password: &str| match core.authenticate_from(Some(device), "ada", password).await {
+            Ok(user) => user.map_or("wrong", |_| "right").to_owned(),
+            Err(e) => e.to_string(),
+        };
+        // Somebody gives ten wrong passwords...
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(core.authenticate("ada", "wrong").await.unwrap().is_none());
+        }
+        assert!(sign_in("", "correct horse").await.contains("Too many failed attempts"));
+        // ...which keeps out who has never signed in, or only says so.
+        let (theirs, (rest, _)) = (core.device_token(&bob).unwrap(), known.rsplit_once('.').unwrap());
+        for made_up in [&theirs, &format!("{rest}.{}", "0".repeat(64)), &format!("{}{known}", bob.id), rest, "1", ".."] {
+            assert!(sign_in(made_up, "correct horse").await.contains("Too many failed attempts"), "{made_up}");
+        }
+        // Not a browser that did.
+        assert_eq!(sign_in(&known, "correct horse").await, "right");
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert_eq!(sign_in(&known, "wrong").await, "wrong");
+        }
+        assert!(sign_in(&known, "correct horse").await.contains("Too many failed attempts"));
+        assert_eq!(sign_in(&core.device_token(&ada).unwrap(), "correct horse").await, "right");
+        // A new password gives the account its tries back, and browsers
+        // have to sign in with it to be known.
+        let ada = core.set_password(ada.id, "new password").await.unwrap();
+        assert!(core.authenticate("ada", "new password").await.unwrap().is_some());
+        assert_eq!(core.known_device(&ada, &known), None);
+        assert!(core.known_device(&ada, &core.device_token(&ada).unwrap()).is_some());
     }
 
     #[tokio::test]
@@ -796,8 +1020,8 @@ mod tests {
     fn in_progress(core: &Core, key: LoginKey) -> (usize, usize) {
         let failures = core.login_failures.lock().unwrap();
         let attempts = match key {
-            LoginKey::Account(id) => failures.accounts.get(&id),
-            LoginKey::Unknown(name) => failures.unknown.get(&name),
+            LoginKey::Unknown(_) => failures.unknown.get(&key),
+            _ => failures.accounts.get(&key),
         };
         attempts.map_or((0, 0), |a| (a.checking, a.done.as_ref().map_or(0, |d| Arc::strong_count(d) - 1)))
     }
@@ -909,8 +1133,8 @@ mod tests {
             assert!(matches!(failures.take(ada, now), Turn::Go));
             failures.finish(ada, Some(false), now);
         }
-        let typo = login_failure_key("adaa");
-        assert!(matches!(failures.take(LoginKey::Unknown(typo), now), Turn::Go));
+        let typo = LoginKey::Unknown(login_failure_key("adaa"));
+        assert!(matches!(failures.take(typo, now), Turn::Go));
         // Wrong passwords for far more made-up names than are kept: they
         // take bounded memory...
         for i in 0..2 * MAX_UNKNOWN_LOGINS as u64 {
@@ -922,7 +1146,7 @@ mod tests {
         }
         // ...but accounts stay locked out, and names being checked are kept.
         assert!(matches!(failures.take(ada, now), Turn::Locked(_)));
-        failures.finish(LoginKey::Unknown(typo), Some(false), now);
+        failures.finish(typo, Some(false), now);
         assert_eq!(failures.unknown[&typo].failed, [now]);
     }
 

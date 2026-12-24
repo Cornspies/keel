@@ -123,7 +123,7 @@ impl Core {
 
     async fn fill_from_template(&self, template: &Repo, repo: &Repo, actor: &User, all_branches: bool) -> Result<()> {
         let (from, to) = (self.repo_path(template), self.repo_path(repo));
-        let (name, email, signer) = (actor.username.clone(), actor.email.clone(), self.signer());
+        let (name, email, signer) = (actor.username.clone(), self.commit_email(actor), self.signer());
         let lfs_oids: Vec<String> = tokio::task::spawn_blocking(move || {
             let template = GitRepo::open(&from)?;
             let Some(head) = template.default_branch()? else { return Ok(Vec::new()) };

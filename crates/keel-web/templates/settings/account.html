@@ -25,9 +25,10 @@
 
 <h2>Password</h2>
 {% if let Some(e) = password_error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
-{% if !page.has_password %}<p class="muted">Your account has no password (using {% if let Some(n) = page.sso_name %}{{ n }}{% else %}single sign-on{% endif %}). Set one within 10 minutes of signing in.</p>{% endif %}
+{% if !page.has_password %}<p class="muted">Your account has no password yet. {% if let Some(name) = page.sso_name %}You can set one for ten minutes after signing in: <a href="/login/oidc?confirm=1">sign in with {{ name }} again</a>.{% else %}<a href="/password/forgot">Choose one</a> with a link by email.{% endif %}</p>{% endif %}
 <form method="post" action="/settings/account/password" class="form">
-  {% if page.has_password %}<label>Current password <input name="current" type="password" autocomplete="current-password" required></label>{% endif %}
+  {% if page.has_password %}{% if let Some(user) = page.viewer %}<input autocomplete="username" value="{{ user.username }}" hidden>
+  {% endif %}<label>Current password <input name="current" type="password" autocomplete="current-password" required></label>{% endif %}
   <label>New password <input name="new" type="password" minlength="8" autocomplete="new-password" required>
     <span class="hint">At least 8 characters. Signs out other sessions.</span></label>
   <label>Confirm new password <input name="confirm" type="password" minlength="8" autocomplete="new-password" required></label>

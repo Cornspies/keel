@@ -7,7 +7,7 @@
   <form method="post" action="/new/import" class="form">
     <label>Repository URL <input name="url" value="{{ url }}" placeholder="https://github.com/owner/name" required autofocus></label>
     <label>Access token <span class="hint">(optional) Required for private repos and higher GitHub rate limits; used only for this import.</span>
-      <input name="token" type="password" autocomplete="off"></label>
+      <input name="token" type="password" autocomplete="new-password"></label>
     <label>Name here
       <span class="prefixed">
         {% if owners.len() > 1 %}

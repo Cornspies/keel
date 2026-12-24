@@ -408,14 +408,8 @@ impl Core {
         head: Oid,
         checked: impl FnOnce(&GitRepo) -> keel_git::Result<Vec<Oid>> + Send + 'static,
     ) -> Result<Option<String>> {
-        let (ids, signed) = self
-            .git(repo_id, move |g| {
-                let ids = g.commit_ids(&[head], &checked(g)?, MAX_VERIFY + 1)?;
-                let signed = g.signed_commits(&ids)?;
-                Ok((ids, signed))
-            })
-            .await?;
-        let found = self.verify_signed(signed).await?;
+        let ids = self.git(repo_id, move |g| g.commit_ids(&[head], &checked(g)?, MAX_VERIFY + 1)).await?;
+        let found = self.verify_commits(repo_id, ids.clone()).await?;
         Ok(unverified_message(&format!("{branch} requires"), &ids, &found))
     }
 }

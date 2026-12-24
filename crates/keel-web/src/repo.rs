@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
 use crate::changes::DiffView;
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::lastcommit;
 use crate::render::{self, datetime, human_size, relative_time};
@@ -189,6 +190,8 @@ pub(crate) struct RepoView {
     pub stars: i64,
     /// Whether the viewer starred it (`None` when signed out).
     pub starred: Option<bool>,
+    /// The viewer's id if they're a collaborator, who can leave.
+    pub leave: Option<i64>,
     pub mirror: Option<MirrorView>,
     /// Published releases.
     pub releases: i64,
@@ -279,6 +282,7 @@ impl RepoView {
             watching: viewer.map(|_| stats.watching),
             stars: repo.stars,
             starred: viewer.map(|_| stats.starred),
+            leave: viewer.map(|v| v.id).filter(|_| stats.collaborates),
             open_issues: stats.open_issues,
             open_pulls: stats.open_pulls,
             owner: repo.owner.clone(),
@@ -336,6 +340,23 @@ pub(crate) async fn link_authors(state: &AppState, history: &str, commits: &mut 
 }
 
 impl CommitView {
+    /// The author's name: their account's if they have one, since a commit
+    /// can say any name.
+    pub(crate) fn author_name(&self) -> &str {
+        self.author_username.as_deref().unwrap_or(&self.author)
+    }
+
+    /// Who committed it, if its signature shows that and it's not the
+    /// author. The badge is theirs, not the author's: anyone can name
+    /// anyone as that.
+    pub(crate) fn other_committer(&self) -> Option<&keel_core::Committer> {
+        let by = self.signature.as_ref()?.by.as_ref()?;
+        // As accounts, unless there's none any more for a commit that keel
+        // made: it wrote that name itself.
+        let author = self.author_username.as_deref().or((!by.account).then_some(self.author.as_str()));
+        (author != Some(by.name.as_str())).then_some(by)
+    }
+
     pub(crate) fn new(base: &str, c: &CommitSummary) -> Self {
         Self {
             id: c.id.to_string(),
@@ -1260,7 +1281,9 @@ struct CommitPage<'a> {
     repo: RepoView,
     commit: CommitView,
     body: String,
-    committer: String,
+    /// Who committed it if that's not verified, as the commit says: name and
+    /// address, if they aren't the author's.
+    claimed_committer: Option<(String, String)>,
     parents: Vec<(String, String)>,
     diff: Option<DiffView<'a>>,
     checks: Vec<crate::statuses::CheckView>,
@@ -1291,13 +1314,15 @@ pub async fn commit(
     let mut commit = CommitView::new(&base, &detail.commit);
     crate::signatures::attach(&state, &repo, &mut [&mut commit]).await?;
     link_authors(&state, &format!("{base}/commits/{}", detail.commit.id), &mut [&mut commit]).await?;
+    let (author, committer) = (&detail.commit.author, &detail.committer);
     html(CommitPage {
         checks,
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "commits", &default_branch).await?,
         page: Page::new(&state, viewer, format!("{} · {}/{}", detail.commit.summary, repo.owner, repo.name)),
-        commit,
         body: detail.body(),
-        committer: detail.committer.name,
+        claimed_committer: (commit.signature.as_ref().is_none_or(|s| s.by.is_none()) && (&committer.name, &committer.email) != (&author.name, &author.email))
+            .then(|| (committer.name.clone(), committer.email.clone())),
+        commit,
         parents: detail
             .parents
             .iter()
@@ -1543,9 +1568,8 @@ pub struct CollaboratorForm {
 
 pub async fn set_collaborator(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
-    Form(f): Form<CollaboratorForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<CollaboratorForm>>,
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     let role = Access::parse_role(&f.role).ok_or_else(|| AppError::BadRequest("Unknown role".into()))?;
@@ -1563,6 +1587,16 @@ pub async fn remove_collaborator(
     SignedIn(user): SignedIn,
     Path((owner, name, user_id)): Path<(String, String, i64)>,
 ) -> AppResult {
+    if user_id == user.id {
+        // Anybody can leave, and may not see it any more then.
+        let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
+        state.core.remove_collaborator(repo.id, user_id).await?;
+        let to = match state.core.access(&repo, Some(&user)).await? {
+            Access::None => "/".to_owned(),
+            _ => format!("/{}/{}", repo.owner, repo.name),
+        };
+        return Ok(Redirect::to(&to).into_response());
+    }
     let repo = writable(&state, &user, &owner, &name).await?;
     state.core.remove_collaborator(repo.id, user_id).await?;
     Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response())
@@ -1616,9 +1650,8 @@ pub struct DeleteForm {
 
 pub async fn delete(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
-    Form(f): Form<DeleteForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<DeleteForm>>,
 ) -> Result<Response, AppError> {
     let repo = writable(&state, &user, &owner, &name).await?;
     let full = format!("{}/{}", repo.owner, repo.name);
@@ -1702,9 +1735,8 @@ pub struct PushMirrorForm {
 
 pub async fn add_push_mirror(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
-    Form(f): Form<PushMirrorForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<PushMirrorForm>>,
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     match state.core.add_push_mirror(repo.id, &f.url, &f.username, &f.password).await {
@@ -1793,9 +1825,8 @@ pub async fn archive(
 
 pub async fn transfer(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
-    Form(f): Form<TransferForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<TransferForm>>,
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     let full = format!("{}/{}", repo.owner, repo.name);

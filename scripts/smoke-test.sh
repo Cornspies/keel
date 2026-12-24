@@ -80,7 +80,8 @@ SMTP_PID=$!
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/$SMTP_PORT) 2>/dev/null && break; sleep 0.1; done
 
 # An OpenID Connect provider for single sign-on: it signs in whoever
-# $T/idp_user.json says, and checks the client secret and PKCE.
+# $T/idp_user.json says, and checks the client secret and PKCE. They've been
+# signed in there since yesterday, unless keel wants them to do so again.
 OIDC_PORT=$((HTTP_PORT + 6))
 python3 - "$OIDC_PORT" "$T/idp_user.json" <<'PY' &
 import base64, hashlib, http.server, json, secrets, sys, time, urllib.parse
@@ -119,7 +120,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if not c or form.get("redirect_uri") != c["redirect_uri"] or b64(hashlib.sha256(form.get("code_verifier", "").encode()).digest()) != c["code_challenge"]:
             return self.send(400, b'{"error":"invalid_grant"}')
         codes["used-" + form["code"]] = c
-        claims = {"iss": issuer, "aud": "keel", "exp": int(time.time()) + 300, "iat": int(time.time()), "nonce": c["nonce"], **c["user"]}
+        now = int(time.time())
+        claims = {"iss": issuer, "aud": "keel", "exp": now + 300, "iat": now, "nonce": c["nonce"],
+                  "auth_time": now if c.get("prompt") == "login" else now - 86400, **c["user"]}
         if claims.pop("userinfo_only", False):
             for k in ("email", "email_verified"): claims.pop(k, None)
         token = b64(b'{"alg":"RS256"}') + "." + b64(json.dumps(claims).encode()) + ".c2ln"
@@ -191,7 +194,7 @@ page=$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=ci" --data-urlencode "
 RO=$(grep -o 'value="keel_[A-Za-z0-9_-]*"' <<<"$page" | cut -d'"' -f2)
 page=$(curl -s -b "$T/ada" -H "$O" --data-urlencode "name=laptop" --data-urlencode "write=on" --data-urlencode "password=password-ada" "$B/settings/tokens")
 RW=$(grep -o 'value="keel_[A-Za-z0-9_-]*"' <<<"$page" | cut -d'"' -f2)
-check "creating tokens needs the password" contains "$(curl -s -b "$T/ada" -H "$O" -d name=x "$B/settings/tokens")" "password is incorrect"
+check "creating tokens needs the password" contains "$(curl -s -b "$T/ada" -H "$O" -d name=x "$B/settings/tokens")" "Enter your password"
 check "so does changing the email" contains "$(curl -s -b "$T/ada" -H "$O" -d email=evil@example.com -d password=wrong "$B/settings/account/email")" "password is incorrect"
 check "tokens are shown once" bash -c "[ -n '$RO' ] && [ -n '$RW' ] && ! curl -s -b '$T/ada' '$B/settings/tokens' | grep -q '$RW'"
 check "read-only token clones private repo" git clone -q "http://ada:$RO@127.0.0.1:$HTTP_PORT/ada/secret.git" "$T/c2"
@@ -594,7 +597,9 @@ mail_to() { # mail_to <address> <text>: waits up to 5s for a message to <address
 check "signing up sends a verification link" mail_to ada@example.com "/email/verify#token="
 VERIFY=$(grep -o '/email/verify#token=[A-Za-z0-9_-]*' "$(mail_to ada@example.com /email/verify)" | head -1 | cut -d= -f2)
 check "opening it verifies nothing yet" bash -c "! curl -s '$B/email/verify' | grep -q 'is verified'"
-check "confirming does" contains "$(curl -s -H "$O" --data-urlencode "token=$VERIFY" "$B/email/verify")" "is verified"
+check "signed out, it takes signing in" is "$(curl -s -o /dev/null -w '%{redirect_url}' -H "$O" --data-urlencode "token=$VERIFY" "$B/email/verify")" "$B/login?next=/email/verify%3Ftoken%3D$VERIFY"
+check "to the account it's for" contains "$(curl -s -b "$T/bob" -H "$O" --data-urlencode "token=$VERIFY" "$B/email/verify")" "for another account"
+check "confirming there does" contains "$(curl -s -b "$T/ada" -H "$O" --data-urlencode "token=$VERIFY" "$B/email/verify")" "is verified"
 check "account settings show it" contains "$(curl -s -b "$T/ada" "$B/settings/account")" "Verified"
 check "email everything" is "$(post "$T/ada" /settings/notifications email=all)" 303
 check "bob opens an issue" is "$(post "$T/bob" /ada/engine/issues title="Mail me" body="Watch this")" 303
@@ -609,6 +614,17 @@ RESET=$(grep -o 'token=[A-Za-z0-9_-]*' "$(mail_to eve@example.com /password/rese
 check "reset form" is "$(status "$B/password/reset")" 200
 check "links from before still work" contains "$(curl -s "$B/password/reset?token=$RESET")" "value=\"$RESET\""
 check "set a new password" is "$(curl -s -o /dev/null -w '%{http_code}' -c "$T/eve2" -H "$O" --data-urlencode "token=$RESET" -d "new=password-reset&confirm=password-reset" "$B/password/reset")" 303
+check "bob makes a token" contains "$(curl -s -b "$T/bob" -H "$O" -d name=old -d password=password-new "$B/settings/tokens")" "Your new token"
+check "without mail to an address that he didn't verify" is "$(grep -l 'access token was created' "$T"/mail/*.eml | xargs -r grep -li '^To: .*bob@')" ""
+sqlite3 "$T/data/keel.db" "UPDATE users SET email_verified_at = 1 WHERE username = 'bob'"
+curl -s -o /dev/null -H "$O" -d "email=bob@example.com" "$B/password/forgot"
+RESET=$(grep -o 'token=[A-Za-z0-9_-]*' "$(mail_to bob@example.com /password/reset)" | head -1 | cut -d= -f2)
+check "a reset shows what else has access" is "$(curl -s -o /dev/null -w '%{redirect_url}' -c "$T/bob" -H "$O" --data-urlencode "token=$RESET" -d "new=password-new&confirm=password-new" "$B/password/reset")" "$B/settings/security?saved=reset"
+check "the owner is told" mail_to bob@example.com "Your password was changed"
+check "with what still works, such as that token" contains "$(curl -s -b "$T/bob" "$B/settings/security?saved=reset")" "1 access token</a>"
+check "which all can be removed at once" is "$(post "$T/bob" /settings/security/remove-access x=1)" 303
+check "then there's none" contains "$(curl -s -b "$T/bob" "$B/settings/security")" "You have none."
+sqlite3 "$T/data/keel.db" "UPDATE users SET email_verified_at = NULL WHERE username = 'bob'"
 check "signed in afterwards" contains "$(curl -s -b "$T/eve2" "$B/settings/account")" "eve@example.com"
 check "old sessions are signed out" is "$(status -b "$T/eve" "$B/settings/account")" 303
 check "the new password works" contains "$(curl -s -H "$O" -d "login=eve&password=password-reset" -o /dev/null -w '%{http_code}' "$B/login")" 303
@@ -626,7 +642,12 @@ check "and verified" contains "$(curl -s -b "$T/sam" "$B/settings/account")" "Ve
 check "with no password" contains "$(curl -s -b "$T/sam" "$B/settings/account")" "Your account has no password"
 check "signing in again finds it" is "$(sso "$T/sam2" '{"sub":"u1","email":"sam@example.com","email_verified":true}')" "$B/explore"
 check "the same account" is "$(sqlite3 "$T/data/keel.db" "SELECT COUNT(*) FROM users WHERE email = 'sam@example.com'")" 1
-check "just signed in, it confirms changes without a password" contains "$(curl -s -b "$T/sam" -H "$O" -d name=ci -d expires=30 "$B/settings/tokens")" "Your new token"
+again() { # again <jar>: signs in at the provider once more, to confirm a change
+    curl -s -L -b "$1" -c "$1" -o "$T/sso.html" -w '%{url_effective}' "$B/login/oidc?confirm=1&next=/settings/tokens"
+}
+check "that they were signed in there confirms no changes" contains "$(curl -s -b "$T/sam" -H "$O" -d name=ci -d expires=30 "$B/settings/tokens")" "Sign in with Example ID again first"
+check "signing in there again" is "$(again "$T/sam")" "$B/settings/tokens"
+check "does" contains "$(curl -s -b "$T/sam" -H "$O" -d name=ci -d expires=30 "$B/settings/tokens")" "Your new token"
 check "and sets a first password" is "$(post "$T/sam" /settings/account/password new=password-sam confirm=password-sam)" 303
 check "which then works" is "$(curl -s -o /dev/null -w '%{http_code}' -H "$O" -d "login=sam&password=password-sam" "$B/login")" 303
 check "the address may come from userinfo" is "$(sso "$T/uma" '{"sub":"u3","email":"uma@example.com","email_verified":true,"userinfo_only":true}')" "$B/explore"
@@ -637,10 +658,12 @@ check "but never administrators'" contains "$(sso "$T/ada-sso" '{"sub":"u2","ema
 check "unverified ones don't" contains "$(sso "$T/bob-sso" '{"sub":"u4","email":"bob@example.com","email_verified":false}'; cat "$T/sso.html")" "An account with the address bob@example.com exists"
 echo '{"sub":"u2","email":"ada@example.com","email_verified":true}' >"$T/idp_user.json"
 check "connecting in settings asks for the password" contains "$(curl -s -b "$T/ada" -H "$O" -d password=wrong "$B/settings/security/sso")" "Your password is incorrect"
-check "and then works" contains "$(curl -s -b "$T/ada" -c "$T/ada" -L -H "$O" -d password=password-ada "$B/settings/security/sso")" "connected to Example ID"
+ON=$(curl -s -o /dev/null -D - -b "$T/ada" -c "$T/ada" -H "$O" -d password=password-ada "$B/settings/security/sso" | tr -d '\r' | sed -n 's/^refresh: 0; url=//Ip')
+check "then the page goes on to the provider" contains "$ON" "^http://127.0.0.1:$OIDC_PORT/authorize?"
+check "and that works" contains "$(curl -s -b "$T/ada" -c "$T/ada" -L "$ON")" "connected to Example ID"
 check "settings show the connection" contains "$(curl -s -b "$T/ada" "$B/settings/security")" "connected to Example ID as <strong>ada@example.com</strong>"
 check "the owner is told" mail_to ada@example.com "Example ID was connected to your account"
-check "disconnecting SSO needs the password" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B/settings/security/sso/delete")" "Your password is incorrect"
+check "disconnecting SSO needs the password" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B/settings/security/sso/delete")" "Enter your password"
 check "which can be undone" is "$(post "$T/ada" /settings/security/sso/delete password=password-ada)" 303
 curl -s -c "$T/half" -o /dev/null "$B/login/oidc"
 check "a forged state is refused" contains "$(curl -s -b "$T/half" "$B/login/oidc/callback?code=x&state=forged")" "match the one started here"
@@ -850,6 +873,39 @@ check "for administrators only" is "$(status -b "$T/bob" "$B/admin/system")" 404
 check "reopen sign-ups" is "$(post "$T/ada" /admin/settings banner= password=password-ada)" 303
 check "the notice is gone" bash -c "! curl -s '$B/' | grep -q 'Maintenance tonight'"
 
+echo "== confirming it's you"
+ten_minutes_later() { sqlite3 "$T/data/keel.db" "UPDATE sessions SET confirmed_at = confirmed_at - 601"; }
+ten_minutes_later
+share() { # share [more data]: ada wants to make bob an administrator of ada/engine
+    curl -s -b "$T/ada" -H "$O" -e "$B/ada/engine/settings" -d "username=bob&role=admin${1:-}" "$B/ada/engine/collaborators"
+}
+role() { sqlite3 "$T/data/keel.db" "SELECT c.role FROM collaborators c JOIN users u ON u.id = c.user_id JOIN repositories r ON r.id = c.repo_id WHERE u.username = 'bob' AND r.name = 'engine'"; }
+ASK=$(share)
+check "sharing a repository takes the password" contains "$ASK" "Confirm it’s you"
+check "the page sends the form again" contains "$ASK" '<input type="hidden" name="role" value="admin">'
+check "or goes back" contains "$ASK" '<a href="/ada/engine/settings">Cancel</a>'
+check "a wrong one doesn't do" contains "$(share "&confirm_password=wrong")" "Your password is incorrect"
+check "bob is what he was" is "$(role)" write
+check "the right one does" is "$(share "&confirm_password=password-ada")$(role)" admin
+check "for ten minutes" is "$(post "$T/ada" /ada/engine/collaborators username=bob role=write)$(role)" 303write
+ten_minutes_later
+for path in /ada/engine/settings/keys /ada/engine/settings/push-mirrors /ada/engine/settings/hooks /org/acme/settings/hooks /ada/engine/transfer /ada/engine/delete /org/acme/members /org/acme/delete; do
+    check "so do changes at $path" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B$path")" "Confirm it’s you"
+done
+check "taking access away doesn't" is "$(post "$T/ada" "/ada/engine/collaborators/$EVE_ID/remove" x=1)" 303
+check "people leave repositories by themselves" is "$(post "$T/ada" /ada/secret/collaborators username=eve role=read confirm_password=password-ada; post "$T/eve2" "/ada/secret/collaborators/$EVE_ID/remove" x=1; status -b "$T/eve2" "$B/ada/secret")" 303303404
+check "and organizations" is "$(post "$T/eve2" "/org/acme/members/$EVE_ID/remove" x=1; status -b "$T/eve2" "$B/acme/tool")" 303404
+check "which they can come back to" is "$(post "$T/ada" /org/acme/members username=eve role=member)" 303
+
+echo "== signed out"
+check "pages that need an account come back, with their query" is "$(curl -s -o /dev/null -w '%{redirect_url}' "$B/ada/engine/issues/new?title=Broken")" "$B/login?next=/ada/engine/issues/new%3Ftitle%3DBroken"
+check "so does the page that somebody signs in from" contains "$(curl -s -e "$B/ada/engine/issues?q=mail" "$B/login")" 'name="next" value="/ada/engine/issues?q=mail"'
+LOST=$(curl -s -w '%{http_code}' -H "$O" -e "$B/ada/engine/issues/1" --data-urlencode "body=Many <thoughts>" -d action=comment "$B/ada/engine/issues/1/comments")
+check "what they wrote is shown to them" contains "$LOST" "Many &#60;thoughts&#62;</textarea>"
+check "with the page to go on from" contains "$LOST" 'href="/login?next=/ada/engine/issues/1"'
+check "as nothing was saved" contains "$LOST" '</html>403$'
+check "addresses that take only forms say so" contains "$(curl -s -w '%{http_code}' "$B/logout")" "Not a page"
+
 echo "== commit statuses"
 MAIN=$(git ls-remote "$B/ada/engine.git" refs/heads/main | cut -f1)
 check "read-only tokens can't set statuses" is "$(api_status "$RO" POST "/repos/ada/engine/statuses/$MAIN" -d '{"state":"success"}')" 403
@@ -1012,7 +1068,7 @@ check "pull mirrors bring LFS files" is "$(post "$T/ada" /new name=lfs-mirror "m
 lfs_arrived() { for _ in $(seq 1 100); do [ "$(curl -s "$B/ada/$1/raw/lfs-pointer/large.txt")" = large ] && return 0; sleep 0.1; done; echo "no LFS file in $1"; return 1; }
 check "the file is there" lfs_arrived lfs-mirror
 check "create a repository to push to" is "$(post "$T/ada" /new name=engine-backup)" 303
-check "add a push mirror" is "$(post "$T/ada" /ada/engine/settings/push-mirrors "url=$B/ada/engine-backup.git" username=ada "password=$RW")" 303
+check "add a push mirror" is "$(post "$T/ada" /ada/engine/settings/push-mirrors "url=$B/ada/engine-backup.git" username=ada "password=$RW" confirm_password=password-ada)" 303
 check "it gets the branches" synced engine-backup refs/heads/lfs-pointer "$(git -C "$W" rev-parse HEAD)"
 check "and the LFS files" lfs_arrived engine-backup
 check "the settings show it" contains "$(curl -s -b "$T/ada" "$B/ada/engine/settings")" "pushed"
@@ -1502,7 +1558,7 @@ git -C "$LW" pull -q "$LIN" signed
 check "git verifies them too" git -C "$LW" -c gpg.ssh.allowedSignersFile="$T/allowed_signers" verify-commit HEAD
 
 echo "== archiving"
-check "a webhook for everything" is "$(post "$T/ada" /ada/linear/settings/hooks "url=http://127.0.0.1:$HOOK_PORT/linear" which=all active=on)" 303
+check "a webhook for everything" is "$(post "$T/ada" /ada/linear/settings/hooks "url=http://127.0.0.1:$HOOK_PORT/linear" which=all active=on confirm_password=password-ada)" 303
 LINHOOK=$(curl -s -b "$T/ada" "$B/ada/linear/settings/hooks" | grep -o 'settings/hooks/[0-9]*' | head -1 | grep -o '[0-9]*$')
 queued() { curl -s -b "$T/ada" "$B/ada/linear/settings/hooks/$LINHOOK" | grep -c "<span class=\"mono\">$1</span>"; } # queued <event.action>
 check "archive" is "$(post "$T/ada" /ada/linear/archive to=on)" 303
@@ -1600,9 +1656,9 @@ check "names can't clash" contains "$(curl -s -b "$T/ada" -H "$O" -d name=secret
 check "rename a private one" is "$(post "$T/ada" /ada/secret/rename name=vault)" 303
 check "outsiders don't learn the new name" is "$(status -b "$T/eve2" "$B/ada/secret")" 404
 check "collaborators are redirected" is "$(status -b "$T/bob" "$B/ada/secret")" 307
-check "transfers need confirming" contains "$(curl -s -b "$T/ada" -H "$O" -d "new_owner=acme&confirm=x" "$B/ada/motor/transfer")" "exactly"
-check "not to other people" contains "$(curl -s -b "$T/ada" -H "$O" -d "new_owner=bob&confirm=ada/motor" "$B/ada/motor/transfer")" "move repositories to bob"
-check "transfer to acme" is "$(post "$T/ada" /ada/motor/transfer new_owner=acme confirm=ada/motor)" 303
+check "transfers need confirming" contains "$(curl -s -b "$T/ada" -H "$O" -d "new_owner=acme&confirm=x&confirm_password=password-ada" "$B/ada/motor/transfer")" "exactly"
+check "not to other people" contains "$(curl -s -b "$T/ada" -H "$O" -d "new_owner=bob&confirm=ada/motor&confirm_password=password-ada" "$B/ada/motor/transfer")" "move repositories to bob"
+check "transfer to acme" is "$(post "$T/ada" /ada/motor/transfer new_owner=acme confirm=ada/motor confirm_password=password-ada)" 303
 check "it's there" contains "$(curl -s "$B/acme/motor")" "acme"
 check "with its wiki" contains "$(curl -s "$B/acme/motor/wiki")" "Welcome to the"
 check "old wiki clone URLs work" git ls-remote -q "$B/ada/engine.wiki.git"
@@ -1809,7 +1865,7 @@ NONE=0000000000000000000000000000000000000000
 RACE="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/race.git"
 RACEW=$T/race
 check "create a repository" is "$(post "$T/ada" /new name=race)" 303
-check "with another writer" is "$(post "$T/ada" /ada/race/collaborators username=tia role=write)" 303
+check "with another writer" is "$(post "$T/ada" /ada/race/collaborators username=tia role=write confirm_password=password-ada)" 303
 git init -q -b main "$RACEW" && git -C "$RACEW" commit -q --allow-empty -m one && git -C "$RACEW" push -q "$RACE" main main:release/1/hotfix main:topic
 ONE=$(git -C "$RACEW" rev-parse HEAD)
 git -C "$RACEW" commit -q --allow-empty -m two && git -C "$RACEW" push -q "$RACE" main

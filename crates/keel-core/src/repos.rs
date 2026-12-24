@@ -82,6 +82,8 @@ pub struct RepoHeaderStats {
     pub watchers: i64,
     pub watching: bool,
     pub starred: bool,
+    /// The viewer is one of its collaborators.
+    pub collaborates: bool,
 }
 
 impl Core {
@@ -100,7 +102,8 @@ impl Core {
                 (SELECT COUNT(*) FROM repositories WHERE forked_from = ?1) AS fork_count,
                 (SELECT COUNT(*) FROM watches WHERE repo_id = ?1) AS watchers,
                 EXISTS (SELECT 1 FROM watches WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS watching,
-                EXISTS (SELECT 1 FROM stars WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS starred",
+                EXISTS (SELECT 1 FROM stars WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS starred,
+                EXISTS (SELECT 1 FROM collaborators WHERE user_id = COALESCE(?2, -1) AND repo_id = ?1) AS collaborates",
         )
         .bind(repo_id)
         .bind(viewer_id)
@@ -390,17 +393,19 @@ impl Core {
     }
 
     /// Repositories `user` can push to: their own, their organizations' and
-    /// those they collaborate on with write access. Most recent first.
-    pub async fn repos_for(&self, user: &User) -> Result<Vec<Repo>> {
+    /// those they collaborate on with write access. Most recent first, and
+    /// at most `limit`.
+    pub async fn repos_for(&self, user: &User, limit: i64) -> Result<Vec<Repo>> {
         Ok(sqlx::query_as(concat!(
             repo_select!(),
             "WHERE r.owner_id = ?1
                OR EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.owner_id AND m.user_id = ?1)
                OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id = r.id AND c.user_id = ?1
                           AND c.role != 'read')
-             ORDER BY r.updated_at DESC"
+             ORDER BY r.updated_at DESC LIMIT ?2"
         ))
         .bind(user.id)
+        .bind(limit)
         .fetch_all(&self.db)
         .await?)
     }

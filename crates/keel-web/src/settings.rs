@@ -3,14 +3,14 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{AccessToken, GpgKey, SshKey, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::render::{date, relative_time};
-use crate::session::{SignedIn, confirm_strong, set_cookie};
+use crate::session::{self, SignedIn, confirmed};
 use crate::{AppState, Page};
 
 pub async fn index() -> Redirect {
@@ -64,12 +64,16 @@ pub async fn account(
     axum::extract::Query(q): axum::extract::Query<NoticeQuery>,
 ) -> AppResult {
     let notice = match q.saved.as_deref() {
-        Some("email") if state.core.mail_enabled() => {
-            Some("Your email address was updated. We sent a link to it to verify it.")
-        }
         Some("email") => Some("Your email address was updated."),
+        Some("email-link") => Some("Your email address was updated. We sent a link to it to verify it."),
+        Some("email-wait") => Some(
+            "Your email address was updated, but not verified: we've sent several links lately. Ask for another one later.",
+        ),
         Some("verify") => Some("We sent a verification link to your email address. It works for 7 days."),
-        Some("verify-wait") => Some("We just sent a verification link; check your email (and spam folder)."),
+        Some("verify-wait") => Some(
+            "We didn't send another link, as you got one a moment ago, or several lately: check your email (and spam folder), \
+             or try again later.",
+        ),
         Some("password") => Some("Your password was changed. Other sessions were signed out."),
         _ => None,
     };
@@ -91,17 +95,14 @@ pub async fn change_email(
     headers: HeaderMap,
     Form(f): Form<EmailForm>,
 ) -> AppResult {
-    let changed = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
-        state.core.set_email(&user, &f.email).await
-    }
-    .await;
-    match changed {
+    match confirmed(&state, &user, &headers, &f.password, &f.code, state.core.set_email(&user, &f.email)).await {
         Ok(()) => {
-            if let Some(user) = state.core.user_by_id(user.id).await? {
-                state.core.send_verification(&user).await?;
-            }
-            Ok(Redirect::to("/settings/account?saved=email").into_response())
+            let saved = match state.core.user_by_id(user.id).await? {
+                Some(user) if state.core.send_verification(&user).await? => "email-link",
+                Some(user) if state.core.mail_enabled() && !user.email_verified => "email-wait",
+                _ => "email",
+            };
+            Ok(Redirect::to(&format!("/settings/account?saved={saved}")).into_response())
         }
         Err(keel_core::Error::Invalid(msg)) => account_page(&state, user, Some(msg), None, None),
         Err(e) => Err(e.into()),
@@ -129,31 +130,9 @@ pub async fn change_password(
         let msg = "The new passwords don’t match.".to_owned();
         return account_page(&state, user, None, Some(msg), None);
     }
-    let changed = if user.has_password() {
-        async {
-            if let Some(why) = state.core.confirm_second_factor(user.id, &f.code).await? {
-                return Err(keel_core::Error::Invalid(why.into()));
-            }
-            state.core.change_password(&user, &f.current, &f.new).await
-        }
-        .await
-    } else {
-        async {
-            confirm_strong(&state, &user, &headers, "", &f.code).await?;
-            state.core.set_first_password(&user, &f.new).await
-        }
-        .await
-    };
-    match changed {
-        Ok(()) => {
-            // All sessions were revoked; keep this browser signed in.
-            let token = state.core.create_session(user.id).await?;
-            Ok((
-                [(header::SET_COOKIE, set_cookie(&state, &token))],
-                Redirect::to("/settings/account?saved=password"),
-            )
-                .into_response())
-        }
+    match confirmed(&state, &user, &headers, &f.current, &f.code, state.core.set_password(user.id, &f.new)).await {
+        // All sessions were revoked; keep this browser signed in.
+        Ok(user) => Ok(session::start(&state, &user, Some(crate::now()), "/settings/account?saved=password").await?),
         Err(keel_core::Error::Invalid(msg)) => account_page(&state, user, None, Some(msg), None),
         Err(e) => Err(e.into()),
     }
@@ -309,8 +288,8 @@ pub struct GpgKeyForm {
     code: String,
 }
 
-// Adding keys and tokens needs `session::confirm_strong`:
-// they grant access that outlasts a stolen session.
+// Adding keys and tokens needs to be `confirmed`: they grant access that
+// outlasts a stolen session.
 
 pub async fn add_gpg_key(
     State(state): State<AppState>,
@@ -318,12 +297,7 @@ pub async fn add_gpg_key(
     headers: HeaderMap,
     Form(f): Form<GpgKeyForm>,
 ) -> AppResult {
-    let added = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
-        state.core.add_gpg_key(user.id, &f.key).await
-    }
-    .await;
-    match added {
+    match confirmed(&state, &user, &headers, &f.password, &f.code, state.core.add_gpg_key(user.id, &f.key)).await {
         Ok(_) => Ok(Redirect::to("/settings/keys#gpg").into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
             keys_page(&state, user, KeyForms { gpg_error: Some(msg), gpg_key: f.key, ..Default::default() }).await
@@ -358,12 +332,7 @@ pub async fn add_key(
     headers: HeaderMap,
     Form(f): Form<KeyForm>,
 ) -> AppResult {
-    let added = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
-        state.core.add_ssh_key(user.id, &f.name, &f.key).await
-    }
-    .await;
-    match added {
+    match confirmed(&state, &user, &headers, &f.password, &f.code, state.core.add_ssh_key(user.id, &f.name, &f.key)).await {
         Ok(_) => Ok(Redirect::to("/settings/keys").into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
             keys_page(&state, user, KeyForms { error: Some(msg), name: f.name, key: f.key, ..Default::default() }).await
@@ -380,7 +349,6 @@ pub async fn delete_key(
     state.core.delete_ssh_key(user.id, id).await?;
     Ok(Redirect::to("/settings/keys").into_response())
 }
-
 
 // ---------------------------------------------------------------------------
 // Access tokens
@@ -484,13 +452,11 @@ pub async fn create_token(
     headers: HeaderMap,
     Form(f): Form<TokenForm>,
 ) -> AppResult {
-    let created = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
+    let create = async {
         let expires = parse_token_expires(&f.expires)?;
         state.core.create_token(user.id, &f.name, f.write.is_some(), f.admin.is_some(), f.keys.is_some(), expires).await
-    }
-    .await;
-    match created {
+    };
+    match confirmed(&state, &user, &headers, &f.password, &f.code, create).await {
         // Rendered directly rather than redirecting: the secret must not
         // end up in a URL or be retrievable again.
         Ok((_, secret)) => tokens_page(&state, user, None, Some(secret)).await,

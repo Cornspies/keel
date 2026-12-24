@@ -249,17 +249,23 @@ impl Core {
             sqlx::query("UPDATE users SET disabled_at = NULL WHERE id = ?1").bind(user.id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        if !disabled {
+            // Its mirrors sync again.
+            self.mirror_wakeup.notify_one();
+        }
         Ok(())
     }
 
-    /// Disables an account and signs it out everywhere.
+    /// Disables an account and signs it out everywhere. No more mail goes
+    /// to it, or to others because of what it did.
     async fn lock_out(conn: &mut sqlx::SqliteConnection, user_id: i64) -> Result<()> {
         sqlx::query("UPDATE users SET disabled_at = ?2 WHERE id = ?1").bind(user_id).bind(now()).execute(&mut *conn).await?;
         for sql in [
             "DELETE FROM sessions WHERE user_id = ?1",
-            "DELETE FROM email_tokens WHERE user_id = ?1",
+            "UPDATE email_tokens SET used_at = unixepoch() WHERE user_id = ?1 AND used_at IS NULL",
             "DELETE FROM login_challenges WHERE user_id = ?1",
             "DELETE FROM mail_outbox WHERE status = 'pending' AND priority = 0 AND user_id = ?1",
+            "DELETE FROM mail_outbox WHERE status = 'pending' AND actor_id = ?1",
         ] {
             sqlx::query(sql).bind(user_id).execute(&mut *conn).await?;
         }
@@ -368,7 +374,7 @@ mod tests {
         assert!(!core.registration_open(), "settings are stored");
 
         // Disabling locks people out.
-        let session = core.create_session(bob.id).await.unwrap();
+        let session = core.create_session(&bob, None).await.unwrap();
         let (_, token) = core.create_token(bob.id, "ci", true, false, false, None).await.unwrap();
         assert!(core.set_disabled(&ada, &ada, true).await.is_err(), "not yourself");
         core.set_disabled(&ada, &bob, true).await.unwrap();
@@ -411,7 +417,7 @@ mod tests {
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
-        let session = core.create_session(bob.id).await.unwrap();
+        let session = core.create_session(&bob, None).await.unwrap();
         for sql in [
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
              INSERT INTO issues (repo_id, number, author_id, title, created_at, updated_at) SELECT ?1, i, ?2, 'Spam', 0, 0 FROM n",

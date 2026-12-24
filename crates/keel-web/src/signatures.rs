@@ -1,6 +1,6 @@
 //! Verified badges on commits.
 
-use keel_core::{Repo, Verification};
+use keel_core::{Committer, Repo, Verification};
 use keel_git::Oid;
 
 use crate::repo::CommitView;
@@ -11,11 +11,13 @@ pub(crate) struct SignatureView {
     pub verified: bool,
     /// What was checked, in a sentence.
     pub title: String,
+    /// Who committed it, if it's verified.
+    pub by: Option<Committer>,
 }
 
 impl From<&Verification> for SignatureView {
     fn from(v: &Verification) -> Self {
-        Self { verified: v.verified, title: v.describe() }
+        Self { verified: v.verified, title: v.describe(), by: v.by.clone() }
     }
 }
 

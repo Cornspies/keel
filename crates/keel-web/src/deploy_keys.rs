@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, DeployKey, Repo, User};
 use serde::Deserialize;
 
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::render::{date, relative_time};
 use crate::repo::RepoView;
@@ -92,9 +93,8 @@ pub struct KeyForm {
 
 pub async fn create(
     State(state): State<AppState>,
-    SignedIn(user): SignedIn,
     Path((owner, name)): Path<(String, String)>,
-    Form(f): Form<KeyForm>,
+    Confirmed(user, Form(f)): Confirmed<Form<KeyForm>>,
 ) -> AppResult {
     let repo = crate::repo::load_for_admin(&state, &user, &owner, &name).await?;
     match state.core.add_deploy_key(&repo, &user, &f.title, &f.key, f.write.is_some()).await {

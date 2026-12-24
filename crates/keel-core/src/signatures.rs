@@ -13,6 +13,7 @@ use pgp::packet::{Signature, SignatureType, SubpacketData};
 use pgp::types::KeyDetails;
 use sha2::{Digest, Sha256};
 
+use crate::ssh_keys::MAX_KEYS;
 use crate::{Core, Error, Result, invalid, now};
 
 /// Largest GPG key accepted, armored.
@@ -184,6 +185,20 @@ pub struct Verification {
     /// Signed with the server's own key, as commits keel makes are: the
     /// site's name.
     pub made_on: Option<String>,
+    /// Who committed it, if it's verified. That can be someone else than
+    /// its author, whom a commit only names: anyone can write anything there.
+    pub by: Option<Committer>,
+}
+
+/// Who a signature shows to have made a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committer {
+    /// The name of their account: the one that the key belongs to, or that
+    /// keel made the commit for.
+    pub name: String,
+    /// Whether they still have it: keel's commits only have its name and
+    /// address from then.
+    pub account: bool,
 }
 
 impl Verification {
@@ -365,6 +380,11 @@ impl Core {
             .await
             .map_err(anyhow::Error::from)??;
         let mut tx = self.write_tx().await?;
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM gpg_keys WHERE user_id = ?1").bind(user_id).fetch_one(&mut *tx).await?;
+        if count >= MAX_KEYS {
+            return invalid(format!("An account can have at most {MAX_KEYS} GPG keys. Remove one that you don't use."));
+        }
         let key = sqlx::query_as::<_, GpgKey>(
             "INSERT INTO gpg_keys (user_id, fingerprint, emails, public_key, expires_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING *",
@@ -395,6 +415,12 @@ impl Core {
             };
         }
         tx.commit().await?;
+        let what = format!(
+            "The GPG key {} was just added to your account on {}. Commits signed with it show as yours.",
+            key.key_id(),
+            self.config.site_name
+        );
+        self.tell_owner_of_access(user_id, "A GPG key was added to your account", &what).await;
         Ok(key)
     }
 
@@ -402,6 +428,14 @@ impl Core {
         Ok(sqlx::query_as("SELECT * FROM gpg_keys WHERE user_id = ?1 ORDER BY created_at, id")
             .bind(user_id)
             .fetch_all(&self.db)
+            .await?)
+    }
+
+    pub async fn gpg_key(&self, user_id: i64, key_id: i64) -> Result<Option<GpgKey>> {
+        Ok(sqlx::query_as("SELECT * FROM gpg_keys WHERE id = ?1 AND user_id = ?2")
+            .bind(key_id)
+            .bind(user_id)
+            .fetch_optional(&self.db)
             .await?)
     }
 
@@ -420,8 +454,18 @@ impl Core {
     /// Checks the signatures of those of `ids` (commits of `repo_id`) that
     /// are signed.
     pub async fn verify_commits(&self, repo_id: i64, ids: Vec<Oid>) -> Result<HashMap<Oid, Verification>> {
-        let signed = self.git(repo_id, move |g| g.signed_commits(&ids)).await?;
-        self.verify_signed(signed).await
+        let (mut found, mut left) = (HashMap::new(), ids);
+        while !left.is_empty() {
+            let (signed, more) = self
+                .git(repo_id, move |g| {
+                    let (signed, read) = g.signed_commits(&left)?;
+                    Ok((signed, left.split_off(read)))
+                })
+                .await?;
+            left = more;
+            found.extend(self.verify_signed(signed).await?);
+        }
+        Ok(found)
     }
 
     /// Checks signatures read from a repository.
@@ -499,7 +543,7 @@ impl Core {
         // The cryptography, off the async threads.
         let cache = self.signature_cache.clone();
         let server = (self.signing_key.fingerprint.clone(), self.config.site_name.clone());
-        let checked: Vec<(Oid, String, Verification)> = tokio::task::spawn_blocking(move || {
+        let checked: Vec<(Oid, String, String, Verification)> = tokio::task::spawn_blocking(move || {
             // By fingerprint, as the keys were all read at once (one stored
             // key each): each is parsed once, however many commits it signed.
             let mut keys = HashMap::new();
@@ -507,7 +551,7 @@ impl Core {
                 .into_iter()
                 .map(|(s, p)| {
                     let v = check(&s, p, &server, &ssh_owners, &gpg_keys, &mut keys, &cache);
-                    (s.id, s.committer_email.to_lowercase(), v)
+                    (s.id, s.committer_name, s.committer_email.to_lowercase(), v)
                 })
                 .collect()
         })
@@ -515,15 +559,20 @@ impl Core {
         .map_err(anyhow::Error::from)?;
         // Good signatures also need the committer to be the key's owner
         // (keel vouches for the commits it made itself).
-        let emails: Vec<&str> =
-            checked.iter().filter(|(_, _, v)| v.verified && v.made_on.is_none()).map(|(_, e, _)| e.as_str()).collect();
+        let emails: Vec<&str> = checked.iter().filter(|(_, _, _, v)| v.verified).map(|(_, _, e, _)| e.as_str()).collect();
         let owners = self.commit_authors(&emails).await?;
         Ok(checked
             .into_iter()
-            .map(|(id, email, mut v)| {
-                if v.verified && v.made_on.is_none() && owners.get(&email) != v.signer.as_ref() {
+            .map(|(id, name, email, mut v)| {
+                let owner = owners.get(&email);
+                if v.verified && v.made_on.is_none() && owner != v.signer.as_ref() {
                     v.verified = false;
                     v.reason = "bad_email";
+                }
+                if v.verified {
+                    // Keel writes the account's name into commits it makes.
+                    let name = v.signer.clone().unwrap_or(name);
+                    v.by = Some(Committer { account: owner == Some(&name), name });
                 }
                 (id, v)
             })
@@ -551,6 +600,7 @@ fn check(
         key,
         signer: signer.cloned(),
         made_on: None,
+        by: None,
     };
     match parsed {
         Parsed::Malformed(kind) => unverified("malformed_signature", kind, String::new(), None),
@@ -568,6 +618,7 @@ fn check(
                     key: fingerprint,
                     signer: None,
                     made_on: Some(site.clone()),
+                    by: None,
                 },
                 None => unverified("invalid", "SSH", fingerprint, None),
             }
@@ -588,6 +639,7 @@ fn check(
                     key: fingerprint,
                     signer: Some(owner.clone()),
                     made_on: None,
+                    by: None,
                 },
                 None => unverified("invalid", "SSH", fingerprint, Some(owner)),
             }
@@ -644,7 +696,15 @@ fn check(
             if !emails.lines().any(|e| e == s.committer_email.to_lowercase()) {
                 return unverified("bad_email", "GPG", key_id, Some(owner));
             }
-            Verification { verified: true, reason: "valid", kind: "GPG", key: key_id, signer: Some(owner.clone()), made_on: None }
+            Verification {
+                verified: true,
+                reason: "valid",
+                kind: "GPG",
+                key: key_id,
+                signer: Some(owner.clone()),
+                made_on: None,
+                by: None,
+            }
         }
     }
 }
@@ -804,6 +864,8 @@ mod tests {
         let v = &found[&ssh];
         assert!(v.verified);
         assert_eq!((v.kind, v.signer.as_deref()), ("SSH", Some("ada")));
+        assert_eq!(v.by, Some(Committer { name: "ada".into(), account: true }));
+        assert!(found.values().all(|v| v.verified == v.by.is_some()));
         assert!(v.describe().starts_with("Signed with ada’s SSH key SHA256:"), "{}", v.describe());
         if let Some(id) = gpg_commit {
             assert_eq!((found[&id].kind, found[&id].key.len()), ("GPG", 16));

@@ -2,10 +2,14 @@
 
 use git2::Oid;
 
+use crate::read::{MAX_NAME, beginning};
 use crate::{GitRepo, Result};
 
 /// Largest commit signature block read for verification.
 pub const MAX_SIGNATURE_BYTES: usize = 32 * 1024;
+/// Once commits of more than this were read, the rest waits until those are
+/// checked: a page lists many, and each can be as large as `MAX_COMMIT`.
+const ENOUGH_BYTES: usize = 4 << 20;
 
 /// A signed commit's signature and what it signs.
 #[derive(Clone, Debug)]
@@ -15,38 +19,38 @@ pub struct SignedCommit {
     pub signature: Vec<u8>,
     /// The commit object without its signature.
     pub payload: Vec<u8>,
+    pub committer_name: String,
     pub committer_email: String,
 }
 
 impl GitRepo {
-    /// The signatures of those of `ids` that are signed.
-    pub fn signed_commits(&self, ids: &[Oid]) -> Result<Vec<SignedCommit>> {
+    /// The signatures of those of the first `ids` that are signed, and how
+    /// many of `ids` that covers: at least one.
+    pub fn signed_commits(&self, ids: &[Oid]) -> Result<(Vec<SignedCommit>, usize)> {
         let mut out = Vec::new();
-        for &id in ids {
+        let mut bytes = 0;
+        for (n, &id) in ids.iter().enumerate() {
+            if bytes > ENOUGH_BYTES {
+                return Ok((out, n));
+            }
             let (signature, payload) = match self.repo.extract_signature(&id, None) {
                 Ok(s) => s,
                 Err(e) if e.code() == git2::ErrorCode::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
             let commit = self.repo.find_commit(id)?;
-            let committer_email = String::from_utf8_lossy(commit.committer().email_bytes()).into_owned();
-            if signature.len() > MAX_SIGNATURE_BYTES {
-                out.push(SignedCommit {
-                    id,
-                    signature: Vec::new(),
-                    payload: Vec::new(),
-                    committer_email,
-                });
-                continue;
-            }
+            let committer = commit.committer();
+            let small = signature.len() <= MAX_SIGNATURE_BYTES;
+            bytes += payload.len();
             out.push(SignedCommit {
                 id,
-                signature: signature.to_vec(),
-                payload: payload.to_vec(),
-                committer_email,
+                signature: if small { signature.to_vec() } else { Vec::new() },
+                payload: if small { payload.to_vec() } else { Vec::new() },
+                committer_name: beginning(&commit, committer.name_bytes(), MAX_NAME),
+                committer_email: String::from_utf8_lossy(committer.email_bytes()).into_owned(),
             });
         }
-        Ok(out)
+        Ok((out, ids.len()))
     }
 }
 
@@ -69,7 +73,8 @@ mod tests {
         let id = git2::Oid::from_str(&id).unwrap();
 
         let repo = s.open();
-        let found = repo.signed_commits(&[plain, id]).unwrap();
+        let (found, read) = repo.signed_commits(&[plain, id]).unwrap();
+        assert_eq!((read, found[0].committer_name.as_str()), (2, "Ada"));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, id);
         assert!(found[0].signature.starts_with(b"-----BEGIN SSH SIGNATURE-----\nU1NIU0lH"));

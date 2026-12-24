@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use keel_git::{CommitStamp, GitRepo, Oid};
 
-use crate::{Core, Repo, Result};
+use crate::{Core, Repo, Result, User};
 
 pub const DAY: i64 = 86_400;
 
@@ -137,7 +137,48 @@ impl Core {
         .bind(!self.mail_enabled())
         .fetch_all(&self.db)
         .await?;
-        Ok(rows.into_iter().collect())
+        let mut accounts: HashMap<String, String> = rows.into_iter().collect();
+        // Addresses that keel gave out itself (see `commit_email`), which
+        // are nobody else's, even if somebody entered one as theirs.
+        let host = self.address_host();
+        let given: Vec<(i64, &str)> = emails
+            .iter()
+            .filter_map(|e| Some((e.strip_suffix(host.as_str())?.strip_suffix('@')?.split_once('+')?.0.parse().ok()?, *e)))
+            .collect();
+        if !given.is_empty() {
+            let ids: Vec<i64> = given.iter().map(|(id, _)| *id).collect();
+            let names: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT id, username FROM users
+                 WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'user' AND disabled_at IS NULL",
+            )
+            .bind(serde_json::json!(ids).to_string())
+            .fetch_all(&self.db)
+            .await?;
+            let names: HashMap<i64, String> = names.into_iter().collect();
+            for (id, email) in given {
+                match names.get(&id) {
+                    Some(name) => accounts.insert(email.to_owned(), name.clone()),
+                    None => accounts.remove(email),
+                };
+            }
+        }
+        Ok(accounts)
+    }
+
+    /// The address for commits that keel makes, and signs, for `user`:
+    /// theirs, once they showed that it is (or if this server can't send
+    /// mail to find out), else one here that only stands for them.
+    pub fn commit_email(&self, user: &User) -> String {
+        if user.email_verified || !self.mail_enabled() {
+            user.email.clone()
+        } else {
+            format!("{}+{}@{}", user.id, user.username, self.address_host())
+        }
+    }
+
+    /// The host of addresses that only stand for accounts, and get no mail.
+    fn address_host(&self) -> String {
+        format!("users.noreply.{}", self.mail_domain().to_lowercase())
     }
 }
 
@@ -205,6 +246,22 @@ mod tests {
         before.days.clear();
         core.activity_cache.insert(repo.id, Arc::new(before));
         assert_eq!(core.repo_activity(&repo).await.unwrap().unwrap().total(), 2);
+
+        // Without mail, keel can't know whether an address is somebody's.
+        assert_eq!(core.commit_email(&ada), "ada@example.com");
+        let made_up = format!("{}+anything@users.noreply.localhost", ada.id);
+        for (given, name) in [
+            (made_up.as_str(), Some("ada")),
+            ("99+ada@users.noreply.localhost", None),
+            ("ada@users.noreply.localhost", None),
+            ("1+ada@noreply.localhost", None),
+        ] {
+            assert_eq!(core.commit_authors(&[given]).await.unwrap().get(given).map(String::as_str), name, "{given}");
+        }
+        // It's nobody else's, even if they entered it as theirs.
+        let eve = core.register("eve", &made_up, "password1").await.unwrap();
+        assert_eq!(core.commit_authors(&[&made_up]).await.unwrap()[&made_up], "ada");
+        core.delete_user(&ada, &eve).await.unwrap();
 
         let authors = core.commit_authors(&["ada@example.com", "bob@example.com"]).await.unwrap();
         assert_eq!(authors.get("ada@example.com").map(String::as_str), Some("ada"), "no mail: any email counts");

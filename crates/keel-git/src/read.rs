@@ -26,7 +26,7 @@ pub struct GitRepo {
 /// and these are copied for everything that shows them: each file of a
 /// folder, each line of a blame, each entry of the activity feed.
 const MAX_SUBJECT: usize = 300;
-const MAX_NAME: usize = 200;
+pub(crate) const MAX_NAME: usize = 200;
 /// How much is shown of a whole message, in bytes.
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -187,7 +187,7 @@ pub(crate) fn shorten_name(name: &str) -> String {
 }
 
 /// [`shorten`]s what `commit` has in `bytes`, reading no more than it takes.
-fn beginning(commit: &git2::Commit<'_>, bytes: &[u8], max: usize) -> String {
+pub(crate) fn beginning(commit: &git2::Commit<'_>, bytes: &[u8], max: usize) -> String {
     // No character has more than four bytes.
     shorten(&decode(commit, &bytes[..bytes.len().min(4 * (max + 1))]), max)
 }

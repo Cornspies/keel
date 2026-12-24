@@ -378,7 +378,7 @@ impl Core {
         };
         let suggester = comment.author.clone().unwrap_or_else(|| "ghost".into());
         let message = format!("Apply suggestion from code review\n\nSuggested by @{suggester} in #{}.", issue.number);
-        let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
+        let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
         let branch = pull.head_ref.clone();
         let edited = self
             .git(head_repo.id, move |g| {

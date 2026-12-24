@@ -282,7 +282,7 @@ impl Core {
         self.ensure_wiki(repo.id).await?;
         let old = edit.page.map(str::to_owned);
         let (message, base) = (edit.message.trim().to_owned(), edit.base);
-        let (who_name, who_email, signer) = (user.username.clone(), user.email.clone(), self.signer());
+        let (who_name, who_email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
         let new_name = name.clone();
         let saved = self
             .wiki_git(repo.id, move |g| {
@@ -360,7 +360,7 @@ impl Core {
         }
         crate::issues::ensure_unarchived(&self.db, repo.id).await?;
         let name = name.to_owned();
-        let (who_name, who_email, signer) = (user.username.clone(), user.email.clone(), self.signer());
+        let (who_name, who_email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
         let deleted = self
             .wiki_git(repo.id, move |g| {
                 let who = Identity::new(&who_name, &who_email).signed_by(&*signer);

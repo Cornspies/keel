@@ -1,0 +1,1 @@
+{% if let Some(id) = repo.leave %}<form method="post" action="/{{ repo.owner }}/{{ repo.name }}/collaborators/{{ id }}/remove" class="leave muted small">You’re a collaborator here. <button class="linkish">Leave</button></form>{% endif %}

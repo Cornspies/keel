@@ -5,10 +5,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+use crate::{Result, invalid};
+
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_HASH_WAITERS: usize = 64;
 /// How long a password check waits for its turn before giving up.
 pub(crate) const HASH_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Not that the password is wrong: it may well be right.
+pub(crate) const TOO_MANY_SIGN_INS: &str = "Too many sign-ins at once; try again in a moment.";
 
 /// Password hashes running at once: one per CPU. Each takes about 19 MiB
 /// and tens of milliseconds, and without a limit a flood of sign-in attempts
@@ -29,7 +33,9 @@ pub(crate) async fn hold_hashing() -> tokio::sync::SemaphorePermit<'static> {
     hashing().acquire_many(hashing_permits() as u32).await.expect("never closed")
 }
 
-async fn acquire_hash_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'static>> {
+/// Fails with what to tell the person if too many are waiting already, or
+/// it takes too long.
+async fn acquire_hash_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
     static WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct Guard;
     impl Drop for Guard {
@@ -40,30 +46,29 @@ async fn acquire_hash_permit() -> anyhow::Result<tokio::sync::SemaphorePermit<'s
     let prev = WAITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _guard = Guard;
     if prev >= MAX_HASH_WAITERS + hashing_permits() {
-        anyhow::bail!("password hashing queue full");
+        return invalid(TOO_MANY_SIGN_INS);
     }
     match tokio::time::timeout(HASH_WAIT_TIMEOUT, hashing().acquire()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => anyhow::bail!("password hashing timed out"),
+        Ok(permit) => Ok(permit.expect("never closed")),
+        Err(_) => invalid(TOO_MANY_SIGN_INS),
     }
 }
 
 /// Argon2id is deliberately slow, so it runs on the blocking pool, in turn.
 /// The turn goes along: a request that ends (its client went away, say)
 /// doesn't stop the hash, so it mustn't let another start beside it.
-async fn run_hash<T: Send + 'static>(hash: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+async fn run_hash<T: Send + 'static>(hash: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T> {
     let permit = acquire_hash_permit().await?;
-    tokio::task::spawn_blocking(move || {
+    let hashed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         hash()
-    })
-    .await?
+    });
+    Ok(hashed.await.map_err(anyhow::Error::from)??)
 }
 
-pub(crate) async fn hash_password(password: String) -> anyhow::Result<String> {
+pub(crate) async fn hash_password(password: String) -> Result<String> {
     if password.len() > MAX_PASSWORD_BYTES {
-        anyhow::bail!("password too long");
+        return Err(anyhow::anyhow!("password too long").into());
     }
     run_hash(move || {
         Argon2::default()
@@ -74,7 +79,7 @@ pub(crate) async fn hash_password(password: String) -> anyhow::Result<String> {
     .await
 }
 
-pub(crate) async fn verify_password(password: String, hash: String) -> anyhow::Result<bool> {
+pub(crate) async fn verify_password(password: String, hash: String) -> Result<bool> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Ok(false);
     }

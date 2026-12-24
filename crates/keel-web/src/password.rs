@@ -3,10 +3,11 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Redirect};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
-use crate::session::Viewer;
+use crate::session::{Viewer, login_url};
 use crate::{AppState, Page};
 
 /// A short page with a heading, a message and a link onwards.
@@ -109,8 +110,17 @@ pub async fn reset(State(state): State<AppState>, Form(f): Form<ResetForm>) -> A
         return page("The passwords don’t match.".into());
     }
     match state.core.reset_password(f.token.trim(), &f.new).await {
-        // With two-factor authentication, the second step still applies.
-        Ok(user) => crate::twofactor::sign_in(&state, &user, "/").await,
+        Ok((user, removed)) => {
+            let next = if removed {
+                "/settings/security?saved=reset-removed"
+            } else if state.core.other_access(user.id).await? != keel_core::OtherAccess::default() {
+                "/settings/security?saved=reset"
+            } else {
+                "/"
+            };
+            // With two-factor authentication, the second step still applies.
+            crate::twofactor::sign_in(&state, &user, Some(crate::now()), next).await
+        }
         Err(keel_core::Error::Invalid(msg)) => page(msg),
         Err(e) => Err(e.into()),
     }
@@ -136,13 +146,18 @@ pub struct VerifyForm {
 }
 
 pub async fn verify(State(state): State<AppState>, Viewer(viewer): Viewer, Form(f): Form<VerifyForm>) -> AppResult {
-    match state.core.verify_email(f.token.trim()).await {
+    let Some(user) = viewer else {
+        // The link is of no use without the account, so it can go along.
+        let token: String = form_urlencoded::byte_serialize(f.token.trim().as_bytes()).collect();
+        return Ok(Redirect::to(&login_url(&format!("/email/verify?token={token}"))).into_response());
+    };
+    match state.core.verify_email(&user, f.token.trim()).await {
         Ok(user) => {
             let text = format!("Thanks! {} is verified, so you can now get notification emails.", user.email);
-            message(&state, viewer, "Email address verified", &text, ("/settings/notifications", "Email settings"))
+            message(&state, Some(user), "Email address verified", &text, ("/settings/notifications", "Email settings"))
         }
         Err(keel_core::Error::Invalid(msg)) => {
-            message(&state, viewer, "This link doesn't work", &msg, ("/settings/account", "Account settings"))
+            message(&state, Some(user), "This link doesn't work", &msg, ("/settings/account", "Account settings"))
         }
         Err(e) => Err(e.into()),
     }

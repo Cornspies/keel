@@ -3,16 +3,20 @@
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use keel_core::User;
+use keel_core::{Error, UsedCode, User};
 
 use crate::error::AppResult;
 use crate::{AppError, AppState};
 
 const COOKIE: &str = "keel_session";
+/// Tells keel that this browser signed in before, so that strangers giving
+/// wrong passwords for the account don't keep its owner out.
+const KNOWN_COOKIE: &str = "keel_known";
+const KNOWN_SECS: i64 = 365 * 24 * 3600;
 
 /// Whether the site is served over `https://`. Cookies are then `Secure`
 /// and named `__Host-…`, which only this host can set: other sites under
@@ -27,14 +31,15 @@ pub(crate) fn cookie_name(state: &AppState, name: &str) -> String {
     if secure(state) { format!("__Host-{name}") } else { name.to_owned() }
 }
 
-/// The value of cookie `name` in a request.
+/// The value of cookie `name` in a request. Only that one has to be text:
+/// other sites under the same domain can have any bytes in theirs.
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
+    let value = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
+        .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
+        .find_map(|c| c.trim_ascii().strip_prefix(name.as_bytes())?.strip_prefix(b"="))?;
+    std::str::from_utf8(value).ok()
 }
 
 fn session_token<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -65,7 +70,8 @@ impl FromRequestParts<AppState> for Viewer {
     }
 }
 
-/// A signed-in user; redirects to the login page otherwise.
+/// A signed-in user. Others go to the login page, and from there back to
+/// this one; those who sent a form get what they wrote back (`unsaved`).
 pub struct SignedIn(pub User);
 
 impl FromRequestParts<AppState> for SignedIn {
@@ -77,10 +83,11 @@ impl FromRequestParts<AppState> for SignedIn {
             .map_err(IntoResponse::into_response)?;
         match user {
             Some(u) => Ok(SignedIn(u)),
-            None => {
-                let next = parts.uri.path();
-                Err(Redirect::to(&format!("/login?next={}", encode_component(next))).into_response())
+            None if parts.method == Method::GET || parts.method == Method::HEAD => {
+                let next = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+                Err(Redirect::to(&login_url(next)).into_response())
             }
+            None => Err(crate::unsaved::refused()),
         }
     }
 }
@@ -119,49 +126,88 @@ pub fn token_from<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a st
     session_token(state, headers)
 }
 
-/// How long after signing in accounts without a password may make the
-/// changes that otherwise ask for one.
-pub(crate) const RECENT_SIGN_IN_SECS: i64 = 600;
-
-/// Confirms a sensitive change by the signed-in `user` (adding keys and
-/// tokens, changing the address): their password; or, for an account
-/// without one (made with single sign-on), that this browser signed in in
-/// the last ten minutes. `Invalid`, saying what to do, otherwise.
-pub(crate) async fn confirm(state: &AppState, user: &User, headers: &HeaderMap, password: &str) -> keel_core::Result<()> {
+/// Starts a session for `user` in this browser, and goes to `to`.
+/// `confirmed` is when they showed that they're the account's owner.
+pub(crate) async fn start(state: &AppState, user: &User, confirmed: Option<i64>, to: &str) -> keel_core::Result<Response> {
+    let token = state.core.create_session(user, confirmed).await?;
+    let mut res = Redirect::to(to).into_response();
+    res.headers_mut().append(header::SET_COOKIE, set_cookie(state, &token));
     if user.has_password() {
-        return if state.core.confirm_password(user, password).await? {
-            Ok(())
-        } else {
-            Err(keel_core::Error::Invalid("Your password is incorrect.".into()))
-        };
+        let known = site_cookie(state, KNOWN_COOKIE, &state.core.device_token(user)?, KNOWN_SECS);
+        res.headers_mut().append(header::SET_COOKIE, known);
     }
-    let started = match token_from(state, headers) {
-        Some(t) => state.core.session_started(t).await?,
-        None => None,
-    };
-    if started.is_some_and(|t| crate::now() - t <= RECENT_SIGN_IN_SECS) {
-        return Ok(());
-    }
-    let name = state.core.config.oidc.as_ref().map_or("single sign-on", |o| o.name.as_str());
-    Err(keel_core::Error::Invalid(format!(
-        "To confirm this, sign out and sign in again with {name}: changes like this work for ten minutes after signing in."
-    )))
+    Ok(res)
 }
 
-/// Confirms a sensitive change with [`confirm`] and, when two-factor
-/// authentication is enabled, an authenticator or recovery code.
-pub(crate) async fn confirm_strong(
+/// What this browser got when somebody signed in with it before.
+pub(crate) fn known_from<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    cookie(headers, &cookie_name(state, KNOWN_COOKIE))
+}
+
+/// How long it counts that somebody showed they're the account's owner: for
+/// changes that ask only if it's been longer, and for accounts without a
+/// password, which can't show it any other way.
+pub(crate) const CONFIRMED_SECS: i64 = 600;
+
+/// Whether that was in the last ten minutes, in this session.
+pub(crate) async fn recently_confirmed(state: &AppState, headers: &HeaderMap) -> keel_core::Result<bool> {
+    let at = match token_from(state, headers) {
+        Some(token) => state.core.confirmed_at(token).await?,
+        None => None,
+    };
+    Ok(at.is_some_and(|at| crate::now() - at <= CONFIRMED_SECS))
+}
+
+/// Makes a sensitive `change` (adding a key, say) if it's really the owner
+/// of the signed-in account who asks for it: with their password, and a code
+/// from the authenticator or a recovery code if two-factor authentication is
+/// on. Fails with [`Error::Invalid`], saying what to do, otherwise.
+///
+/// Should the change fail, their code can be used again.
+pub(crate) async fn confirmed<T>(
     state: &AppState,
     user: &User,
     headers: &HeaderMap,
     password: &str,
     code: &str,
-) -> keel_core::Result<()> {
-    confirm(state, user, headers, password).await?;
-    if let Some(why) = state.core.confirm_second_factor(user.id, code).await? {
-        return Err(keel_core::Error::Invalid(why.into()));
+    change: impl Future<Output = keel_core::Result<T>>,
+) -> keel_core::Result<T> {
+    let used = confirm(state, user, headers, password, code).await?;
+    let result = change.await;
+    if let Some(code) = used.filter(|_| result.is_err()) {
+        state.core.give_code_back(user.id, code).await?;
     }
-    Ok(())
+    result
+}
+
+/// See [`confirmed`]. Returns the code that this used up.
+pub(crate) async fn confirm(
+    state: &AppState,
+    user: &User,
+    headers: &HeaderMap,
+    password: &str,
+    code: &str,
+) -> keel_core::Result<Option<UsedCode>> {
+    let session = token_from(state, headers).unwrap_or_default();
+    if user.has_password() {
+        if password.is_empty() {
+            return Err(Error::Invalid("Enter your password.".into()));
+        }
+        if !state.core.confirm_password(user, session, password).await? {
+            return Err(Error::Invalid("Your password is incorrect.".into()));
+        }
+    } else if !recently_confirmed(state, headers).await? {
+        let why = match &state.core.config.oidc {
+            Some(o) => format!("Sign in with {} again first: changes like this work for ten minutes after that.", o.name),
+            None => "Your account has no password yet. Choose one with “Forgot your password?” on the sign-in page first.".into(),
+        };
+        return Err(Error::Invalid(why));
+    }
+    let used = state.core.confirm_second_factor(user.id, session, code).await?;
+    if user.has_password() {
+        state.core.session_confirmed(session).await?;
+    }
+    Ok(used)
 }
 
 /// Credentials from an `Authorization: Basic` header.
@@ -203,6 +249,40 @@ pub fn safe_next(next: Option<&str>) -> String {
     }
 }
 
+/// The path (and query) of the page of this site that a request came from.
+pub(crate) fn referring_page<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a str> {
+    let url = headers.get(header::REFERER)?.to_str().ok()?;
+    url.strip_prefix(state.core.config.base_url.trim_end_matches('/')).filter(|path| path.starts_with('/'))
+}
+
+/// Where to go after signing in: to `next`, or back to the page that led
+/// here, unless that's one for signing in too.
+pub(crate) fn next_or_back(state: &AppState, headers: &HeaderMap, next: Option<&str>) -> String {
+    let back = || {
+        referring_page(state, headers).filter(|page| {
+            let first = page[1..].split(['/', '?']).next().unwrap_or_default();
+            !["login", "logout", "register", "password"].contains(&first)
+        })
+    };
+    shortened(&safe_next(next.or_else(back)), |next| next.len() <= MAX_LOCATION).to_owned()
+}
+
+/// Proxies limit the headers of a response, to 4 KB in nginx: this leaves
+/// room for the others.
+const MAX_LOCATION: usize = 3000;
+
+/// `next`, or its path without the query, or `/`: the first that `fits`.
+pub(crate) fn shortened(next: &str, fits: impl Fn(&str) -> bool) -> &str {
+    let path = next.split('?').next().unwrap_or_default();
+    [next, path].into_iter().find(|next| fits(next)).unwrap_or("/")
+}
+
+/// The login page, going on to `next` from there.
+pub(crate) fn login_url(next: &str) -> String {
+    let next = shortened(next, |next| encode_component(next).len() <= MAX_LOCATION);
+    format!("/login?next={}", encode_component(next))
+}
+
 fn encode_component(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -217,6 +297,7 @@ fn encode_component(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Site;
 
     #[test]
     fn parses_cookie_and_basic_auth() {
@@ -230,6 +311,97 @@ mod tests {
 
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic YWRhOnB3OmQ="));
         assert_eq!(basic_auth(&h), Some(("ada".into(), "pw:d".into())));
+    }
+
+    /// Other sites under the same domain can set cookies with any bytes.
+    #[test]
+    fn cookies_from_elsewhere() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_bytes(b"a=\xff\xfe; keel_session=tok123;b=\xe9").unwrap());
+        h.append(header::COOKIE, HeaderValue::from_bytes(b"keel_known=\xff").unwrap());
+        assert_eq!(cookie(&h, COOKIE), Some("tok123"));
+        assert_eq!(cookie(&h, KNOWN_COOKIE), None);
+        assert_eq!(cookie(&h, "keel_sess"), None);
+    }
+
+    #[test]
+    fn where_to_go_on() {
+        assert_eq!(login_url("/ada/x/issues?q=a b&state=open"), "/login?next=/ada/x/issues%3Fq%3Da%20b%26state%3Dopen");
+        // What's too long for a header goes without its query, or not at all.
+        let long = "x".repeat(MAX_LOCATION);
+        assert_eq!(login_url(&format!("/ada/x?q={long}")), "/login?next=/ada/x");
+        assert_eq!(login_url(&format!("/{long}")), "/login?next=/");
+        assert_eq!(login_url(&format!("/ada/x?q={}", "é".repeat(MAX_LOCATION / 5))), "/login?next=/ada/x");
+    }
+
+    #[tokio::test]
+    async fn back_after_signing_in() {
+        let site = Site::start("back", |_| ()).await;
+        site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let mut browser = site.browser();
+        // A page that needs an account comes back with its query.
+        let to = browser.get("/ada/x/issues/new?title=Broken&body=a+b").await;
+        assert_eq!((to.status, to.to()), (303, "/login?next=/ada/x/issues/new%3Ftitle%3DBroken%26body%3Da%2Bb"));
+        browser.get(to.to()).await.has(&[r#"name="next" value="/ada/x/issues/new?title=Broken&#38;body=a+b""#]);
+
+        // So does the one that the link to sign in was on, unless it's one
+        // for signing in too.
+        for (on, next) in [
+            ("/ada/x", "/ada/x"),
+            ("/ada/x/issues?q=y", "/ada/x/issues?q=y"),
+            ("/ada-lovelace/login", "/ada-lovelace/login"),
+            ("/", "/"),
+            ("/login?next=/ada", "/"),
+            ("/register", "/"),
+            ("/password/forgot", "/"),
+            ("/logout", "/"),
+        ] {
+            browser.on = on.into();
+            for form in ["/login", "/register"] {
+                browser.get(form).await.has(&[&format!(r#"name="next" value="{next}""#)]);
+            }
+            browser.get("/login?next=/bob").await.has(&[r#"name="next" value="/bob""#]);
+        }
+        browser.on = "http://elsewhere.example/ada/x".into();
+        browser.get("/login").await.has(&[r#"name="next" value="/""#]);
+
+        let form = |password| [("login", "ada"), ("password", password), ("next", "/ada/x?a=1")];
+        browser.post("/login", &form("wrong")).await.has(&["Incorrect username or password.", r#"value="/ada/x?a=1""#]);
+        let done = browser.post("/login", &form("password1")).await;
+        assert_eq!((done.status, done.to()), (303, "/ada/x?a=1"));
+        assert_eq!(browser.get("/login?next=/ada/x").await.to(), "/ada/x", "signed in already");
+        // Also with a new account.
+        let form = [("username", "eve"), ("email", "eve@example.com"), ("password", "password1"), ("next", "/ada/x")];
+        assert_eq!(site.browser().post("/register", &form).await.to(), "/ada/x");
+        let form = [("login", "ada"), ("password", "password1"), ("next", "//evil.example")];
+        assert_eq!(site.browser().post("/login", &form).await.to(), "/");
+    }
+
+    /// Wrong passwords from elsewhere don't keep somebody from signing in
+    /// with a browser that they've used before.
+    #[tokio::test]
+    async fn browsers_that_signed_in_before() {
+        let site = Site::start("known", |_| ()).await;
+        let form = |password| [("login", "ada"), ("password", password)];
+        let mut hers = site.browser();
+        assert_eq!(hers.post("/login", &form("password1")).await.status, 303);
+        assert_eq!(hers.post("/logout", &[]).await.to(), "/");
+        assert_eq!(hers.cookies.keys().collect::<Vec<_>>(), [KNOWN_COOKIE]);
+        let mut others = site.browser();
+        for _ in 0..12 {
+            others.post("/login", &form("a guess")).await;
+        }
+        others.post("/login", &form("password1")).await.has(&["Too many"]);
+        assert_eq!(hers.post("/login", &form("password1")).await.status, 303);
+        // It's of no use for another account, or for guessing forever.
+        let hers = hers.cookies[KNOWN_COOKIE].clone();
+        others.cookies.insert(KNOWN_COOKIE.into(), hers.replacen("1.", "2.", 1));
+        others.post("/login", &form("password1")).await.has(&["Too many"]);
+        others.cookies.insert(KNOWN_COOKIE.into(), hers);
+        for _ in 0..12 {
+            others.post("/login", &form("a guess")).await;
+        }
+        others.post("/login", &form("password1")).await.has(&["Too many"]);
     }
 
     #[test]

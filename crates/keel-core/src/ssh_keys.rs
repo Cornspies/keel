@@ -20,6 +20,11 @@ const ALLOWED_TYPES: &[&str] = &[
 const MIN_RSA_BITS: usize = 1024;
 const MAX_RSA_BITS: usize = 8192;
 
+/// SSH keys, and GPG keys, that an account can have.
+pub const MAX_KEYS: i64 = 100;
+/// The longest name of a key, in characters.
+const MAX_KEY_NAME: usize = 100;
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct SshKey {
     pub id: i64,
@@ -89,12 +94,20 @@ pub(crate) fn rsa_bits(key: &ssh_key::public::RsaPublicKey) -> usize {
 impl Core {
     pub async fn add_ssh_key(&self, user_id: i64, name: &str, key: &str) -> Result<SshKey> {
         let parsed = parse_public_key(key)?;
-        let name = match name.trim() {
-            "" if parsed.comment.is_empty() => "SSH key",
-            "" => parsed.comment.as_str(),
-            n => n,
+        let name: String = match name.trim() {
+            "" if parsed.comment.is_empty() => "SSH key".into(),
+            "" => parsed.comment.chars().take(MAX_KEY_NAME).collect(),
+            n if n.chars().count() > MAX_KEY_NAME => {
+                return invalid(format!("Names of keys can be at most {MAX_KEY_NAME} characters long."));
+            }
+            n => n.into(),
         };
         let mut tx = self.write_tx().await?;
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?1").bind(user_id).fetch_one(&mut *tx).await?;
+        if count >= MAX_KEYS {
+            return invalid(format!("An account can have at most {MAX_KEYS} SSH keys. Remove one that you don't use."));
+        }
         let deploy: Option<(i64,)> = sqlx::query_as("SELECT id FROM deploy_keys WHERE fingerprint = ?1")
             .bind(&parsed.fingerprint)
             .fetch_optional(&mut *tx)
@@ -113,16 +126,17 @@ impl Core {
         .bind(now())
         .fetch_one(&mut *tx)
         .await;
-        match result {
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                invalid("This key is already in use.")
-            }
-            r => {
-                let row = r?;
-                tx.commit().await?;
-                Ok(row)
-            }
-        }
+        let key = match result {
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return invalid("This key is already in use."),
+            r => r?,
+        };
+        tx.commit().await?;
+        let what = format!(
+            "The SSH key “{}” ({}) was just added to your account on {}. Whoever has it can use your repositories.",
+            key.name, key.fingerprint, self.config.site_name
+        );
+        self.tell_owner_of_access(user_id, "An SSH key was added to your account", &what).await;
+        Ok(key)
     }
 
     pub async fn ssh_keys(&self, user_id: i64) -> Result<Vec<SshKey>> {
@@ -132,6 +146,14 @@ impl Core {
                 .fetch_all(&self.db)
                 .await?,
         )
+    }
+
+    pub async fn ssh_key(&self, user_id: i64, key_id: i64) -> Result<Option<SshKey>> {
+        Ok(sqlx::query_as("SELECT * FROM ssh_keys WHERE id = ?1 AND user_id = ?2")
+            .bind(key_id)
+            .bind(user_id)
+            .fetch_optional(&self.db)
+            .await?)
     }
 
     pub async fn delete_ssh_key(&self, user_id: i64, key_id: i64) -> Result<()> {
@@ -265,6 +287,34 @@ mod tests {
             let err = parse_public_key(&rsa_key(bits)).unwrap_err().to_string();
             assert!(err.contains(says), "{bits} bits: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn keys_have_limits() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let long = "x".repeat(MAX_KEY_NAME + 1);
+        assert!(core.add_ssh_key(ada.id, &long, KEY).await.unwrap_err().to_string().contains("at most 100 characters"));
+        // A comment isn't what somebody chose as the name.
+        let (kind_and_data, _) = KEY.rsplit_once(' ').unwrap();
+        let key = core.add_ssh_key(ada.id, "", &format!("{kind_and_data} {}", "ä".repeat(5000))).await.unwrap();
+        assert_eq!(key.name, "ä".repeat(MAX_KEY_NAME));
+        assert_eq!(core.ssh_key(ada.id, key.id).await.unwrap().map(|k| k.id), Some(key.id));
+        assert!(core.ssh_key(bob.id, key.id).await.unwrap().is_none());
+        for n in 1..MAX_KEYS {
+            sqlx::query("INSERT INTO ssh_keys (user_id, name, fingerprint, public_key, created_at) VALUES (?1, 'k', ?2, '', 0)")
+                .bind(ada.id)
+                .bind(format!("SHA256:{n}"))
+                .execute(&core.db)
+                .await
+                .unwrap();
+        }
+        let one_more = rsa_key(2048);
+        assert!(core.add_ssh_key(ada.id, "more", &one_more).await.unwrap_err().to_string().contains("at most 100 SSH keys"));
+        core.add_ssh_key(bob.id, "more", &one_more).await.unwrap();
+        core.delete_ssh_key(ada.id, key.id).await.unwrap();
+        core.add_ssh_key(ada.id, "again", KEY).await.unwrap();
     }
 
     #[tokio::test]

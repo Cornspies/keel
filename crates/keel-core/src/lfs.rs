@@ -312,7 +312,7 @@ impl Core {
     /// uploads (if the key still exists and still may).
     pub async fn check_lfs_deploy_token(&self, token: &str, repo: &Repo) -> Result<Option<bool>> {
         let Some((key_id, write)) = self.lfs_token_claims(token, "lfsk", repo) else { return Ok(None) };
-        Ok(self.deploy_key(repo.id, key_id).await?.map(|k| write && k.can_write))
+        Ok(self.working_deploy_key(repo.id, key_id).await?.map(|k| write && k.can_write))
     }
 
     /// The subject (user or key) and the write bit of a valid, unexpired

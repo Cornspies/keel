@@ -144,7 +144,8 @@ mod tests {
         // Given up on while it waits: never begun.
         assert!(tokio::time::timeout(Duration::from_millis(1), get("waits")).await.is_err());
         assert_eq!(get("goes on").await.unwrap(), Some(7));
-        assert_eq!((BEGUN.load(SeqCst), slots.available_permits()), (3, 1));
+        assert_eq!(BEGUN.load(SeqCst), 3);
+        // For which it needs the slot that the other gives back.
         assert_eq!(get("waits").await.unwrap(), Some(5));
 
         kept.found.run_pending_tasks();

@@ -173,7 +173,7 @@ impl Core {
                 edit.branch.clone()
             }
         };
-        let (name, email, signer) = (user.username.clone(), user.email.clone(), self.signer());
+        let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
         let to = target.clone();
         let committed = self
             .git(repo.id, move |g| {

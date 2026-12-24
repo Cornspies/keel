@@ -71,16 +71,15 @@ impl Core {
     }
 
     /// Errors when `creator` may not create another organization. With a
-    /// repository limit, organizations would otherwise multiply it.
+    /// repository limit, organizations would otherwise multiply it. Those
+    /// they created count, whoever owns them now: they could make anyone
+    /// the owner and go on using them.
     pub(crate) async fn check_org_limit_in<'c>(&self, db: impl sqlx::SqliteExecutor<'c>, creator: &User) -> Result<()> {
         let Some(max) = self.config.max_repos.filter(|_| !creator.is_admin) else { return Ok(()) };
         let (count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM org_members WHERE user_id = ?1 AND role = 'owner'")
-                .bind(creator.id)
-                .fetch_one(db)
-                .await?;
+            sqlx::query_as("SELECT COUNT(*) FROM users WHERE creator_id = ?1").bind(creator.id).fetch_one(db).await?;
         if count as u64 >= max {
-            return invalid(format!("You already own {max} organizations, the most this server allows."));
+            return invalid(format!("You already created {max} organizations, the most this server allows."));
         }
         Ok(())
     }
@@ -253,6 +252,16 @@ mod tests {
         let org = core.create_org(&bob, "team").await.unwrap();
         core.create_org(&bob, "team2").await.unwrap();
         assert!(core.create_org(&bob, "team3").await.is_err());
+        // They count for whoever created them, not for somebody who was
+        // made an owner.
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        core.set_org_member(&org, "eve", crate::OrgRole::Owner).await.unwrap();
+        core.remove_org_member(&org, bob.id).await.unwrap();
+        assert!(core.create_org(&bob, "team3").await.is_err());
+        core.create_org(&eve, "eves").await.unwrap();
+        core.create_org(&eve, "eves2").await.unwrap();
+        assert!(core.create_org(&eve, "eves3").await.is_err());
+        core.set_org_member(&org, "bob", crate::OrgRole::Owner).await.unwrap();
         core.create_repo(&org, "one", "", false).await.unwrap();
         core.create_repo(&org, "two", "", false).await.unwrap();
         assert!(core.transfer_repo(&source, &bob, &org).await.is_err());

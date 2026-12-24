@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::render::{datetime, relative_time};
-use crate::session::{SignedIn, confirm_strong};
+use crate::session::{SignedIn, confirmed};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 50;
@@ -105,12 +105,7 @@ pub async fn save_settings(
 ) -> AppResult {
     require_admin(&user)?;
     let settings = SiteSettings { registration_closed: f.registration_closed.is_some(), banner: f.banner };
-    let saved = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
-        state.core.save_site_settings(&settings).await
-    }
-    .await;
-    match saved {
+    match confirmed(&state, &user, &headers, &f.password, &f.code, state.core.save_site_settings(&settings)).await {
         Ok(()) => Ok(Redirect::to("/admin?saved=1").into_response()),
         Err(keel_core::Error::Invalid(msg)) => overview_page(&state, user, settings, Some(msg), None).await,
         Err(e) => Err(e.into()),
@@ -233,12 +228,8 @@ pub async fn create_user(
     Form(f): Form<NewUserForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    let created = async {
-        confirm_strong(&state, &user, &headers, &f.confirm_password, &f.code).await?;
-        state.core.admin_create_user(f.username.trim(), &f.email, &f.password).await
-    }
-    .await;
-    match created {
+    let create = state.core.admin_create_user(f.username.trim(), &f.email, &f.password);
+    match confirmed(&state, &user, &headers, &f.confirm_password, &f.code, create).await {
         Ok(created) => {
             state.core.send_verification(&created).await?;
             Ok(Redirect::to("/admin/users").into_response())
@@ -267,12 +258,8 @@ pub async fn invite_user(
     Form(f): Form<InviteForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    let invited = async {
-        confirm_strong(&state, &user, &headers, &f.password, &f.code).await?;
-        state.core.invite_user(&user, f.username.trim(), &f.email).await
-    }
-    .await;
-    match invited {
+    let invite = state.core.invite_user(&user, f.username.trim(), &f.email);
+    match confirmed(&state, &user, &headers, &f.password, &f.code, invite).await {
         Ok(invited) => Ok(Redirect::to(&format!("/admin/users?invited={}", invited.username)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
             users_page(&state, user, String::new(), 1, Some(msg), f.username, f.email).await
@@ -315,19 +302,6 @@ async fn act(state: &AppState, user: User, result: keel_core::Result<()>) -> App
     }
 }
 
-async fn confirm_user_action(
-    state: &AppState,
-    user: &User,
-    headers: &HeaderMap,
-    password: &str,
-    code: &str,
-) -> AppResult<Option<axum::response::Response>> {
-    match confirm_strong(state, user, headers, password, code).await {
-        Ok(()) => Ok(None),
-        Err(e) => Ok(Some(act(state, user.clone(), Err(e)).await?)),
-    }
-}
-
 pub async fn set_admin(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
@@ -336,11 +310,8 @@ pub async fn set_admin(
     Form(f): Form<ToggleForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
-        return Ok(refused);
-    }
     let t = target(&state, id).await?;
-    let result = state.core.set_site_admin(&t, f.to == "on").await;
+    let result = confirmed(&state, &user, &headers, &f.password, &f.code, state.core.set_site_admin(&t, f.to == "on")).await;
     act(&state, user, result).await
 }
 
@@ -352,11 +323,8 @@ pub async fn set_disabled(
     Form(f): Form<ToggleForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
-        return Ok(refused);
-    }
     let t = target(&state, id).await?;
-    let result = state.core.set_disabled(&user, &t, f.to == "on").await;
+    let result = confirmed(&state, &user, &headers, &f.password, &f.code, state.core.set_disabled(&user, &t, f.to == "on")).await;
     act(&state, user, result).await
 }
 
@@ -369,21 +337,13 @@ pub async fn disable_two_factor(
     Form(f): Form<ConfirmForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
-        return Ok(refused);
-    }
     let t = target(&state, id).await?;
-    if t.id == user.id {
-        return act(
-            &state,
-            user,
-            Err(keel_core::Error::Invalid(
-                "Use your security settings to turn off your own two-factor authentication.".into(),
-            )),
-        )
-        .await;
-    }
-    let result = state.core.disable_totp(t.id).await;
+    let result = if t.id == user.id {
+        let why = "Use your security settings to turn off your own two-factor authentication.";
+        Err(keel_core::Error::Invalid(why.into()))
+    } else {
+        confirmed(&state, &user, &headers, &f.password, &f.code, state.core.disable_totp(t.id)).await
+    };
     act(&state, user, result).await
 }
 
@@ -395,11 +355,8 @@ pub async fn delete_user(
     Form(f): Form<ConfirmForm>,
 ) -> AppResult {
     require_admin(&user)?;
-    if let Some(refused) = confirm_user_action(&state, &user, &headers, &f.password, &f.code).await? {
-        return Ok(refused);
-    }
     let t = target(&state, id).await?;
-    let result = state.core.delete_user(&user, &t).await;
+    let result = confirmed(&state, &user, &headers, &f.password, &f.code, state.core.delete_user(&user, &t)).await;
     act(&state, user, result).await
 }
 

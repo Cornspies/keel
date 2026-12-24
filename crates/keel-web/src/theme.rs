@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::AppResult;
-use crate::session::{Viewer, safe_next};
+use crate::session::{Viewer, cookie, referring_page, safe_next};
 
 const COOKIE: &str = "keel_theme";
 
@@ -26,13 +26,7 @@ fn known(theme: &str) -> &'static str {
 
 /// The request's theme cookie.
 pub(crate) fn from_cookie(headers: &HeaderMap) -> &'static str {
-    let value = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='));
-    known(value.unwrap_or_default())
+    known(cookie(headers, COOKIE).unwrap_or_default())
 }
 
 /// Runs `f` (handling a request) so that [`current`] knows the request's
@@ -70,11 +64,7 @@ pub async fn set(State(state): State<AppState>, Viewer(viewer): Viewer, headers:
         StatusCode::NO_CONTENT.into_response()
     } else {
         // Back to the page the switch was on.
-        let back = headers
-            .get(header::REFERER)
-            .and_then(|r| r.to_str().ok())
-            .and_then(|r| r.strip_prefix(state.core.config.base_url.trim_end_matches('/')));
-        Redirect::to(&safe_next(back)).into_response()
+        Redirect::to(&safe_next(referring_page(&state, &headers))).into_response()
     };
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).expect("plain ASCII"));
     Ok(res)
@@ -85,7 +75,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cookie() {
+    fn theme_cookie() {
         let mut h = HeaderMap::new();
         assert_eq!(from_cookie(&h), "auto");
         h.insert(header::COOKIE, HeaderValue::from_static("keel_session=x; keel_theme=dark"));

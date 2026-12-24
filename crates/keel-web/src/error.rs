@@ -7,6 +7,8 @@ pub use crate::send::html;
 #[derive(Debug)]
 pub enum AppError {
     NotFound,
+    /// There's something here, but only for forms.
+    NotAPage,
     Forbidden,
     BadRequest(String),
     /// Something in a repository is too large to be shown.
@@ -69,6 +71,11 @@ impl IntoResponse for AppError {
                 StatusCode::NOT_FOUND,
                 "Not found",
                 "This page doesn’t exist, or you don’t have access to it.",
+            ),
+            Self::NotAPage => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Not a page",
+                "This address only takes what a form sends. Go back to the page that the form is on.",
             ),
             Self::Forbidden => (
                 StatusCode::FORBIDDEN,

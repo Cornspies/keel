@@ -9,6 +9,14 @@ use crate::{Core, Error, Repo, Result, User, invalid, now};
 /// Deploy keys a repository can have.
 pub const MAX_DEPLOY_KEYS: i64 = 50;
 
+/// SQL for a deploy key `k` that works: not once the account that owns its
+/// repository is disabled.
+macro_rules! works {
+    () => {
+        "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = k.repo_id AND u.disabled_at IS NULL)"
+    };
+}
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct DeployKey {
     pub id: i64,
@@ -89,6 +97,15 @@ impl Core {
             .await?)
     }
 
+    /// [`deploy_key`](Self::deploy_key), if it gives access.
+    pub(crate) async fn working_deploy_key(&self, repo_id: i64, id: i64) -> Result<Option<DeployKey>> {
+        Ok(sqlx::query_as(concat!("SELECT * FROM deploy_keys k WHERE k.repo_id = ?1 AND k.id = ?2 AND ", works!()))
+            .bind(repo_id)
+            .bind(id)
+            .fetch_optional(&self.db)
+            .await?)
+    }
+
     pub async fn delete_deploy_key(&self, repo_id: i64, id: i64) -> Result<()> {
         let done = sqlx::query("DELETE FROM deploy_keys WHERE repo_id = ?1 AND id = ?2")
             .bind(repo_id)
@@ -101,17 +118,19 @@ impl Core {
         Ok(())
     }
 
+    /// Whether there's a deploy key with this fingerprint that gives access.
     pub async fn deploy_key_exists(&self, fingerprint: &str) -> Result<bool> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM deploy_keys WHERE fingerprint = ?1")
+        let row: Option<(i64,)> = sqlx::query_as(concat!("SELECT k.id FROM deploy_keys k WHERE k.fingerprint = ?1 AND ", works!()))
             .bind(fingerprint)
             .fetch_optional(&self.db)
             .await?;
         Ok(row.is_some())
     }
 
-    /// The deploy key with this fingerprint, recording that it was used.
+    /// The deploy key with this fingerprint, if it gives access, recording
+    /// that it was used.
     pub async fn deploy_key_by_fingerprint(&self, fingerprint: &str) -> Result<Option<DeployKey>> {
-        let key: Option<DeployKey> = sqlx::query_as("SELECT * FROM deploy_keys WHERE fingerprint = ?1")
+        let key: Option<DeployKey> = sqlx::query_as(concat!("SELECT * FROM deploy_keys k WHERE k.fingerprint = ?1 AND ", works!()))
             .bind(fingerprint)
             .fetch_optional(&self.db)
             .await?;
@@ -155,6 +174,20 @@ mod tests {
         assert!(core.add_ssh_key(ada.id, "laptop", KEY).await.is_err());
         core.add_ssh_key(ada.id, "laptop", OTHER).await.unwrap();
         assert!(core.add_deploy_key(&repo, &ada, "", OTHER, false).await.is_err());
+        // It works as long as the repository's owner has an account.
+        assert!(core.working_deploy_key(repo.id, key.id).await.unwrap().is_some());
+        for (on, works) in [(false, false), (true, true)] {
+            sqlx::query("UPDATE users SET disabled_at = CASE WHEN ?2 THEN NULL ELSE 1 END WHERE id = ?1")
+                .bind(ada.id)
+                .bind(on)
+                .execute(&core.db)
+                .await
+                .unwrap();
+            assert_eq!(core.deploy_key_exists(&key.fingerprint).await.unwrap(), works);
+            assert_eq!(core.deploy_key_by_fingerprint(&key.fingerprint).await.unwrap().is_some(), works);
+            assert_eq!(core.working_deploy_key(repo.id, key.id).await.unwrap().is_some(), works);
+            assert!(core.deploy_key(repo.id, key.id).await.unwrap().is_some(), "it's still listed");
+        }
         assert!(core.delete_deploy_key(other.id, key.id).await.is_err(), "only from its repository");
         core.delete_deploy_key(repo.id, key.id).await.unwrap();
         assert!(core.deploy_key_by_fingerprint(&key.fingerprint).await.unwrap().is_none());

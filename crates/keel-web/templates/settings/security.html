@@ -1,6 +1,7 @@
 {% extends "settings/layout.html" %}
 {% block settings %}
 <h1>Security</h1>
+{% if let Some(n) = notice %}<p class="flash">{{ n }}</p>{% endif %}
 {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 <h2>Two-factor authentication</h2>
 
@@ -72,4 +73,17 @@
 </form>
 {% endif %}
 {% endif %}
+
+<h2 id="access">Access tokens and keys</h2>
+{% if other.tokens + other.ssh_keys + other.gpg_keys == 0 %}
+<p class="muted">You have none.</p>
+{% else %}
+<p>You have <a href="/settings/tokens">{{ other.tokens }} access token{% if other.tokens != 1 %}s{% endif %}</a>, <a href="/settings/keys">{{ other.ssh_keys }} SSH key{% if other.ssh_keys != 1 %}s{% endif %}</a> and <a href="/settings/keys#gpg">{{ other.gpg_keys }} GPG key{% if other.gpg_keys != 1 %}s{% endif %}</a>. Changing your password doesn’t end their access.</p>
+<details class="remove-access">
+  <summary>Remove them all…</summary>
+  <p class="muted">Git over SSH, scripts and other programs that use them stop working until you add new ones.</p>
+  <form method="post" action="/settings/security/remove-access"><button class="btn btn-danger">Remove all tokens and keys</button></form>
+</details>
+{% endif %}
+<p class="muted small">Deploy keys, collaborators, webhooks and push mirrors are in the settings of each repository.</p>
 {% endblock %}

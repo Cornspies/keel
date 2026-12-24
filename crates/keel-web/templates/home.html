@@ -28,6 +28,7 @@
     <p class="empty">You don’t have any repositories yet. <a href="/new">Create one</a>.</p>
     {% else %}
     <ul class="plain repo-names">{% for r in mine %}<li><a href="/{{ r.owner }}/{{ r.name }}">{{ r.owner }}/<strong>{{ r.name }}</strong></a>{% if r.is_private %} <span class="badge">Private</span>{% endif %}</li>{% endfor %}</ul>
+    {% if more_mine %}{% if let Some(user) = page.viewer %}<p class="side-more small"><a href="/{{ user.username }}?tab=repositories">All of your own</a></p>{% endif %}{% endif %}
     {% endif %}
   </aside>
 </div>

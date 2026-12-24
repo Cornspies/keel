@@ -9,6 +9,7 @@ mod calendar;
 mod deploy_keys;
 mod blame;
 mod changes;
+mod confirm;
 mod edit;
 mod error;
 mod explore;
@@ -52,6 +53,7 @@ mod statuses;
 mod texts;
 mod theme;
 mod twofactor;
+mod unsaved;
 mod wiki;
 
 use std::collections::HashMap;
@@ -310,6 +312,7 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/security/enable", post(twofactor::enable))
         .route("/settings/security/disable", post(twofactor::disable))
         .route("/settings/security/recovery", post(twofactor::recovery))
+        .route("/settings/security/remove-access", post(twofactor::remove_access))
         .route("/register", get(pages::register_form).post(pages::register))
         .route("/logout", post(pages::logout))
         .route("/theme", post(theme::set))
@@ -513,6 +516,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/issues/{number}/comments/{id}/delete", post(issues::delete_comment))
         .route("/{owner}/{repo}/collaborators", post(repo::set_collaborator))
         .route("/{owner}/{repo}/collaborators/{user}/remove", post(repo::remove_collaborator))
+        .method_not_allowed_fallback(|| async { AppError::NotAPage })
         .fallback(|| async { AppError::NotFound })
         .layer(middleware::from_fn_with_state(state.clone(), web_guard))
         .layer(finish.clone())
@@ -731,7 +735,7 @@ async fn web_guard(State(state): State<AppState>, req: Request, next: Next) -> R
         (None, None, None)
     };
     let theme = theme::from_cookie(req.headers());
-    let mut res = theme::with_cookie(theme, next.run(req)).await;
+    let mut res = theme::with_cookie(theme, unsaved::run(&state, req, next)).await;
     // Pages of renamed or transferred repositories move along.
     if let Some(path) = path
         && res.status() == StatusCode::NOT_FOUND
@@ -897,6 +901,109 @@ pub(crate) mod tests {
         String::from_utf8(body.to_vec()).unwrap()
     }
 
+    /// The whole site, served from this machine.
+    pub(crate) struct Site {
+        pub state: AppState,
+        _dir: Scratch,
+    }
+
+    impl Site {
+        /// With accounts for ada, the administrator, and bob (`password1`).
+        /// `configure` changes what it's started with.
+        pub(crate) async fn start(name: &str, configure: impl FnOnce(&mut keel_core::Config)) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let dir = Scratch::new(name);
+            let mut config = keel_core::Config { data_dir: dir.0.clone(), base_url, ..Default::default() };
+            configure(&mut config);
+            let state = AppState::build(Core::open(config).await.unwrap());
+            for name in ["ada", "bob"] {
+                state.core.register(name, &format!("{name}@example.com"), "password1").await.unwrap();
+            }
+            let app = router(state.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { state, _dir: dir }
+        }
+
+        pub(crate) async fn user(&self, name: &str) -> User {
+            self.state.core.user_by_name(name).await.unwrap().unwrap()
+        }
+
+        /// Somebody's browser, signed in to nothing.
+        pub(crate) fn browser(&self) -> Browser {
+            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            Browser { base_url: self.state.core.config.base_url.clone(), client, cookies: Default::default(), on: "/".into() }
+        }
+
+        /// A browser signed in as `name`, who gave their password `ago`
+        /// seconds ago.
+        pub(crate) async fn signed_in(&self, name: &str, ago: i64) -> Browser {
+            let mut browser = self.browser();
+            let token = self.state.core.create_session(&self.user(name).await, Some(now() - ago)).await.unwrap();
+            browser.cookies.insert("keel_session".into(), token);
+            browser
+        }
+    }
+
+    /// Keeps cookies, and says which page its requests come from. It
+    /// doesn't follow redirects.
+    pub(crate) struct Browser {
+        base_url: String,
+        client: reqwest::Client,
+        pub cookies: std::collections::BTreeMap<String, String>,
+        /// The page it shows: its path, or a whole address elsewhere.
+        pub on: String,
+    }
+
+    pub(crate) struct Answer {
+        pub status: u16,
+        pub headers: axum::http::HeaderMap,
+        pub text: String,
+    }
+
+    impl Answer {
+        /// Where it redirects to.
+        pub(crate) fn to(&self) -> &str {
+            self.headers.get(header::LOCATION).map_or("", |to| to.to_str().unwrap())
+        }
+
+        /// Whether it has all these `parts`; fails naming the first that's
+        /// missing.
+        #[track_caller]
+        pub(crate) fn has(&self, parts: &[&str]) {
+            for part in parts {
+                assert!(self.text.contains(part), "no {part:?} in {} {}", self.status, self.text);
+            }
+        }
+    }
+
+    impl Browser {
+        pub(crate) async fn get(&mut self, path: &str) -> Answer {
+            let req = self.client.get(format!("{}{path}", self.base_url));
+            self.send(req).await
+        }
+
+        pub(crate) async fn post(&mut self, path: &str, form: &[(&str, &str)]) -> Answer {
+            let req = self.client.post(format!("{}{path}", self.base_url));
+            self.send(req.header(header::ORIGIN, &self.base_url).form(form)).await
+        }
+
+        async fn send(&mut self, req: reqwest::RequestBuilder) -> Answer {
+            let cookies: Vec<String> = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            let from = if self.on.starts_with('/') { format!("{}{}", self.base_url, self.on) } else { self.on.clone() };
+            let res = req.header(header::COOKIE, cookies.join("; ")).header(header::REFERER, from).send().await.unwrap();
+            let (status, headers) = (res.status().as_u16(), res.headers().clone());
+            for cookie in headers.get_all(header::SET_COOKIE) {
+                let (name, rest) = cookie.to_str().unwrap().split_once('=').unwrap();
+                match rest.contains("Max-Age=0") {
+                    true => self.cookies.remove(name),
+                    false => self.cookies.insert(name.to_owned(), rest.split(';').next().unwrap().to_owned()),
+                };
+            }
+            Answer { status, headers, text: res.text().await.unwrap() }
+        }
+    }
+
     #[test]
     fn only_text_is_compressed() {
         for text in ["text/html; charset=utf-8", "application/json", "text/plain; charset=utf-8", "image/svg+xml", "application/atom+xml", "Text/CSS"] {
@@ -940,6 +1047,22 @@ pub(crate) mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(400), ends.recv()).await.is_err(), "only one");
             assert_eq!(abandoned.available_permits(), 1);
         }
+    }
+
+    /// Addresses that only take forms say so, instead of an empty page.
+    #[tokio::test]
+    async fn not_pages() {
+        let site = Site::start("not-pages", |_| ()).await;
+        site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let mut browser = site.browser();
+        for path in ["/logout", "/ada/x/delete", "/ada/x/collaborators"] {
+            let page = browser.get(path).await;
+            assert_eq!(page.status, 405, "{path}");
+            assert_eq!(page.headers[header::ALLOW], "POST");
+            page.has(&["Not a page"]);
+        }
+        assert_eq!(browser.get("/ada/x/nothing/here").await.status, 404);
+        assert_eq!(browser.post("/explore", &[]).await.status, 405);
     }
 
     #[test]

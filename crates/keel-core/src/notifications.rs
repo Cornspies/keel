@@ -235,8 +235,8 @@ impl Core {
         }
 
         let now = now();
-        let actor_name = match actor {
-            Some(id) => self.user_by_id(id).await?.map(|u| u.username),
+        let by = match actor {
+            Some(id) => self.user_by_id(id).await?,
             None => None,
         };
         let mut deliveries = Vec::new();
@@ -273,7 +273,7 @@ impl Core {
         tx.commit().await?;
         for (user, reason) in &deliveries {
             self.unread_cache.invalidate(&user.id);
-            self.email_notification(user, &repo, issue, reason, actor_name.as_deref(), activity, text)
+            self.email_notification(user, &repo, issue, reason, by.as_ref(), activity, text)
                 .await?;
         }
         Ok(())

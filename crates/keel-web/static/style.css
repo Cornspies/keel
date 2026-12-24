@@ -1049,6 +1049,7 @@ button.reaction:hover, .reaction-add:hover { background: var(--bg-hover); }
 .side-release-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .side-release .badge-latest { margin-left: 4px; }
 .side-more { margin: 10px 0 0; }
+.repo-side .leave { margin-top: 10px; }
 .side-people li { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .side-people li > a:nth-child(2), .side-people li > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-people a { color: var(--text); }

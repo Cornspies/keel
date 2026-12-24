@@ -13,6 +13,7 @@
 //! with an error if it made the updates and the client was gone before it
 //! could be told.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -488,7 +489,7 @@ impl Push {
             return Ok(Err("this repository was deleted".into()));
         };
         let access = match &self.pusher {
-            Pusher::DeployKey(id) => match core.deploy_key(repo.id, *id).await? {
+            Pusher::DeployKey(id) => match core.working_deploy_key(repo.id, *id).await? {
                 Some(key) if key.can_write && !self.wiki => Access::Write,
                 _ => Access::None,
             },
@@ -557,7 +558,12 @@ async fn verify(
     let mut all: Vec<Oid> = lists.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     all.sort();
     all.dedup();
-    let found = core.verify_signed(repo.signed_commits(&all)?).await?;
+    let (mut found, mut left) = (HashMap::new(), &all[..]);
+    while !left.is_empty() {
+        let (signed, read) = repo.signed_commits(left)?;
+        left = &left[read..];
+        found.extend(core.verify_signed(signed).await?);
+    }
     Ok(lists.into_iter().filter_map(|(names, ids)| unverified_message(&names, &ids, &found)).collect())
 }
 

@@ -109,12 +109,12 @@ pub use repos::{
 };
 pub use reviews::{InlineAnchor, ReviewState, Verdict, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};
-pub use signatures::{GpgKey, Verification, parse_gpg_key};
-pub use ssh_keys::{SshKey, parse_public_key};
+pub use signatures::{Committer, GpgKey, Verification, parse_gpg_key};
+pub use ssh_keys::{MAX_KEYS, SshKey, parse_public_key};
 pub use statuses::{CommitStatus, STATUS_STATES, combined_state};
 pub use tokens::{AccessToken, TokenRights, looks_like_token};
-pub use totp::{RECOVERY_CODES, SecondStep, totp_uri};
-pub use users::{THEMES, User};
+pub use totp::{RECOVERY_CODES, SecondStep, UsedCode, totp_uri};
+pub use users::{OtherAccess, THEMES, User};
 pub use avatars::{MAX_AVATAR, identicon, image_type};
 pub use file_edits::{FileEdit, FileWrite, clean_path};
 pub use imports::{
@@ -236,6 +236,8 @@ pub struct Core {
     lfs_gc: Arc<tokio::sync::RwLock<()>>,
     /// Short-lived cooldowns for manual webhook ping and redeliver actions.
     webhook_throttle: moka::sync::Cache<(u8, i64), ()>,
+    /// How much mail of some kinds there was for an account in this hour.
+    mail_counts: moka::sync::Cache<(mail::Counted, i64), Arc<std::sync::atomic::AtomicU32>>,
     /// Held while a repository is repacked: one at a time, as each uses
     /// every core and plenty of disk.
     repack_lock: Arc<tokio::sync::Mutex<()>>,
@@ -428,6 +430,10 @@ impl Core {
             setup_code: Arc::default(),
             secrets: Arc::new(secret_box),
             lfs_gc: Arc::default(),
+            mail_counts: moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(Duration::from_secs(3600))
+                .build(),
             webhook_throttle: moka::sync::Cache::builder()
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(5))
