@@ -572,7 +572,8 @@ impl Core {
 
     /// Records a sync's outcome: an error, and unless that kept it from
     /// getting the commits, the LFS files still missing, in the order in
-    /// which the next one should try to get them.
+    /// which the next one should try to get them. If another one was asked
+    /// for meanwhile, it's still due: what it's for may have come too late.
     pub async fn finish_mirror_sync(&self, repo_id: i64, lfs_missing: Option<&[(String, u64)]>, error: Option<String>) -> Result<()> {
         let (interval,): (i64,) = match sqlx::query_as("SELECT interval_secs FROM mirrors WHERE repo_id = ?1")
             .bind(repo_id)
@@ -591,7 +592,7 @@ impl Core {
         let now = now();
         let next = if error.is_some() { now + interval.min(RETRY_SECS) } else { now + interval };
         sqlx::query(
-            "UPDATE mirrors SET next_sync_at = ?2, last_error = ?3,
+            "UPDATE mirrors SET next_sync_at = IIF(next_sync_at <= ?4, next_sync_at, ?2), last_error = ?3,
                 synced_at = CASE WHEN ?5 THEN ?4 ELSE synced_at END
              WHERE repo_id = ?1",
         )
@@ -974,6 +975,36 @@ mod tests {
         assert_eq!(due(&[ada.id]).await, (Some(5), Some(5)));
         assert_eq!(claim(&[ada.id]).await, (Some((from.id, bob.id)), Some((to.id, bob.id))));
         assert_eq!(claim(&[]).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn synced_again_if_asked_meanwhile() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "mirror", "", false).await.unwrap().id;
+        sqlx::query("INSERT INTO mirrors (repo_id, url, interval_secs, next_sync_at, created_at) VALUES (?1, 'https://x/y', 3600, 5, 5)")
+            .bind(repo)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        let claimed = async || core.claim_mirror(&[]).await.unwrap().is_some();
+        for (missing, error) in [(Some([].as_slice()), None), (None, Some("It can't be reached.".to_owned()))] {
+            // What's asked for before a sync is done by it.
+            core.request_mirror_sync(repo).await.unwrap();
+            assert!(claimed().await && !claimed().await);
+            core.finish_mirror_sync(repo, missing, error.clone()).await.unwrap();
+            assert!(!claimed().await);
+            // What's asked for while it runs may be about commits that came
+            // too late for it.
+            core.request_mirror_sync(repo).await.unwrap();
+            assert!(claimed().await);
+            core.request_mirror_sync(repo).await.unwrap();
+            core.finish_mirror_sync(repo, missing, error.clone()).await.unwrap();
+            assert_eq!(core.mirror(repo).await.unwrap().unwrap().last_error, error);
+            assert!(claimed().await && !claimed().await);
+            core.finish_mirror_sync(repo, missing, error).await.unwrap();
+            assert!(!claimed().await);
+        }
     }
 
     /// So do those of organizations whose owners all are.
