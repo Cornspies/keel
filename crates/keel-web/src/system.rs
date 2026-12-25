@@ -240,7 +240,7 @@ pub async fn system(State(state): State<AppState>, SignedIn(user): SignedIn) -> 
                 None => n.to_string(),
             }),
         ),
-        row("Database connections", format!("{} of 8 ({} idle)", pool.size(), pool.num_idle())),
+        row("Database connections", format!("{} of {} ({} idle)", pool.size(), pool.options().get_max_connections(), pool.num_idle())),
         row("CPU time", p.cpu.map_or_else(dash, duration)),
         row("Load average", p.load.clone().unwrap_or_else(dash)),
         row("Process ID", std::process::id().to_string()),
@@ -273,13 +273,14 @@ pub async fn system(State(state): State<AppState>, SignedIn(user): SignedIn) -> 
         entries,
         size: used.map_or_else(String::new, |(used, max)| format!("{} of {}", size(used), size(max))),
     };
+    let limit = |policy: &moka::Policy, used: u64| policy.max_capacity().map(|max| (used, max));
     let caches = vec![
-        cache("Highlighted files", state.highlighted.entry_count(), Some((state.highlighted.weighted_size(), 128 << 20))),
+        cache("Highlighted files", state.highlighted.entry_count(), limit(&state.highlighted.policy(), state.highlighted.weighted_size())),
         cache("Rendered Markdown", state.texts.count(), Some(state.texts.size())),
         cache("Diffs", state.comparisons.diffs.count(), Some(state.comparisons.diffs.size())),
         cache("Merge checks", state.comparisons.merges.count(), Some(state.comparisons.merges.size())),
         cache("Blame", state.blames.count(), Some(state.blames.size())),
-        cache("Last commits", state.last_commits.entry_count(), Some((state.last_commits.weighted_size(), crate::lastcommit::MAX_KEPT))),
+        cache("Last commits", state.last_commits.entry_count(), limit(&state.last_commits.policy(), state.last_commits.weighted_size())),
         cache("Languages", state.languages.entry_count(), None),
     ];
 

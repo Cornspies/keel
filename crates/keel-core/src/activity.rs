@@ -665,6 +665,20 @@ mod tests {
         out
     }
 
+    /// What belongs to a push is done before keel stops.
+    #[tokio::test]
+    async fn finishing() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        work.git(&["push", "-q", core.repo_path(&repo).to_str().unwrap(), "main"]);
+        core.after_push(repo.id, Some(ada.id), vec![RefChange::branch("main", None, Some(work.tip()))]).await.unwrap();
+        core.finish().await;
+        let kinds: Vec<_> = core.feed(&ada, None, 10).await.unwrap().into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["create_ref"]);
+    }
+
     #[tokio::test]
     async fn webhook_payloads() {
         let (core, _dir) = Core::for_tests().await;

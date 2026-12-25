@@ -311,12 +311,13 @@ impl Core {
         let path = self.config.repo_path(id);
         // No repository has the id, but something can be at its paths: a
         // crash after the rename below, before the commit, leaves the files
-        // and gives the id out again, and so did deleting a repository before
-        // migration 0031. It's moved out of the way, not left to stop every
-        // repository after this one.
-        if let Some(leftovers) = self.move_away(id).map_err(anyhow::Error::from)? {
-            tracing::warn!(repo = id, "moved what was left at {} out of the way, to be removed", path.display());
-            leftovers.remove_later(id);
+        // and gives the id out again, and an older database gives out those
+        // of newer repositories. It mustn't stop every repository after this
+        // one.
+        for path in [&path, &self.wiki_path(id)] {
+            if std::fs::symlink_metadata(path).is_ok() {
+                crate::keep_unknown(path)?;
+            }
         }
         std::fs::rename(&staged, &path).map_err(anyhow::Error::from)?;
         if let Err(e) = tx.commit().await {
@@ -461,7 +462,7 @@ impl Core {
 
     /// Handles that a push by `pusher`, or keel itself (a merge, say, or a
     /// mirror's sync), made `changes`: records it, then in the background
-    /// runs repository maintenance, updates pull requests, sends `push`
+    /// (see [`follow_up`](Self::follow_up)) runs repository maintenance, updates pull requests, sends `push`
     /// webhooks and notifies subscribers. Without `changes` (branches and
     /// tags), all but the webhooks and the activity feed.
     pub async fn after_push(&self, repo_id: i64, pusher: Option<i64>, changes: Vec<keel_git::RefChange>) -> Result<()> {
@@ -490,7 +491,7 @@ impl Core {
         self.push_mirrors_pending(repo_id).await?;
         let path = self.config.repo_path(repo_id);
         let core = self.clone();
-        tokio::spawn(async move {
+        self.follow_up(async move {
             core.maintain(repo_id, path.clone()).await;
             core.count_arrived(repo_id, room.as_deref()).await;
             let branches: Vec<String> =
@@ -507,9 +508,12 @@ impl Core {
                 tracing::warn!(repo = repo_id, "updating pull requests failed: {e}");
             }
             core.emit(crate::RepoEvent::Pushed { repo_id });
-            // Last: it can take a while, and nothing above needs it.
-            core.repack(repo_id, path).await;
-            core.remove_files_if_gone(repo_id).await;
+            // It can take a while, and nothing above needs it. If keel stops
+            // before, it's done after the next start.
+            tokio::spawn(async move {
+                core.repack(repo_id, path).await;
+                core.remove_files_if_gone(repo_id).await;
+            });
         });
         Ok(())
     }
@@ -518,9 +522,13 @@ impl Core {
     /// [`keel_git::clean_up`]), and the files of deleted repositories that
     /// weren't removed (keel stopped at that moment, say).
     pub async fn clean_repos(&self) -> Result<()> {
-        for id in self.deleted_repos_with_files().await? {
+        let found = self.files_without_repos().await?;
+        for id in found.deleted {
             tracing::info!(repo = id, "removing the files of a deleted repository");
             self.remove_files(id).await?;
+        }
+        if !found.unknown.is_empty() {
+            tracing::warn!("{}", crate::newer_than_database("repositories", &found.unknown, &self.config.repos_dir()));
         }
         for id in self.all_repo_ids().await? {
             let paths = [self.config.repo_path(id), self.wiki_path(id)];
@@ -737,8 +745,8 @@ impl Core {
         }
     }
 
-    /// Ids of deleted repositories that still have files.
-    async fn deleted_repos_with_files(&self) -> Result<Vec<i64>> {
+    /// The ids of those that have files, but no row.
+    async fn files_without_repos(&self) -> Result<crate::WithoutRows> {
         let mut found: Vec<i64> = std::fs::read_dir(self.config.repos_dir())
             .map_err(anyhow::Error::from)?
             .flatten()
@@ -751,7 +759,7 @@ impl Core {
             .collect();
         found.sort_unstable();
         found.dedup();
-        self.deleted_ids(crate::deleted_ids_sql!("repositories"), &found).await
+        self.ids_without_rows(crate::ids_without_rows_sql!("repositories"), &found).await
     }
 
     /// Moves the directories of repository `id` and of its wiki, those that
@@ -800,11 +808,6 @@ impl Moved {
                 tracing::warn!(repo = repo_id, "removing {}: {e}; keel removes it when it next starts", self.0.display());
             }
         });
-    }
-
-    /// [`remove`](Self::remove) in a task of its own.
-    fn remove_later(self, repo_id: i64) {
-        tokio::spawn(self.remove(repo_id));
     }
 }
 
@@ -1310,7 +1313,14 @@ mod tests {
         assert!(!core.repo_path(&next).join("objects/pack/tmp_pack_left").exists());
         assert!(core.git(next.id, |g| Ok(g.branch_tip("main"))).await.unwrap().is_none());
         assert!(!core.has_wiki(next.id), "the new repository has the old one's wiki");
-        assert!(eventually(async || nothing_staged(&core)).await, "the leftovers weren't removed");
+        // It may be needed: the database could be an older one than the files
+        // are from.
+        let mut kept: Vec<PathBuf> =
+            std::fs::read_dir(core.config.repos_dir().join("unknown")).unwrap().map(|e| e.unwrap().path()).collect();
+        kept.sort();
+        let [repo, its_wiki] = &kept[..] else { panic!("{kept:?}") };
+        assert!(repo.to_str().unwrap().contains(&format!("/{}.git-", next.id)) && repo.join("objects/pack/tmp_pack_left").exists());
+        assert!(its_wiki.to_str().unwrap().contains(&format!("/{}.wiki.git-", next.id)) && its_wiki.join("HEAD").exists());
         let fork = core.fork_repo(&next, &ada, "next").await.unwrap();
         assert!(core.repo_path(&fork).join("HEAD").is_file());
     }

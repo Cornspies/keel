@@ -67,41 +67,56 @@ const FORK_TIME: Duration = Duration::from_secs(600);
 /// tags and HEAD, with what they reach. keel's refs of pull requests, and
 /// what only those reach, stay behind.
 ///
-/// git packs the objects as they are stored in `src`, where they were
-/// checked when they arrived. A clone would unpack and check all of them
-/// again, which takes about twenty times as long, and any amount of memory
-/// for files that compress well. The copy has no bitmap index, which would
-/// take longer than the rest: it gets one from [`repack_if_due`].
+/// The copy has no bitmap index, which would take longer than the rest: it
+/// gets one from [`repack_if_due`].
 pub fn fork(src: &Path, dst: &Path) -> Result<()> {
-    let from = crate::read::open_bare(src)?;
-    let head = from.find_reference("HEAD")?.symbolic_target()?.map(str::to_owned);
     // The refs first, then what they reach: that stays, whatever is pushed
     // meanwhile.
     let refs = matching_refs(src, &["refs/heads/*", "refs/tags/*"])?;
-    create_bare(dst, "main")?;
+    copy(src, dst, &refs, FORK_TIME)
+}
+
+/// Copies `refs`, HEAD, and the objects that they reach from the repository
+/// at `from` to a new one at `to`. Nothing is written into `from`.
+///
+/// git packs the objects as they are stored in `from`, where they were
+/// checked when they arrived. A clone would unpack and check all of them
+/// again, which takes about twenty times as long, and any amount of memory
+/// for files that compress well.
+fn copy(from: &Path, to: &Path, refs: &RawRefs, limit: Duration) -> Result<()> {
+    let head = crate::read::open_bare(from)?.find_reference("HEAD")?.symbolic_target()?.map(str::to_owned);
+    create_bare(to, "main")?;
     let copy = || -> Result<()> {
         if !refs.is_empty() {
+            // It borrows the objects meanwhile: git makes its files where it
+            // finds its own, and `to` can be on another file system.
+            let borrowing = to.join("objects/info/alternates");
+            let mut objects = std::path::absolute(from.join("objects"))?.into_os_string().into_encoded_bytes();
+            objects.push(b'\n');
+            std::fs::create_dir_all(to.join("objects/info"))?;
+            std::fs::write(&borrowing, objects)?;
             let mut cmd = crate::command();
-            cmd.arg("--git-dir").arg(src);
+            cmd.arg("--git-dir").arg(to);
             for setting in sparing(PACKING_THREADS) {
                 cmd.args(["-c", &setting]);
             }
             cmd.args(["pack-objects", "--revs", "--quiet", "--delta-base-offset", "--use-bitmap-index"])
-                .arg(dst.join("objects/pack/pack"));
+                .arg(to.join("objects/pack/pack"));
             let tips: String = refs.values().map(|id| format!("{id}\n")).collect();
-            let out = crate::run_watched(&mut cmd, tips.into_bytes(), FORK_TIME, 64 << 10, 64 << 10, || Ok(()))?;
+            let out = crate::run_watched(&mut cmd, tips.into_bytes(), limit, 64 << 10, 64 << 10, || Ok(()))?;
             if !out.status.success() {
                 return Err(Error::Other(format!("git pack-objects: {}", String::from_utf8_lossy(&out.stderr).trim())));
             }
-            pack_new_refs(dst, &refs)?;
+            std::fs::remove_file(borrowing)?;
+            pack_new_refs(to, refs)?;
         }
         if let Some(head) = head {
-            crate::read::open_bare(dst)?.set_head(&head)?;
+            crate::read::open_bare(to)?.set_head(&head)?;
         }
         Ok(())
     };
     copy().inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(dst);
+        let _ = std::fs::remove_dir_all(to);
     })
 }
 
@@ -128,42 +143,29 @@ fn pack_new_refs(path: &Path, refs: &RawRefs) -> Result<()> {
 }
 
 /// Copies the bare repository `src` to `dst` for a backup: every ref
-/// (including pull request refs) and the objects they need, as real copies
-/// rather than hardlinks. Safe while `src` is in use: git reads the refs
-/// first and then copies what they reach, so pushes or repacks meanwhile
-/// can't leave the copy inconsistent.
+/// (including those of pull requests), HEAD, and the objects they reach.
+/// Safe while `src` is in use: the refs are read first, and what they reach
+/// stays, whatever is pushed or repacked meanwhile. Fails if something is
+/// damaged: git compares the checksums of what it copies.
+///
+/// `src` can belong to another account (if root makes the backup, say).
 pub fn backup(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        return Err(Error::Other(format!("{} already exists", dst.display())));
+    let mut list = crate::command();
+    list.arg("--git-dir").arg(src).args(["for-each-ref", "--format=%(objectname) %(refname)"]);
+    let out = crate::run_bounded(&mut list, STEP_TIME, usize::MAX, 64 << 10)?;
+    // It goes on after refs that can't be read or whose commits are missing,
+    // and only says so.
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Err(Error::Other(format!("git for-each-ref: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
-    let out = crate::command()
-        .args(["clone", "--mirror", "--no-hardlinks", "--quiet", "--"])
-        .arg(src)
-        .arg(dst)
-        .output()?;
-    if !out.status.success() {
-        let _ = std::fs::remove_dir_all(dst);
-        return Err(Error::Other(format!("git clone: {}", String::from_utf8_lossy(&out.stderr).trim())));
-    }
-    let finish = || -> Result<()> {
-        // Only the remote's configuration: deleting the remote (libgit2's
-        // `remote_delete`) would delete every ref its `refs/*` refspec
-        // covers, which for a mirror is all of them.
-        let out = crate::command()
-            .arg("--git-dir")
-            .arg(dst)
-            .args(["config", "--remove-section", "remote.origin"])
-            .output()?;
-        if !out.status.success() {
-            return Err(Error::Other(format!("git config: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    let mut refs = RawRefs::new();
+    for line in out.stdout.split(|&b| b == b'\n') {
+        if let Some(space) = line.iter().position(|&b| b == b' ') {
+            let id = git2::Oid::from_str(&String::from_utf8_lossy(&line[..space]))?;
+            refs.insert(line[space + 1..].to_owned(), id);
         }
-        apply_config(dst)?;
-        let _ = std::fs::remove_dir_all(dst.join("hooks"));
-        Ok(())
-    };
-    finish().inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(dst);
-    })
+    }
+    copy(src, dst, &refs, REPACK_TIME)
 }
 
 /// More loose refs than this are packed into `packed-refs`. Each loose ref

@@ -38,6 +38,10 @@ macro_rules! lock_select {
 /// Most files that can be locked in a repository.
 const MAX_LOCKS: i64 = 10_000;
 
+/// How long, in seconds, stored files are kept that no repository has (see
+/// [`Core::prune_lfs`]).
+const UNKNOWN_KEPT: i64 = 14 * 86_400;
+
 /// How long looking for the files that some commits point to may take.
 pub(crate) const LFS_SEARCH: Duration = Duration::from_secs(600);
 /// And while somebody waits for their pull request to be merged.
@@ -308,8 +312,14 @@ impl Core {
         Ok(unused.into_iter().map(|(oid,)| oid).collect())
     }
 
-    /// Deletes stored objects no repository uses any more, and uploads that
-    /// were abandoned. Returns how many files were removed.
+    /// Deletes stored objects that no repository has used for
+    /// [`UNKNOWN_KEPT`], and uploads that were abandoned. Returns how many
+    /// files were removed.
+    ///
+    /// Deleting a repository removes what only it used, so these are few:
+    /// keel stopped at a bad moment. Unless it was started with another
+    /// database, such as an older one or a new one. Then they're needed as
+    /// soon as the right one is back.
     pub async fn prune_lfs(&self) -> Result<usize> {
         let tmp = self.lfs_tmp_dir();
         let abandoned = tokio::task::spawn_blocking(move || {
@@ -324,18 +334,81 @@ impl Core {
         let mut removed = abandoned.await.map_err(anyhow::Error::from)?;
         // One of the 256 folders after the other, without keeping anybody
         // from storing files until some have to go.
+        let (files, mut unknown) = (self.config.data_dir.join("lfs"), 0);
         for first in 0..=u8::MAX {
-            let folder = self.config.data_dir.join("lfs").join(format!("{first:02x}"));
-            let found = tokio::task::spawn_blocking(move || objects_in(&folder)).await.map_err(anyhow::Error::from)?;
-            let (oids, empty) = found.map_err(anyhow::Error::from)?;
-            removed += self.remove_unused_lfs(oids).await?;
+            let first = format!("{first:02x}");
+            let folder = files.join(&first);
+            let found = {
+                let folder = folder.clone();
+                tokio::task::spawn_blocking(move || objects_in(&folder)).await.map_err(anyhow::Error::from)?
+            };
+            let (oids, empty) = match found {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!("looking for unused large files in {}: {e}", folder.display());
+                    continue;
+                }
+            };
+            let (long, others) = self.unknown_lfs(&first, &oids).await?;
+            removed += self.remove_unused_lfs(long).await?;
+            unknown += others;
             if !empty.is_empty() {
                 let _pruning = self.lfs_gc.write().await;
                 let remove = move || empty.iter().for_each(|dir| remove_empty_folders(&dir.join("object")));
                 tokio::task::spawn_blocking(remove).await.map_err(anyhow::Error::from)?;
             }
         }
+        if unknown > 0 {
+            tracing::warn!(
+                "the database doesn't know {unknown} of the large files in {}: they're deleted two weeks after keel \
+                 found that. If keel.db was replaced, put the right one back before that",
+                files.display()
+            );
+        }
         Ok(removed)
+    }
+
+    /// Of `oids`, all that's stored in the folder `first`: what no
+    /// repository has used for [`UNKNOWN_KEPT`], and how many others that
+    /// none uses.
+    async fn unknown_lfs(&self, first: &str, oids: &[String]) -> Result<(Vec<String>, usize)> {
+        let mut unused = Vec::new();
+        for some in oids.chunks(10_000) {
+            unused.extend(self.unused_lfs(some).await?);
+        }
+        // Ids that begin with it: `g` comes after all digits.
+        let end = format!("{first}g");
+        let (known,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM lfs_unknown WHERE oid >= ?1 AND oid < ?2)")
+            .bind(first)
+            .bind(&end)
+            .fetch_one(&self.db)
+            .await?;
+        if unused.is_empty() && !known {
+            return Ok((unused, 0));
+        }
+        let list = serde_json::to_string(&unused).map_err(anyhow::Error::from)?;
+        let mut tx = self.write_tx().await?;
+        // Those that are gone or used again.
+        sqlx::query("DELETE FROM lfs_unknown WHERE oid >= ?1 AND oid < ?2 AND oid NOT IN (SELECT value FROM json_each(?3))")
+            .bind(first)
+            .bind(&end)
+            .bind(&list)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO lfs_unknown (oid, since) SELECT value, ?2 FROM json_each(?1)")
+            .bind(&list)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        let long: Vec<(String,)> = sqlx::query_as("SELECT oid FROM lfs_unknown WHERE oid >= ?1 AND oid < ?2 AND since < ?3")
+            .bind(first)
+            .bind(&end)
+            .bind(now() - UNKNOWN_KEPT)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let others = unused.len() - long.len();
+        Ok((long.into_iter().map(|(oid,)| oid).collect(), others))
     }
 
     /// A token allowing whoever signed in as `with` to download (or, with
@@ -569,17 +642,73 @@ mod tests {
         assert!(refused.to_string().contains("10000 locks"), "{refused}");
         assert!(core.create_lfs_lock(repo.id, &ada, "b.bin", "").await.unwrap().is_err(), "still says who has it");
 
-        // Unused objects are pruned.
+        // Objects that nobody uses are pruned, after a while.
         let orphan = "c".repeat(64);
         std::fs::create_dir_all(core.lfs_path(&orphan).parent().unwrap()).unwrap();
         std::fs::write(core.lfs_path(&orphan), "x").unwrap();
-        assert_eq!(core.prune_lfs().await.unwrap(), 1);
+        assert_eq!(prune_later(&core).await, 1);
         assert!(core.lfs_path(&oid).is_file());
         core.delete_repo(&fork).await.unwrap();
         core.delete_repo(&repo).await.unwrap();
         // They're removed in the background; pruning finds what wasn't.
-        core.prune_lfs().await.unwrap();
+        prune_later(&core).await;
         assert!(!core.lfs_path(&oid).exists());
+    }
+
+    /// Prunes, and again two weeks later.
+    async fn prune_later(core: &Core) -> usize {
+        assert_eq!(core.prune_lfs().await.unwrap(), 0, "not at once");
+        sqlx::query("UPDATE lfs_unknown SET since = since - ?1").bind(UNKNOWN_KEPT + 1).execute(&core.db).await.unwrap();
+        core.prune_lfs().await.unwrap()
+    }
+
+    /// What no repository has is kept for two weeks, from when that was
+    /// first so.
+    #[tokio::test]
+    async fn unknown_objects() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let [one, two, used] = ["ab1", "ab2", "ac"].map(|start| format!("{start:0<64}"));
+        for oid in [&one, &two, &used] {
+            store(&core, &repo, oid).await;
+        }
+        let known = async |oid: &str, known| {
+            let sql = match known {
+                true => "INSERT INTO lfs_objects (repo_id, oid, size, created_at) VALUES (1, ?1, 1, 0)",
+                false => "DELETE FROM lfs_objects WHERE oid = ?1",
+            };
+            sqlx::query(sql).bind(oid).execute(&core.db).await.unwrap();
+        };
+        let later = async |days: i64| {
+            sqlx::query("UPDATE lfs_unknown SET since = since - ?1").bind(days * 86_400).execute(&core.db).await.unwrap();
+            core.prune_lfs().await.unwrap()
+        };
+        let unknown = async || {
+            let found: Vec<(String,)> = sqlx::query_as("SELECT oid FROM lfs_unknown ORDER BY oid").fetch_all(&core.db).await.unwrap();
+            found.into_iter().map(|(oid,)| oid).collect::<Vec<_>>()
+        };
+        assert_eq!((later(0).await, unknown().await), (0, vec![]));
+        known(&one, false).await;
+        known(&two, false).await;
+        assert_eq!((later(0).await, unknown().await), (0, vec![one.clone(), two.clone()]));
+        // One is needed again for a while.
+        known(&one, true).await;
+        assert_eq!((later(10).await, unknown().await), (0, vec![two.clone()]));
+        known(&one, false).await;
+        assert_eq!(later(0).await, 0);
+        assert_eq!(later(5).await, 1);
+        assert!(core.lfs_path(&one).exists() && !core.lfs_path(&two).exists() && core.lfs_path(&used).exists());
+        assert_eq!((later(8).await, unknown().await), (0, vec![one.clone()]));
+        assert_eq!(later(2).await, 1);
+        assert_eq!((later(0).await, unknown().await), (0, vec![]));
+        assert!(!core.lfs_path(&one).exists() && core.lfs_path(&used).exists());
+        // A folder that can't be read (`lost+found`, or a file instead of
+        // it) doesn't keep the others from being looked at.
+        std::fs::create_dir(core.config.data_dir.join("lfs/lost+found")).unwrap();
+        std::fs::write(core.config.data_dir.join("lfs/00"), "").unwrap();
+        known(&used, false).await;
+        assert_eq!((later(0).await, later(15).await), (0, 1));
     }
 
     /// Stores an object named `oid` (its content doesn't matter here).
@@ -619,7 +748,7 @@ mod tests {
         assert!(!core.config.data_dir.join("lfs/aa").exists(), "with its folders");
         assert!(core.lfs_path(&shared).is_file() && core.lfs_path(&other).is_file() && core.lfs_path(&left).is_file());
 
-        assert_eq!(core.prune_lfs().await.unwrap(), 1);
+        assert_eq!(prune_later(&core).await, 1);
         assert!(!core.config.data_dir.join("lfs/dd").exists() && !core.config.data_dir.join("lfs/ee").exists());
         assert!(core.lfs_path(&shared).is_file() && core.lfs_path(&other).is_file());
         assert!(core.lfs_tmp_dir().is_dir());

@@ -41,7 +41,10 @@ pub async fn avatar(State(state): State<AppState>, Path(name): Path<String>, hea
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&content_type).map_err(|e| AppError::Internal(e.into()))?);
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(AVATAR_MAX_AGE));
-    h.insert(header::ETAG, HeaderValue::from_str(&etag).map_err(|e| AppError::Internal(e.into()))?);
+    // A name with a control character in it, which nobody has, can't be sent.
+    if let Ok(etag) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, etag);
+    }
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::repo::RAW_CSP));
     Ok(res)
 }

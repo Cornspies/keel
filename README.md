@@ -38,19 +38,19 @@ git push http://localhost:3000/<you>/<repo>.git main     # HTTP: password or acc
 git push ssh://git@localhost:2222/<you>/<repo>.git main  # SSH: add public key in Settings
 ```
 
-State lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (plus `repos/tmp` cleaned on start), `lfs/`, SSH host key, server commit-signing key, `secret.key`, `search/` (Tantivy index, rebuilt if deleted), and `hooks/` (written on start). git runs the hooks to check pushes, so the file system must not be mounted `noexec`; if git can't run them, keel logs an error, says so in `/admin`, and refuses pushes to repositories with branch rules.
+State lives in `./data`: `keel.db` (SQLite), `repos/<id>.git` (plus `repos/tmp` cleaned on start), `lfs/`, `releases/`, `avatars/`, SSH host key, server commit-signing key, `secret.key`, `search/` (Tantivy index, rebuilt if deleted), and `hooks/` (written on start). Only one keel at a time can use it (`keel.lock`): another one waits up to 30 s for the first to stop, then gives up. Files that the database doesn't know aren't deleted at once, as somebody may have put back an older database: large files stay for two weeks, and what's in the place of a new repository or release file is moved to `unknown/` beside it. The log says so in both cases. git runs the hooks to check pushes, so the file system must not be mounted `noexec`; if git can't run them, keel logs an error, says so in `/admin`, and refuses pushes to repositories with branch rules.
 
 Database secrets (TOTP, webhooks, mirrors, imports) are encrypted with AES-256-GCM using `secret.key`, which also derives signing keys for LFS/OIDC/image-proxy tokens. Keep a backup of `secret.key` (move it outside `data/` via `--secret-key-file` to separate it from DB backups); without it, keel refuses to start on encrypted databases.
 
 ## Configuration
 
-Every CLI flag has an environment variable equivalent:
+Every CLI flag has an environment variable equivalent (empty ones count as not set):
 
 | Flag | Env | Default / Notes |
 | --- | --- | --- |
 | `--data-dir` | `KEEL_DATA_DIR` | `data` |
 | `--http-addr` | `KEEL_HTTP_ADDR` | `0.0.0.0:3000` |
-| `--base-url` | `KEEL_BASE_URL` | `http://localhost:<http port>` |
+| `--base-url` | `KEEL_BASE_URL` | `http://localhost:<http port>`; only scheme, host, and port, as keel can't run below a path |
 | `--ssh-addr` | `KEEL_SSH_ADDR` | `0.0.0.0:2222` |
 | `--no-ssh` | `KEEL_NO_SSH` | SSH enabled |
 | `--ssh-host` / `--ssh-port` | `KEEL_SSH_HOST` / `KEEL_SSH_PORT` | `--base-url` host / `--ssh-addr` port |
@@ -94,7 +94,11 @@ Sign-in order: (1) linked account, (2) matching email verified on both sides if 
 ./keel backup --data-dir data /backups/keel-2026-10-24
 ```
 
-Takes a hot consistent copy of `keel.db`, repos, wikis, LFS, release assets, keys, and `secret.key` (if inside `data/`), with `0700`/`0600` permissions and without following symlinks. Restore by passing `--data-dir <backup>`.
+Takes a hot consistent copy of `keel.db`, keys, and `secret.key` (if inside `data/`), then of repos, wikis, LFS, release assets, and avatars, with `0700`/`0600` permissions and without following symlinks. Whatever is damaged or can't be read doesn't keep the rest from being copied: it's listed at the end, and the exit code is `1`. Restore by passing `--data-dir <backup>`.
+
+To upgrade, make a backup, replace the program, and restart it: it brings the database up to date when it starts. An older keel can't use that database any more, so going back means restoring the backup.
+
+When keel is told to stop (`SIGTERM`, or Ctrl+C), it takes no more connections. Requests, clones, and pushes that are under way get 8 s to finish, and what follows pushes (activity, webhooks, pull requests) 5 s more; then it ends, or at once if it's told again. Under systemd, set `KillMode=mixed`, or git is stopped together with keel and nothing can finish. Docker needs a stop timeout above 10 s for all of it (`--stop-timeout 20`, or `stop_grace_period: 20s` in a compose file).
 
 - `GET /healthz`: `200 {"status":"ok"}` when DB is reachable (`503` otherwise); adds version/uptime only with the metrics bearer token.
 - `GET /metrics`: Prometheus metrics when `--metrics-token` is set:

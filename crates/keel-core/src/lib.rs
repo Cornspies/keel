@@ -25,6 +25,7 @@ mod backup;
 mod cache;
 mod config;
 mod conversation;
+mod data_dir;
 mod deploy_keys;
 #[macro_use]
 mod events;
@@ -73,6 +74,7 @@ mod wiki;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use sqlx::{ConnectOptions, Connection, SqlitePool};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
@@ -89,8 +91,10 @@ pub use activity::{Activity, IssueAction, label_json, time as json_time};
 pub use admin::{AdminUser, SiteSettings, SiteStats};
 pub use cache::{EntryCommits, SearchState};
 pub use deploy_keys::{DeployKey, MAX_DEPLOY_KEYS};
-pub use config::{Config, MailConfig, Network, OidcConfig, SshConfig};
+pub use config::{Config, MailConfig, Network, OidcConfig, SshConfig, parse_base_url};
 pub use conversation::{Entry, Gap, ThreadPlace, Timeline};
+pub use data_dir::lock_data_dir;
+pub(crate) use data_dir::{keep_unknown, newer_than_database};
 pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
 pub use issues::{Comment, Issue, IssueCounts, IssueFilter, validate_issue};
@@ -269,26 +273,37 @@ pub struct Core {
     remote_turns: Arc<mirrors::RemoteTurns>,
     /// Searches that read the texts of issues, a few at a time.
     text_searches: Arc<tokio::sync::Semaphore>,
+    /// See [`Core::follow_up`].
+    follow_ups: tokio_util::task::TaskTracker,
     /// See [`Core::hooks_problem`].
     hooks_problem: Option<Arc<str>>,
 }
 
-/// SQL that finds which ids of a JSON array were given out to rows of a table
-/// that are deleted. The table's ids must be given out only once (see
-/// migration 0031).
-macro_rules! deleted_ids_sql {
+/// SQL that finds which ids of a JSON array no row of a table has, and
+/// whether each was given out to one, which was deleted then. The table's ids
+/// must be given out only once (see migration 0031).
+macro_rules! ids_without_rows_sql {
     ($table:literal) => {
         concat!(
-            "SELECT value FROM json_each(?1)
-             WHERE value <= (SELECT seq FROM sqlite_sequence WHERE name = '",
+            "SELECT value, value <= COALESCE((SELECT seq FROM sqlite_sequence WHERE name = '",
             $table,
-            "') AND NOT EXISTS (SELECT 1 FROM ",
+            "'), 0) FROM json_each(?1) WHERE NOT EXISTS (SELECT 1 FROM ",
             $table,
             " WHERE id = value)"
         )
     };
 }
-pub(crate) use deleted_ids_sql;
+pub(crate) use ids_without_rows_sql;
+
+/// Ids that files are named after, but no row has.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct WithoutRows {
+    /// Those of deleted rows, whose files can go.
+    pub deleted: Vec<i64>,
+    /// Those that weren't given out yet. Whatever left the file stopped
+    /// before it was done, or the database is older than the files.
+    pub unknown: Vec<i64>,
+}
 
 /// Makes a data directory from before 0.15 (or one someone loosened)
 /// private again: the directory `0700`, the database files `0600`. SQLite
@@ -322,22 +337,32 @@ fn tighten_permissions(config: &Config) {
     }
 }
 
+/// Brings the database's tables up to date with this version of keel.
+async fn migrate(db: &mut sqlx::SqliteConnection) -> anyhow::Result<()> {
+    use sqlx::migrate::MigrateError::VersionMissing;
+    let migrations = sqlx::migrate!("./migrations");
+    match migrations.run(db).await {
+        Err(VersionMissing(_)) => anyhow::bail!(
+            "the database is from a newer version of keel than this one, which can't use it: run that version (or a newer \
+             one) again, or restore the backup from before the upgrade"
+        ),
+        r => r.context("updating the database"),
+    }
+}
+
 impl Core {
     /// Opens (creating if needed) the data directory and database and runs
     /// migrations.
     pub async fn open(mut config: Config) -> anyhow::Result<Self> {
-        if !config.data_dir.exists() {
-            // Holds secrets; see `backup`.
-            std::fs::create_dir_all(&config.data_dir)?;
-            backup::private(&config.data_dir, 0o700)?;
-        }
-        std::fs::create_dir_all(config.repos_dir())?;
+        data_dir::make(&config.data_dir)?;
+        let repos = config.repos_dir();
+        std::fs::create_dir_all(&repos).with_context(|| format!("making {}", repos.display()))?;
         // Repositories half made when keel last stopped (see `repos::Staging`).
-        let _ = std::fs::remove_dir_all(config.repos_dir().join("tmp"));
+        let _ = std::fs::remove_dir_all(repos.join("tmp"));
         // And what mirror syncs and imports cut off then fetched: the next
         // sync would remove it, but a repository that's no longer a mirror
         // gets none.
-        for repo in std::fs::read_dir(config.repos_dir())?.flatten() {
+        for repo in std::fs::read_dir(&repos).with_context(|| format!("reading {}", repos.display()))?.flatten() {
             if repo.file_name().to_string_lossy().ends_with(".git")
                 && let Err(e) = keel_git::remove_leftover_fetch(&repo.path())
             {
@@ -348,7 +373,7 @@ impl Core {
         // resolves a relative `core.hooksPath` from the repository it runs
         // in, finds no hook there and silently skips branch protection.
         config.data_dir = std::fs::canonicalize(&config.data_dir)?;
-        pushes::install_hooks(&config.hooks_dir())?;
+        pushes::install_hooks(&config.hooks_dir()).with_context(|| format!("writing {}", config.hooks_dir().display()))?;
         let hooks_problem = config.program.as_deref().and_then(|program| pushes::try_hooks(&config.hooks_dir(), program));
         if let Some(problem) = &hooks_problem {
             tracing::error!(
@@ -367,8 +392,9 @@ impl Core {
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "268435456");
         // Some rebuild whole tables; slow statements are logged in full.
-        let mut quiet = options.clone().disable_statement_logging().connect().await?;
-        sqlx::migrate!("./migrations").run(&mut quiet).await?;
+        let quiet = options.clone().disable_statement_logging().connect().await;
+        let mut quiet = quiet.with_context(|| format!("opening {}", config.db_path().display()))?;
+        migrate(&mut quiet).await?;
         if let Err(e) = sqlx::query(MEASURE_TABLES).execute(&mut quiet).await {
             tracing::warn!("PRAGMA optimize: {e}");
         }
@@ -477,6 +503,7 @@ impl Core {
             storage: Arc::default(),
             remote_turns: Arc::default(),
             text_searches: Arc::new(tokio::sync::Semaphore::new(repos::text_searches_at_once())),
+            follow_ups: tokio_util::task::TaskTracker::new(),
             hooks_problem: None,
         }
     }
@@ -501,24 +528,23 @@ impl Core {
         }
     }
 
-    /// Which of `ids`, found as names of files, are of rows that were deleted,
-    /// so that the files can go. `sql` is from [`deleted_ids_sql`].
-    pub(crate) async fn deleted_ids(&self, sql: &'static str, ids: &[i64]) -> Result<Vec<i64>> {
-        let mut deleted = Vec::new();
+    /// Which of `ids`, found as names of files, have no row. `sql` is from
+    /// [`ids_without_rows_sql`].
+    pub(crate) async fn ids_without_rows(&self, sql: &'static str, ids: &[i64]) -> Result<WithoutRows> {
+        let mut found = WithoutRows::default();
         for some in ids.chunks(10_000) {
             // While nobody else writes: what was being added when its file
-            // was found has its row by now. An id that wasn't given out yet
-            // is no deleted one's: whatever left the file stopped before it
-            // was done, or the database is older than the files (restored
-            // from a backup without them, say).
+            // was found has its row by now.
             let mut tx = self.write_tx().await?;
-            let rows: Vec<(i64,)> = sqlx::query_as(sql)
+            let rows: Vec<(i64, bool)> = sqlx::query_as(sql)
                 .bind(serde_json::to_string(some).map_err(anyhow::Error::from)?)
                 .fetch_all(&mut *tx)
                 .await?;
-            deleted.extend(rows.into_iter().map(|(id,)| id));
+            for (id, given_out) in rows {
+                if given_out { &mut found.deleted } else { &mut found.unknown }.push(id);
+            }
         }
-        Ok(deleted)
+        Ok(found)
     }
 
     /// Starts a transaction that writes. It takes the write lock up front
@@ -551,6 +577,21 @@ impl Core {
     pub(crate) fn emit(&self, event: RepoEvent) {
         // No subscribers is fine.
         let _ = self.events.send(event);
+    }
+
+    /// Does `work` in the background, whatever becomes of whoever asked for
+    /// it. It belongs to a change that was made, like the activity entry and
+    /// the webhooks of a push, so when keel stops, it waits for it (see
+    /// [`finish`](Self::finish)).
+    pub fn follow_up<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
+        self.follow_ups.spawn(work)
+    }
+
+    /// Waits until everything given to [`follow_up`](Self::follow_up) is
+    /// done.
+    pub async fn finish(&self) {
+        self.follow_ups.close();
+        self.follow_ups.wait().await;
     }
 
     /// Removes what expired, is no longer used or was left behind, now and

@@ -395,7 +395,7 @@ impl Core {
 
     fn sync_soon(&self, repo_id: i64, add: impl FnOnce(&mut Pushed) + Send + 'static) {
         let core = self.clone();
-        tokio::spawn(async move { core.sync_logged(repo_id, add).await });
+        self.follow_up(async move { core.sync_logged(repo_id, add).await });
     }
 
     /// After new commits of a fork were copied because somebody looked at a

@@ -309,7 +309,7 @@ impl Page {
 }
 
 pub fn router(state: AppState) -> Router {
-    let finish = middleware::from_fn_with_state(Arc::new(Semaphore::new(MAX_ABANDONED)), finish_changes);
+    let finish = middleware::from_fn_with_state((state.core.clone(), Arc::new(Semaphore::new(MAX_ABANDONED))), finish_changes);
     let web = Router::new()
         .route("/", get(pages::home))
         .route("/login", get(pages::login_form).post(pages::login))
@@ -569,13 +569,13 @@ const MAX_ABANDONED: usize = 100;
 /// second click, a closed tab): hyper then drops them at whatever they wait
 /// for, which would leave a merge half done, say. Not for git, which leaves
 /// nothing behind when it's stopped, and mustn't go on for nobody.
-async fn finish_changes(State(abandoned): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
+async fn finish_changes(State((core, abandoned)): State<(Core, Arc<Semaphore>)>, req: Request, next: Next) -> Response {
     if req.method() == Method::GET || req.method() == Method::HEAD {
         return next.run(req).await;
     }
     let turn = Arc::new(Mutex::new(None));
     let (held, change) = (turn.clone(), next.run(req));
-    let task = tokio::spawn(async move {
+    let task = core.follow_up(async move {
         let _held = held;
         change.await
     });
@@ -1104,7 +1104,9 @@ pub(crate) mod tests {
             done.send(method).unwrap();
         };
         let abandoned = Arc::new(Semaphore::new(1));
-        let finish = middleware::from_fn_with_state(abandoned.clone(), finish_changes);
+        let (state, _, _files) = scratch_state("clients that go away", &[("a", "a")]).await;
+        let core = state.core.clone();
+        let finish = middleware::from_fn_with_state((core.clone(), abandoned.clone()), finish_changes);
         let app = Router::new().route("/", get(slow.clone()).post(slow)).layer(finish);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

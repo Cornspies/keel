@@ -36,7 +36,7 @@ pub use files::{FileChanges, FileRef, MAX_FILES, cat_blob_command};
 pub use incoming::{check_objects, copy_commits};
 pub use last_commits::{Effort, LastCommits};
 pub use lfs::parse_lfs_pointer;
-pub use memory::{Stopped, Watched, Whose, at_once, total_memory, watch};
+pub use memory::{Stopped, Watched, Whose, at_once, stop_running, total_memory, watch};
 pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Fetching, Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, remove_leftover_fetch};

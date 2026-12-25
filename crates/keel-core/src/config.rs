@@ -235,6 +235,21 @@ impl Default for Config {
     }
 }
 
+/// `url` as a [`Config::base_url`], if it can be one: pages link to others
+/// from the top of their site, so keel can't be below a path.
+pub fn parse_base_url(url: &str) -> Result<String, String> {
+    let right = |url: &url::Url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    };
+    let parsed = url::Url::parse(url.trim()).ok().filter(right);
+    parsed.map(|url| url.origin().ascii_serialization()).ok_or_else(|| "it has to look like https://git.example.com".into())
+}
+
 impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("keel.db")
@@ -280,6 +295,37 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_urls() {
+        for (url, base) in [
+            ("https://git.example.com", "https://git.example.com"),
+            (" https://git.example.com/ ", "https://git.example.com"),
+            ("https://Git.Example.com:443", "https://git.example.com"),
+            ("https://git.example.com:8443", "https://git.example.com:8443"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("http://[::1]:3000/", "http://[::1]:3000"),
+            ("https://müller.example", "https://xn--mller-kva.example"),
+        ] {
+            assert_eq!(parse_base_url(url).as_deref(), Ok(base), "{url}");
+        }
+        for bad in [
+            "",
+            "git.example.com",
+            "git.example.com:3000",
+            "//git.example.com",
+            "https://",
+            "https://example.com/git",
+            "https://example.com/?a",
+            "https://example.com/#a",
+            "https://ada@example.com",
+            "https://ada:secret@example.com",
+            "ssh://git.example.com",
+            "file:///srv/git",
+        ] {
+            assert!(parse_base_url(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn networks() {

@@ -635,7 +635,7 @@ async fn rpc(
     git.written_by(writer.abort_handle());
 
     let core = state.core.clone();
-    tokio::spawn(async move {
+    let finish = async move {
         // A client that falls behind sending gets git to the end of its
         // input (see `Arriving`).
         let turn = git.finish().await;
@@ -646,7 +646,12 @@ async fn rpc(
             tracing::warn!(repo = target.repo.id, "after push: {e}");
         }
         drop(turn);
-    });
+    };
+    if service.is_write() {
+        state.core.follow_up(finish);
+    } else {
+        tokio::spawn(finish);
+    }
 
     // Answer once git does, or refuses an oversized request (git stops
     // without output when its input is cut off), or the client stops

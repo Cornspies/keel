@@ -107,7 +107,10 @@ async fn sends_queued_mail() {
 
     let mut stats = core.site_stats().await.unwrap();
     for _ in 0..100 {
-        if !received.lock().unwrap().is_empty() && stats.failed_mail == 1 && stats.mail_error.is_some() {
+        if !received.lock().unwrap().is_empty()
+            && (stats.pending_mail, stats.failed_mail) == (1, 1)
+            && stats.mail_error.is_some()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

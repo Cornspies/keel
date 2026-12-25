@@ -128,6 +128,10 @@ pub(crate) async fn history(
     skip: usize,
     limit: usize,
 ) -> AppResult<Vec<CommitSummary>> {
+    // Nothing is there, and git would fail.
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") || path.contains('\0') || author.as_ref().is_some_and(|a| a.contains('\0')) {
+        return Err(AppError::NotFound);
+    }
     let turn = if path.is_empty() && author.is_none() {
         None
     } else {
@@ -1219,7 +1223,9 @@ pub async fn commits(
     let author = q.author.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty() && a.len() <= 254);
     let st = state.clone();
     let (r, default_branch, refs) = with_git(&state, &repo, move |g| {
-        let r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
+        let mut r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
+        // With a slash too many after the branch.
+        r.path = r.path.trim_start_matches('/').to_owned();
         let refs = RefNames::load(&st, g, &link_base, "commits", &r.rev)?;
         Ok((r, g.default_branch()?.unwrap_or_default(), refs))
     })

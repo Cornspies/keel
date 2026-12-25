@@ -9,6 +9,7 @@ keel-git.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -164,7 +164,7 @@ impl Core {
             return;
         }
         let core = self.clone();
-        tokio::spawn(async move {
+        self.follow_up(async move {
             let _pass = merging.pass.lock().await;
             // From now on, what changes may come too late for this pass.
             merging.wanted.store(false, Ordering::SeqCst);

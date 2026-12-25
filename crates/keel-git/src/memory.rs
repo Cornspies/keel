@@ -127,9 +127,20 @@ impl Stopped {
 /// the others have enough: many clones that each need a lot, or pushes that
 /// unpack to much more than was sent, would leave nothing for keel itself.
 pub fn watch(leader: u32, whose: Whose) -> Watched {
-    static ALL: OnceLock<Arc<Watch>> = OnceLock::new();
     limit_memory(leader);
-    ALL.get_or_init(|| Arc::new(Watch::new(git_limit().unwrap_or(u64::MAX)))).add(leader, whose)
+    all().add(leader, whose)
+}
+
+fn all() -> &'static Arc<Watch> {
+    static ALL: OnceLock<Arc<Watch>> = OnceLock::new();
+    ALL.get_or_init(|| Arc::new(Watch::new(git_limit().unwrap_or(u64::MAX))))
+}
+
+/// Asks all git to stop that runs, or is started from now on, if it's one of
+/// those that `which` picks: for when keel itself ends, as it would go on
+/// without it.
+pub fn stop_running(which: fn(Whose) -> bool) {
+    all().stop(which);
 }
 
 /// See [`watch`].
@@ -166,6 +177,8 @@ struct Groups {
     running: HashMap<u64, Group>,
     /// Whether there's a thread that looks after them.
     looked_after: bool,
+    /// Whose git isn't to run any more (see [`stop_running`]).
+    over: Option<fn(Whose) -> bool>,
 }
 
 /// A git process with everything it started.
@@ -196,6 +209,9 @@ impl Watch {
         groups.next_id += 1;
         let stopped = Stopped::default();
         groups.running.insert(id, Group { leader, whose, stopped: stopped.clone(), asked: None });
+        if groups.over.is_some_and(|over| over(whose)) {
+            crate::stop_group(leader);
+        }
         if cfg!(target_os = "linux") && !groups.looked_after {
             let watch = self.clone();
             // Without the thread, there are still the limits for each.
@@ -204,6 +220,14 @@ impl Watch {
         drop(groups);
         self.started.notify_one();
         Watched { watch: self.clone(), id, stopped }
+    }
+
+    fn stop(&self, which: fn(Whose) -> bool) {
+        let mut groups = self.lock();
+        groups.over = Some(which);
+        for group in groups.running.values().filter(|group| which(group.whose)) {
+            crate::stop_group(group.leader);
+        }
     }
 
     /// Looks again and again how much memory git has, while any runs: the
@@ -472,5 +496,23 @@ mod tests {
         }
         drop((watched_small, watched_other));
         assert!(watch.lock().running.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stops_all_when_keel_ends() {
+        let watch = Arc::new(Watch::new(u64::MAX));
+        let (mut clone, mut own) = (holding(10), holding(10));
+        let watched = (watch.add(clone.id(), Whose::Account(1)), watch.add(own.id(), Whose::Keel));
+        watch.stop(|whose| whose != Whose::Keel);
+        assert!(!clone.wait().unwrap().success());
+        let mut late = holding(10);
+        let watched_late = watch.add(late.id(), Whose::Anonymous);
+        assert!(!late.wait().unwrap().success());
+        assert!(own.try_wait().unwrap().is_none());
+        watch.stop(|_| true);
+        assert!(!own.wait().unwrap().success());
+        // That's not for lack of memory.
+        assert!(!watched.0.stopped().is() && !watched_late.stopped().is());
     }
 }

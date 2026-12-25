@@ -349,11 +349,12 @@ impl Core {
             r => r?,
         };
         // Moved in before the row is there for others, so that there's never
-        // one without its file. If this stops in between (keel does, say),
-        // the id is given out again, and the next file takes this one's
-        // place.
+        // one without its file.
         let path = self.release_asset_path(id);
         tokio::fs::create_dir_all(path.parent().expect("has a parent")).await.map_err(anyhow::Error::from)?;
+        if tokio::fs::try_exists(&path).await.map_err(anyhow::Error::from)? {
+            crate::keep_unknown(&path)?;
+        }
         tokio::fs::rename(tmp, &path).await.map_err(anyhow::Error::from)?;
         if let Err(e) = tx.commit().await {
             let _ = tokio::fs::rename(&path, tmp).await;
@@ -431,9 +432,13 @@ impl Core {
             Ok((ids, removed))
         });
         let (files, removed) = listed.await.map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
-        let gone = self.deleted_ids(crate::deleted_ids_sql!("release_assets"), &files).await?;
-        let removed = removed + gone.len();
-        self.remove_release_files(gone).await;
+        let found = self.ids_without_rows(crate::ids_without_rows_sql!("release_assets"), &files).await?;
+        if !found.unknown.is_empty() {
+            let releases = self.config.data_dir.join("releases");
+            tracing::warn!("{}", crate::newer_than_database("release files", &found.unknown, &releases));
+        }
+        let removed = removed + found.deleted.len();
+        self.remove_release_files(found.deleted).await;
         Ok(removed)
     }
 }

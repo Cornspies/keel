@@ -133,16 +133,19 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
 OIDC_PID=$!
 
-# A relative --data-dir, as by default: paths derived from it (such as the
-# hooks that enforce branch protection) must still work.
-(cd "$T" && exec "$BIN" serve --data-dir data --http-addr "127.0.0.1:$HTTP_PORT" \
-    --ssh-addr "127.0.0.1:$SSH_PORT" --base-url "$B" --webhook-allow-private \
-    --smtp-url "smtp://127.0.0.1:$SMTP_PORT" --mail-from "keel <git@example.com>" \
-    --metrics-token smoke-metrics --max-push-size 2 \
-    --oidc-issuer "http://127.0.0.1:$OIDC_PORT" --oidc-client-id keel --oidc-client-secret s3cret --oidc-name "Example ID" --oidc-link-by-email \
-    >"$T/server.log" 2>&1) &
-PID=$!
-for _ in $(seq 1 100); do curl -s -o /dev/null "$B/" && break; sleep 0.1; done
+serve() { # serve [option...]: starts keel, and waits until it answers
+    # A relative --data-dir, as by default: paths derived from it (such as the
+    # hooks that enforce branch protection) must still work.
+    (cd "$T" && exec "$BIN" serve --data-dir data --http-addr "127.0.0.1:$HTTP_PORT" \
+        --ssh-addr "127.0.0.1:$SSH_PORT" --base-url "$B" --webhook-allow-private \
+        --smtp-url "smtp://127.0.0.1:$SMTP_PORT" \
+        --metrics-token smoke-metrics --max-push-size 2 \
+        --oidc-issuer "http://127.0.0.1:$OIDC_PORT" --oidc-client-id keel --oidc-client-secret s3cret --oidc-name "Example ID" --oidc-link-by-email \
+        "$@" >>"$T/server.log" 2>&1) &
+    PID=$!
+    for _ in $(seq 1 100); do curl -s -o /dev/null "$B/" && break; sleep 0.1; done
+}
+serve --mail-from "keel <git@example.com>"
 
 signup() { # signup <user> <cookie jar>
     curl -s -c "$2" -o /dev/null -H "$O" -d "username=$1&email=$1@example.com&password=password-$1" "$B/register"
@@ -233,6 +236,8 @@ check "with the file marked" contains "$(curl -s "$B/ada/engine/blob/main/src/ma
 check "folders load when opened" contains "$(curl -s "$B/ada/engine/tree-list/main/src")" '"name":"main.rs"'
 check "raw files download" contains "$(curl -sI "$B/ada/engine/raw/main/README.md?download=1" | tr -d '\r')" 'attachment; filename="README.md"'
 check "authors link to their commits" contains "$(curl -s "$B/ada/engine/commits/main")" '/ada/engine/commits/main?author='
+check "a file's history, with a slash too many" contains "$(curl -s "$B/ada/engine/commits/main//README.md")" "commit-summary"
+check "but not of what can't be there" is "$(for p in main/%2e%2e main/a%00b 'main?author=a%00b'; do status "$B/ada/engine/commits/$p"; echo; done | paste -sd' ')" "404 404 404"
 check "which shows only theirs" contains "$(curl -s "$B/ada/engine/commits/main?author=ada@example.com")" 'Commits by'
 check "and nobody else's" bash -c "! curl -s '$B/ada/engine/commits/main?author=nobody@example.com' | grep -q commit-summary"
 check "the front page counts branches and tags" contains "$(curl -s "$B/ada/engine")" 'class="ref-count" href="/ada/engine/branches"'
@@ -889,6 +894,7 @@ check "who get a link to choose a password" mail_to ivy@example.com "ada made yo
 INVITE=$(grep -o 'token=[A-Za-z0-9_-]*' "$(mail_to ivy@example.com 'made you an account')" | head -1 | cut -d= -f2)
 check "and choose one" is "$(curl -s -o /dev/null -w '%{http_code}' -c "$T/ivy" -H "$O" --data-urlencode "token=$INVITE" -d "new=password-ivy&confirm=password-ivy" "$B/password/reset")" 303
 check "then sign in with it" is "$(curl -s -o /dev/null -w '%{http_code}' -H "$O" -d "login=ivy&password=password-ivy" "$B/login")" 303
+check "the system page shows the database's connections" contains "$(curl -s -b "$T/ada" "$B/admin/system")" "of 16 ("
 check "the system page shows memory and storage" contains "$(curl -s -b "$T/ada" "$B/admin/system")" "Machine memory"
 check "with the repositories' share" contains "$(curl -s -b "$T/ada" "$B/admin/system")" "<th scope=\"row\">Repositories</th>"
 check "for administrators only" is "$(status -b "$T/bob" "$B/admin/system")" 404
@@ -1359,6 +1365,7 @@ check "search issues with the API" is "$(curl -s "$API/search/issues?q=hook+repo
 check "private issues stay private" is "$(curl -s "$API/search/issues?q=repo:ada/secret" | field '["total_count"]')" 0
 
 echo "== avatars and pins"
+check "a name nobody has gets one too" is "$(status "$B/avatars/a%0Ab")" 200
 check "a generated avatar" is "$(curl -s -o /dev/null -w '%{content_type}' "$B/avatars/ada")" "image/svg+xml"
 printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1' >"$T/a.png"
 check "upload a picture" is "$(curl -s -o /dev/null -w '%{http_code}' -b "$T/ada" -H "$O" -F "avatar=@$T/a.png;type=image/png" "$B/settings/profile/avatar")" 303
@@ -1997,6 +2004,36 @@ gone() { for _ in $(seq 1 100); do [ ! -e "$1" ] && return 0; sleep 0.1; done; l
 check "a push has it removed" gone "$RACE_DIR/refs/heads/checked.lock"
 check "then the branch can go" git -C "$RACEW" push -q "$RACE" :checked
 check "no notes on pushes are left" is "$(ls "$T/data/repos/tmp" 2>/dev/null | wc -l)" 0
+
+echo "== stopping and starting again"
+check "a second keel waits for the first" contains "$(cd "$T" && timeout 2 "$BIN" serve --data-dir data --no-ssh --http-addr "127.0.0.1:$((HTTP_PORT + 7))" 2>&1)" "another keel uses data"
+# Two pushes are under way when keel is told to stop: one over HTTP that has
+# sent the start, and one over SSH whose client runs its hook just then.
+raw_push ada park "$T/go5" <<<"$NONE $TWO refs/heads/last" >"$T/parked5" & PARKED=$!
+parked "$T/go5"
+mkdir "$T/client-hooks"
+printf '#!/bin/sh\nkill %s; sleep 1; touch "%s"\n' "$PID" "$T/go5" >"$T/client-hooks/pre-push"
+chmod +x "$T/client-hooks/pre-push"
+check "pushes go on while keel stops" git -C "$RACEW" -c core.hooksPath="$T/client-hooks" push -q "ssh://git@127.0.0.1:$SSH_PORT/ada/race.git" main:stopping
+wait $PARKED
+check "over HTTP too" contains "$(cat "$T/parked5")" "ok refs/heads/last"
+wait "$PID"
+check "then it ends" is "$?" 0
+check "the feed has the one" did ada "create_ref refs/heads/stopping"
+check "and the other" did ada "create_ref refs/heads/last"
+check "its log has no colors" bash -c "! grep -q $'\\033' '$T/server.log'"
+echo broken >"$RACE_DIR/refs/heads/broken"
+check "a backup says what's damaged" contains "$("$BIN" backup --data-dir "$T/data" "$T/backup2" 2>&1 || echo failed)" "ada/race .*is damaged"
+check "and that it isn't complete" bash -c "! '$BIN' backup --data-dir '$T/data' '$T/backup3' 2>/dev/null"
+check "but has the rest" is "$(git ls-remote "$T/backup2/repos/1.git" HEAD | cut -f1)" "$(git --git-dir "$T/data/repos/1.git" rev-parse HEAD)"
+check "a public address needs its https://" contains "$("$BIN" serve --data-dir "$T/none" --base-url git.example.com 2>&1)" "it has to look like https://git.example.com"
+KEEL_QUOTA='' KEEL_SSH_HOST='' KEEL_SITE_NAME='Acme, "Git" & Co.' serve
+check "keel starts again, whatever its name, with settings left empty" contains "$(curl -s "$B/")" 'Acme, &#34;Git&#34; &#38; Co.'
+curl -s -o /dev/null -H "$O" -d "email=tia@example.com" "$B/password/forgot"
+MAIL=$(mail_to tia@example.com '^From: =?utf-8?b?')
+check "it's in its mail" contains "$(python3 -c 'import email, email.policy, sys
+print(email.message_from_file(open(sys.argv[1]), policy=email.policy.default)["from"])' "$MAIL" 2>&1)" '^"Acme, .*Git.* & Co\." <noreply@127.0.0.1>$'
+check "the pushes are there" is "$(at refs/heads/stopping) $(at refs/heads/last)" "$TWO $TWO"
 
 if [ $FAILED -ne 0 ]; then
     echo "--- server log"
