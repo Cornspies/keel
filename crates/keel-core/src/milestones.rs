@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::activity::{Activity, IssueAction};
-use crate::issues::{digest, insert_comment, shown_text};
-use crate::{Core, Issue, Result, User, invalid, now, one_line};
+use crate::issues::{digest, insert_comment, same_text, shown_text, unchanged};
+use crate::{Core, Error, Issue, Result, User, invalid, now, one_line};
 
 /// Milestones a repository can have.
 pub(crate) const MAX_MILESTONES: i64 = 1_000;
@@ -85,6 +85,14 @@ fn validate(title: &str, description: &str) -> Result<()> {
     Ok(())
 }
 
+/// Titles are unique in a repository.
+fn title_taken<T>(e: sqlx::Error, title: &str) -> Result<T> {
+    match e {
+        sqlx::Error::Database(e) if e.is_unique_violation() => invalid(format!("A milestone named “{title}” already exists.")),
+        e => Err(e.into()),
+    }
+}
+
 impl Core {
     /// `limit` milestones from `offset` on, open (`open`), closed or both:
     /// first the open ones by due date, then the closed ones, most recently
@@ -156,54 +164,68 @@ impl Core {
         .await?)
     }
 
-    /// Creates a milestone, or updates milestone `id`. Returns its id.
-    pub async fn save_milestone(
+    /// Creates a milestone. Returns its id.
+    pub async fn create_milestone(&self, repo_id: i64, title: &str, description: &str, due_on: Option<i64>) -> Result<i64> {
+        let title = one_line(title);
+        validate(&title, description)?;
+        let (open, closed) = self.milestone_counts(repo_id).await?;
+        if open + closed >= MAX_MILESTONES {
+            return invalid(format!("A repository can have at most {MAX_MILESTONES} milestones."));
+        }
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO milestones (repo_id, title, description, due_on, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(&title)
+        .bind(description.trim_end())
+        .bind(due_on)
+        .bind(now())
+        .fetch_one(&self.db)
+        .await
+        .or_else(|e| title_taken(e, &title))?;
+        Ok(id)
+    }
+
+    /// Changes a milestone; `seen` is as for [`edit_issue`](Self::edit_issue).
+    pub async fn edit_milestone(
         &self,
         repo_id: i64,
-        id: Option<i64>,
+        id: i64,
         title: &str,
         description: &str,
         due_on: Option<i64>,
-    ) -> Result<i64> {
-        let title = one_line(title);
-        validate(&title, description)?;
-        if id.is_none() {
-            let (open, closed) = self.milestone_counts(repo_id).await?;
-            if open + closed >= MAX_MILESTONES {
-                return invalid(format!("A repository can have at most {MAX_MILESTONES} milestones."));
-            }
-        }
-        let result = match id {
-            None => sqlx::query_as(
-                "INSERT INTO milestones (repo_id, title, description, due_on, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-            )
-            .bind(repo_id)
-            .bind(&title)
-            .bind(description.trim_end())
-            .bind(due_on)
-            .bind(now())
-            .fetch_one(&self.db)
-            .await
-            .map(|(id,): (i64,)| id),
-            Some(id) => sqlx::query(
-                "UPDATE milestones SET title = ?3, description = ?4, due_on = ?5 WHERE repo_id = ?1 AND id = ?2",
-            )
+        seen: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        let now: Milestone = sqlx::query_as(concat!(milestone_select!(), "WHERE m.repo_id = ?1 AND m.id = ?2"))
             .bind(repo_id)
             .bind(id)
-            .bind(&title)
-            .bind(description.trim_end())
-            .bind(due_on)
-            .execute(&self.db)
-            .await
-            .map(|_| id),
-        };
-        match result {
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                invalid(format!("A milestone named “{title}” already exists."))
-            }
-            r => r.map_err(Into::into),
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        // What isn't different isn't touched.
+        let title = Some(one_line(title)).filter(|title| *title != now.title);
+        let description = Some(description.trim_end()).filter(|text| !same_text(&now.description, text));
+        if title.is_none() && description.is_none() && due_on == now.due_on {
+            return Ok(());
         }
+        unchanged(seen, &now.digest())?;
+        validate(title.as_deref().unwrap_or(&now.title), description.unwrap_or_default())?;
+        sqlx::query(
+            "UPDATE milestones SET title = COALESCE(?3, title), description = COALESCE(?4, description), due_on = ?5
+             WHERE repo_id = ?1 AND id = ?2",
+        )
+        .bind(repo_id)
+        .bind(id)
+        .bind(&title)
+        .bind(description)
+        .bind(due_on)
+        .execute(&mut *tx)
+        .await
+        .or_else(|e| title_taken(e, title.as_deref().unwrap_or_default()))?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn set_milestone_open(&self, repo_id: i64, id: i64, open: bool) -> Result<()> {
@@ -319,11 +341,11 @@ mod tests {
         assert_eq!(parse_due_date("2026-11-01").unwrap(), Some(1_793_491_200));
         assert_eq!(parse_due_date(" ").unwrap(), None);
         assert!(parse_due_date("1 Nov").is_err());
-        assert!(core.save_milestone(repo.id, None, " ", "", None).await.is_err());
-        let v1 = core.save_milestone(repo.id, None, "v1.0", "First", Some(1_793_491_200)).await.unwrap();
-        let v2 = core.save_milestone(repo.id, None, "v2.0", "", None).await.unwrap();
-        assert!(core.save_milestone(repo.id, None, "V1.0", "", None).await.is_err(), "names are unique");
-        let foreign = core.save_milestone(other.id, None, "v1.0", "", None).await.unwrap();
+        assert!(core.create_milestone(repo.id, " ", "", None).await.is_err());
+        let v1 = core.create_milestone(repo.id, "v1.0", "First", Some(1_793_491_200)).await.unwrap();
+        let v2 = core.create_milestone(repo.id, "v2.0", "", None).await.unwrap();
+        assert!(core.create_milestone(repo.id, "V1.0", "", None).await.is_err(), "names are unique");
+        let foreign = core.create_milestone(other.id, "v1.0", "", None).await.unwrap();
         let titles = |ms: Vec<Milestone>| ms.into_iter().map(|m| m.title).collect::<Vec<_>>();
         assert_eq!(titles(core.milestones(repo.id, Some(true), 0, 10).await.unwrap()), ["v1.0", "v2.0"], "due first");
         assert_eq!(titles(core.milestones(repo.id, Some(true), 1, 10).await.unwrap()), ["v2.0"]);

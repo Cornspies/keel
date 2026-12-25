@@ -42,6 +42,8 @@ const INCREMENTAL_MAX_COMMITS: usize = 20_000;
 
 /// How long a page waits for its turn.
 const PAGE_WAIT: Duration = Duration::from_secs(1);
+/// How long to wait after a push until the commits are counted.
+const COUNT_WAIT: Duration = Duration::from_secs(60);
 /// If all that can be done isn't enough, what was found is shown this long
 /// before trying again.
 const KEEP_INCOMPLETE: Duration = Duration::from_secs(600);
@@ -239,7 +241,7 @@ async fn warm(state: &AppState, repo_id: i64) -> AppResult<()> {
         all(state, &repo, head, "").await?;
         // The front page's sidebar: languages and contributors.
         crate::repo_side::languages(state, &repo, head).await?;
-        state.core.repo_activity(&repo).await?;
+        state.core.repo_activity(&repo, COUNT_WAIT).await?;
         tracing::debug!(repo = repo_id, "warmed the front page in {:?}", started.elapsed());
     }
     Ok(())

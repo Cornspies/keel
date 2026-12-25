@@ -11,13 +11,15 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -33,6 +35,8 @@ const AT_ONCE_PER_SITE: usize = 16;
 /// images of a page at once, and don't ask again for one that failed.
 const WAITING: usize = 256;
 const MAX_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(10) };
+/// How long loading one may take, whoever it is that's slow.
+const MAX_TIME: Duration = Duration::from_secs(15);
 const IMAGE_TYPES: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -117,7 +121,7 @@ fn sanitize_cache_control(val: Option<&HeaderValue>) -> HeaderValue {
 pub(crate) fn client(outbound: &keel_core::Outbound) -> reqwest::Client {
     keel_hooks::safe_client_builder(outbound)
         .redirect(image_redirects(outbound, 3))
-        .timeout(Duration::from_secs(15))
+        .timeout(MAX_TIME)
         .build()
         .expect("valid HTTP client configuration")
 }
@@ -198,12 +202,11 @@ impl Turns {
     }
 
     fn site(&self, url: &reqwest::Url) -> Arc<Semaphore> {
-        // `a.example.com` and `b.example.com` are the same website.
-        let host = url.host_str().unwrap_or_default();
-        let site = match url.domain() {
-            Some(name) => name.rsplitn(3, '.').take(2).collect::<Vec<_>>().join("."),
-            None => host.to_owned(),
-        };
+        // `a.example.com` and `b.example.com` are the same website, and so
+        // is everything without a name: there's no telling who has which
+        // addresses.
+        let name = url.domain().unwrap_or_default();
+        let site = name.rsplitn(3, '.').take(2).collect::<Vec<_>>().join(".");
         let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
         sites.retain(|_, turns| turns.strong_count() > 0);
         if let Some(turns) = sites.get(&site).and_then(Weak::upgrade) {
@@ -227,6 +230,43 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "public, max-age=300")], "Image not available\n").into_response()
 }
 
+/// `data`, which ends after `time` at the latest: then it, and what's `held`
+/// for it, are let go, also if nobody reads any of it.
+fn at_most(
+    data: impl Stream<Item = std::io::Result<Bytes>> + Send + Unpin + 'static,
+    held: impl Send + 'static,
+    time: Duration,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    // And who waits for more of it, to tell them.
+    let all = Arc::new(Mutex::new((Some((data, held)), None::<Waker>)));
+    let over = Arc::downgrade(&all);
+    tokio::spawn(async move {
+        tokio::time::sleep(time).await;
+        let Some(all) = over.upgrade() else { return };
+        let (_, waits) = std::mem::take(&mut *all.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(reader) = waits {
+            reader.wake();
+        }
+    });
+    let mut done = false;
+    futures_util::stream::poll_fn(move |cx| {
+        if done {
+            return Poll::Ready(None);
+        }
+        let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match &mut all.0 {
+            Some((data, _)) => data.poll_next_unpin(cx),
+            None => Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into()))),
+        };
+        all.1 = next.is_pending().then(|| cx.waker().clone());
+        if matches!(next, Poll::Ready(None | Some(Err(_)))) {
+            done = true;
+            all.0.take();
+        }
+        next
+    })
+}
+
 /// `GET /_image?url=…&sig=…`.
 pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -> Response {
     let want = mac(&q.url);
@@ -242,6 +282,7 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
     let Some(turn) = state.image_turns.next(&url).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")], "Busy\n").into_response();
     };
+    let began = tokio::time::Instant::now();
     let res = match state.image_client.get(url).header(header::ACCEPT, "image/*").send().await {
         Ok(res) if res.status().is_success() => res,
         Ok(res) => {
@@ -267,7 +308,6 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
     // Streamed, and cut off at the limit even if the length wasn't given.
     let mut seen = 0u64;
     let body = res.bytes_stream().map(move |chunk| {
-        let _held = &turn;
         let chunk = chunk.map_err(std::io::Error::other)?;
         seen += chunk.len() as u64;
         if seen > MAX_IMAGE_BYTES {
@@ -275,6 +315,7 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
         }
         Ok(chunk)
     });
+    let body = at_most(body, turn, MAX_TIME.saturating_sub(began.elapsed()));
     let mut out = Body::from_stream(body).into_response();
     let h = out.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&content_type).unwrap_or(HeaderValue::from_static("image/png")));
@@ -372,7 +413,12 @@ mod tests {
             held.push(next(&format!("https://{n}.slow.example/x.png")).await.expect("a turn"));
         }
         assert!(next("https://slow.example/x.png").await.is_none(), "one website has only so many");
-        assert!(next("http://192.0.2.7/x.png").await.is_some());
+        let mut unnamed = Vec::new();
+        for n in 0..AT_ONCE_PER_SITE {
+            unnamed.push(next(&format!("http://192.0.{n}.7/x.png")).await.expect("a turn"));
+        }
+        assert!(next("http://[2001:db8::1]/x.png").await.is_none(), "nor do all those without a name have more");
+        drop(unnamed);
         let other = next("https://other.example/x.png").await.expect("others don't wait for it");
         // The next in line goes on when one is done.
         let (waited, ()) = tokio::join!(next("https://slow.example/x.png"), async { drop(held.pop()) });
@@ -382,6 +428,38 @@ mod tests {
         // More than can wait are turned away at once.
         let _all = turns.here.clone().acquire_many_owned((AT_ONCE + WAITING) as u32).await.unwrap();
         assert!(next("https://other.example/x.png").await.is_none());
+    }
+
+    /// Whoever doesn't read a picture doesn't keep its turn.
+    #[tokio::test(start_paused = true)]
+    async fn turns_end() {
+        let turns = Arc::new(Semaphore::new(3));
+        let turn = || turns.clone().try_acquire_owned().unwrap();
+        let some = || futures_util::stream::iter([Ok(Bytes::from("a")), Ok(Bytes::from("b"))]);
+        let endless = some().chain(futures_util::stream::pending());
+        let mut unread = Box::pin(at_most(endless, turn(), MAX_TIME));
+        assert_eq!(unread.next().await.unwrap().unwrap(), "a");
+        let mut read = Box::pin(at_most(some(), turn(), MAX_TIME));
+        let failed = futures_util::stream::iter([Err(std::io::ErrorKind::InvalidData.into())]);
+        let mut failed = Box::pin(at_most(failed, turn(), MAX_TIME));
+        assert_eq!((read.next().await.unwrap().unwrap(), turns.available_permits()), (Bytes::from("a"), 0));
+        assert!(read.next().await.is_some() && read.next().await.is_none() && read.next().await.is_none());
+        assert_eq!(turns.available_permits(), 1);
+        assert_eq!(failed.next().await.unwrap().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(failed.next().await.is_none());
+        assert_eq!(turns.available_permits(), 2);
+        tokio::time::sleep(MAX_TIME + Duration::from_millis(1)).await;
+        assert_eq!(turns.available_permits(), 3);
+        assert_eq!(unread.next().await.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(unread.next().await.is_none());
+        // And who reads doesn't wait longer for a server that stopped sending
+        // (a timeout looks once more before it's over).
+        let began = tokio::time::Instant::now();
+        let mut stopped = Box::pin(at_most(some().chain(futures_util::stream::pending()), turn(), MAX_TIME));
+        assert!(stopped.next().await.unwrap().is_ok() && stopped.next().await.unwrap().is_ok());
+        let last = tokio::time::timeout(2 * MAX_TIME, stopped.next()).await.expect("an end");
+        assert_eq!(last.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!((turns.available_permits(), began.elapsed().as_secs()), (3, MAX_TIME.as_secs()));
     }
 
     #[test]

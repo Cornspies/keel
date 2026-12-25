@@ -7,6 +7,7 @@
 
 mod archive;
 mod blame;
+mod compare;
 mod diff;
 mod edit;
 mod files;
@@ -39,7 +40,7 @@ pub use last_commits::{Effort, LastCommits};
 pub use lfs::parse_lfs_pointer;
 pub use lines::LineMap;
 pub use memory::{Stopped, Watched, Whose, at_once, stop_running, total_memory, watch};
-pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Range, Signer, Squashed};
+pub use merge::{Conflicts, Identity, MAX_MERGE_BASES, MergeStyle, Mergeability, Range, Signer, Squashed};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Fetching, Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, remove_leftover_fetch};
 pub use push::{Pushed, RefChange, Refs, ref_changes};
@@ -51,6 +52,7 @@ pub use store::{
     run_maintenance,
 };
 pub use transport::{Service, git_command};
+pub use trees::MAX_DEPTH;
 
 pub use git2::Oid;
 
@@ -144,20 +146,22 @@ impl ChildGuard {
     }
 
     /// Waits for the child to end by itself, as it does once everything it
-    /// had to write is read.
+    /// had to write is read, and stops what it may have left running.
     pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let mut child = self.0.take().ok_or(std::io::ErrorKind::NotFound)?;
-        child.wait()
+        let status = child.wait();
+        kill_group(child.id());
+        status
     }
 
-    /// The status of the child, if it ended by itself (the guard then has
-    /// nothing left to stop).
+    /// The status of the child, if it ended by itself. What it may have left
+    /// running is stopped then: a `git remote-http`, say, goes on for as
+    /// long as the server it talks to likes, and holds git's output open.
     pub(crate) fn ended(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let status = match self.0.as_mut() {
-            Some(child) => child.try_wait()?,
-            None => None,
-        };
+        let Some(child) = self.0.as_mut() else { return Ok(None) };
+        let status = child.try_wait()?;
         if status.is_some() {
+            kill_group(child.id());
             self.0.take();
         }
         Ok(status)
@@ -378,3 +382,42 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// Nobody waits for what git started and left behind.
+    #[test]
+    fn left_running() {
+        let began = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; echo why >&2; exit 3"]);
+        let out = super::run_bounded(&mut cmd, Duration::from_secs(20), 1000, 1000).unwrap();
+        assert_eq!((out.status.code(), out.stderr.as_slice()), (Some(3), b"why\n".as_slice()));
+        let left: i32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & exit 0"]).stdout(std::process::Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().unwrap();
+        let output = child.stdout.take().unwrap();
+        assert!(super::ChildGuard::new(child).wait().unwrap().success());
+        assert_eq!(super::read_capped_bytes(output, 10), b"");
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+
+        // Whoever takes over orphans may take a moment to notice.
+        // SAFETY: takes two numbers and accesses no memory.
+        while unsafe { libc::kill(left, 0) } == 0 && !is_over(left) {
+            assert!(began.elapsed() < Duration::from_secs(20), "it still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether a process only waits for somebody to take note of its end.
+    fn is_over(id: i32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).unwrap_or_default();
+        stat.rsplit(") ").next().is_some_and(|state| state.starts_with('Z'))
+    }
+}

@@ -1,12 +1,18 @@
 //! Finding a line of a file again in another version of it: comments and
 //! suggestions are made on a line, and the file can change around it.
 
+use std::time::Duration;
+
 use git2::{DiffOptions, Oid, Patch};
 
+use crate::compare::{Written, patch_lines, place};
 use crate::{GitRepo, Result};
 
 /// Larger files aren't compared for this.
 const MAX_FILE: usize = 1024 * 1024;
+
+/// Nor are those that take longer. Nearly all take a few milliseconds.
+const MAX_TIME: Duration = Duration::from_secs(2);
 
 /// What changed between two versions of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,7 +54,8 @@ impl LineMap {
 impl GitRepo {
     /// Which lines of file `old` are still in file `new` (their blobs), and
     /// where. `None` if they can't be compared: they aren't text, are larger
-    /// than [`MAX_FILE`], or one isn't here (any more).
+    /// than [`MAX_FILE`], take longer than [`MAX_TIME`], or one isn't here
+    /// (any more).
     pub fn line_map(&self, old: Oid, new: Oid) -> Result<Option<LineMap>> {
         let mut blobs = Vec::new();
         for id in [old, new] {
@@ -59,6 +66,11 @@ impl GitRepo {
                 Ok(blob) if !blob.is_binary() => blobs.push(blob),
                 _ => return Ok(None),
             }
+        }
+        if self.many_lines([Some(old), Some(new)], blobs.iter().map(|blob| blob.size() as u64).sum())? {
+            let Written::Patch(patch) = self.compare_long([Some(old), Some(new)], 0, MAX_TIME)? else { return Ok(None) };
+            let hunks = patch_lines(&patch).filter(|(sign, _)| *sign == b'@').filter_map(|(_, header)| place(header));
+            return Ok(Some(LineMap(hunks.map(|at| Change { from: at.old.0, count: at.old.1, now: at.new.1 }).collect())));
         }
         let mut opts = DiffOptions::new();
         opts.context_lines(0).interhunk_lines(0);

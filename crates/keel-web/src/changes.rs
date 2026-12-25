@@ -3,18 +3,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use keel_core::Repo;
 use keel_git::{CommitDiff, DiffLineKind, DiffStatus, EntryKind, FileDiff, GitRepo, LineMap, Mergeability, Oid, Range};
-use tokio::sync::Semaphore;
 
 use crate::error::AppResult;
 use crate::{AppError, AppState};
-use crate::kept::Kept;
+use crate::kept::{Kept, Source};
 use crate::pulls::{InlineCtx, ThreadView};
 use crate::render::number;
 use crate::repo::encode_path;
+use crate::turns::{Limits, Turns};
 
 const DIFF_MAX_FILES: usize = 300;
 const DIFF_MAX_LINES: usize = 10_000;
@@ -28,9 +27,14 @@ const MERGES_AT_ONCE: usize = 2;
 /// How long a page waits to learn whether a pull request can be merged.
 /// Nearly always it takes a fraction of a second.
 const MERGE_WAITS: Duration = Duration::from_secs(5);
+/// How long a page waits until it's its turn to have something compared, or
+/// for what another one has compared. A diff takes less.
+const COMPARE_WAITS: Duration = Duration::from_secs(8);
 
-/// Files that are read at most to find the lines of a page's comments again.
+/// Files that are read at most to find the lines of a page's comments again,
+/// and how long that goes on.
 const MAX_FOLLOWED: usize = 64 * 1024 * 1024;
+const FOLLOWED_FOR: Duration = Duration::from_secs(3);
 
 /// Commits, by what they are compared with (their merge bases, or a
 /// commit's first parent) and the newest of them.
@@ -51,7 +55,8 @@ impl Comparisons {
     pub fn new() -> Self {
         let mib = |n: u64| n * 1024 * 1024;
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let (reading, merging) = (Arc::new(Semaphore::new(cores.div_ceil(2))), Arc::new(Semaphore::new(MERGES_AT_ONCE)));
+        let turns = |all| Turns::new(Limits::for_work(all, COMPARE_WAITS));
+        let (reading, merging) = (turns(cores.div_ceil(2)), turns(MERGES_AT_ONCE));
         Self {
             merge_bases: Kept::new(mib(8), &reading, |_: &(Oid, Oid), bases: &Arc<Vec<Oid>>| 32 * bases.len()),
             commits: Kept::new(mib(16), &reading, |since: &Since, commits: &Arc<Range>| {
@@ -77,36 +82,34 @@ pub(crate) fn count(total: usize, more: bool) -> String {
     format!("{}{}", number(total), if more { "+" } else { "" })
 }
 
-/// The newest commits that `head` (of `head_repo`: a fork, or `repo` itself)
-/// shares with `base`. None in it if they have nothing in common; `None` if
-/// it couldn't be found out.
-pub(crate) async fn merge_bases(state: &AppState, repo: &Repo, head_repo: &Repo, base: Oid, head: Oid) -> AppResult<Option<Arc<Vec<Oid>>>> {
+/// The newest commits that `head` shares with `base`. None in it if they have
+/// nothing in common; `None` if it couldn't be found out.
+pub(crate) async fn merge_bases(state: &AppState, source: Source<'_>, base: Oid, head: Oid) -> AppResult<Option<Arc<Vec<Oid>>>> {
     let find = |g: &GitRepo, &(base, head): &(Oid, Oid)| Ok(Arc::new(g.merge_bases(base, head)?));
-    state.comparisons.merge_bases.get(state, repo, head_repo, (base, head), find).await
+    state.comparisons.merge_bases.get(state, source, (base, head), find).await
 }
 
 /// The commits of `head` since `bases`, its merge bases with a branch: the
 /// newest [`MAX_COMMITS`], and how many there are.
-pub(crate) async fn commits(state: &AppState, repo: &Repo, head_repo: &Repo, bases: &[Oid], head: Oid) -> AppResult<Option<Arc<Range>>> {
+pub(crate) async fn commits(state: &AppState, source: Source<'_>, bases: &[Oid], head: Oid) -> AppResult<Option<Arc<Range>>> {
     let list = |g: &GitRepo, (bases, head): &Since| Ok(Arc::new(g.commits_since(bases, *head, MAX_COMMITS)?));
-    state.comparisons.commits.get(state, repo, head_repo, (bases.to_vec(), head), list).await
+    state.comparisons.commits.get(state, source, (bases.to_vec(), head), list).await
 }
 
 /// What `head` changes since `bases`: its merge bases with a branch, or the
 /// parent of a commit.
-pub(crate) async fn diff(state: &AppState, repo: &Repo, head_repo: &Repo, bases: &[Oid], head: Oid) -> AppResult<Option<Arc<CommitDiff>>> {
+pub(crate) async fn diff(state: &AppState, source: Source<'_>, bases: &[Oid], head: Oid) -> AppResult<Option<Arc<CommitDiff>>> {
     let compare = |g: &GitRepo, ((bases, head), _): &(Since, Option<String>)| {
         Ok(Arc::new(g.diff_since(bases, *head, DIFF_MAX_FILES, DIFF_MAX_LINES)?))
     };
-    state.comparisons.diffs.get(state, repo, head_repo, ((bases.to_vec(), head), None), compare).await
+    state.comparisons.diffs.get(state, source, ((bases.to_vec(), head), None), compare).await
 }
 
 /// What of that is in the file shown as `path`, with more of its lines.
 /// `whole` is what [`diff`] found. Not found if that file didn't change.
 pub(crate) async fn file_diff(
     state: &AppState,
-    repo: &Repo,
-    head_repo: &Repo,
+    source: Source<'_>,
     bases: &[Oid],
     head: Oid,
     path: &str,
@@ -119,7 +122,7 @@ pub(crate) async fn file_diff(
         Ok(Arc::new(g.file_diff_since(bases, *head, path.as_deref().unwrap_or_default(), FILE_MAX_LINES)?))
     };
     let key = ((bases.to_vec(), head), Some(path.to_owned()));
-    let found = state.comparisons.diffs.get(state, repo, head_repo, key, compare).await?;
+    let found = state.comparisons.diffs.get(state, source, key, compare).await?;
     if found.as_ref().is_some_and(|diff| diff.files.is_empty()) {
         return Err(AppError::NotFound);
     }
@@ -133,15 +136,14 @@ pub(crate) type WholeAndOne = (Arc<CommitDiff>, Option<Arc<CommitDiff>>);
 /// file's changes. `None` if that couldn't be worked out.
 pub(crate) async fn asked_for(
     state: &AppState,
-    repo: &Repo,
-    head_repo: &Repo,
+    source: Source<'_>,
     bases: &[Oid],
     head: Oid,
     file: Option<&str>,
 ) -> AppResult<Option<WholeAndOne>> {
-    let whole = diff(state, repo, head_repo, bases, head).await?;
+    let whole = diff(state, source, bases, head).await?;
     let (Some(whole), Some(file)) = (&whole, file) else { return Ok(whole.map(|whole| (whole, None))) };
-    let one = file_diff(state, repo, head_repo, bases, head, file, whole).await?;
+    let one = file_diff(state, source, bases, head, file, whole).await?;
     Ok(one.map(|one| (whole.clone(), Some(one))))
 }
 
@@ -149,23 +151,26 @@ pub(crate) async fn asked_for(
 /// both versions (their blobs). Where that isn't known it's missing: they
 /// can't be compared, or together it was too much for one page. Then the
 /// next page may know more.
-pub(crate) async fn line_maps(state: &AppState, repo: &Repo, versions: Vec<(Oid, Oid)>) -> AppResult<HashMap<(Oid, Oid), Arc<LineMap>>> {
-    let mut left = MAX_FOLLOWED;
+pub(crate) async fn line_maps(state: &AppState, source: Source<'_>, versions: Vec<(Oid, Oid)>) -> AppResult<HashMap<(Oid, Oid), Arc<LineMap>>> {
+    let (mut left, mut begun) = (MAX_FOLLOWED, None);
     let compare = move |g: &GitRepo, &(old, new): &(Oid, Oid)| {
+        if begun.get_or_insert_with(Instant::now).elapsed() > FOLLOWED_FOR {
+            return None;
+        }
         let size = [old, new].iter().map(|id| g.blob_size(*id).unwrap_or(0)).sum::<usize>();
         left = left.checked_sub(size)?;
         Some(g.line_map(old, new).map(|map| map.map(Arc::new)))
     };
-    let found = state.comparisons.lines.all(state, repo, versions, compare).await?;
+    let found = state.comparisons.lines.all(state, source, versions, compare).await?;
     Ok(found.into_iter().filter_map(|(versions, map)| Some((versions, map?))).collect())
 }
 
 /// Whether `head` can be merged into `base`: `Ok(None)` if that couldn't be
 /// worked out, and `Err` if it isn't known yet. Then it may be by the next
 /// time somebody looks.
-pub(crate) async fn mergeability(state: &AppState, repo: &Repo, base: Oid, head: Oid) -> AppResult<Result<Option<Mergeability>, NotYet>> {
+pub(crate) async fn mergeability(state: &AppState, source: Source<'_>, base: Oid, head: Oid) -> AppResult<Result<Option<Mergeability>, NotYet>> {
     let merge = |g: &GitRepo, &(base, head): &(Oid, Oid)| g.mergeability(base, head);
-    match tokio::time::timeout(MERGE_WAITS, state.comparisons.merges.get(state, repo, repo, (base, head), merge)).await {
+    match tokio::time::timeout(MERGE_WAITS, state.comparisons.merges.get(state, source, (base, head), merge)).await {
         Ok(found) => Ok(Ok(found?)),
         Err(_) => Ok(Err(NotYet)),
     }
@@ -227,6 +232,8 @@ pub(crate) struct FileView<'a> {
     pub uncounted: bool,
     /// It's too large to be compared.
     pub large: bool,
+    /// Or that takes too long.
+    pub slow: bool,
     pub hunks: Vec<HunkView<'a>>,
     pub view_url: Option<String>,
     /// Where its changes are shown, if there wasn't room for them here.
@@ -263,7 +270,7 @@ impl<'a> DiffView<'a> {
         let shown = one.unwrap_or(diff);
         let changes_url = |path: &str| format!("{here}?{}", file_query(path));
         let file = |(i, f): (usize, &'a FileDiff)| {
-            let fits = !f.large && (f.uncounted || f.additions + f.deletions <= FILE_MAX_LINES);
+            let fits = !f.large && !f.slow && (f.uncounted || f.additions + f.deletions <= FILE_MAX_LINES);
             let elsewhere = f.collapsed && one.is_none() && fits;
             FileView { changes_url: elsewhere.then(|| changes_url(f.path())), ..file_view(base, rev, i, f) }
         };
@@ -313,6 +320,7 @@ fn file_view<'a>(base: &str, rev: &str, index: usize, f: &'a FileDiff) -> FileVi
         collapsed: f.collapsed,
         uncounted: f.uncounted,
         large: f.large,
+        slow: f.slow,
         // A submodule's files are in another repository.
         view_url: (f.status != DiffStatus::Deleted && !f.is_submodule())
             .then(|| format!("{base}/blob/{rev}/{}", encode_path(f.path()))),

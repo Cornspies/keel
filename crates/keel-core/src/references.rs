@@ -20,6 +20,10 @@ pub const MARKDOWN: Options = Options::ENABLE_TABLES
 /// otherwise a single comment could notify, and email, every account.
 const MAX_MENTIONS: usize = 50;
 
+/// Longest name of a server, in bytes. Nothing longer is looked at: with one
+/// after the other, that would take as long as the text is, for each.
+const MAX_HOST: usize = 253;
+
 /// The names that `text` mentions as `@name`, where pages make links of
 /// them: the first [`MAX_MENTIONS`].
 pub(crate) fn mentions(text: &str) -> Vec<String> {
@@ -148,8 +152,12 @@ fn web_address(text: &str) -> Option<usize> {
         scheme => &text[scheme.len()..],
     };
     let before = text.len() - host.len();
-    let host = &host[..host.find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))).unwrap_or(host.len())];
-    let named = host.starts_with(char::is_alphanumeric) && !host.rsplit('.').take(2).any(|part| part.contains('_'));
+    let in_name = |c: &char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
+    let length = host.chars().take(MAX_HOST + 1).take_while(in_name).map(char::len_utf8).sum();
+    let host = &host[..length];
+    let named = length <= MAX_HOST
+        && host.starts_with(char::is_alphanumeric)
+        && !host.rsplit('.').take(2).any(|part| part.contains('_'));
     if !named || (before == 0 && host.trim_end_matches('.').len() <= "www.".len()) {
         return None;
     }
@@ -190,7 +198,7 @@ fn linkify(text: &str, repo: &str, out: &mut VecDeque<Event<'_>>) {
         let link = match bytes[i] {
             b'h' | b'H' | b'w' | b'W' if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() => {
                 let in_name = matches!(bytes[i], b'w' | b'W') && i > 0 && matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'/' | b'@' | b':');
-                web_address(&text[i..]).filter(|_| !in_name).map(|len| {
+                (!in_name).then(|| web_address(&text[i..])).flatten().map(|len| {
                     let address = &text[i..i + len];
                     (address, if matches!(bytes[i], b'w' | b'W') { format!("http://{address}") } else { address.to_owned() })
                 })
@@ -253,9 +261,29 @@ mod tests {
         ] {
             assert_eq!(mentions(text), names, "{text}");
         }
+        // Servers have names of up to 253 characters.
+        let named = |n: usize| format!("http://{}", format!("{}.", "a".repeat(49)).repeat(6).split_off(300 - n));
+        for (n, addresses) in [(253, 1), (254, 0)] {
+            let mut links = VecDeque::new();
+            linkify(&named(n), "", &mut links);
+            assert_eq!(links.iter().filter(|e| matches!(e, Event::Start(_))).count(), addresses, "{n}");
+        }
         // One comment can't notify everyone.
         let everyone: String = (0..200).map(|i| format!("@user{i} ")).collect();
         let found = mentions(&everyone);
         assert_eq!((found.len(), found[49].as_str()), (MAX_MENTIONS, "user49"));
+    }
+
+    /// Texts of 256 KiB in which there could be an address everywhere.
+    #[test]
+    fn long_words() {
+        let began = std::time::Instant::now();
+        for part in ["www.a", "-www.a", "www.a_", ".www._a_", "http://a_-", "-http://", "www.a*b*", "http://a!*b*", "_www._", "@a-", "#1-", "(www.a_b)", "é.www."] {
+            let text = part.repeat((256 * 1024) / part.len());
+            let links = with_links(&text, Parser::new_ext(&text, MARKDOWN).into_offset_iter(), "/ada/engine");
+            assert!(links.count() > 0);
+        }
+        // Each took minutes when all of the rest was read again everywhere.
+        assert!(began.elapsed() < std::time::Duration::from_secs(30), "{:?}", began.elapsed());
     }
 }

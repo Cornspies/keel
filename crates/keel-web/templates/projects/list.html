@@ -18,7 +18,7 @@
     <div class="milestone-main">
       <a class="milestone-title" href="{{ p.url }}">{{ p.title }}</a>
       <div class="small muted">Updated {{ p.updated }}</div>
-      {% if let Some(html) = p.description.html() %}<div class="markdown milestone-desc">{{ html|safe }}</div>
+      {% if let Some(html) = p.description.html() %}<article class="markdown milestone-desc">{{ html|safe }}</article>
       {% else if let Some(text) = p.description.beginning() %}<p class="milestone-desc">{{ text }}</p>{% endif %}
     </div>
     <div class="milestone-side">

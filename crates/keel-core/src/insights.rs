@@ -2,17 +2,39 @@
 //! commits per day on the default branch, overall and per author.
 //!
 //! Counted once per repository and kept in memory; after a push only the
-//! new commits are counted (unless history was rewritten).
+//! new commits are counted (unless history was rewritten). Commits are easy
+//! to make, by as many people as somebody likes, so only so many of those
+//! are told apart, and only so much is kept and counted at once.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keel_git::{CommitStamp, GitRepo, Oid};
+use moka::sync::Cache;
+use tokio::sync::{Mutex, Semaphore};
 
-use crate::{Core, Repo, Result, User};
+use crate::per_id::PerId;
+use crate::{Core, Error, Repo, Result, User};
 
 pub const DAY: i64 = 86_400;
+
+/// How many people a repository's commits are counted for. Those by others
+/// count too, but nobody has them.
+const MAX_PEOPLE: usize = 100_000;
+/// Pages are only about those with the most commits.
+const MAX_TOP: usize = 1_000;
+/// How much memory all counts take together, and those of one repository for
+/// everybody in it to be kept. With more, only the top people are, and all
+/// of its commits are counted again after a push.
+const MAX_BYTES: u64 = 96 * 1024 * 1024;
+const MAX_WHOLE: usize = 32 * 1024 * 1024;
+/// How long until commits that couldn't be counted are tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(600);
+/// Most repositories that are counted at once.
+const AT_ONCE: usize = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Contributor {
@@ -31,38 +53,135 @@ pub struct RepoActivity {
     pub tip: Oid,
     /// Commits per day (days since the Unix epoch, UTC), without merges.
     pub days: BTreeMap<i64, i64>,
-    /// By lowercased email.
-    pub people: HashMap<String, Contributor>,
+    /// By lowercased email: everybody, or the `top` if that's too much.
+    people: HashMap<String, Contributor>,
+    /// Those with the most commits, by their keys in `people`, in order.
+    top: Vec<String>,
+    /// How many people there are, and whether there are even more.
+    total_people: usize,
+    more_people: bool,
 }
 
 impl RepoActivity {
     fn new(branch: String, tip: Oid) -> Self {
-        Self { branch, tip, days: BTreeMap::new(), people: HashMap::new() }
+        Self { branch, tip, days: BTreeMap::new(), people: HashMap::new(), top: Vec::new(), total_people: 0, more_people: false }
     }
 
-    fn add(&mut self, stamps: &[CommitStamp]) {
-        let max_time = crate::now().saturating_add(DAY);
-        for s in stamps {
-            if !(0..=max_time).contains(&s.time) {
-                continue;
-            }
-            let day = s.time.div_euclid(DAY);
-            *self.days.entry(day).or_default() += 1;
-            let p = self.people.entry(s.email.to_lowercase()).or_default();
-            if p.commits == 0 || s.time >= p.latest {
-                p.name.clone_from(&s.name);
-                p.email.clone_from(&s.email);
-                p.latest = s.time;
-            }
-            p.commits += 1;
-            *p.days.entry(day).or_default() += 1;
+    /// Adds a commit, if it's from before `until`.
+    fn add(&mut self, s: CommitStamp, until: i64) {
+        if !(0..=until).contains(&s.time) {
+            return;
         }
+        let day = s.time.div_euclid(DAY);
+        *self.days.entry(day).or_default() += 1;
+        let key = s.email.to_lowercase();
+        if self.people.len() >= MAX_PEOPLE && !self.people.contains_key(&key) {
+            self.more_people = true;
+            return;
+        }
+        let p = self.people.entry(key).or_default();
+        p.commits += 1;
+        *p.days.entry(day).or_default() += 1;
+        if p.commits == 1 || s.time >= p.latest {
+            (p.name, p.email, p.latest) = (s.name, s.email, s.time);
+        }
+    }
+
+    /// Adds the commits of `git` up to the tip, but not what's in `since`,
+    /// and works out what's to be known about all of them.
+    fn count(mut self, git: &GitRepo, since: Option<Oid>) -> keel_git::Result<Self> {
+        let until = crate::now().saturating_add(DAY);
+        git.commit_stamps(self.tip, since, |stamp| self.add(stamp, until))?;
+        self.sum_up(MAX_WHOLE);
+        Ok(self)
+    }
+
+    /// Finds those with the most commits. The others are forgotten if all of
+    /// them take more than `max` bytes.
+    fn sum_up(&mut self, max: usize) {
+        self.total_people = self.people.len();
+        let mut people: Vec<(&String, &Contributor)> = self.people.iter().collect();
+        let first = |(a, x): &(&String, &Contributor), (b, y): &(&String, &Contributor)| {
+            y.commits.cmp(&x.commits).then_with(|| x.name.cmp(&y.name)).then_with(|| a.cmp(b))
+        };
+        if people.len() > MAX_TOP {
+            people.select_nth_unstable_by(MAX_TOP, first);
+            people.truncate(MAX_TOP);
+        }
+        people.sort_unstable_by(first);
+        self.top = people.into_iter().map(|(email, _)| email.clone()).collect();
+        if self.bytes() > max {
+            let top: HashSet<&String> = self.top.iter().collect();
+            self.people.retain(|email, _| top.contains(email));
+            self.people.shrink_to_fit();
+        }
+    }
+
+    /// Whether everybody is still there, so that later commits can be added.
+    fn is_whole(&self) -> bool {
+        self.people.len() == self.total_people
+    }
+
+    /// Roughly how much memory it takes.
+    fn bytes(&self) -> usize {
+        let person = |(key, p): (&String, &Contributor)| 384 + key.len() + p.name.len() + p.email.len() + 32 * p.days.len();
+        512 + 32 * self.days.len() + self.top.iter().map(|key| key.len() + 32).sum::<usize>() + self.people.iter().map(person).sum::<usize>()
     }
 
     pub fn total(&self) -> i64 {
         self.days.values().sum()
     }
+}
 
+/// The counts that are kept, by repository, and turns to count.
+pub(crate) struct Counts {
+    kept: Cache<i64, Arc<RepoActivity>>,
+    /// The newest commits up to which it didn't work lately.
+    failed: Cache<Oid, ()>,
+    /// Each repository is counted once, however many ask, one of the same
+    /// account at a time, and few at once.
+    repos: PerId<Mutex<()>>,
+    accounts: PerId<Mutex<()>>,
+    all: Arc<Semaphore>,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Self {
+            kept: Cache::builder()
+                .max_capacity(MAX_BYTES)
+                .weigher(|_, counted: &Arc<RepoActivity>| counted.bytes().min(u32::MAX as usize) as u32)
+                .build(),
+            failed: Cache::builder().max_capacity(10_000).time_to_live(RETRY_AFTER).build(),
+            repos: PerId::default(),
+            accounts: PerId::default(),
+            all: Arc::new(Semaphore::new(cores.div_ceil(2).clamp(2, AT_ONCE))),
+        }
+    }
+}
+
+impl Counts {
+    /// Those of repository `id` may be of another one now.
+    pub(crate) fn forget(&self, id: i64) {
+        self.kept.invalidate(&id);
+    }
+}
+
+/// Counts the commits of the repository at `path` up to `tip` of `branch`.
+/// It has those that are `known`.
+fn count(path: &Path, branch: String, tip: Oid, known: Option<Arc<RepoActivity>>) -> keel_git::Result<RepoActivity> {
+    let git = GitRepo::open(path)?;
+    // If this fails, the commit counted to is gone (history was rewritten,
+    // and git removed what nothing led to any more): all of them are counted
+    // again.
+    if let Some(known) = known.filter(|known| known.branch == branch && known.is_whole())
+        && git.is_ancestor(known.tip, tip).unwrap_or(false)
+        && let Ok(counted) = (RepoActivity { tip, ..RepoActivity::clone(&known) }).count(&git, Some(known.tip))
+    {
+        return Ok(counted);
+    }
+    RepoActivity::new(branch, tip).count(&git, None)
 }
 
 impl Contributor {
@@ -85,59 +204,73 @@ pub struct Contributors<'a> {
     /// The people with the most commits, with the usernames of those who
     /// have accounts.
     pub top: Vec<(Cow<'a, Contributor>, Option<String>)>,
-    /// How many people there are.
+    /// How many people there are, and whether there are even more.
     pub total: usize,
+    pub more: bool,
 }
 
 impl Core {
     /// Commit counts for `repo`'s default branch; `None` if it has no
-    /// commits.
-    pub async fn repo_activity(&self, repo: &Repo) -> Result<Option<Arc<RepoActivity>>> {
-        enum Outcome {
-            Empty,
-            Unchanged,
-            Counted(RepoActivity),
+    /// commits. It's busy if there are none after `wait`, or if counting
+    /// didn't work lately. Once it has begun, it goes on for the next one
+    /// who asks.
+    pub async fn repo_activity(&self, repo: &Repo, wait: Duration) -> Result<Option<Arc<RepoActivity>>> {
+        let counts = &self.counts;
+        let newest = |g: &GitRepo| {
+            let Some(branch) = g.default_branch()? else { return Ok(None) };
+            Ok(g.branch_tip(&branch).map(|tip| (branch, tip)))
+        };
+        let Some((branch, tip)) = self.git(repo.id, newest).await? else {
+            counts.forget(repo.id);
+            return Ok(None);
+        };
+        let kept = || counts.kept.get(&repo.id).filter(|c| c.tip == tip && c.branch == branch);
+        if let Some(kept) = kept() {
+            return Ok(Some(kept));
         }
-        let cached = self.activity_cache.get(&repo.id);
-        let (path, known) = (self.repo_path(repo), cached.clone());
-        let outcome = tokio::task::spawn_blocking(move || -> keel_git::Result<Outcome> {
-            let git = GitRepo::open(&path)?;
-            let Some(branch) = git.default_branch()? else { return Ok(Outcome::Empty) };
-            let Some(tip) = git.branch_tip(&branch) else { return Ok(Outcome::Empty) };
-            if let Some(c) = known.filter(|c| c.branch == branch) {
-                if c.tip == tip {
-                    return Ok(Outcome::Unchanged);
-                }
-                // If this fails, the commit counted to is gone (history was
-                // rewritten, and git removed what nothing led to any more):
-                // all of them are counted again.
-                if git.is_ancestor(c.tip, tip).unwrap_or(false)
-                    && let Ok(newer) = git.commit_stamps(tip, Some(c.tip))
-                {
-                    let mut next = RepoActivity::clone(&c);
-                    next.add(&newer);
-                    next.tip = tip;
-                    return Ok(Outcome::Counted(next));
-                }
-            }
-            let mut fresh = RepoActivity::new(branch, tip);
-            fresh.add(&git.commit_stamps(tip, None)?);
-            Ok(Outcome::Counted(fresh))
-        })
-        .await
-        .map_err(anyhow::Error::from)??;
-        match outcome {
-            Outcome::Empty => {
-                self.activity_cache.invalidate(&repo.id);
-                Ok(None)
-            }
-            Outcome::Unchanged => Ok(cached),
-            Outcome::Counted(fresh) => {
-                let fresh = Arc::new(fresh);
-                self.activity_cache.insert(repo.id, fresh.clone());
-                Ok(Some(fresh))
-            }
+        let busy = || Error::Busy("The commits of this repository are still being counted. Try again in a moment.".into());
+        if counts.failed.contains_key(&tip) {
+            return Err(busy());
         }
+        let counted = async {
+            let once = counts.repos.of(repo.id).lock_owned().await;
+            if let Some(kept) = kept() {
+                return Ok(Some(kept));
+            }
+            let account = counts.accounts.of(self.account_behind(repo.owner_id).await?).lock_owned().await;
+            let slot = counts.all.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
+            let (id, path) = (repo.id, self.repo_path(repo));
+            let (known, all, failed) = (counts.kept.get(&id), counts.kept.clone(), counts.failed.clone());
+            let branch = branch.clone();
+            let work = move || {
+                let _held = (once, account, slot);
+                match count(&path, branch, tip, known) {
+                    Ok(counted) => {
+                        let counted = Arc::new(counted);
+                        all.insert(id, counted.clone());
+                        Ok(Some(counted))
+                    }
+                    Err(e) => {
+                        failed.insert(tip, ());
+                        Err(e.into())
+                    }
+                }
+            };
+            tokio::task::spawn_blocking(work).await.map_err(anyhow::Error::from)?
+        };
+        tokio::time::timeout(wait, counted).await.unwrap_or_else(|_| Err(busy()))
+    }
+
+    /// The account behind the owner of a repository: for an organization
+    /// whoever created it, or somebody with many of them would be as many
+    /// accounts.
+    pub async fn account_behind(&self, owner_id: i64) -> Result<i64> {
+        let account: Option<(i64,)> =
+            sqlx::query_as(concat!("SELECT ", crate::mirrors::account!(), " FROM users u WHERE u.id = ?1"))
+                .bind(owner_id)
+                .fetch_optional(&self.db)
+                .await?;
+        Ok(account.map_or(owner_id, |(id,)| id))
     }
 
     /// The accounts commits by these (lowercased) emails belong to: their
@@ -192,9 +325,12 @@ impl Core {
     /// somebody made with their address, and here with the one that stands
     /// for them, count together.
     pub async fn contributors<'a>(&self, activity: &'a RepoActivity, n: usize) -> Result<Contributors<'a>> {
+        // Whoever has few commits, where there are very many people, isn't
+        // looked at.
         let mut people: HashMap<&str, Cow<Contributor>> =
-            activity.people.iter().map(|(email, c)| (email.as_str(), Cow::Borrowed(c))).collect();
-        let given = self.given_addresses(activity.people.keys().map(String::as_str));
+            activity.top.iter().filter_map(|email| Some((email.as_str(), Cow::Borrowed(activity.people.get(email)?)))).collect();
+        let others = activity.total_people - people.len();
+        let given = self.given_addresses(activity.top.iter().map(String::as_str));
         if !given.is_empty() {
             let ids: Vec<i64> = given.iter().map(|(id, _)| *id).collect();
             let owners: Vec<(i64, String)> = sqlx::query_as(
@@ -219,12 +355,13 @@ impl Core {
                 }
             }
         }
-        let total = people.len();
+        let total = others + people.len();
         let mut top: Vec<(&str, Cow<Contributor>)> = people.into_iter().collect();
         top.sort_by(|(_, a), (_, b)| b.commits.cmp(&a.commits).then_with(|| a.name.cmp(&b.name)));
         top.truncate(n);
         let mut accounts = self.commit_authors(&top.iter().map(|(email, _)| *email).collect::<Vec<_>>()).await?;
-        Ok(Contributors { top: top.into_iter().map(|(email, c)| (c, accounts.remove(email))).collect(), total })
+        let top = top.into_iter().map(|(email, c)| (c, accounts.remove(email))).collect();
+        Ok(Contributors { top, total, more: activity.more_people })
     }
 
     /// The address for commits that keel makes, and signs, for `user`:
@@ -256,12 +393,18 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    const SOON: Duration = Duration::from_secs(60);
+
+    fn stamp(name: &str, email: &str, time: i64) -> CommitStamp {
+        CommitStamp { name: name.into(), email: email.into(), time }
+    }
+
     #[tokio::test]
     async fn counting() {
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
-        assert!(core.repo_activity(&repo).await.unwrap().is_none(), "empty");
+        assert!(core.repo_activity(&repo, SOON).await.unwrap().is_none(), "empty");
 
         let work = tempfile::tempdir().unwrap();
         let commit = |name: &str, email: &str, time: i64| {
@@ -291,7 +434,11 @@ mod tests {
         let remote = core.repo_path(&repo);
         push(&["push", "-q", remote.to_str().unwrap(), "main"]);
 
-        let a = core.repo_activity(&repo).await.unwrap().unwrap();
+        // Who can't wait that long is told so, and counted is later.
+        let turns = core.counts.all.clone().acquire_many_owned(core.counts.all.available_permits() as u32).await.unwrap();
+        assert!(matches!(core.repo_activity(&repo, Duration::from_millis(50)).await, Err(Error::Busy(_))));
+        drop(turns);
+        let a = core.repo_activity(&repo, SOON).await.unwrap().unwrap();
         assert_eq!(a.total(), 3);
         assert_eq!(a.days.get(&(D + 10)), Some(&2));
         let top: Vec<_> = core.contributors(&a, 10).await.unwrap().top.into_iter().map(|(c, _)| c).collect();
@@ -301,20 +448,38 @@ mod tests {
         // Only the new commits are counted after a push.
         commit("Bob", "bob@example.com", (D + 13) * DAY);
         push(&["push", "-q", remote.to_str().unwrap(), "main"]);
-        let b = core.repo_activity(&repo).await.unwrap().unwrap();
+        let (b, same) = tokio::join!(core.repo_activity(&repo, SOON), core.repo_activity(&repo, SOON));
+        let b = b.unwrap().unwrap();
         assert_eq!((b.total(), core.contributors(&b, 10).await.unwrap().top[1].0.commits), (4, 2));
-        assert!(Arc::ptr_eq(&b, &core.repo_activity(&repo).await.unwrap().unwrap()), "unchanged: cached");
+        assert!(Arc::ptr_eq(&b, &same.unwrap().unwrap()), "counted once, however many ask");
+        assert!(Arc::ptr_eq(&b, &core.repo_activity(&repo, SOON).await.unwrap().unwrap()), "unchanged: cached");
+
+        // Nor is all of it counted again if there's more to know about it
+        // than is kept, but all is after the next push.
+        let mut some = RepoActivity::clone(&b);
+        some.people.remove("bob@example.com");
+        core.counts.kept.insert(repo.id, Arc::new(some));
+        assert_eq!(core.contributors(&core.repo_activity(&repo, SOON).await.unwrap().unwrap(), 10).await.unwrap().total, 2);
+        commit("Bob", "bob@example.com", (D + 14) * DAY);
+        push(&["push", "-q", remote.to_str().unwrap(), "main"]);
+        let c = core.repo_activity(&repo, SOON).await.unwrap().unwrap();
+        assert_eq!((c.total(), core.contributors(&c, 10).await.unwrap().top[0].0.commits), (5, 3));
 
         // A rewritten branch is counted again.
-        push(&["reset", "-q", "--hard", "HEAD~2"]);
+        push(&["reset", "-q", "--hard", "HEAD~3"]);
         push(&["push", "-qf", remote.to_str().unwrap(), "main"]);
-        assert_eq!(core.repo_activity(&repo).await.unwrap().unwrap().total(), 2);
+        assert_eq!(core.repo_activity(&repo, SOON).await.unwrap().unwrap().total(), 2);
         // Also if git has removed the commits it had before.
-        let mut before = RepoActivity::clone(&core.repo_activity(&repo).await.unwrap().unwrap());
+        let mut before = RepoActivity::clone(&core.repo_activity(&repo, SOON).await.unwrap().unwrap());
         before.tip = Oid::from_str(&"1".repeat(40)).unwrap();
         before.days.clear();
-        core.activity_cache.insert(repo.id, Arc::new(before));
-        assert_eq!(core.repo_activity(&repo).await.unwrap().unwrap().total(), 2);
+        core.counts.kept.insert(repo.id, Arc::new(before));
+        let found = core.repo_activity(&repo, SOON).await.unwrap().unwrap();
+        assert_eq!(found.total(), 2);
+        // What didn't work isn't tried again for each page.
+        core.counts.kept.invalidate_all();
+        core.counts.failed.insert(found.tip, ());
+        assert!(matches!(core.repo_activity(&repo, SOON).await, Err(Error::Busy(_))));
 
         // Without mail, keel can't know whether an address is somebody's.
         // It isn't shown unless they want that.
@@ -372,13 +537,48 @@ mod tests {
         ];
         let mut activity = RepoActivity::new("main".into(), Oid::ZERO_SHA1);
         for (name, email, day, n) in commits {
-            let stamp = CommitStamp { name: name.into(), email: email.into(), time: day * DAY };
-            activity.add(&vec![stamp; n]);
+            (0..n).for_each(|_| activity.add(stamp(name, email, day * DAY), 5 * DAY));
         }
+        activity.add(stamp("Ada", "ada@example.com", 6 * DAY), 5 * DAY); // tomorrow
+        activity.sum_up(MAX_WHOLE);
         let found = core.contributors(&activity, 3).await.unwrap();
         let top: Vec<_> = found.top.iter().map(|(c, user)| (c.name.as_str(), user.as_deref(), c.commits, c.days.len())).collect();
         assert_eq!(top, [("ada", Some("ada"), 5, 2), ("Bob B.", Some("bob"), 4, 2), ("Zed", None, 1, 1)]);
-        assert_eq!(found.total, 4);
+        assert_eq!((found.total, found.more), (4, false));
         assert_eq!(activity.people.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn very_many_people() {
+        let (core, _dir) = Core::for_tests().await;
+        let mut activity = RepoActivity::new("main".into(), Oid::ZERO_SHA1);
+        // Person i has i % 1,000 + 1 commits, over two days.
+        const MORE: usize = 5;
+        for i in 0..MAX_PEOPLE + MORE {
+            for n in 0..if i < 3_000 { i % 1_000 + 1 } else { 1 } {
+                activity.add(stamp(&format!("P{i:06}"), &format!("p{i}@example.com"), n as i64 % 2 * DAY), DAY);
+            }
+        }
+        let all = 3 * (1..=1_000).sum::<usize>() + MAX_PEOPLE - 3_000 + MORE;
+        activity.sum_up(usize::MAX);
+        let looked_at = |a: &RepoActivity| (a.total(), a.total_people, a.more_people, a.people.len(), a.is_whole(), a.top.len());
+        assert_eq!(looked_at(&activity), (all as i64, MAX_PEOPLE, true, MAX_PEOPLE, true, MAX_TOP));
+        let found = core.contributors(&activity, 4).await.unwrap();
+        let top: Vec<_> = found.top.iter().map(|(p, _)| (p.name.as_str(), p.commits)).collect();
+        assert_eq!(top, [("P000999", 1_000), ("P001999", 1_000), ("P002999", 1_000), ("P000998", 999)]);
+        assert_eq!((found.total, found.more), (MAX_PEOPLE, true));
+        // Much of that isn't kept, but what pages show is.
+        let mut less = activity.clone();
+        less.sum_up(activity.bytes() - 1);
+        assert_eq!(looked_at(&less), (all as i64, MAX_PEOPLE, true, MAX_TOP, false, MAX_TOP));
+        assert!(less.bytes() < activity.bytes() / 50, "{} of {}", less.bytes(), activity.bytes());
+        let found = core.contributors(&less, 4).await.unwrap();
+        assert_eq!((found.top[3].0.name.as_str(), found.total), ("P000998", MAX_PEOPLE));
+        // None of it together takes more than there's room for.
+        for id in 0..20 {
+            core.counts.kept.insert(id, Arc::new(activity.clone()));
+        }
+        core.counts.kept.run_pending_tasks();
+        assert!(core.counts.kept.weighted_size() <= MAX_BYTES && core.counts.kept.entry_count() >= 1);
     }
 }

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use crate::changes::{self, DiffView, count, file_query, find_line};
 use crate::error::{AppResult, html, why};
 use crate::extract::{Path, Query};
+use crate::kept::Source;
 use crate::issues::{
     AtQuery, Bodies, Body, Conversation, EditedView, ListQuery, NotSaved, Problem, Reactions, comment_url, conversation, conversation_head,
     issue_url, list_page, load_issue,
@@ -142,6 +143,9 @@ struct ComparePage<'a> {
     title: String,
     body: String,
     error: Option<String>,
+    /// Title and description weren't saved, and there's no form for them any
+    /// more.
+    lost: bool,
 }
 
 #[derive(Deserialize)]
@@ -256,9 +260,10 @@ async fn compare_page(
     .await?;
 
     // What there is to compare, or why there's nothing.
+    let source = Source::with(repo, &head_repo);
     let compared = match (base_tip, head_tip) {
         _ if base == head && repo.id == head_repo.id => Err("Choose two different branches to compare.".to_owned()),
-        (Some(base_tip), Some(head_tip)) => match changes::merge_bases(state, repo, &head_repo, base_tip, head_tip).await? {
+        (Some(base_tip), Some(head_tip)) => match changes::merge_bases(state, source, base_tip, head_tip).await? {
             Some(bases) if *bases == [head_tip] => Err(format!("{base} is up to date with all commits from {head_label}.")),
             Some(bases) => Ok((bases, head_tip)),
             None => Err("These branches couldn’t be compared.".to_owned()),
@@ -267,8 +272,8 @@ async fn compare_page(
     };
     let (mut commits, mut diff) = (None, None);
     if let Ok((bases, head_tip)) = &compared {
-        commits = changes::commits(state, repo, &head_repo, bases, *head_tip).await?;
-        diff = changes::asked_for(state, repo, &head_repo, bases, *head_tip, file.as_deref()).await?;
+        commits = changes::commits(state, source, bases, *head_tip).await?;
+        diff = changes::asked_for(state, source, bases, *head_tip, file.as_deref()).await?;
     }
     let existing = state
         .core
@@ -292,6 +297,7 @@ async fn compare_page(
     base_repos.extend(related.iter().filter(|r| repo.forked_from == Some(r.id)).map(full_name));
     html(ComparePage {
         repo: RepoView::new(state, repo, access, viewer.as_ref(), "pulls", &default).await?,
+        lost: error.is_some() && (compared.is_err() || existing.is_some() || refused.is_some()),
         refused,
         can_open: viewer.is_some() && existing.is_none(),
         page: Page::new(state, viewer, format!("Compare {base}...{head_label} · {}/{}", repo.owner, repo.name)),
@@ -394,6 +400,8 @@ pub(crate) struct PullHeader {
 struct Loaded {
     issue: Issue,
     pull: PullRequest,
+    /// The account whose turn comparing takes; see [`whose`].
+    whose: i64,
     /// Where its branches are, while it's open.
     tips: Option<PullTips>,
     /// Its newest commit.
@@ -407,18 +415,47 @@ struct Loaded {
 }
 
 impl Loaded {
+    /// Where its commits are: in `repo`, its repository, also if its branch
+    /// is in a fork.
+    fn source<'a>(&self, repo: &'a Repo) -> Source<'a> {
+        Source { whose: self.whose, ..Source::of(repo) }
+    }
+
     /// What it changes in the file shown as `path`; see
     /// [`changes::file_diff`].
     async fn file(&self, state: &AppState, repo: &Repo, path: &str) -> AppResult<Option<Arc<CommitDiff>>> {
         let (Some(bases), Some(head), Some(whole)) = (&self.bases, self.head, &self.diff) else { return Ok(None) };
-        changes::file_diff(state, repo, repo, bases, head, path, whole).await
+        changes::file_diff(state, self.source(repo), bases, head, path, whole).await
     }
+}
+
+/// Whose content the commits of a pull request are: the repository's owner's,
+/// or its author's if they come from elsewhere. Anybody can open those.
+/// Accounts that are gone count as one.
+fn whose(repo: &Repo, issue: &Issue, pull: &PullRequest) -> i64 {
+    if pull.is_cross_repo(issue) { issue.author_id.unwrap_or(0) } else { repo.owner_id }
+}
+
+/// Where a commit is, and whose it is, if it's only in the pull request
+/// `number` of `repo`, or in none.
+pub(crate) async fn source_of<'a>(state: &AppState, repo: &'a Repo, number: Option<i64>) -> AppResult<Source<'a>> {
+    let source = Source::of(repo);
+    let Some(issue) = (match number {
+        Some(number) => state.core.issue(repo.id, number).await?,
+        None => None,
+    }) else {
+        return Ok(source);
+    };
+    let pull = state.core.pull(issue.id).await?;
+    Ok(Source { whose: pull.map_or(repo.owner_id, |pull| whose(repo, &issue, &pull)), ..source })
 }
 
 /// Loads a pull request and what it changes: for an open one, as its
 /// branches are now, and otherwise as they were when it was closed.
 async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loaded> {
     let pull = state.core.pull(issue.id).await?.ok_or(AppError::NotFound)?;
+    let whose = whose(repo, &issue, &pull);
+    let source = Source { whose, ..Source::of(repo) };
     let tips = if issue.is_open() { Some(state.core.pull_tips(&issue, &pull).await?) } else { None };
     // Kept also if the branch was deleted.
     let number = issue.number;
@@ -428,7 +465,7 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
         None => pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()).or(kept),
     };
     let bases = match (&tips, head) {
-        (Some(PullTips { base: Some(base), .. }), Some(head)) => changes::merge_bases(state, repo, repo, *base, head).await?,
+        (Some(PullTips { base: Some(base), .. }), Some(head)) => changes::merge_bases(state, source, *base, head).await?,
         _ => Some(Arc::new(pull.merge_bases())).filter(|b| !b.is_empty()),
     };
     let (mut commits, mut diff) = (None, None);
@@ -436,11 +473,11 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
         // An imported one's can be missing.
         let needed: Vec<Oid> = bases.iter().copied().chain([head]).collect();
         if with_git(state, repo, move |g| Ok(needed.iter().all(|c| g.has_commit(*c)))).await? {
-            commits = changes::commits(state, repo, repo, bases, head).await?;
-            diff = changes::diff(state, repo, repo, bases, head).await?;
+            commits = changes::commits(state, source, bases, head).await?;
+            diff = changes::diff(state, source, bases, head).await?;
         }
     }
-    Ok(Loaded { issue, pull, tips, head, bases, commits, diff })
+    Ok(Loaded { issue, pull, whose, tips, head, bases, commits, diff })
 }
 
 async fn header(state: &AppState, repo: &Repo, viewer: Option<&User>, l: &Loaded, tab: &'static str) -> AppResult<PullHeader> {
@@ -556,7 +593,7 @@ pub(crate) async fn show_page(
     };
     let places = state.core.thread_places(l.issue.id).await?;
     let shown = Shown {
-        spots: place_threads(state, repo, l.diff.as_deref(), &places).await?,
+        spots: place_threads(state, l.source(repo), l.diff.as_deref(), &places).await?,
         head: l.head.map(|h| h.to_string()),
         reviews: state.core.review_states(repo, &l.issue).await?,
     };
@@ -640,6 +677,8 @@ pub(crate) async fn can_apply_suggestions(state: &AppState, repo: &Repo, issue: 
 #[serde(default)]
 pub struct ApplySuggestionForm {
     expected: String,
+    /// See [`ThreadView::version`].
+    version: String,
 }
 
 /// Commits a suggested change to the head branch.
@@ -652,7 +691,7 @@ pub async fn apply_suggestion(
     let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let comment = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
-    let result = state.core.apply_suggestion(&issue, &comment, &user, Some(&f.expected)).await;
+    let result = state.core.apply_suggestion(&issue, &comment, &user, Some((&f.expected, &f.version))).await;
     let done = result.map(|_| format!("{}/files", issue_url(&repo, &issue)));
     answer(&state, user, &repo, access, number, done).await
 }
@@ -726,7 +765,7 @@ async fn merge_status(state: &AppState, repo: &Repo, l: &Loaded, tips: &PullTips
         Some(bases) if **bases == [head] => return Ok(MergeStatus::NothingToMerge),
         Some(_) => {}
     }
-    Ok(match changes::mergeability(state, repo, base, head).await? {
+    Ok(match changes::mergeability(state, l.source(repo), base, head).await? {
         Err(changes::NotYet) => MergeStatus::Checking,
         Ok(None) => MergeStatus::Unknown,
         Ok(Some(Mergeability::Clean(_))) => MergeStatus::Ready,
@@ -824,9 +863,16 @@ pub(crate) struct ThreadView {
     pub can_reply: bool,
     /// The line isn't the same any more, or isn't one of the changes.
     pub outdated: bool,
+    /// The version of the file (its blob) that the line is shown in, which
+    /// is what a suggestion can be applied to. `None` if there's another one
+    /// now: in that, `file_url` shows where the line is.
+    pub version: Option<String>,
+    pub file_url: String,
     /// If it's shown inside the diff (rather than in the conversation, with
     /// its diff context): on which page, see [`tab_of`].
     pub in_diff: Option<&'static str>,
+    /// What the page's address asks for already; see [`InlineCtx::query`].
+    pub query: String,
 }
 
 /// The page of a pull request that a form on it is sent from, by what it
@@ -929,7 +975,10 @@ impl Threads<'_> {
             reply_url: format!("{}/comments/{}/reply", issue_url(self.repo, self.issue), root.id),
             can_reply: self.viewer.is_some() && !self.repo.is_archived(),
             outdated: false,
+            version: None,
+            file_url: format!("{}/files?{}", issue_url(self.repo, self.issue), file_query(root.path.as_deref().unwrap_or_default())),
             in_diff: None,
+            query: String::new(),
         }
     }
 
@@ -969,10 +1018,11 @@ pub(crate) enum Spot {
     Hidden,
 }
 
-/// Where threads belong, by the ids of their first comments. Those that are
-/// missing are outdated: their line was changed since, or what they were
-/// about is no change of the pull request any more.
-type Spots = HashMap<i64, Spot>;
+/// Where threads belong, by the ids of their first comments, and the version
+/// of the file (its blob) that this is in, if it's one that the page shows.
+/// Those that are missing are outdated: their line was changed since, or what
+/// they were about is no change of the pull request any more.
+type Spots = HashMap<i64, (Spot, Option<Oid>)>;
 
 /// What the conversation of a pull request says about its comments and
 /// reviews.
@@ -987,7 +1037,7 @@ pub(crate) struct Shown {
 /// Finds where the threads belong in `diff`, which shows the changes as they
 /// are now. A file can have changed after somebody commented on a line of
 /// it: then its line is where the same one is now.
-async fn place_threads(state: &AppState, repo: &Repo, diff: Option<&CommitDiff>, threads: &[ThreadPlace]) -> AppResult<Spots> {
+async fn place_threads(state: &AppState, source: Source<'_>, diff: Option<&CommitDiff>, threads: &[ThreadPlace]) -> AppResult<Spots> {
     /// A thread on a file of the diff.
     struct OnFile<'a> {
         id: i64,
@@ -995,8 +1045,8 @@ async fn place_threads(state: &AppState, repo: &Repo, diff: Option<&CommitDiff>,
         new: bool,
         at: usize,
         file: &'a FileDiff,
-        /// The version it was made on and the one there is now, if they
-        /// aren't the same.
+        /// The version there is now, and, if it was made on another, both.
+        now: Oid,
         versions: Option<(Oid, Oid)>,
     }
     let mut spots = Spots::new();
@@ -1007,13 +1057,13 @@ async fn place_threads(state: &AppState, repo: &Repo, diff: Option<&CommitDiff>,
         let Some((diff, at)) = diff.and_then(|diff| Some((diff, diff.position(path, new)?))) else {
             // Its file isn't one of those shown, or is no change any more.
             if diff.is_none_or(|diff| !diff.covers(path)) {
-                spots.insert(c.id, Spot::Hidden);
+                spots.insert(c.id, (Spot::Hidden, None));
             }
             continue;
         };
         let file = &diff.files[at];
         let (Some(was), Some(now)) = (c.blob_id.as_deref().and_then(|id| Oid::from_str(id).ok()), file.side(new)) else { continue };
-        found.push(OnFile { id: c.id, line, new, at, file, versions: (was != now).then_some((was, now)) });
+        found.push(OnFile { id: c.id, line, new, at, file, now, versions: (was != now).then_some((was, now)) });
     }
     // The newest first, if there are too many.
     let mut versions = Vec::new();
@@ -1022,7 +1072,7 @@ async fn place_threads(state: &AppState, repo: &Repo, diff: Option<&CommitDiff>,
             versions.push(pair);
         }
     }
-    let maps = changes::line_maps(state, repo, versions).await?;
+    let maps = changes::line_maps(state, source, versions).await?;
     for t in found {
         let line = match t.versions {
             None => t.line,
@@ -1031,13 +1081,14 @@ async fn place_threads(state: &AppState, repo: &Repo, diff: Option<&CommitDiff>,
                 None => continue,
             },
         };
-        match find_line(t.file, t.new, line) {
-            Some((hunk, line)) => drop(spots.insert(t.id, Spot::Shown(t.at, hunk, line))),
+        let spot = match find_line(t.file, t.new, line) {
+            Some((hunk, line)) => Spot::Shown(t.at, hunk, line),
+            None if t.new || t.file.collapsed => Spot::Hidden,
             // If a line of the old version isn't shown as removed, it's
             // there again.
-            None if t.new || t.file.collapsed => drop(spots.insert(t.id, Spot::Hidden)),
-            None => {}
-        }
+            None => continue,
+        };
+        spots.insert(t.id, (spot, Some(t.now)));
     }
     Ok(spots)
 }
@@ -1128,9 +1179,9 @@ async fn files_page(
         Some(Unsaved::Review(text, picked)) if conv.can_comment && l.issue.is_open() => (review, verdict) = (Some(text), picked),
         Some(Unsaved::Review(text, _)) => lost = Some(("Your review".into(), text)),
         Some(Unsaved::Comment(text, place)) => {
-            let spot = place_threads(state, repo, shown, std::slice::from_ref(&place)).await?.remove(&place.id);
+            let spot = place_threads(state, l.source(repo), shown, std::slice::from_ref(&place)).await?.remove(&place.id);
             match (spot, &diff) {
-                (Some(Spot::Shown(file, hunk, line)), Some(diff)) if conv.can_comment => {
+                (Some((Spot::Shown(file, hunk, line), _)), Some(diff)) if conv.can_comment => {
                     form = (diff.files[file].hunks[hunk].lines[line].anchor.clone(), Some(text));
                 }
                 _ => {
@@ -1144,22 +1195,15 @@ async fn files_page(
 
     let mut places = state.core.thread_places(l.issue.id).await?;
     places.retain(|c| q.file.is_none() || c.path == q.file);
-    let spots = place_threads(state, repo, shown, &places).await?;
+    let spots = place_threads(state, l.source(repo), shown, &places).await?;
     let outdated = places.len() - spots.len();
-    let placed: HashMap<i64, (usize, usize, usize)> = spots
-        .iter()
-        .filter_map(|(id, spot)| match spot {
-            Spot::Shown(file, hunk, line) => Some((*id, (*file, *hunk, *line))),
-            Spot::Hidden => None,
-        })
-        .collect();
     // The first ones, and the one that's asked for.
     let at = q.at.id();
     let asked = match at {
         Some(id) => state.core.comment(l.issue.id, id).await?.map(|c| c.reply_to.unwrap_or(c.id)),
         None => None,
     };
-    let mut ids: Vec<i64> = placed.keys().copied().collect();
+    let mut ids: Vec<i64> = spots.iter().filter(|(_, (spot, _))| matches!(spot, Spot::Shown(..))).map(|(id, _)| *id).collect();
     ids.sort_by_key(|id| (asked != Some(*id), *id));
     ids.truncate(MAX_THREADS);
     let more = spots.len() - ids.len();
@@ -1171,11 +1215,14 @@ async fn files_page(
     let can_apply = can_apply_suggestions(state, repo, &l.issue, viewer.as_ref()).await?;
     let views = Threads { repo, issue: &l.issue, viewer: viewer.as_ref(), access, can_apply, bodies: &bodies, reactions: &reactions };
     let back = if one.is_some() { "file" } else { "files" };
+    let query = q.file.as_deref().map_or_else(String::new, |file| format!("{}&", file_query(file)));
     if let Some(diff) = &mut diff {
         for thread in &threads {
-            let Some(&(file, hunk, line)) = placed.get(&thread.comment.id) else { continue };
+            let Some(&(Spot::Shown(file, hunk, line), version)) = spots.get(&thread.comment.id) else { continue };
             let mut t = views.view(thread);
+            t.version = version.map(|id| id.to_string());
             t.in_diff = Some(back);
+            t.query.clone_from(&query);
             for c in &mut t.comments {
                 c.reactions.back = back;
             }
@@ -1186,7 +1233,7 @@ async fn files_page(
         diff.inline = Some(InlineCtx {
             post_url: format!("{}/comments", pr.url),
             back,
-            query: q.file.as_deref().map_or_else(String::new, |file| format!("{}&", file_query(file))),
+            query,
             head: head.clone(),
             can_comment: conv.can_comment,
             form_at: form.0,
@@ -1230,11 +1277,12 @@ async fn version_seen(state: &AppState, repo: &Repo, l: &Loaded, head: &str, pat
     if !with_git(state, repo, move |g| Ok(g.has_commit(head))).await? {
         return Ok(None);
     }
-    let Some(bases) = changes::merge_bases(state, repo, repo, base, head).await? else { return Ok(None) };
-    let Some(whole) = changes::diff(state, repo, repo, &bases, head).await? else { return Ok(None) };
+    let source = l.source(repo);
+    let Some(bases) = changes::merge_bases(state, source, base, head).await? else { return Ok(None) };
+    let Some(whole) = changes::diff(state, source, &bases, head).await? else { return Ok(None) };
     let one = match whole.position(path, new) {
         Some(_) => Some(whole),
-        None => match changes::file_diff(state, repo, repo, &bases, head, path, &whole).await {
+        None => match changes::file_diff(state, source, &bases, head, path, &whole).await {
             Err(AppError::NotFound) => None,
             one => one?,
         },
@@ -1549,7 +1597,14 @@ mod tests {
             comment(7, "a", "new", None),
         ];
         let spots = async |diff: Option<&CommitDiff>| {
-            let mut spots: Vec<_> = place_threads(&state, &repo, diff, &comments).await.unwrap().into_iter().collect();
+            let found = place_threads(&state, Source::of(&repo), diff, &comments).await.unwrap();
+            // What it's in is what the diff has.
+            for (id, (_, version)) in &found {
+                let c = &comments[*id as usize - 1];
+                let now = diff.and_then(|d| d.files[d.position(c.path.as_deref()?, c.side.as_deref() == Some("new"))?].side(c.side.as_deref() == Some("new")));
+                assert_eq!(*version, now, "{id}");
+            }
+            let mut spots: Vec<_> = found.into_iter().map(|(id, (spot, _))| (id, spot)).collect();
             spots.sort();
             spots
         };
@@ -1857,6 +1912,132 @@ mod tests {
         let page = bob.post(&format!("/ada/moving/pull/1/comments/{to}/reply"), &[("body", &long)]).await;
         assert_eq!(page.status, 400);
         page.has(&["That comment is too long.", "to copy before you go on", "x&#60;end&#62;</textarea>"]);
+    }
+
+    /// A suggestion goes where whoever applies it saw its line.
+    #[tokio::test]
+    async fn suggestions_in_a_file_that_changed() {
+        let site = crate::tests::Site::start("suggestions", |_| ()).await;
+        let (repo, _) = pull_with(&site, "s", &[("b&c.txt".into(), "{\n1\n}\n".into())]).await;
+        let (mut ada, mut bob) = (site.signed_in("ada", 0).await, site.signed_in("bob", 0).await);
+        let (talk, files) = ("/ada/s/pull/1", "/ada/s/pull/1/files");
+        let head = ada.get(files).await.field("head").to_owned();
+        let on = [("path", "b&c.txt"), ("side", "new"), ("line", "3"), ("head", &head), ("body", "```suggestion\n};\n```"), ("back", "files")];
+        let id = bob.post("/ada/s/pull/1/comments", &on).await.to().rsplit('-').next().unwrap().to_owned();
+        let apply = format!("/ada/s/pull/1/comments/{id}/apply");
+        let button = format!("action=\"{apply}\"");
+        // Only for those who can push.
+        assert!(!bob.get(files).await.text.contains(&button));
+        let page = ada.get(talk).await;
+        page.has(&[&button]);
+        let (digest, version) = (page.field("expected").to_owned(), page.field("version").to_owned());
+        assert_eq!(ada.get(files).await.field("version"), version);
+
+        // More is written before it. In the conversation it's shown as it
+        // was, so that doesn't say which line would be replaced.
+        with_git(&site.state, &repo, |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("topic", g.branch_tip("topic"), &[("b&c.txt", Some(b"{\n0\n}\n{\n1\n}\n"))], "third", &who)?)
+        })
+        .await
+        .unwrap();
+        let link = format!("{files}?file=b%26c.txt&amp;at={id}#comment-{id}");
+        let page = ada.get(talk).await;
+        page.has(&["The file has changed since.", &format!("<a href=\"{link}\">See where this belongs now</a>")]);
+        assert!(!page.text.contains(&button));
+        let form = |version: &str| [("expected".to_owned(), digest.clone()), ("version".to_owned(), version.to_owned())];
+        for old in [version.as_str(), ""] {
+            let form = form(old);
+            let page = ada.post(&apply, &form.each_ref().map(|(k, v)| (k.as_str(), v.as_str()))).await;
+            page.has(&["flash-error\" data-saved>The file changed since you loaded the page. Look again where this belongs now.</p>"]);
+        }
+        let page = ada.get(&link.replace("&amp;", "&")).await;
+        page.has(&[&button, &format!("id=\"comment-{id}\"")]);
+        assert_ne!(page.field("version"), version);
+        let form = form(page.field("version"));
+        assert_eq!(ada.post(&apply, &form.each_ref().map(|(k, v)| (k.as_str(), v.as_str()))).await.to(), files);
+        let now = with_git(&site.state, &repo, |g| Ok(g.blob(g.branch_tip("topic").unwrap(), "b&c.txt", 100)?.unwrap().data)).await.unwrap();
+        assert_eq!(String::from_utf8(now).unwrap(), "{\n0\n}\n{\n1\n};\n");
+    }
+
+    /// Links to more of a long thread stay on the page of its file.
+    #[tokio::test]
+    async fn long_threads_on_one_file() {
+        let site = crate::tests::Site::start("long-threads", |_| ()).await;
+        let (_, issue) = pull_with(&site, "s", &[("b.txt".into(), "1\n".into())]).await;
+        let mut ada = site.signed_in("ada", 0).await;
+        let files = "/ada/s/pull/1/files";
+        let head = ada.get(files).await.field("head").to_owned();
+        let on = [("path", "b.txt"), ("side", "new"), ("line", "1"), ("head", &head), ("body", "Long"), ("back", "file")];
+        let id: i64 = ada.post("/ada/s/pull/1/comments", &on).await.to().rsplit('-').next().unwrap().parse().unwrap();
+        let bob = site.user("bob").await;
+        let root = site.state.core.comment(issue.id, id).await.unwrap().unwrap();
+        for i in 0..60 {
+            site.state.core.reply_inline(&issue, &root, &bob, &format!("Reply {i}")).await.unwrap();
+        }
+        let gap = |page: &str| page.split("data-gap><a href=\"").nth(1).unwrap().split('"').next().unwrap().replace("&#38;", "&");
+        let to = gap(&ada.get(&format!("{files}?file=b.txt")).await.text);
+        assert!(to.starts_with("?file=b.txt&at="), "{to}");
+        let page = ada.get(&format!("{files}{}", to.split('#').next().unwrap())).await;
+        page.has(&["Showing <strong>1 changed file</strong>", &format!("id=\"{}\"", to.split('#').nth(1).unwrap())]);
+        for elsewhere in [files, "/ada/s/pull/1"] {
+            let to = gap(&ada.get(elsewhere).await.text);
+            assert!(to.starts_with("?at="), "{elsewhere}: {to}");
+        }
+    }
+
+    /// Somebody else's large merges don't keep anybody from merging.
+    #[tokio::test]
+    async fn merging_while_it_is_checked() {
+        let site = crate::tests::Site::start("checking", |_| ()).await;
+        let (repo, issue) = pull_with(&site, "busy", &[("b.txt".into(), "b\n".into())]).await;
+        // One of the account's own that takes long.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (state, of) = (site.state.clone(), repo.clone());
+        let slow = tokio::spawn(async move {
+            let none = keel_git::Oid::ZERO_SHA1;
+            let merge = move |_: &keel_git::GitRepo, _: &(Oid, Oid)| {
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+                Ok(Mergeability::Unrelated)
+            };
+            let _ = state.comparisons.merges.get(&state, Source::of(&of), (none, none), merge).await;
+        });
+        let (mut ada, mut bob) = (site.signed_in("ada", 0).await, site.signed_in("bob", 0).await);
+        let (page, other) = tokio::join!(ada.get("/ada/busy/pull/1"), bob.get("/ada/busy/pull/1"));
+        let shown = merge_box(&page.text);
+        assert!(shown.starts_with("Checking for conflicts with main. Reload the page in a moment, or go ahead: if there are conflicts, nothing is merged. "), "{shown}");
+        page.has(&["action=\"/ada/busy/pull/1/merge\"", "name=\"delete_branch\" checked", ">Merge pull request</button>"]);
+        assert!(merge_box(&other.text).starts_with("Checking for conflicts with main. Reload the page in a moment. Comment "), "{}", merge_box(&other.text));
+        assert!(!other.text.contains("/pull/1/merge\""));
+        let form = [("style", "squash"), ("head", page.field("head"))];
+        assert_eq!(ada.post("/ada/busy/pull/1/merge", &form).await.to(), "/ada/busy/pull/1");
+        assert_eq!(site.state.core.issue(repo.id, issue.number).await.unwrap().unwrap().state, "merged");
+        drop(done);
+        slow.await.unwrap();
+    }
+
+    /// What was written for a pull request that can't be opened any more is
+    /// there to be copied.
+    #[tokio::test]
+    async fn opened_by_somebody_else() {
+        let site = crate::tests::Site::start("opened-twice", |_| ()).await;
+        let (repo, _) = pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        let mut ada = site.signed_in("ada", 0).await;
+        let form = [("base", "main"), ("head", "topic"), ("title", "My \"title\""), ("body", "\nWhy & how")];
+        let kept = ["<input value=\"My &#34;title&#34;\" readonly>", "aria-label=\"Description\" readonly>\n\nWhy &#38; how</textarea>"];
+        let page = ada.post("/ada/x/pulls", &form).await;
+        page.has(&["flash-error\">Pull request #1 for these branches is already open.</p>", "Pull request <a href=\"/ada/x/pull/1\">#1</a>"]);
+        page.has(&kept);
+        assert!(!page.text.contains("Create pull request"));
+        // If there's a form to go on with, it's in there.
+        ada.post("/ada/x/issues/1/comments", &[("body", ""), ("action", "close")]).await.to();
+        let page = ada.post("/ada/x/pulls", &[("base", "main"), ("head", "topic"), ("title", " "), ("body", "Why & how")]).await;
+        page.has(&["flash-error", "\nWhy &#38; how</textarea>", "Create pull request"]);
+        assert!(!page.text.contains("What you wrote"));
+        // Somebody else can also have merged it with git.
+        crate::tests::git(&site.state.core.repo_path(&repo), &["update-ref", "refs/heads/topic", "main"], "");
+        ada.post("/ada/x/pulls", &form).await.has(&kept);
+        assert!(!ada.get("/ada/x/compare/main...topic").await.text.contains("What you wrote"));
     }
 
     #[tokio::test]

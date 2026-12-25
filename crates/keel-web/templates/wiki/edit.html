@@ -3,10 +3,13 @@
 {% include "repo/header.html" %}
 <div class="narrow-left wide">
   <p class="muted small"><a href="{{ wiki.base }}">Wiki</a> / {% match editing %}{% when Some(url) %}<a href="{{ url }}">{{ title }}</a> / Edit{% when None %}New page{% endmatch %}</p>
-  {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some(e) = edit.error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <h2>{% if editing.is_some() %}Edit page{% else %}New page{% endif %}</h2>
+  {% if let Some(why) = fixed %}
+  <p class="flash">This page can't be edited in the browser: {{ why }}. Clone the wiki to change it with git.</p>
+  {% else %}
   <form method="post" action="{{ action }}" class="form">
-    <input type="hidden" name="base" value="{{ base }}">
+    <input type="hidden" name="base" value="{{ edit.was }}">
     <label>Title <input name="title" value="{{ title }}" maxlength="100" required{% if editing.is_none() %} autofocus{% endif %}></label>
     <label>Content <span class="hint">Markdown; link pages via <span class="mono">[[Title]]</span> or <span class="mono">[[label|Title]]</span>.</span>
       <textarea name="text" rows="20" class="mono"{% if editing.is_some() %} autofocus{% endif %}>
@@ -17,6 +20,8 @@
       {% match editing %}{% when Some(url) %}<a class="btn" href="{{ url }}" data-cancel>Cancel</a>{% when None %}<a class="btn" href="{{ wiki.base }}" data-cancel>Cancel</a>{% endmatch %}
     </div>
   </form>
+  {% include "now.html" %}
+  {% endif %}
   {% if let Some(url) = editing %}
   <h3 class="danger-title">Delete</h3>
   <form method="post" action="{{ url }}/delete" class="form">

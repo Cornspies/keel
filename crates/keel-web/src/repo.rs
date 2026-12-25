@@ -18,6 +18,7 @@ use crate::changes::{self, DiffView};
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::extract::{Path, Query};
+use crate::kept::Source;
 use crate::lastcommit;
 use crate::render::{self, datetime, human_size, relative_time, time_until};
 use crate::session::{SignedIn, Viewer};
@@ -41,7 +42,7 @@ const MAX_LINES: usize = 50_000;
 /// How long a file waits until it can be highlighted.
 const HIGHLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// And a list of an author's or a file's commits until it can be made.
-const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How much of a file or archive is read at a time when it's streamed.
 /// The 4 KiB `ReaderStream` reads by default make a system call, and for
@@ -124,7 +125,7 @@ fn latest_commit(st: &AppState, g: &GitRepo, commit: Oid, path: &str) -> AppResu
 /// if whoever asked for them doesn't wait.
 pub(crate) async fn history(
     state: &AppState,
-    repo: &Repo,
+    source: Source<'_>,
     (start, path, author): (Oid, String, Option<String>),
     skip: usize,
     limit: usize,
@@ -136,10 +137,10 @@ pub(crate) async fn history(
     let turn = if path.is_empty() && author.is_none() {
         None
     } else {
-        let turn = tokio::time::timeout(HISTORY_WAIT, state.history_slots.clone().acquire_owned()).await;
-        Some(turn.map_err(|_| AppError::busy())?.map_err(|e| AppError::Internal(e.into()))?)
+        let account = state.core.account_behind(source.whose).await?;
+        Some(state.history_turns.turn(Some(account)).await.map_err(|_| AppError::busy())?)
     };
-    with_git(state, repo, move |g| {
+    with_git(state, source.repo, move |g| {
         let _turn = turn;
         Ok(match &author {
             Some(email) => g.log_by(start, &path, email, skip, limit)?,
@@ -488,7 +489,7 @@ const PULL_COMMITS_WAIT: std::time::Duration = std::time::Duration::from_secs(3)
 /// The pull request that `commit` comes from, if it isn't on any branch or
 /// tag. Anyone can open one, and then its commits and files have addresses
 /// in the repository it's for, as if they were the project's own.
-fn only_in_pull(state: &AppState, g: &GitRepo, commit: Oid) -> AppResult<Option<i64>> {
+pub(crate) fn only_in_pull(state: &AppState, g: &GitRepo, commit: Oid) -> AppResult<Option<i64>> {
     // Everyone who asks meanwhile waits for the same list.
     let found = state.pull_commits.get_with(g.pulls_version()?, || {
         let found = g.only_in_pulls(MAX_PULL_COMMITS, PULL_COMMITS_WAIT);
@@ -546,8 +547,12 @@ fn submodule_url(config: &keel_core::Config, repo: &Repo, address: &str, commit:
             return None;
         }
     }
-    if let [.., owner, name] = names[..] {
-        let name = name.strip_suffix(".git").unwrap_or(name);
+    if let [.., owner, name] = names[..]
+        && let name = name.strip_suffix(".git").unwrap_or(name)
+        // (`//example.com` would be another site.)
+        && !owner.is_empty()
+        && !name.is_empty()
+    {
         let same = |clone_url: String| clone_url.strip_suffix(".git") == Some(address.strip_suffix(".git").unwrap_or(address));
         if relative || same(config.http_clone_url(owner, name)) || config.ssh_clone_url(owner, name).is_some_and(same) {
             return Some(format!("/{}/{}/tree/{commit}", encode_path(owner), encode_path(name)));
@@ -824,7 +829,7 @@ async fn render_tree(
             } else {
                 None
             };
-            let here = (view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::has_real_name(&resolved.path))
+            let here = (view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::is_changeable(&resolved.path))
                 .then(|| format!("{rev_url}{}", if resolved.path.is_empty() { String::new() } else { format!("/{}", encode_path(&resolved.path)) }));
             html(TreePage {
                 side,
@@ -1059,7 +1064,7 @@ pub async fn blob(
     }
     let locked_by = state.core.lfs_locks(repo.id, Some(&r.path), None, 0, 1).await?.into_iter().next().map(|l| l.owner);
     let view = RepoView::new(&state, &repo, access, viewer.as_ref(), "code", &default_branch).await?;
-    let changeable = view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::has_real_name(&r.path);
+    let changeable = view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::is_changeable(&r.path);
     let editable = changeable && edits && matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
     let mut latest = latest.as_ref().map(|c| CommitView::new(&base, c));
     if let Some(c) = latest.as_mut() {
@@ -1326,17 +1331,19 @@ pub async fn commits(
     let link_base = base.clone();
     let author = q.author.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty() && a.len() <= 254);
     let st = state.clone();
-    let (r, default_branch, refs) = with_git(&state, &repo, move |g| {
+    let (r, default_branch, refs, pull) = with_git(&state, &repo, move |g| {
         let mut r = g.resolve_rev_path(&rest).ok_or(AppError::NotFound)?;
         // With a slash too many after the branch.
         r.path = r.path.trim_start_matches('/').to_owned();
         let refs = RefNames::load(&st, g, &link_base, "commits", &r.rev)?;
-        Ok((r, g.default_branch()?.unwrap_or_default(), refs))
+        let pull = if r.by_id() { only_in_pull(&st, g, r.commit)? } else { None };
+        Ok((r, g.default_branch()?.unwrap_or_default(), refs, pull))
     })
     .await?;
+    let source = crate::pulls::source_of(&state, &repo, pull).await?;
     // One extra to know whether there is an older page.
     let (skip, limit) = (page_no.saturating_sub(1).saturating_mul(COMMITS_PER_PAGE), COMMITS_PER_PAGE + 1);
-    let mut list = history(&state, &repo, (r.commit, r.path.clone(), author.clone()), skip, limit).await?;
+    let mut list = history(&state, source, (r.commit, r.path.clone(), author.clone()), skip, limit).await?;
 
     let has_older = list.len() > COMMITS_PER_PAGE;
     list.truncate(COMMITS_PER_PAGE);
@@ -1399,7 +1406,8 @@ pub async fn commit(
     })
     .await?;
     let (since, id) = (detail.parents.first().map_or(&[][..], std::slice::from_ref), detail.commit.id);
-    let diff = changes::asked_for(&state, &repo, &repo, since, id, q.file.as_deref()).await?;
+    let source = crate::pulls::source_of(&state, &repo, only_in_pull).await?;
+    let diff = changes::asked_for(&state, source, since, id, q.file.as_deref()).await?;
     let here = format!("{base}/commit/{id}");
     let checks = state
         .core
@@ -1881,7 +1889,7 @@ pub async fn update_mirror(
     let password = (!f.password.is_empty()).then_some(f.password.as_str());
     match state.core.update_mirror(repo.id, &f.url, &f.username, password, f.interval).await {
         Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings#mirror", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Busy(msg)) => {
             settings_page(&state, user, &repo, Refused { mirror: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
@@ -1930,7 +1938,7 @@ pub async fn add_push_mirror(
     let repo = writable(&state, &user, &owner, &name).await?;
     match state.core.add_push_mirror(repo.id, &f.url, &f.username, &f.password).await {
         Ok(_) => Ok(Redirect::to(&format!("/{}/{}/settings#push-mirrors", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Busy(msg)) => {
             settings_page(&state, user, &repo, Refused { push_mirror: Some((msg, f)), ..Default::default() }).await
         }
         Err(e) => Err(e.into()),
@@ -2202,12 +2210,16 @@ mod tests {
         assert_eq!(submodule_url(&config, &repo, "../lib.git", commit), Some(format!("/ada/lib/tree/{commit}")));
         config.ssh = ssh(2222);
         assert_eq!(submodule_url(&config, &repo, "ssh://git@git.example.com:2222/bob/lib.git", commit), Some(here));
+        // Without an owner, it would be a link to another site.
+        for address in ["https://git.example.com//lib.git", "https://git.example.com/bob/.git"] {
+            assert_eq!(submodule_url(&config, &repo, address, commit).as_deref(), Some(address));
+        }
         // Elsewhere, if a browser can open it.
         for address in ["https://example.com/bob/lib.git", "http://example.com/lib", "https://git.example.com/lib.git"] {
             assert_eq!(submodule_url(&config, &repo, address, commit).as_deref(), Some(address));
         }
         for address in [
-            "", ".", "..", "/", "./lib", "../../../lib", "../../../../a/b", "/srv/git/lib.git", "file:///srv/bob/lib.git", "git@example.com:bob/lib.git",
+            "", ".", "..", "/", "./lib", "../../../lib", "../../../../a/b", "../..//evil.example", "../../evil/.git", "/srv/git/lib.git", "file:///srv/bob/lib.git", "git@example.com:bob/lib.git",
             "ssh://git@example.com/bob/lib.git", "javascript:alert(1)//bob/lib", "https://me:secret@example.com/bob/lib.git", "HTTPS",
         ] {
             assert_eq!(submodule_url(&config, &repo, address, commit), None, "{address}");
@@ -2271,7 +2283,7 @@ mod tests {
         git(&wiki, &["update-ref", "HEAD", &git(&wiki, &["commit-tree", &top, "-m", "links"], "")], "");
         browser.on = "/ada/x/wiki/Start/edit".into();
         let page = browser.post("/ada/x/wiki/Start/edit", &[("title", "Start"), ("text", "Hello")]).await;
-        page.has(&["This page is a symbolic link to another file."]);
+        page.has(&["This page can&#39;t be edited in the browser: it&#39;s a symbolic link to another file."]);
         assert_eq!(git(&wiki, &["show", "HEAD:Start.md"], ""), "Home.md");
     }
 

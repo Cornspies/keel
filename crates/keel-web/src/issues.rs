@@ -507,7 +507,10 @@ pub(crate) async fn conversation(
         gap = gap.or(e.gap);
         let thread = (e.comment.kind == "inline").then(|| {
             let mut thread = threads.view(&e);
-            thread.outdated = shown.is_some_and(|s| !s.spots.contains_key(&thread.id));
+            let spot = shown.and_then(|s| s.spots.get(&thread.id));
+            thread.outdated = shown.is_some() && spot.is_none();
+            // It's shown as it was when somebody commented on it.
+            thread.version = spot.and_then(|(_, now)| *now).map(|now| now.to_string()).filter(|now| e.comment.blob_id.as_ref() == Some(now));
             thread
         });
         let c = e.comment;
@@ -1542,7 +1545,7 @@ mod tests {
         let ada_id = ada.id.to_string();
         browser.post("/ada/x/issues/1/assignees", &[("had", ""), ("user", &ada_id)]).await.to();
         assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["ada", "bob"]);
-        let milestone = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        let milestone = core.create_milestone(repo.id, "v1", "", None).await.unwrap();
         core.set_issue_milestone(&issue, &ada, Some(milestone)).await.unwrap();
         browser.post("/ada/x/issues/1/milestone", &[("had", ""), ("milestone", "")]).await.to();
         assert_eq!(core.issue_milestone(&issue).await.unwrap().unwrap().id, milestone);

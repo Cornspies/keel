@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use git2::Oid;
 
-use crate::incoming::copy_objects;
+use crate::incoming::{Incoming, copy_objects};
 use crate::read::EntryKind;
 use crate::trees::{Item, Limits, Room, WHOLE_COMMIT};
 use crate::{Error, GitRepo, Identity, Result};
@@ -212,6 +212,38 @@ impl GitRepo {
 }
 
 impl GitRepo {
+    /// Has what the folder `tree` needs stay until a branch has it, except
+    /// for what the folders `known` have, which stays anyway.
+    ///
+    /// What nothing refers to is deleted some day (see
+    /// [`repack_if_due`](crate::repack_if_due)), by its age. If the same is
+    /// written again just then, a text that somebody took back, say, git
+    /// doesn't look a second time whether something needs it. What was
+    /// written by then is only safe in a file of its own, a new one. git
+    /// makes one if the object was set aside. But libgit2 leaves it at what
+    /// is there, and so does git for other packs.
+    pub(crate) fn write_anew(&self, tree: Oid, known: &[Oid]) -> Result<()> {
+        let repo = self.repo.path();
+        let mut packed = self.new_in(tree, known)?;
+        packed.retain(|id| {
+            let id = id.to_string();
+            !repo.join("objects").join(&id[..2]).join(&id[2..]).exists()
+        });
+        if packed.is_empty() {
+            return Ok(());
+        }
+        let anew = Incoming::unique(repo, &[])?;
+        // Or they'd be there too.
+        anew.stop_borrowing()?;
+        let to = crate::read::open_bare(&anew.0)?;
+        let (from, to) = (self.repo.odb()?, to.odb()?);
+        for id in packed {
+            let object = from.read(id)?;
+            to.write(object.kind(), object.data())?;
+        }
+        anew.move_objects(repo, &anew.objects()?)
+    }
+
     /// Commits a new version of `path` on top of `branch`, which must still
     /// point at `tip`, and moves the branch. `edit` gets the file's current
     /// contents and blob id and returns the new contents, or an error to
@@ -248,6 +280,7 @@ impl GitRepo {
         let mut update = git2::build::TreeUpdateBuilder::new();
         update.upsert(path, self.repo.blob(&content)?, mode)?;
         let new_tree = self.updated(Some(parent.tree_id()), update, [path])?;
+        self.write_anew(new_tree, &[parent.tree_id()])?;
         let sig = git2::Signature::now(who.name, who.email)?;
         let commit = self.create_commit(&sig, &sig, message, new_tree, &[&parent], who)?;
         // Compare-and-swap, so a concurrent push isn't overwritten.
@@ -350,6 +383,7 @@ impl GitRepo {
                 return Err(Error::Other(format!("{} can't be both a file and a folder", c.path)));
             }
         }
+        self.write_anew(tree, base.as_slice())?;
         let sig = git2::Signature::now(who.name, who.email)?;
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
         let commit = self.create_commit(&sig, &sig, message, tree, &parents, who)?;

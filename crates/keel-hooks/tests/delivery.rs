@@ -69,6 +69,40 @@ async fn delivers_signed_payloads() {
     assert_eq!((issue.status.as_str(), issue.response_status), ("ok", Some(200)));
 }
 
+/// Somebody whose server doesn't answer doesn't hold up the others.
+#[tokio::test]
+async fn slow_receivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = core(dir.path(), true).await;
+    let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+    let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+    // Takes connections, and says nothing.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hers = format!("http://localhost:{}/hook", silent.local_addr().unwrap().port());
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let kept = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = silent.accept().await {
+            kept.lock().unwrap().push(connection);
+        }
+    });
+    for n in 0..12 {
+        let repo = core.create_repo(&eve, &format!("r{n}"), "", false).await.unwrap();
+        core.create_webhook(keel_core::HookOwner::Repo(repo.id), &hers, "", &["push".into()], true).await.unwrap();
+    }
+    let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+    let (url, received) = receiver().await;
+    let hook = core.create_webhook(keel_core::HookOwner::Repo(repo.id), &url, "", &["issues".into()], true).await.unwrap();
+    core.create_issue(repo.id, &ada, "Crash", "").await.unwrap();
+    keel_hooks::start(core.clone());
+    let started = std::time::Instant::now();
+    while received.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", core.deliveries(hook.id, 10).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(connections.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn refuses_private_addresses() {
     let dir = tempfile::tempdir().unwrap();

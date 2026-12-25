@@ -325,17 +325,16 @@ impl Core {
     }
 
     /// `room` for `bytes` that `repo_id` gets, or if it belongs to somebody
-    /// else by now, as much in that account's storage.
+    /// else by now, as much in that account's storage. Not found if it's
+    /// gone.
     pub(crate) async fn for_owner_now(&self, repo_id: i64, room: Reservation, bytes: u64) -> Result<Reservation> {
-        let (moved,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1 AND owner_id != ?2)")
-            .bind(repo_id)
-            .bind(room.owner_id)
-            .fetch_one(&self.db)
-            .await?;
-        if !moved {
-            return Ok(room);
+        let owner: Option<(i64,)> =
+            sqlx::query_as("SELECT owner_id FROM repositories WHERE id = ?1").bind(repo_id).fetch_optional(&self.db).await?;
+        match owner {
+            None => Err(crate::Error::NotFound),
+            Some((owner,)) if owner == room.owner_id => Ok(room),
+            Some(_) => self.reserve_repo_storage(repo_id, bytes).await,
         }
-        self.reserve_repo_storage(repo_id, bytes).await
     }
 
     /// Has what accounts store added up again before it's needed next, as

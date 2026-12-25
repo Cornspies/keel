@@ -118,12 +118,11 @@ impl Core {
     /// [`file_bytes`]).
     pub async fn lfs_store(&self, repo_id: i64, tmp: &std::path::Path, oid: &str, size: u64, room: Reservation) -> Result<()> {
         let room = self.for_owner_now(repo_id, room, file_bytes(size)).await?;
-        let _storing = self.lfs_gc.read().await;
+        let storing = self.lfs_gc.read().await;
         let path = self.lfs_path(oid);
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(anyhow::Error::from)?;
         }
-        tokio::fs::rename(tmp, &path).await.map_err(anyhow::Error::from)?;
         let mut tx = self.write_tx().await?;
         // Files count once, however many of the owner's repositories have
         // them.
@@ -137,8 +136,9 @@ impl Core {
         .fetch_one(&mut *tx)
         .await?;
         if !exists {
-            // Deleted while the file was being sent.
-            return Err(crate::Error::NotFound);
+            // Deleted while the file was being sent. Nobody would have it,
+            // so it doesn't get into the store at all.
+            return Err(Error::NotFound);
         }
         sqlx::query("INSERT OR IGNORE INTO lfs_objects (repo_id, oid, size, created_at) VALUES (?1, ?2, ?3, ?4)")
             .bind(repo_id)
@@ -147,7 +147,15 @@ impl Core {
             .bind(now())
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        // Moved in before the row is there for others, so that there's never
+        // one without its file.
+        tokio::fs::rename(tmp, &path).await.map_err(anyhow::Error::from)?;
+        if let Err(e) = tx.commit().await {
+            drop(storing);
+            // Unless others have it.
+            self.remove_unused_lfs(vec![oid.to_owned()]).await?;
+            return Err(e.into());
+        }
         if !counted {
             room.stored();
         }
@@ -435,9 +443,12 @@ impl Core {
         proof.trim_start_matches("sha256=")[..32].to_owned()
     }
 
-    /// Checks an LFS token for `repo`.
-    pub async fn check_lfs_token(&self, token: &str, repo: &Repo) -> Result<Option<LfsAccess>> {
-        let Some((with, proof, write, expires_at)) = self.lfs_token_claims(token, repo) else { return Ok(None) };
+    /// Checks an LFS token for `repo`, for something that began `since` then:
+    /// it may expire while that goes on.
+    pub async fn check_lfs_token(&self, token: &str, repo: &Repo, since: i64) -> Result<Option<LfsAccess>> {
+        let Some((with, proof, write, expires_at)) = self.lfs_token_claims(token, repo).filter(|(.., until)| *until > since) else {
+            return Ok(None);
+        };
         let found = match &with {
             Pusher::Password(id) => {
                 let user = self.user_by_id(*id).await?;
@@ -455,7 +466,7 @@ impl Core {
         Ok(found.map(|(user, may_write)| LfsAccess { user, write: write && may_write, expires_at }))
     }
 
-    /// Who a valid, unexpired token for `repo` is for (with the proof of
+    /// Who a token for `repo` that was made here is for (with the proof of
     /// their password), whether it allows uploads, and until when it works.
     fn lfs_token_claims(&self, token: &str, repo: &Repo) -> Option<(Pusher, String, bool, i64)> {
         let (payload, mac) = token.rsplit_once('.')?;
@@ -469,7 +480,7 @@ impl Core {
         let with = String::from_utf8(URL_SAFE_NO_PAD.decode(with).ok()?).ok()?;
         let (with, proof) = with.split_once('\n')?;
         let expires: i64 = expires.parse().ok()?;
-        let good = repo_id.parse::<i64>().ok()? == repo.id && expires > now();
+        let good = repo_id.parse::<i64>().ok()? == repo.id;
         good.then_some((Pusher::from_env(with)?, proof.to_owned(), write == "1", expires))
     }
 
@@ -608,11 +619,11 @@ mod tests {
             .await
             .unwrap();
         let deploy = core.lfs_token(&Pusher::DeployKey(key.id), &repo, true).await.unwrap();
-        let access = core.check_lfs_token(&deploy, &repo).await.unwrap().unwrap();
+        let access = core.check_lfs_token(&deploy, &repo, now()).await.unwrap().unwrap();
         assert_eq!((access.user.is_none(), access.write), (true, false), "the key may only read");
-        assert!(core.check_lfs_token(&deploy, &other).await.unwrap().is_none());
+        assert!(core.check_lfs_token(&deploy, &other, now()).await.unwrap().is_none());
         core.delete_deploy_key(repo.id, key.id).await.unwrap();
-        assert!(core.check_lfs_token(&deploy, &repo).await.unwrap().is_none(), "the key is gone");
+        assert!(core.check_lfs_token(&deploy, &repo, now()).await.unwrap().is_none(), "the key is gone");
 
         // Locks.
         let mine = core.create_lfs_lock(repo.id, &ada, "/art/logo.psd", "refs/heads/main").await.unwrap().unwrap();
@@ -801,7 +812,7 @@ mod tests {
             .add_ssh_key(bob.id, "", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC6zoxk3Z5bwvcVFAgXzaj00HQ9WJq6OzV7DGgTKSwKF")
             .await
             .unwrap();
-        let access = async |token: &str| core.check_lfs_token(token, &repo).await.unwrap().map(|a| (a.user.unwrap().id, a.write));
+        let access = async |token: &str| core.check_lfs_token(token, &repo, now()).await.unwrap().map(|a| (a.user.unwrap().id, a.write));
 
         let password = core.lfs_token(&Pusher::Password(bob.id), &repo, true).await.unwrap();
         let write = core.lfs_token(&Pusher::Token(bob.id, TokenId::of(&writes)), &repo, true).await.unwrap();
@@ -812,11 +823,15 @@ mod tests {
             assert_eq!(access(good).await, Some((bob.id, true)));
         }
         assert_eq!((access(&limited).await, access(&download).await), (Some((bob.id, false)), Some((bob.id, false))));
-        let expires = core.check_lfs_token(&key, &repo).await.unwrap().unwrap().expires_at;
+        let expires = core.check_lfs_token(&key, &repo, now()).await.unwrap().unwrap().expires_at;
         assert!((expires - now() - LFS_TOKEN_SECS).abs() <= 2);
+        // Uploads that began in time may take longer than that.
+        for (since, good) in [(expires - 1, true), (expires, false)] {
+            assert_eq!(core.check_lfs_token(&key, &repo, since).await.unwrap().is_some(), good);
+        }
 
         // For another repository, forged, or none at all.
-        assert!(core.check_lfs_token(&password, &other).await.unwrap().is_none());
+        assert!(core.check_lfs_token(&password, &other, now()).await.unwrap().is_none());
         let with = password.split('.').nth(1).unwrap();
         let text = String::from_utf8(URL_SAFE_NO_PAD.decode(with).unwrap()).unwrap();
         let as_ada = password.replace(with, &URL_SAFE_NO_PAD.encode(text.replacen("password 2", "password 1", 1)));
@@ -828,7 +843,7 @@ mod tests {
         // An everyday token of somebody who became an administrator stays
         // that, as does what came from it.
         core.set_site_admin(&bob, true).await.unwrap();
-        let admin = async |token: &str| core.check_lfs_token(token, &repo).await.unwrap().unwrap().user.unwrap().is_admin;
+        let admin = async |token: &str| core.check_lfs_token(token, &repo, now()).await.unwrap().unwrap().user.unwrap().is_admin;
         assert_eq!((admin(&write).await, admin(&key).await), (false, true));
 
         // Taking away what it came from ends it.

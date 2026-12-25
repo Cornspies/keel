@@ -425,15 +425,13 @@ async fn serve(args: ServeArgs) -> anyhow::Result<Core> {
     keel_mail::start(core.clone()).context("setting up email")?;
     keel_mirror::start(core.clone());
     let app = keel_web::router(keel_web::AppState::new(core.clone()));
-    let listener = tokio::net::TcpListener::bind(args.http_addr)
-        .await
-        .with_context(|| format!("binding {}", args.http_addr))?;
+    let listener = listen(args.http_addr).with_context(|| format!("binding {}", args.http_addr))?;
     tracing::info!(
         "web UI listening on {} (public URL {})",
         args.http_addr,
         core.config.base_url
     );
-    let (stop, stopping) = watch::channel(false);
+    let (stop, mut stopping) = watch::channel(false);
     let mut told = stopping.clone();
     let refused = {
         let core = core.clone();
@@ -444,7 +442,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<Core> {
     }));
     let mut ssh = Box::pin({
         let core = core.clone();
-        async move { if args.no_ssh { Ok(()) } else { keel_ssh::serve(core, args.ssh_addr, stopping).await } }
+        async move {
+            if args.no_ssh {
+                // As the server would: not over before keel stops.
+                let _ = stopping.wait_for(|stop| *stop).await;
+                return Ok(());
+            }
+            keel_ssh::serve(core, args.ssh_addr, stopping).await
+        }
     });
     tokio::select! {
         // It couldn't start.
@@ -518,11 +523,12 @@ struct HttpLimits {
     /// How long a response may wait for the client to read some of it before
     /// the connection is closed: a client that stops reading would otherwise
     /// keep its slot for good. A write waits until the socket has room, which
-    /// the kernel reports only after a third of its send buffer drained:
-    /// close to a megabyte on loopback to a same-host proxy, so a slow client
-    /// that keeps reading can make one wait minutes. As long as archives and
-    /// git over HTTP wait for a client that takes none of an answer (ten
-    /// minutes each), so that this doesn't cut off what those keep going.
+    /// the kernel reports only after a third of its [buffer](SEND_BUFFER)
+    /// drained, and a proxy may read more only after it passed on what it
+    /// has, so a slow client that keeps reading can make one wait minutes. As
+    /// long as archives and git over HTTP wait for a client that takes none
+    /// of an answer (ten minutes each), so that this doesn't cut off what
+    /// those keep going.
     write_stall: Duration,
 }
 
@@ -535,6 +541,27 @@ const HTTP_LIMITS: HttpLimits = HttpLimits {
     body_stall: Duration::from_secs(120),
     write_stall: Duration::from_secs(10 * 60),
 };
+
+/// How much the kernel keeps of what a client hasn't read (it takes up to
+/// twice as much memory for that). Left to itself, it's several megabytes for
+/// each connection, which count towards a container's memory: a few hundred
+/// clients that don't read would get keel killed. That it's the same for all
+/// limits how fast an answer can go far away, but there's a proxy in between
+/// that is near.
+const SEND_BUFFER: u32 = 256 << 10;
+
+/// Listens for connections, which get a [`SEND_BUFFER`].
+fn listen(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    use tokio::net::TcpSocket;
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    // Or keel couldn't start again for a minute, because of connections that
+    // just ended.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
 
 /// Serves `app` until `shutdown` completes, then lets the requests in
 /// progress finish, unless this is dropped before: `axum::serve`, but with
@@ -933,6 +960,30 @@ mod tests {
         assert!(me.status.success(), "{}{}", String::from_utf8_lossy(&me.stdout), String::from_utf8_lossy(&me.stderr));
     }
 
+    /// What the kernel keeps for a client that doesn't read has its limit.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn send_buffers() {
+        use std::os::fd::AsRawFd;
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = listen(addr.parse().unwrap()).unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let stream = accept(&listener).await;
+            let (mut size, mut len) = (0 as libc::c_int, size_of::<libc::c_int>() as libc::socklen_t);
+            // SAFETY: getsockopt writes an int to `size`, whose size `len` says.
+            let got = unsafe {
+                libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut size).cast(), &raw mut len)
+            };
+            // (Twice that, as the kernel counts what it needs besides.)
+            assert_eq!((got, size as u32), (0, 2 * SEND_BUFFER));
+            let mut sent = 0;
+            while let Ok(n) = stream.try_write(&[0; 64 << 10]) {
+                sent += n;
+            }
+            assert!(sent < 8 << 20, "{sent}");
+        }
+    }
+
     #[test]
     fn git_versions() {
         assert_eq!(git_version("git version 2.43.0"), Some((2, 43)));
@@ -982,7 +1033,7 @@ mod tests {
             .route("/slow", axum::routing::get(|| async { axum::body::Body::new(Ticks::new()) }))
             .route("/big", axum::routing::get(|| async { vec![0u8; 64 << 20] }))
             .route("/upload", axum::routing::post(|body: axum::body::Bytes| async move { format!("got {} bytes", body.len()) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let refused = Arc::new(std::sync::Mutex::new(Vec::new()));

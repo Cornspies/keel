@@ -22,6 +22,8 @@ pub(crate) struct KeyView {
     pub can_write: bool,
     pub added: String,
     pub added_by: Option<String>,
+    /// Whether their account is disabled.
+    pub disabled: bool,
     pub last_used: Option<String>,
 }
 
@@ -60,7 +62,7 @@ async fn page(state: &AppState, user: User, repo: &Repo, error: Option<String>, 
 
 async fn view(state: &AppState, k: DeployKey) -> AppResult<KeyView> {
     let added_by = match k.creator_id {
-        Some(id) => state.core.user_by_id(id).await?.map(|u| u.username),
+        Some(id) => state.core.user_by_id(id).await?,
         None => None,
     };
     Ok(KeyView {
@@ -69,7 +71,8 @@ async fn view(state: &AppState, k: DeployKey) -> AppResult<KeyView> {
         fingerprint: k.fingerprint,
         can_write: k.can_write,
         added: date(k.created_at),
-        added_by,
+        disabled: added_by.as_ref().is_some_and(|u| u.disabled),
+        added_by: added_by.map(|u| u.username),
         last_used: k.last_used_at.map(relative_time),
     })
 }

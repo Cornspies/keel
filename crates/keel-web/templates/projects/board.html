@@ -4,7 +4,7 @@
 <div class="board-head">
   <div>
     <h2 class="board-title"><bdi>{{ project.title }}</bdi>{% if !project.is_open %} <span class="badge">Closed</span>{% endif %}</h2>
-    {% if let Some(html) = project.description.html() %}<div class="markdown muted">{{ html|safe }}</div>{% endif %}
+    {% if let Some(html) = project.description.html() %}<article class="markdown muted">{{ html|safe }}</article>{% endif %}
   </div>
   <div class="spacer"></div>
   <span class="muted small nowrap"><strong>{{ project.progress }}%</strong> done</span>
@@ -54,7 +54,7 @@
       {% for card in col.cards %}
       <li class="board-card"{% if can_edit %} draggable="true"{% endif %} data-card="{{ card.id }}">
         {% if let Some(note) = card.note %}
-        {% if let Some(html) = card.shown_note.html() %}<div class="markdown board-note">{{ html|safe }}</div>
+        {% if let Some(html) = card.shown_note.html() %}<article class="markdown board-note">{{ html|safe }}</article>
         {% else if let Some(text) = card.shown_note.beginning() %}<div class="board-note">{{ text }}</div>{% endif %}
         {% else %}
         <div class="board-issue">

@@ -7,6 +7,8 @@ use crate::{Error, GitRepo, Result};
 
 /// How many files [`GitRepo::file_sizes`] looks at.
 const MAX_SIZES: usize = 100_000;
+/// And how much of a history's authors [`GitRepo::commit_stamps`] reads.
+const MAX_STAMPS: usize = 32 * 1024 * 1024;
 
 /// A commit's author and time, with names and addresses limited as in a
 /// [`Signature`](crate::Signature).
@@ -19,13 +21,14 @@ pub struct CommitStamp {
 }
 
 impl GitRepo {
-    /// The commits reachable from `tip` but not from `since`, without
-    /// merges, newest first. Names and emails go through `tip`'s
-    /// `.mailmap`.
+    /// Passes the commits reachable from `tip` but not from `since`, without
+    /// merges and newest first, to `each`. Names and emails go through
+    /// `tip`'s `.mailmap`. There can be millions; [`MAX_STAMPS`] of them (in
+    /// bytes) are read.
     ///
     /// Uses `git log`, which reads the commit-graph and is several times
     /// faster than walking with libgit2.
-    pub fn commit_stamps(&self, tip: Oid, since: Option<Oid>) -> Result<Vec<CommitStamp>> {
+    pub fn commit_stamps(&self, tip: Oid, since: Option<Oid>, mut each: impl FnMut(CommitStamp)) -> Result<()> {
         let mut cmd = crate::command();
         cmd.arg("--git-dir")
             .arg(self.repo.path())
@@ -35,19 +38,18 @@ impl GitRepo {
             cmd.arg(format!("^{since}"));
         }
         cmd.arg("--");
-        let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(60), 32 * 1024 * 1024, 256 * 1024)?;
+        let out = crate::run_bounded(&mut cmd, std::time::Duration::from_secs(60), MAX_STAMPS, 256 * 1024)?;
         if !out.status.success() {
             return Err(Error::Other(format!("git log: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(3, '\0');
-                let time = parts.next()?.parse().ok()?;
-                Some(CommitStamp { time, name: shorten_name(parts.next()?), email: shorten_name(parts.next()?) })
-            })
-            .collect())
+        for line in out.stdout.split(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let mut parts = line.splitn(3, '\0');
+            if let (Some(Ok(time)), Some(name), Some(email)) = (parts.next().map(str::parse), parts.next(), parts.next()) {
+                each(CommitStamp { time, name: shorten_name(name), email: shorten_name(email) });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -62,8 +64,15 @@ impl GitRepo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use super::*;
     use crate::read::tests::Scratch;
+
+    pub(crate) fn stamps_of(repo: &GitRepo, tip: Oid, since: Option<Oid>) -> Vec<CommitStamp> {
+        let mut all = Vec::new();
+        repo.commit_stamps(tip, since, |stamp| all.push(stamp)).unwrap();
+        all
+    }
 
     #[test]
     fn file_sizes() {
@@ -84,12 +93,12 @@ mod tests {
         s.write(".mailmap", "Ada Lovelace <ada@example.com>\n");
         let tip = s.commit("three");
         let repo = s.open();
-        let all = repo.commit_stamps(tip, None).unwrap();
+        let all = stamps_of(&repo, tip, None);
         assert_eq!(all.len(), 3);
         assert_eq!((all[1].name.as_str(), all[1].email.as_str()), ("Bob", "bob@example.com"));
         assert_eq!(all[2].time, 1_700_000_060);
         assert_eq!(all[0].name, "Ada Lovelace", "from .mailmap");
-        let newer = repo.commit_stamps(tip, Some(first)).unwrap();
+        let newer = stamps_of(&repo, tip, Some(first));
         assert_eq!(newer.len(), 2);
     }
 }

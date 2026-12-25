@@ -260,9 +260,10 @@ impl Core {
         }
         tx.commit().await?;
         if !disabled {
-            // Its mirrors sync again.
+            // Its mirrors sync again, and its imports start.
             self.mirror_wakeup.notify_one();
             self.push_wakeup.notify_one();
+            self.import_wakeup.notify_one();
         }
         Ok(())
     }

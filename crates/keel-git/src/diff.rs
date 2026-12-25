@@ -1,5 +1,8 @@
+use std::time::{Duration, Instant};
+
 use git2::{Delta, DiffFindOptions, DiffOptions, Oid, Patch};
 
+use crate::compare::{Written, hunks as written_hunks, patch_lines};
 use crate::trees::{Limits, Room};
 use crate::{EntryKind, GitRepo, Result};
 
@@ -17,6 +20,13 @@ const MAX_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
 /// Renamed files are only found by similar content if there's no more than
 /// this to read for it.
 const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
+/// Comparing goes on for this long, beginning with the smallest files, and
+/// the rest is only named. It nearly always takes a fraction of a second.
+const COMPARED_FOR: Duration = Duration::from_secs(4);
+/// The longest that one file may take.
+const FILE_TIME: Duration = Duration::from_secs(3);
+/// Lines shown around those that changed.
+const CONTEXT: u32 = 3;
 /// Text a diff shows, beside its limit on lines.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Longer lines are cut off: they're generated files or data.
@@ -46,7 +56,7 @@ pub enum DiffLineKind {
     NoNewline,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub old_no: Option<u32>,
@@ -56,7 +66,7 @@ pub struct DiffLine {
     pub cut: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
     pub header: String,
     pub lines: Vec<DiffLine>,
@@ -83,6 +93,8 @@ pub struct FileDiff {
     pub uncounted: bool,
     /// Nor would they be if it was the only one: one version is too large.
     pub large: bool,
+    /// Or comparing them takes too long.
+    pub slow: bool,
     pub hunks: Vec<Hunk>,
 }
 
@@ -191,7 +203,7 @@ impl GitRepo {
             return Ok(out);
         }
         let mut opts = DiffOptions::new();
-        opts.context_lines(3).max_size(MAX_DIFF_FILE_BYTES as i64).disable_pathspec_match(true);
+        opts.context_lines(CONTEXT).max_size(MAX_DIFF_FILE_BYTES as i64).disable_pathspec_match(true);
         for path in changed {
             opts.pathspec(path)?;
         }
@@ -256,7 +268,6 @@ impl GitRepo {
             left -= if fits { shown[i].1 } else { left };
             fits
         });
-        order.sort_unstable();
 
         // Usually all of their lines are shown. Otherwise those of the
         // smallest changes are: which ones is only known at the end, so some
@@ -264,35 +275,35 @@ impl GitRepo {
         let all = Lines { count: max_lines, text: MAX_TEXT_BYTES };
         let (mut left, mut enough) = (all, true);
         let mut taken: Vec<(usize, Lines)> = Vec::new();
+        let until = Instant::now() + COMPARED_FOR;
         for i in order {
             let file = &mut out.files[i];
-            let Some(patch) = Patch::from_diff(&diff, shown[i].0)? else {
-                // Nothing to show.
-                (file.collapsed, file.uncounted) = (false, false);
-                continue;
-            };
-            let Some(lines) = count_lines(&patch, file, all)? else { continue };
+            let change = self.change(&diff, shown[i], file, until)?;
+            let Some(lines) = change.count(file, all)? else { continue };
             taken.push((i, lines));
             enough &= lines.fit(left);
             if enough {
                 left = left.minus(lines);
-                file.hunks = hunks(&patch)?;
+                file.hunks = change.hunks()?;
                 file.collapsed = false;
             }
         }
         if !enough {
             taken.sort_by_key(|(i, lines)| (lines.share(all), *i));
             left = all;
+            let until = Instant::now() + COMPARED_FOR / 2;
             for (i, lines) in taken {
                 let file = &mut out.files[i];
-                let shows = lines.fit(left);
+                let mut shows = lines.fit(left);
+                if shows && file.collapsed {
+                    let change = self.change(&diff, shown[i], file, until)?;
+                    shows = matches!(change, Change::Here(_) | Change::Written(_));
+                    file.hunks = change.hunks()?;
+                }
                 if shows {
                     left = left.minus(lines);
-                }
-                if !shows {
+                } else {
                     file.hunks.clear();
-                } else if file.collapsed && let Some(patch) = Patch::from_diff(&diff, shown[i].0)? {
-                    file.hunks = hunks(&patch)?;
                 }
                 file.collapsed = !shows;
             }
@@ -300,6 +311,76 @@ impl GitRepo {
         out.additions = out.files.iter().map(|f| f.additions).sum();
         out.deletions = out.files.iter().map(|f| f.deletions).sum();
         Ok(out)
+    }
+
+    /// Compares the versions of `file`, which is number `idx` in `diff`;
+    /// they have `bytes` together. If it's over by `until`, that is.
+    fn change<'a>(&self, diff: &git2::Diff<'a>, (idx, bytes): (usize, u64), file: &FileDiff, until: Instant) -> Result<Change<'a>> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Change::NotNow);
+        }
+        let versions = [file.old_id, file.new_id];
+        if file.is_submodule() || file.old_id == file.new_id || !self.many_lines(versions, bytes)? {
+            return Ok(Patch::from_diff(diff, idx)?.map_or(Change::Nothing, Change::Here));
+        }
+        Ok(match self.compare_long(versions, CONTEXT, left.min(FILE_TIME))? {
+            Written::Patch(patch) => Change::Written(patch),
+            Written::Binary => Change::Binary,
+            Written::TookTooLong if left >= FILE_TIME => Change::TakesTooLong,
+            Written::TookTooLong => Change::NotNow,
+        })
+    }
+}
+
+/// What comparing the versions of a file found.
+enum Change<'a> {
+    /// Nothing to show.
+    Nothing,
+    Here(Patch<'a>),
+    /// By git (see [`GitRepo::compare_long`]).
+    Written(Vec<u8>),
+    Binary,
+    TakesTooLong,
+    /// There was no time left for it.
+    NotNow,
+}
+
+impl Change<'_> {
+    /// Fills in what it says about `file`, except for its lines. Returns
+    /// what those take, if it has any and that's not more than `all`.
+    fn count(&self, file: &mut FileDiff, all: Lines) -> Result<Option<Lines>> {
+        match self {
+            Self::Here(patch) => return count_lines(patch, file, all),
+            Self::Nothing => (file.collapsed, file.uncounted) = (false, false),
+            Self::Binary => (file.binary, file.collapsed, file.uncounted) = (true, false, false),
+            Self::TakesTooLong => file.slow = true,
+            Self::NotNow => {}
+            Self::Written(patch) => {
+                let mut lines = Lines { count: 0, text: 0 };
+                for (sign, line) in patch_lines(patch) {
+                    match sign {
+                        b'@' => continue,
+                        b'+' => file.additions += 1,
+                        b'-' => file.deletions += 1,
+                        _ => {}
+                    }
+                    lines.count += 1;
+                    lines.text += line.len().min(MAX_LINE_BYTES);
+                }
+                file.uncounted = false;
+                return Ok(Some(lines).filter(|lines| lines.fit(all)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn hunks(&self) -> Result<Vec<Hunk>> {
+        match self {
+            Self::Here(patch) => hunks(patch),
+            Self::Written(patch) => written_hunks(patch),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 
@@ -345,6 +426,7 @@ fn named_only(delta: &git2::DiffDelta<'_>) -> FileDiff {
         collapsed: true,
         uncounted: true,
         large: false,
+        slow: false,
         hunks: Vec::new(),
     }
 }
@@ -375,7 +457,7 @@ fn count_lines(patch: &Patch<'_>, file: &mut FileDiff, all: Lines) -> Result<Opt
     Ok(Some(lines).filter(|lines| lines.fit(all)))
 }
 
-fn hunks(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
+pub(crate) fn hunks(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
     let mut hunks = Vec::with_capacity(patch.num_hunks());
     for h in 0..patch.num_hunks() {
         let (hunk, n) = patch.hunk(h)?;
@@ -393,10 +475,11 @@ fn hunks(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
             } else {
                 line_text(line.content())
             };
+            let numbered = kind != DiffLineKind::NoNewline;
             lines.push(DiffLine {
                 kind,
-                old_no: line.old_lineno(),
-                new_no: line.new_lineno(),
+                old_no: line.old_lineno().filter(|_| numbered),
+                new_no: line.new_lineno().filter(|_| numbered),
                 content,
                 cut,
             });
@@ -411,7 +494,7 @@ fn hunks(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
 
 /// A line as it's shown: without its end, and cut off if it's very long.
 /// Also returns whether it is.
-fn line_text(line: &[u8]) -> (String, bool) {
+pub(crate) fn line_text(line: &[u8]) -> (String, bool) {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     if line.len() <= MAX_LINE_BYTES {
         return (String::from_utf8_lossy(line).into_owned(), false);
@@ -490,6 +573,50 @@ mod tests {
         assert_eq!(d.files.len(), 3, "the others are still shown");
         let d = repo.diff_commit(c, 100, 2).unwrap();
         assert!(d.files.iter().find(|f| f.path() == "a.txt").unwrap().collapsed);
+    }
+
+    /// Files that take long to compare don't keep the others from it, nor
+    /// a page waiting for all of them.
+    #[test]
+    fn slow_files() {
+        let s = Scratch::new();
+        let mut random = 7u32;
+        let mut digits = |lines: usize| {
+            let digits = std::iter::repeat_with(|| {
+                random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                [b'0' + (random >> 16) as u8 % 10, b'\n']
+            });
+            String::from_utf8(digits.take(lines).flatten().collect()).unwrap()
+        };
+        let mut commit = |readme: &str| {
+            s.write("README.md", readme);
+            (1..=3).for_each(|i| s.write(&format!("data/{i}"), &digits(700_000 + 1000 * i)));
+            // Long, but quick to compare.
+            s.write("long", &(0..20_000).map(|i| format!("line {i}\n")).collect::<String>().replace("line 7000\n", readme));
+            s.commit(readme)
+        };
+        let (old, new) = (commit("one\n"), commit("two\n"));
+        let repo = s.open();
+        let begun = Instant::now();
+        let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
+        assert!(begun.elapsed() < COMPARED_FOR * 2, "{:?}", begun.elapsed());
+        let counts = |f: &FileDiff| (f.additions, f.deletions, f.hunks.len(), f.uncounted, f.collapsed, f.slow);
+        let files: Vec<_> = d.files.iter().map(|f| (f.path(), counts(f))).collect();
+        let (shown, slow, no_time) = ((1, 1, 1, false, false, false), (0, 0, 0, true, true, true), (0, 0, 0, true, true, false));
+        assert_eq!(files, [("README.md", shown), ("data/1", slow), ("data/2", no_time), ("data/3", no_time), ("long", shown)]);
+        let line = |kind, no: u32, content: &str| DiffLine {
+            kind,
+            old_no: (kind != DiffLineKind::Added).then_some(no),
+            new_no: (kind != DiffLineKind::Removed).then_some(no),
+            content: content.into(),
+            cut: false,
+        };
+        let hunk = &d.files[4].hunks[0];
+        assert_eq!(hunk.header, "@@ -6998,7 +6998,7 @@ line 6996");
+        assert_eq!(hunk.lines[3..5], [line(DiffLineKind::Removed, 7001, "one"), line(DiffLineKind::Added, 7001, "two")]);
+        // One that had no time has it on a page of its own.
+        let d = repo.diff(Some(old), new, 100, 1000, Some("data/3")).unwrap();
+        assert_eq!(counts(&d.files[0]), slow);
     }
 
     /// Whatever comes first, the smallest changes are shown.

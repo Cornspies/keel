@@ -505,6 +505,20 @@ impl Conversation {
     }
 }
 
+/// How much is quoted of each line above a comment on a line, and shown of
+/// what the import is doing, in characters: the other server says what's in
+/// them, which can be megabytes.
+const MAX_QUOTED: usize = 500;
+const MAX_DOING: usize = 200;
+
+/// `text`, or as much of it as `max` characters.
+fn shortened(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// The number at the end of an issue or pull request URL.
 fn number_in(url: &str) -> Option<i64> {
     url.trim_end_matches('/').rsplit('/').next()?.parse().ok()
@@ -528,13 +542,12 @@ impl Remark {
     /// A comment on a line of a pull request's diff (GitHub or keel), as a
     /// comment quoting the line.
     fn into_line_comment(mut self, web: &str) -> Option<ImportedComment> {
-        let hunk: Vec<&str> = self.diff_hunk.lines().collect();
-        let quoted = hunk[hunk.len().saturating_sub(4)..].join("\n");
+        let mut quoted: Vec<String> = self.diff_hunk.lines().rev().take(4).map(|line| shortened(line, MAX_QUOTED)).collect();
+        quoted.reverse();
+        let quoted = quoted.join("\n");
         // Longer than any in it.
-        let mut fence = "```".to_owned();
-        while quoted.contains(&fence) {
-            fence.push('`');
-        }
+        let longest = quoted.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest.max(2) + 1);
         let line = self.line.or(self.original_line).map(|n| format!(" line {n}")).unwrap_or_default();
         self.body = format!("**`{}`**{line}:\n\n{fence}diff\n{quoted}\n{fence}\n\n{}", self.path, self.body);
         self.into_comment(web)
@@ -775,7 +788,7 @@ impl<'a> Importing<'a> {
 
     /// Says what comes next. An error once the repository is deleted.
     async fn progress(&mut self, doing: String) -> Result<(), Stopped> {
-        self.doing = doing;
+        self.doing = shortened(&doing, MAX_DOING);
         match self.core.set_import_progress(self.repo.id, &self.doing).await {
             Err(e @ keel_core::Error::Invalid(_)) => Err(e.into()),
             Err(e) => {

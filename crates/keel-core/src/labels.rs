@@ -561,7 +561,7 @@ mod tests {
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
         core.set_collaborator(&repo, "bob", crate::Access::Write).await.unwrap();
         let labels: Vec<i64> = core.labels(repo.id).await.unwrap().iter().map(|l| l.id).collect();
-        let milestone = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        let milestone = core.create_milestone(repo.id, "v1", "", None).await.unwrap();
         let issue = core.create_issue(repo.id, &ada, "Slow", "").await.unwrap();
         for round in 0..6 {
             let set = round % 2 == 0;

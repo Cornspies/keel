@@ -4,16 +4,17 @@
 //! and Git LFS (not for locking files, which belongs to people).
 
 use crate::ssh_keys::parse_public_key;
+use crate::users::in_use;
 use crate::{Core, Error, Repo, Result, User, invalid, now, one_line};
 
 /// Deploy keys a repository can have.
 pub const MAX_DEPLOY_KEYS: i64 = 50;
 
 /// SQL for a deploy key `k` that works: not once the account that owns its
-/// repository is disabled.
+/// repository isn't [in use](in_use) any more.
 macro_rules! works {
     () => {
-        "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = k.repo_id AND u.disabled_at IS NULL)"
+        concat!("EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = k.repo_id AND ", in_use!(), ")")
     };
 }
 
@@ -89,6 +90,22 @@ impl Core {
             .await?)
     }
 
+    /// Repositories (owner and name) with deploy keys that still work and
+    /// were added by accounts that are disabled now: whoever that was may
+    /// still have the key. At most `limit`.
+    pub async fn repos_with_keys_of_disabled(&self, limit: i64) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(concat!(
+            "SELECT DISTINCT o.username, r.name FROM users c JOIN deploy_keys k ON k.creator_id = c.id
+                 JOIN repositories r ON r.id = k.repo_id JOIN users o ON o.id = r.owner_id
+             WHERE c.disabled_at IS NOT NULL AND ",
+            works!(),
+            " ORDER BY o.username, r.name LIMIT ?1"
+        ))
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
     pub async fn deploy_key(&self, repo_id: i64, id: i64) -> Result<Option<DeployKey>> {
         Ok(sqlx::query_as("SELECT * FROM deploy_keys WHERE repo_id = ?1 AND id = ?2")
             .bind(repo_id)
@@ -156,6 +173,7 @@ mod tests {
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC6zoxk3Z5bwvcVFAgXzaj00HQ9WJq6OzV7DGgTKSwKF ci@build";
     const OTHER: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICfostx/oKp+O+xjcX255z9zQFvnoQ+vdTuFIYxBV87f";
+    const THIRD: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICfostx/oKp+O+xjcX255z9zQFvnoQ+vdTuFIYxBV87g";
 
     #[tokio::test]
     async fn deploy_keys() {
@@ -188,6 +206,25 @@ mod tests {
             assert_eq!(core.working_deploy_key(repo.id, key.id).await.unwrap().is_some(), works);
             assert!(core.deploy_key(repo.id, key.id).await.unwrap().is_some(), "it's still listed");
         }
+        // Or if it's an organization, as long as one of its owners has.
+        let [root, eve] = ["root2", "eve"].map(|name| (name, format!("{name}@example.com")));
+        let root = core.register(root.0, &root.1, "password1").await.unwrap();
+        let eve = core.register(eve.0, &eve.1, "password1").await.unwrap();
+        let org = core.create_org(&eve, "acme").await.unwrap();
+        core.set_org_member(&org, "root2", crate::OrgRole::Member).await.unwrap();
+        let theirs = core.create_repo(&org, "site", "", true).await.unwrap();
+        let left = core.add_deploy_key(&theirs, &eve, "", THIRD, true).await.unwrap();
+        let works = async || core.deploy_key_exists(&left.fingerprint).await.unwrap();
+        let listed = async || core.repos_with_keys_of_disabled(9).await.unwrap();
+        assert!(works().await && listed().await.is_empty());
+        core.set_disabled(&ada, &eve, true).await.unwrap();
+        assert!(!works().await && listed().await.is_empty());
+        core.set_org_member(&org, "root2", crate::OrgRole::Owner).await.unwrap();
+        assert!(works().await);
+        assert_eq!(listed().await, [("acme".to_owned(), "site".to_owned())]);
+        core.set_disabled(&ada, &root, true).await.unwrap();
+        assert!(!works().await && listed().await.is_empty());
+
         assert!(core.delete_deploy_key(other.id, key.id).await.is_err(), "only from its repository");
         core.delete_deploy_key(repo.id, key.id).await.unwrap();
         assert!(core.deploy_key_by_fingerprint(&key.fingerprint).await.unwrap().is_none());

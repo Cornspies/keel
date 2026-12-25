@@ -31,7 +31,12 @@
     {% endif %}
   </section>
 
-  {% if !s.people.is_empty() %}
+  {% if s.counting %}
+  <section>
+    <h2 class="side-head"><a href="/{{ repo.owner }}/{{ repo.name }}/graphs/contributors">Contributors</a></h2>
+    <p class="muted small">Still being counted.</p>
+  </section>
+  {% else if !s.people.is_empty() %}
   <section>
     <h2 class="side-head"><a href="/{{ repo.owner }}/{{ repo.name }}/graphs/contributors">Contributors</a> <span class="count">{{ s.people_total }}</span></h2>
     <ul class="side-people">
@@ -43,7 +48,7 @@
       </li>
       {% endfor %}
     </ul>
-    {% if s.people_total > s.people.len() %}<p class="small side-more"><a href="/{{ repo.owner }}/{{ repo.name }}/graphs/contributors">+ {{ s.people_total - s.people.len() }} more</a></p>{% endif %}
+    {% if let Some(n) = s.more_people %}<p class="small side-more"><a href="/{{ repo.owner }}/{{ repo.name }}/graphs/contributors">+ {{ n }} more</a></p>{% endif %}
   </section>
   {% endif %}
 

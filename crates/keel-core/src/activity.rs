@@ -933,7 +933,7 @@ mod tests {
         core.set_issue_labels(&first, &ada, &labels).await.unwrap();
         core.set_assignees(&one, &second, &ada, &[ada.id]).await.unwrap();
         for (repo, issue, title) in [(&one, &first, "v1"), (&two, &other, "v2")] {
-            let id = core.save_milestone(repo.id, None, title, "", None).await.unwrap();
+            let id = core.create_milestone(repo.id, title, "", None).await.unwrap();
             core.set_issue_milestone(issue, &ada, Some(id)).await.unwrap();
         }
         core.add_reaction(&second, None, &ada, "heart").await.unwrap();

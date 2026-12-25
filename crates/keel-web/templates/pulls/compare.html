@@ -12,6 +12,14 @@
 </form>
 {% if head_repos.len() == 1 && repo.parent.is_none() %}<p class="muted small"><a href="/{{ repo.owner }}/{{ repo.name }}/fork">Fork this repository</a> to propose changes from your own copy.</p>{% endif %}
 
+{% if lost %}
+{% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+<div class="form">
+  <label>What you wrote <input value="{{ title }}" readonly></label>
+  {% if !body.is_empty() %}<textarea rows="8" aria-label="Description" readonly>
+{{ body }}</textarea>{% endif %}
+</div>
+{% endif %}
 {% if let Some(n) = notice %}
 <p class="empty">{{ n }}</p>
 {% else %}

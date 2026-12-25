@@ -626,7 +626,22 @@ fn delete_unused(path: &Path, asked: SystemTime) -> Result<()> {
     if deleting_unused_since(path) == Some(asked) {
         std::fs::remove_file(path.join(UNWANTED))?;
     }
+    rewrite_commit_graph(path);
     Ok(std::fs::write(path.join(SEARCHED), "")?)
+}
+
+/// Writes the commit-graph anew when commits were deleted. After a push it's
+/// only extended, and git says that a repository is damaged if there are
+/// commits in it that the repository doesn't have.
+fn rewrite_commit_graph(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(10);
+    // A push may be extending it just now. If it can't be written at all,
+    // that's said after each push; the repository works without.
+    while git(path, &["commit-graph", "write", "--reachable", "--changed-paths", MAX_FILTERS, "--split=replace"], STEP_TIME).is_err()
+        && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Makes all objects new that aren't set aside. git deletes what nothing
@@ -664,8 +679,12 @@ fn repack_all(path: &Path) -> Result<()> {
         renew(path);
     }
     let before = SystemTime::now() - UNUSED_KEPT;
+    let some_go = set_aside(path).1.is_some_and(|since| since < before);
     let before = before.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     repack(path, &["--cruft", &format!("--cruft-expiration=@{before} +0000"), "-d", "--write-bitmap-index", "-q"])?;
+    if some_go {
+        rewrite_commit_graph(path);
+    }
     Ok(std::fs::write(path.join(SEARCHED), "")?)
 }
 
@@ -1036,6 +1055,124 @@ mod tests {
         assert!(!exists(&bare, one) && exists(&bare, two) && exists(&bare, kept));
         assert_eq!(set_aside(&bare).0, 3);
         git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+    }
+
+    /// The commit-graph has no commits that aren't there, or git would say
+    /// that the repository is damaged.
+    #[test]
+    fn deleted_commits_are_forgotten() {
+        let s = Scratch::new();
+        s.write("a", "1");
+        s.commit("kept");
+        for asked in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let bare = root.path().join("r.git");
+            create_bare(&bare, "main").unwrap();
+            s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+            let gone = dropped(&s, &bare, "gone", || run_maintenance(&bare).unwrap());
+            let new = dropped(&s, &bare, "new", || run_maintenance(&bare).unwrap());
+            let verify = || git(&bare, &["commit-graph", "verify"], STEP_TIME);
+            verify().unwrap();
+            if asked {
+                delete_unused(&bare, SystemTime::now() + SETTLED).unwrap();
+                assert!(!exists(&bare, gone) && !exists(&bare, new));
+            } else {
+                age(&bare.join("objects"), 15 * 24 * 3600);
+                repack(&bare, &["--cruft", "--cruft-expiration=never", "-d", "-q", "--write-bitmap-index"]).unwrap();
+                repack_all(&bare).unwrap();
+                assert!(!exists(&bare, gone));
+            }
+            verify().unwrap();
+            git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+            // It's extended again after the next push, also from nothing.
+            let last = dropped(&s, &bare, "last", || run_maintenance(&bare).unwrap());
+            GitRepo::open(&bare).unwrap().update_ref("refs/heads/main", None, None).unwrap();
+            delete_unused(&bare, SystemTime::now() + SETTLED).unwrap();
+            assert!(!exists(&bare, last) && loose_objects(&bare).0 == 0 && Packs::of(&bare).packs == 0);
+            verify().unwrap();
+            s.git(&["push", "-q", bare.to_str().unwrap(), "main"]);
+            run_maintenance(&bare).unwrap();
+            verify().unwrap();
+            git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+        }
+    }
+
+    /// What's committed or merged while old objects are being deleted is
+    /// whole, also if some of it was to go.
+    #[test]
+    fn written_again_while_old_ones_go() {
+        let who = crate::Identity::new("Ada", "ada@example.com");
+        let s = Scratch::new();
+        s.write("a.txt", "1\n2\n3\n4\n5\n");
+        s.write("b/c.txt", "1\n2\n3\n4\n5\n");
+        let large = "x".repeat(100_000);
+        let renamed = git2::Oid::hash_object(git2::ObjectType::Blob, large.as_bytes()).unwrap();
+        s.write("b/large.bin", &large);
+        let first = s.commit("first");
+        s.git(&["checkout", "-q", "-b", "topic"]);
+        s.write("a.txt", "1\n2\n3\n4\nfive\n");
+        s.write("b/c.txt", "1\n2\n3\n4\nfive\n");
+        let topic = s.commit("topic");
+        s.git(&["checkout", "-q", "main"]);
+        s.write("a.txt", "one\n2\n3\n4\n5\n");
+        s.write("b/c.txt", "one\n2\n3\n4\n5\n");
+        let main = s.commit("main");
+        type Change<'a> = &'a dyn Fn(&GitRepo, &str) -> Result<git2::Oid>;
+        let files = [("notes/new.txt", Some(&b"new\n"[..])), ("a.txt", None)];
+        let moved = [("b/large.bin", None), ("b/moved.bin", Some(large.as_bytes()))];
+        let changes: [(&str, Change<'_>); 7] = [
+            ("files", &|g, why| g.commit_files("main", Some(main), &files, why, &who)),
+            ("a file", &|g, why| g.commit_file_edit("main", main, "b/c.txt", why, &who, |_, _| Ok(b"edited\n".to_vec()))),
+            ("a new name", &|g, why| g.commit_files("main", Some(main), &moved, why, &who)),
+            ("a first commit", &|g, why| g.commit_files("start", None, &files[..1], why, &who)),
+            ("a merge", &|g, why| g.merge("main", main, topic, crate::MergeStyle::Merge, why, &who)),
+            ("a squash", &|g, why| g.merge("main", main, topic, crate::MergeStyle::Squash, why, &who)),
+            // Its message stays, so it's by somebody else.
+            ("a rebase", &|g, why| {
+                g.merge("main", main, topic, crate::MergeStyle::Rebase, "", &crate::Identity::new(why, "bob@example.com"))
+            }),
+        ];
+        for aside in [false, true] {
+            for (what, change) in &changes {
+                let root = tempfile::tempdir().unwrap();
+                let bare = root.path().join("r.git");
+                create_bare(&bare, "main").unwrap();
+                s.git(&["push", "-q", bare.to_str().unwrap(), "main", "topic"]);
+                let repo = GitRepo::open(&bare).unwrap();
+                // It was done before, taken back, and packed.
+                let before = change(&repo, "Before").unwrap();
+                if !aside {
+                    repack(&bare, &["-a", "-d", "-q"]).unwrap();
+                }
+                repo.update_ref("refs/heads/main", Some(main), None).unwrap();
+                let _ = repo.update_ref("refs/heads/start", None, None);
+                if aside {
+                    repack(&bare, &["--cruft", "--cruft-expiration=never", "-d", "-q"]).unwrap();
+                }
+                let tree = |commit| repo.root(commit).unwrap();
+                let loose = |id: git2::Oid| loose_files(&bare).any(|f| f.ends_with(&id.to_string()[2..]));
+                assert!(!loose(tree(before)), "{what}");
+                // What git keeps if it looks now.
+                let packs = |dir: &Path| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+                let old = packs(&bare.join("objects/pack"));
+                let kept = root.path().join("kept");
+                std::fs::create_dir(&kept).unwrap();
+                git(&bare, &["pack-objects", "--all", "-q", kept.join("pack").to_str().unwrap()], STEP_TIME).unwrap();
+                // Then it's done again, and git deletes the rest.
+                let again = change(&GitRepo::open(&bare).unwrap(), "Again").unwrap();
+                assert!(tree(before) == tree(again) && before != again, "{what}: the same as before");
+                old.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+                for file in packs(&kept) {
+                    std::fs::rename(&file, bare.join("objects/pack").join(file.file_name().unwrap())).unwrap();
+                }
+                git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap_or_else(|e| panic!("{what}, set aside: {aside}: {e}"));
+                assert!(exists(&bare, again) && exists(&bare, first));
+                // What stays anyway isn't written again.
+                assert!(loose(tree(again)) && !loose(renamed), "{what}");
+                assert_eq!(remove_leftovers(&bare), 0);
+                assert!(std::fs::read_dir(&bare).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("incoming")));
+            }
+        }
     }
 
     /// Or as soon as somebody asks for it, except for what's new.

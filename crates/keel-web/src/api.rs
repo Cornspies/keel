@@ -1111,16 +1111,22 @@ async fn commits(
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let (skip, limit) = (q.paging.offset() as usize, q.paging.per_page() as usize);
     let (rev, path) = (q.sha.clone(), q.path.trim_matches('/').to_owned());
-    let start = crate::repo::with_git(&state, &r, move |g| {
-        let rev = match rev {
+    let st = state.clone();
+    let (start, pull) = crate::repo::with_git(&state, &r, move |g| {
+        let Some(rev) = (match rev {
             Some(rev) => Some(rev),
             None => g.default_branch()?,
+        }) else {
+            return Ok(None);
         };
-        Ok(rev.and_then(|rev| g.resolve_rev(&rev)))
+        let Some(start) = g.resolve_rev(&rev) else { return Ok(None) };
+        let by_id = start.to_string().starts_with(&rev.to_ascii_lowercase());
+        Ok(Some((start, if by_id { crate::repo::only_in_pull(&st, g, start)? } else { None })))
     })
     .await?
     .ok_or_else(not_found_error)?;
-    let mut found = crate::repo::history(&state, &r, (start, path, None), skip, limit + 1).await?;
+    let source = crate::pulls::source_of(&state, &r, pull).await?;
+    let mut found = crate::repo::history(&state, source, (start, path, None), skip, limit + 1).await?;
     let more = found.len() > limit;
     found.truncate(limit);
     let list = crate::repo::with_git(&state, &r, move |g| Ok(found.iter().map(|c| g.commit_detail(c.id)).collect::<keel_git::Result<Vec<_>>>()?)).await?;
@@ -2349,9 +2355,7 @@ async fn update_release(
     let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
     need(&caller, &r, access, Access::Write)?;
     let rel = find_release(&state, &r, access, id).await?;
-    let title = body.name.unwrap_or_else(|| rel.title.clone());
-    let notes = body.body.unwrap_or_else(|| rel.notes.clone());
-    let mut rel = state.core.edit_release(&rel, user, &title, &notes, body.prerelease.unwrap_or(rel.prerelease)).await?;
+    let mut rel = state.core.edit_release(&rel, user, body.name.as_deref(), body.body.as_deref(), body.prerelease, None).await?;
     if body.draft == Some(false) {
         rel = state.core.publish_release(&r, &rel, user).await?;
     } else if body.draft == Some(true) && !rel.draft {

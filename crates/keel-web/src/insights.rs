@@ -4,6 +4,7 @@ use askama::Template;
 use axum::extract::State;
 use keel_core::{DAY, RepoActivity};
 
+use crate::changes::count;
 use crate::error::{AppResult, html};
 use crate::extract::Path;
 use crate::render::escape;
@@ -13,6 +14,8 @@ use crate::{AppState, Page};
 
 /// Contributors listed.
 const TOP: usize = 100;
+/// How long a page waits until the commits are counted.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Width of the charts' coordinate system; they scale to the page.
 const WIDTH: f64 = 720.0;
 /// For the small day-of-the-week chart, so its labels stay readable.
@@ -198,14 +201,16 @@ struct ContributorsPage {
     tab: &'static str,
     branch: String,
     total: i64,
+    /// How many they are, and in words if there are even more.
     people: usize,
+    people_total: String,
     since: String,
     chart: String,
     contributors: Vec<ContributorView>,
 }
 
 async fn activity(state: &AppState, repo: &keel_core::Repo) -> AppResult<Option<std::sync::Arc<RepoActivity>>> {
-    Ok(state.core.repo_activity(repo).await?)
+    Ok(state.core.repo_activity(repo, COUNT_WAIT).await?)
 }
 
 pub async fn contributors(
@@ -222,6 +227,7 @@ pub async fn contributors(
         branch: String::new(),
         total: 0,
         people: 0,
+        people_total: String::new(),
         since: String::new(),
         chart: String::new(),
         contributors: Vec::new(),
@@ -236,6 +242,7 @@ pub async fn contributors(
         page.total = a.total();
         let found = state.core.contributors(&a, TOP).await?;
         page.people = found.total;
+        page.people_total = count(found.total, found.more);
         page.since = short_date(first);
         page.branch = a.branch.clone();
         page.contributors = found

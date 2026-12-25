@@ -82,7 +82,7 @@ pub async fn create(State(state): State<AppState>, SignedIn(user): SignedIn, For
     };
     match created.await {
         Ok(repo) => Ok(Redirect::to(&format!("/{}/{}", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => html(ImportPage {
+        Err(keel_core::Error::Invalid(msg) | keel_core::Error::Busy(msg)) => html(ImportPage {
             owners: possible_owners(&state, &user).await?,
             owner: owner.username,
             page: Page::new(&state, Some(user), "Import a repository"),

@@ -24,9 +24,9 @@ pub enum AppError {
 pub const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
 impl AppError {
-    /// Many others are given large pages.
+    /// Many others are given large pages, or what takes long to work out.
     pub fn busy() -> Self {
-        Self::Busy("The server is busy with many large pages. Try again in a few seconds.".into())
+        Self::Busy("The server is busy with other requests. Try again in a few seconds.".into())
     }
 }
 

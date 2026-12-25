@@ -102,9 +102,10 @@ pub fn pull_ref(number: i64) -> String {
     format!("refs/pull/{number}/head")
 }
 
-/// How merge bases are stored; see [`PullRequest::merge_bases`].
+/// How merge bases are stored; see [`PullRequest::merge_bases`]. If there are
+/// too many to be compared with, one more than that.
 fn base_commit(bases: &[Oid]) -> Option<String> {
-    let ids: Vec<String> = bases.iter().map(Oid::to_string).collect();
+    let ids: Vec<String> = bases.iter().take(keel_git::MAX_MERGE_BASES + 1).map(Oid::to_string).collect();
     (!ids.is_empty()).then(|| ids.join(" "))
 }
 
@@ -137,7 +138,7 @@ pub(crate) struct PullSync {
     /// Held from when a pull request is merged in git until that's written
     /// down, and by whoever finds that one was merged: it would be taken for
     /// a merge by somebody else. Whoever holds it waits for no other lock.
-    merging: tokio::sync::Mutex<()>,
+    pub(crate) merging: tokio::sync::Mutex<()>,
 }
 
 /// The branches that were pushed to.
@@ -278,7 +279,7 @@ impl Core {
         }
 
         let copied = if in_fork {
-            let _turn = self.fork_copies.turn().await?;
+            let _turn = self.fork_copies.turn_to_open(author.id).await?;
             match self.copy_from_fork(head_repo.id, repo.id, Some(author.id), head, None).await {
                 Err(Error::Invalid(why)) => return invalid(format!("The commits of {head_ref} can’t be copied: {why}.")),
                 copied => Some(copied?),
@@ -751,6 +752,17 @@ fn squash_message(title: &str, number: i64, commits: &Squashed) -> String {
     message
 }
 
+/// How a pull request is to be merged.
+pub(crate) struct Merging<'a> {
+    pub style: MergeStyle,
+    /// Whether its branch is deleted afterwards.
+    pub delete_branch: bool,
+    /// The commit it has to be at, if given.
+    pub head: Option<&'a str>,
+    /// Only if auto-merge, turned on by whoever merges it, is still on.
+    pub auto: bool,
+}
+
 /// What merging a pull request did.
 struct MergedPull {
     pull: PullRequest,
@@ -778,6 +790,10 @@ impl Core {
         delete_branch: bool,
         expected_head: Option<&str>,
     ) -> Result<Oid> {
+        self.merge_as(repo, issue, user, Merging { style, delete_branch, head: expected_head, auto: false }).await
+    }
+
+    pub(crate) async fn merge_as(&self, repo: &Repo, issue: &Issue, user: &User, how: Merging<'_>) -> Result<Oid> {
         if self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only people with write access can merge.");
         }
@@ -793,7 +809,7 @@ impl Core {
         let Some(head) = tips.head else {
             return invalid("A branch is missing.");
         };
-        if expected_head.is_some_and(|expected| expected != head.to_string()) {
+        if how.head.is_some_and(|expected| expected != head.to_string()) {
             return conflict(NEW_COMMITS);
         }
         let merged = {
@@ -801,19 +817,23 @@ impl Core {
             let Ok(_turn) = tokio::time::timeout(MERGE_WAITS, sync.merging.lock()).await else {
                 return Err(Error::Busy("Other pull requests are being merged here. Try again in a minute.".into()));
             };
-            self.merge_now(repo, issue.number, user, style, head).await?
+            self.merge_now(repo, issue.number, user, &how, head).await?
         };
         let MergedPull { pull, base, tip, head, recorded } = merged;
         let mut changes = Vec::new();
         if tip != base {
             changes.push(RefChange::branch(&pull.base_ref, Some(base), Some(tip)));
         }
-        if delete_branch {
+        if how.delete_branch {
             // It can be deleted by hand if that fails, but what follows from
             // merging can't.
             match self.delete_head(issue, &pull, user, head).await {
                 Ok(Some((id, deletion))) if id == repo.id => changes.push(deletion),
-                Ok(Some((id, deletion))) => self.after_push(id, Some(user.id), vec![deletion]).await?,
+                Ok(Some((id, deletion))) => {
+                    if let Err(e) = self.after_push(id, Some(user.id), vec![deletion]).await {
+                        tracing::warn!(repo = id, "after deleting the branch of a pull request: {e}");
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(repo = repo.id, "deleting the branch of pull request #{}: {e}", issue.number),
             }
@@ -829,10 +849,17 @@ impl Core {
     /// that down, but nothing of what follows from it. For whoever holds
     /// [`PullSync::merging`]: everything is looked at again, as others may
     /// have changed it before.
-    async fn merge_now(&self, repo: &Repo, number: i64, user: &User, style: MergeStyle, head: Oid) -> Result<MergedPull> {
+    async fn merge_now(&self, repo: &Repo, number: i64, user: &User, how: &Merging<'_>, head: Oid) -> Result<MergedPull> {
+        let style = how.style;
         let issue = self.issue(repo.id, number).await?.ok_or(Error::NotFound)?;
         ensure_open(&issue)?;
         let pull = self.pull(issue.id).await?.ok_or(Error::NotFound)?;
+        let waits = |pull: &PullRequest| {
+            pull.auto_merge_by.as_ref() == Some(&user.username) && crate::parse_style(&pull.auto_merge_style) == Some(style)
+        };
+        if how.auto && !waits(&pull) {
+            return Err(Error::Busy("Auto-merge was turned off or changed at this moment.".into()));
+        }
         if pull.is_draft {
             return invalid("This pull request is still a draft.");
         }
@@ -860,12 +887,11 @@ impl Core {
             self.mark_merged(&issue, Some(user.id), &[], head, None).await?;
             return Ok(MergedPull { pull, base, tip: base, head, recorded: Ok(()) });
         }
-        // keel signs the commits it makes; a merge commit (or a
-        // fast-forward) also brings the pull request's own.
-        let brings_commits = style == MergeStyle::Merge
-            || (style == MergeStyle::Rebase && self.git(repo.id, move |g| g.is_ancestor(base, head)).await?);
+        // keel signs the commits it makes. But only a squash is one of
+        // whoever merges: a merge brings the pull request's own, and
+        // rebased, each still says who wrote it, which nobody verified.
         if check.rule.as_ref().is_some_and(|r| r.require_signed)
-            && brings_commits
+            && style != MergeStyle::Squash
             && let Some(why) = self.unverified(repo.id, &pull.base_ref, base, head).await?
         {
             return invalid(format!("{why} Squash and merge instead, which makes one new, signed commit."));
@@ -1826,9 +1852,16 @@ pub(crate) mod tests {
         assert!(core.apply_suggestion(&issue, &plain, &ada, None).await.is_err(), "no suggestion");
         let id = core.add_inline_comment(&issue, &bob, &anchor, "```suggestion\ntwo\n```").await.unwrap();
         let c = core.comment(issue.id, id).await.unwrap().unwrap();
-        let digest = crate::suggestion_digest(&c.body).unwrap();
-        assert!(matches!(core.apply_suggestion(&issue, &c, &ada, Some("wrong-digest")).await, Err(Error::Conflict(_))));
-        assert!(core.apply_suggestion(&issue, &c, &bob, Some(&digest)).await.is_err(), "bob can't push");
+        let (digest, version) = (crate::suggestion_digest(&c.body).unwrap(), blob.to_string());
+        let seen = Some((digest.as_str(), version.as_str()));
+        for (other, why) in [
+            (("wrong-digest", version.as_str()), "The suggestion was edited since you loaded the page."),
+            ((digest.as_str(), "other"), "The file changed since you loaded the page. Look again where this belongs now."),
+        ] {
+            let err = core.apply_suggestion(&issue, &c, &ada, Some(other)).await.unwrap_err();
+            assert!(matches!(&err, Error::Conflict(m) if m == why), "{err}");
+        }
+        assert!(core.apply_suggestion(&issue, &c, &bob, seen).await.is_err(), "bob can't push");
 
         core.save_branch_rule(repo.id, &crate::BranchRule {
             id: 0,
@@ -1842,12 +1875,12 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        let err = core.apply_suggestion(&issue, &c, &ada, Some(&digest)).await.unwrap_err();
+        let err = core.apply_suggestion(&issue, &c, &ada, seen).await.unwrap_err();
         assert!(err.to_string().contains("protected"), "{err}");
         let rule = core.branch_rules(repo.id).await.unwrap()[0].id;
         core.delete_branch_rule(repo.id, rule).await.unwrap();
 
-        let commit = core.apply_suggestion(&issue, &c, &ada, Some(&digest)).await.unwrap();
+        let commit = core.apply_suggestion(&issue, &c, &ada, seen).await.unwrap();
         let (new_tip, text) = core
             .git(repo.id, move |g| Ok((g.branch_tip("feature"), g.blob(commit, "b", usize::MAX)?.unwrap().data)))
             .await
@@ -1904,9 +1937,11 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
-        let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap_err().to_string();
-        assert!(err.contains("main requires verified commits; not verified: "), "{err}");
-        assert!(err.contains("(unsigned)"), "{err}");
+        for style in [MergeStyle::Merge, MergeStyle::Rebase] {
+            let err = core.merge_pull(&repo, &issue, &ada, style, false, None).await.unwrap_err().to_string();
+            assert!(err.contains("main requires verified commits; not verified: "), "{style:?}: {err}");
+            assert!(err.contains("(unsigned)"), "{style:?}: {err}");
+        }
         assert_eq!(tip("main").await.unwrap(), edited);
         let squashed = core.merge_pull(&repo, &issue, &ada, MergeStyle::Squash, false, None).await.unwrap();
         assert!(verification(squashed).await.unwrap().verified);

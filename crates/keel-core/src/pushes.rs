@@ -23,7 +23,7 @@ use keel_git::{GitRepo, Oid, RefChange, Refs};
 
 use crate::protection::{BranchRule, MAX_VERIFY, check_update, rule_for, unverified_message, verified_tips};
 use crate::repos::Staging;
-use crate::{Access, Config, Core, GitTarget, MailConfig, Reservation, Result, invalid};
+use crate::{Access, Config, Core, GitTarget, MailConfig, Reservation, Result, User, invalid};
 
 /// Most branches and tags one push may change. Each costs a push next to
 /// nothing (70 bytes, and nothing to send if it points at something that's
@@ -45,6 +45,9 @@ const DATA_ENV: &str = "KEEL_DATA_DIR";
 const REPO_ENV: &str = "KEEL_REPO";
 /// See [`Pusher::to_env`].
 const PUSHER_ENV: &str = "KEEL_PUSHER";
+/// Which password the pusher signed in with, if they did (see
+/// [`password_id`]).
+const PASSWORD_ENV: &str = "KEEL_PASSWORD";
 /// The folder for what the hooks write down.
 const NOTES_ENV: &str = "KEEL_PUSH";
 /// Set when the server sends no mail, so unverified emails count (see
@@ -222,6 +225,11 @@ impl Core {
             env.push((DATA_ENV.into(), path(&self.config.data_dir)));
             env.push((REPO_ENV.into(), if target.wiki { format!("{id}.wiki") } else { id.to_string() }));
             env.push((PUSHER_ENV.into(), pusher.to_env()));
+            if let Pusher::Password(user) = pusher
+                && let Some(user) = self.user_by_id(*user).await?
+            {
+                env.push((PASSWORD_ENV.into(), password_id(&user)));
+            }
             env.push((NOTES_ENV.into(), path(notes.path())));
             if !self.mail_enabled() {
                 env.push((TRUST_EMAILS_ENV.into(), "1".into()));
@@ -398,6 +406,11 @@ impl Update {
     }
 }
 
+/// Changes with the user's password, and says nothing about it.
+fn password_id(user: &User) -> String {
+    hex::encode(crate::auth::hash_token(user.password_hash()))
+}
+
 /// Reads the lines git gives its hooks: `<old> <new> <name>`, where all
 /// zeros is no such ref. Stops once there are more than [`MAX_UPDATES`].
 fn read_updates(mut input: impl BufRead) -> anyhow::Result<Vec<Update>> {
@@ -428,6 +441,8 @@ struct Push {
     repo_id: i64,
     wiki: bool,
     pusher: Pusher,
+    /// The [`password_id`] they had when the push started.
+    password: Option<String>,
     notes: PathBuf,
 }
 
@@ -447,6 +462,7 @@ impl Push {
             repo_id: id.parse()?,
             wiki,
             pusher: Pusher::from_env(&var(PUSHER_ENV)?).ok_or_else(|| anyhow::anyhow!("{PUSHER_ENV} isn't a pusher"))?,
+            password: std::env::var(PASSWORD_ENV).ok(),
             notes: notes.into(),
         }))
     }
@@ -526,7 +542,8 @@ impl Push {
                 _ => Access::None,
             },
             Pusher::Password(id) => {
-                let user = core.user_by_id(*id).await?.filter(|u| !u.totp_enabled);
+                let same = |u: &User| self.password.as_deref() == Some(password_id(u).as_str());
+                let user = core.user_by_id(*id).await?.filter(|u| !u.totp_enabled && same(u));
                 core.granted_access(&repo, user.as_ref()).await?
             }
             Pusher::Token(id, token) => {
@@ -988,11 +1005,27 @@ mod tests {
 
     /// Why `pusher` may not make `changes` in `repo`, or its `wiki`.
     async fn refusals(core: &Core, repo: &Repo, wiki: bool, pusher: &Pusher, changes: &[Change<'_>]) -> Vec<String> {
+        let password = match pusher {
+            Pusher::Password(id) => Some(password_id(&core.user_by_id(*id).await.unwrap().unwrap())),
+            _ => None,
+        };
+        refusals_with(core, repo, wiki, (pusher, password), changes).await
+    }
+
+    /// The same for somebody who had that password when the push started.
+    async fn refusals_with(
+        core: &Core,
+        repo: &Repo,
+        wiki: bool,
+        (pusher, password): (&Pusher, Option<String>),
+        changes: &[Change<'_>],
+    ) -> Vec<String> {
         let push = Push {
             config: Config::clone(&core.config),
             repo_id: repo.id,
             wiki,
             pusher: pusher.clone(),
+            password,
             notes: PathBuf::new(),
         };
         let updates: Vec<_> = changes.iter().map(|&(name, old, new)| Update { name: name.into(), old, new }).collect();
@@ -1084,6 +1117,14 @@ mod tests {
         let change = [("refs/heads/topic", None, Some(first))];
         assert_eq!(refusals(&core, &other.repo, false, &deploy_key, &change).await, [NO]);
         assert_eq!(refusals(&core, &repo, true, &deploy_key, &change).await, [NO], "nor in the wiki");
+
+        // Nor with a password that was changed since the push started.
+        let old = password_id(&core.user_by_id(bob.id).await.unwrap().unwrap());
+        sqlx::query("UPDATE users SET password_hash = 'another' WHERE id = ?1").bind(bob.id).execute(&core.db).await.unwrap();
+        for password_then in [Some(old), None] {
+            assert_eq!(refusals_with(&core, &repo, false, (&password, password_then), &change).await, [NO]);
+        }
+        assert_eq!(why(&password).await, "");
 
         // Bob can't push when he's no collaborator, or his account is
         // disabled, whatever he signed in with.

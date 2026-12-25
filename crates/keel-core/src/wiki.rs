@@ -8,16 +8,18 @@
 //! Anyone who can read the repository can read its wiki; people with write
 //! access can change it.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use keel_git::{CommitSummary, GitRepo, Identity, Oid, RefChange};
+use keel_git::{CommitSummary, EntryKind, GitRepo, Identity, Oid, RefChange};
 use serde_json::{Value, json};
 
 use crate::events::EventTarget;
+use crate::file_edits::editable_text;
 use crate::pushes::{Pusher, Receiving};
-use crate::{Core, Error, Repo, Reservation, Result, User, invalid};
+use crate::{Core, Error, Repo, Reservation, Result, User, conflict, invalid};
 
 /// Branch for new wikis (pushes may use another, e.g. GitHub's `master`).
 const WIKI_BRANCH: &str = "main";
@@ -166,11 +168,27 @@ fn as_shown(title: &str) -> String {
     title.replace(['\r', '\n'], "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The text of `page` at `commit` and whether its lines end with `\r\n`; or
+/// why it can't be changed in the browser, as part of a sentence.
+fn text_of(g: &GitRepo, commit: Oid, page: &WikiPage, blob: &keel_git::Blob) -> keel_git::Result<std::result::Result<(String, bool), &'static str>> {
+    // What's written there would be another file (see [`crate::check_path`]).
+    if page.path.contains('\u{FFFD}') {
+        return Ok(Err("its name isn't in UTF-8"));
+    }
+    if g.kind_at(commit, &page.path)? == Some(EntryKind::Symlink) {
+        return Ok(Err("it's a symbolic link to another file"));
+    }
+    Ok(editable_text(&blob.data).map(|(text, crlf)| (text.to_owned(), crlf)))
+}
+
 /// A page's contents.
 #[derive(Clone, Debug)]
 pub struct WikiContent {
     pub page: WikiPage,
     pub text: String,
+    /// Why it can't be changed in the browser, if it can't, as part of a
+    /// sentence.
+    pub fixed: Option<&'static str>,
     /// The commit it was read from (for edits: what they're based on).
     pub commit: Oid,
     /// The last change to the page, up to `commit`.
@@ -296,7 +314,11 @@ impl Core {
             // A file too large to be a page (someone pushed it) isn't one.
             let Some(blob) = g.blob(commit, &page.path, MAX_PAGE_BYTES)? else { return Ok(None) };
             let last = g.log(commit, &page.path, 0, 1)?.into_iter().next();
-            Ok(Some(WikiContent { text: String::from_utf8_lossy(&blob.data).into_owned(), page, commit, last }))
+            let (text, fixed) = match text_of(g, commit, &page, &blob)? {
+                Ok((text, _)) => (text, None),
+                Err(why) => (String::from_utf8_lossy(&blob.data).into_owned(), Some(why)),
+            };
+            Ok(Some(WikiContent { text, fixed, page, commit, last }))
         })
         .await
         .or_else(|e| match e {
@@ -338,6 +360,9 @@ impl Core {
     /// Creates or changes a page as `user`. Returns its name, which stays
     /// the same if the title does: names that were pushed don't have to be
     /// ones that titles make.
+    ///
+    /// It's an [`Error::Conflict`] if someone else changed or deleted the
+    /// page since `edit.base`.
     pub async fn save_wiki_page(&self, repo: &Repo, user: &User, edit: WikiEdit<'_>) -> Result<String> {
         crate::issues::ensure_unarchived(&self.db, repo.id).await?;
         let named = match page_name(edit.title) {
@@ -347,7 +372,7 @@ impl Core {
         let title = as_shown(edit.title);
         let text = edit.text.replace("\r\n", "\n");
         // Wikis count towards the owner's storage.
-        let room = self.reserve_repo_storage(repo.id, text.len() as u64 + 1).await?;
+        let room = self.reserve_repo_storage(repo.id, edit.text.len() as u64 + 1).await?;
         self.ensure_wiki(repo.id).await?;
         let old = edit.page.map(str::to_owned);
         let (message, base) = (edit.message.trim().to_owned(), edit.base);
@@ -369,14 +394,14 @@ impl Core {
                         None => None,
                         // This one, and no other with a similar name.
                         Some(old) => match page_named(&pages, old) {
-                            None => return Ok(Err("Someone deleted this page while you were editing it.".into())),
+                            None => return Ok(conflict("Someone deleted or renamed this page while you were editing it.")),
                             page => page,
                         },
                     };
                     let name = match (page, &named) {
                         (Some(page), _) if as_shown(&page.title()) == title => page.name.clone(),
                         (_, Ok(name)) => name.clone(),
-                        (_, Err(why)) => return Ok(Err(why.clone())),
+                        (_, Err(why)) => return Ok(invalid(why)),
                     };
                     let taken = |path: &str| -> keel_git::Result<bool> {
                         let others = pages.iter().filter(|p| page.is_none_or(|page| page.path != p.path));
@@ -384,34 +409,37 @@ impl Core {
                         if others.into_iter().any(|p| title_key(&p.name) == title) {
                             return Ok(true);
                         }
-                        // (Very large wikis have files that aren't among them.)
-                        Ok(tip.map_or(Ok(None), |tip| g.blob_info(tip, path))?.is_some())
+                        // (Very large wikis have files that aren't among them,
+                        // and folders can be called `Home.md` too.)
+                        Ok(tip.map_or(Ok(None), |tip| g.kind_at(tip, path))?.is_some())
                     };
                     let called = || format!("There already is a page called “{}”.", page_title(&name));
-                    let (changes, default_message, action) = match page {
-                        None => {
+                    let mut crlf = false;
+                    let (changes, default_message, action) = match (page, tip) {
+                        (None, _) | (_, None) => {
                             let path = format!("{name}{}", EXTENSIONS[0]);
                             if taken(&path)? {
-                                return Ok(Err(called()));
+                                return Ok(invalid(called()));
                             }
                             (vec![(path, true)], format!("Create {}", page_title(&name)), WikiAction::Created)
                         }
-                        Some(page) => {
+                        (Some(page), Some(tip)) => {
                             // Changed since the editor opened? (Other pages may have.)
-                            if let (Some(base), Some(tip)) = (base, tip)
+                            if let Some(base) = base
                                 && base != tip
                             {
                                 let before = g.blob_info(base, &page.path).ok().flatten().map(|b| b.id);
                                 let now = g.blob_info(tip, &page.path)?.map(|b| b.id);
                                 if before != now {
-                                    return Ok(Err(
-                                        "Someone else changed this page while you were editing it. Copy your text, reload the page and make your changes again."
-                                            .into(),
-                                    ));
+                                    return Ok(conflict("Someone else changed this page while you were editing it."));
                                 }
                             }
-                            if tip.map_or(Ok(None), |tip| g.blob_info(tip, &page.path))?.is_some_and(|file| file.is_link) {
-                                return Ok(Err("This page is a symbolic link to another file. Change it with git.".into()));
+                            let fixed = match g.blob(tip, &page.path, MAX_PAGE_BYTES)? {
+                                Some(blob) => text_of(g, tip, page, &blob)?.map(|(_, ends)| crlf = ends).err(),
+                                None => Some("it's too large"),
+                            };
+                            if let Some(why) = fixed {
+                                return Ok(invalid(format!("This page can't be edited in the browser: {why}.")));
                             }
                             if page.name == name {
                                 (vec![(page.path.clone(), true)], format!("Update {}", page.title()), WikiAction::Edited)
@@ -420,7 +448,7 @@ impl Core {
                                 let ext = EXTENSIONS.iter().find(|e| page.path.ends_with(*e)).unwrap_or(&EXTENSIONS[0]);
                                 let path = format!("{dir}{name}{ext}");
                                 if taken(&path)? {
-                                    return Ok(Err(called()));
+                                    return Ok(invalid(called()));
                                 }
                                 let message = format!("Rename {} to {}", page.title(), page_title(&name));
                                 (vec![(page.path.clone(), false), (path, true)], message, WikiAction::Edited)
@@ -428,6 +456,8 @@ impl Core {
                         }
                     };
                     let message = if message.is_empty() { default_message } else { message.clone() };
+                    // Lines end as they did.
+                    let text = if crlf { Cow::Owned(text.replace('\n', "\r\n")) } else { Cow::Borrowed(&text) };
                     let files: Vec<(&str, Option<&[u8]>)> =
                         changes.iter().map(|(p, write)| (p.as_str(), write.then_some(text.as_bytes()))).collect();
                     match g.commit_files(&branch, tip, &files, &message, &who) {
@@ -437,10 +467,10 @@ impl Core {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(Err("The wiki is changing too fast; try again.".into()))
+                Ok(invalid("The wiki is changing too fast; try again."))
             })
             .await?;
-        let (commit, action, name) = saved.or_else(invalid)?;
+        let (commit, action, name) = saved?;
         let change = WikiChange { name: name.clone(), action, commit };
         self.after_wiki_change(repo, Some(user.id), vec![change], Some(Arc::new(room))).await;
         Ok(name)
@@ -460,8 +490,11 @@ impl Core {
                 for _ in 0..ATTEMPTS {
                     let Some((branch, tip)) = wiki_tip(g)? else { return Ok(None) };
                     let Some(page) = page_named(&pages_at(g, tip)?, &name).cloned() else { return Ok(None) };
+                    if g.kind_at(tip, &page.path)?.is_none() {
+                        return Ok(Some(invalid("The name of this page isn't in UTF-8, so deleting it takes git.")));
+                    }
                     match g.commit_files(&branch, Some(tip), &[(&page.path, None)], &format!("Delete {}", page.title()), &who) {
-                        Ok(commit) => return Ok(Some((page.name, commit))),
+                        Ok(commit) => return Ok(Some(Ok((page.name, commit)))),
                         Err(_) if wiki_tip(g)?.map(|(_, t)| t) != Some(tip) => continue,
                         Err(e) => return Err(e),
                     }
@@ -469,7 +502,7 @@ impl Core {
                 Err(keel_git::Error::Other("the wiki is changing too fast".into()))
             })
             .await?;
-        let (name, commit) = deleted.ok_or(Error::NotFound)?;
+        let (name, commit) = deleted.ok_or(Error::NotFound)??;
         self.after_wiki_change(repo, Some(user.id), vec![WikiChange { name, action: WikiAction::Deleted, commit }], None).await;
         Ok(())
     }
@@ -701,7 +734,7 @@ mod tests {
         let base = page.commit;
         let at = |base| WikiEdit { page: Some("Home"), title: "Home", text: "Mine", message: "", base: Some(base) };
         core.save_wiki_page(&repo, &ada, edit(Some("Home"), "Home", "Theirs")).await.unwrap();
-        assert!(core.save_wiki_page(&repo, &ada, at(base)).await.is_err());
+        assert!(matches!(core.save_wiki_page(&repo, &ada, at(base)).await, Err(Error::Conflict(_))));
         // Changes to other pages don't conflict.
         let base = core.wiki_page(repo.id, "Home", None).await.unwrap().unwrap().commit;
         core.save_wiki_page(&repo, &ada, edit(Some("Getting-Started"), "Getting Started", "Run it now")).await.unwrap();
@@ -754,6 +787,60 @@ mod tests {
         assert_eq!(found(&all, "Notes"), None);
         assert_eq!(found(&["-", "--"], " "), None);
         assert_eq!(found(&["a"], ""), None);
+    }
+
+    /// Saving a page changes nothing that the person didn't.
+    #[tokio::test]
+    async fn pages_that_take_git() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.ensure_wiki(repo.id).await.unwrap();
+        let dir = core.wiki_path(repo.id);
+        let git = |args: &[&str], input: &str| crate::file_edits::tests::git(&dir, args, input);
+        let blob = |text: &str| git(&["hash-object", "-w", "--stdin"], text);
+        let latin = {
+            std::fs::write(dir.join("latin"), b"gr\xfcn").unwrap();
+            git(&["hash-object", "-w", "latin"], "")
+        };
+        let folder = git(&["mktree"], &format!("100644 blob {}\tx\n", blob("x")));
+        let entries = [
+            format!("100644 blob {}\tdos.md", blob("a\r\nb\nc\r\n")),
+            format!("100644 blob {}\tunix.md", blob("a\nb\n")),
+            format!("100644 blob {latin}\tlatin.md"),
+            format!("100644 blob {}\tmac.md", blob("a\rb")),
+            format!("120000 blob {}\tlink.md", blob("dos.md")),
+            format!("100644 blob {}\t\"gr\\374n.md\"", blob("named")),
+            format!("040000 tree {folder}\tfolder.md"),
+        ];
+        let top = git(&["mktree"], &entries.map(|e| e + "\n").concat());
+        let commit = git(&["commit-tree", "-m", "pages", &top], "");
+        git(&["update-ref", "refs/heads/main", &commit], "");
+        let edit = |page, text| WikiEdit { page, title: page.unwrap_or("Folder"), text, message: "", base: None };
+        for (page, sent, saved) in [("dos", "a\r\nb\r\nd", "a\r\nb\r\nd"), ("unix", "a\r\nc\r\n", "a\nc")] {
+            assert_eq!(core.wiki_page(repo.id, page, None).await.unwrap().unwrap().fixed, None);
+            core.save_wiki_page(&repo, &ada, edit(Some(page), sent)).await.unwrap();
+            assert_eq!(git(&["show", &format!("main:{page}.md")], ""), saved);
+        }
+        let before = git(&["rev-parse", "main"], "");
+        for (page, why) in [
+            ("latin", "its text isn't in UTF-8, and would be changed"),
+            ("mac", "its line endings would be changed"),
+            ("link", "it's a symbolic link to another file"),
+            ("gr\u{FFFD}n", "its name isn't in UTF-8"),
+        ] {
+            assert_eq!(core.wiki_page(repo.id, page, None).await.unwrap().unwrap().fixed, Some(why));
+            let err = core.save_wiki_page(&repo, &ada, edit(Some(page), "x")).await.unwrap_err();
+            assert!(matches!(&err, Error::Invalid(is) if is.contains(why)), "{page}: {err:?}");
+        }
+        let err = core.delete_wiki_page(&repo, &ada, "gr\u{FFFD}n").await.unwrap_err();
+        assert!(matches!(&err, Error::Invalid(why) if why.contains("takes git")), "{err:?}");
+        let err = core.save_wiki_page(&repo, &ada, WikiEdit { title: "folder", ..edit(None, "x") }).await.unwrap_err();
+        assert!(matches!(&err, Error::Invalid(why) if why.starts_with("There already is")), "{err:?}");
+        assert_eq!(git(&["rev-parse", "main"], ""), before);
+        // Someone deletes a page while somebody changes it.
+        core.delete_wiki_page(&repo, &ada, "dos").await.unwrap();
+        assert!(matches!(core.save_wiki_page(&repo, &ada, edit(Some("dos"), "x")).await, Err(Error::Conflict(_))));
     }
 
     /// Names that only a push can make, or that titles make in two ways.

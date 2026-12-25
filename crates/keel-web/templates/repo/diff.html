@@ -4,7 +4,7 @@
   with <span class="additions">{{ crate::render::number(diff.additions) }} addition{% if diff.additions != 1 %}s{% endif %}</span> and <span class="deletions">{{ crate::render::number(diff.deletions) }} deletion{% if diff.deletions != 1 %}s{% endif %}</span>{% if diff.of.is_some() %} in {% if diff.files.len() == 1 %}it{% else %}them{% endif %}{% endif %}.
   {% if let Some(u) = diff.all_url %}{% if diff.of.is_some() %}<a href="{{ u }}">Show all changes</a>{% endif %}
   {% else if diff.of.is_some() %}<span class="muted">The others are named below: the change is too large to show on one page.</span>{% endif %}
-  {% if diff.uncounted %}<span class="muted">Some of these files are too large to compare, so their lines aren’t counted.</span>{% endif %}
+  {% if diff.uncounted %}<span class="muted">Not all of these files could be compared, so not all lines are counted.</span>{% endif %}
 </p>
 
 {% for f in diff.files %}
@@ -22,6 +22,8 @@
   <p class="blob-note">Binary file changed.</p>
   {% else if f.large %}
   <p class="blob-note">This file is larger than 4 MB, so its changes aren’t shown.</p>
+  {% else if f.slow %}
+  <p class="blob-note">Comparing this file takes too long, so its changes aren’t shown.</p>
   {% else if let Some(u) = f.changes_url %}
   <p class="blob-note">There’s too much to show all of it on this page. <a href="{{ u }}#changes">Show the changes of this file</a></p>
   {% else if f.collapsed %}

@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use askama::Template;
 use axum::extract::State;
@@ -20,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::error::{AppResult, html};
 use crate::extract::{Path, Query};
 use crate::markdown::is_markdown;
-use crate::render::code_into;
+use crate::render::{code_into, thread_time};
 use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::Viewer;
 use crate::{AppError, AppState, Page};
@@ -39,6 +40,17 @@ const MAX_DIFF_FILES: usize = 5_000;
 /// their content it reads at most.
 const MAX_SCAN_FILES: usize = 200_000;
 const MAX_SCAN_BYTES: usize = 256 * 1024 * 1024;
+/// How long that goes on: processor time, and altogether (the disk can be
+/// slow).
+const SCAN_TIME: Duration = Duration::from_secs(5);
+const SCAN_ELAPSED: Duration = Duration::from_secs(20);
+/// How long a search waits until it's its turn to read files.
+pub(crate) const SCAN_WAIT: Duration = Duration::from_secs(10);
+/// How often a scan looks how long it has taken.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// How much of a line a regular expression is matched against. For some of
+/// them that takes microseconds a byte, and can't be interrupted.
+const MAX_REGEX_LINE: usize = 64 * 1024;
 const MAX_LINE_CHARS: usize = 240;
 /// Longest query: each distinct trigram is a clause of the index query,
 /// and anyone can search public repositories.
@@ -398,11 +410,19 @@ impl Matcher {
             })
     }
 
-    /// Byte ranges of the (non-empty) matches in `line`.
-    fn find(&self, line: &str) -> Vec<(usize, usize)> {
+    /// Byte ranges of the (non-empty) matches in `line`: the first, and
+    /// those that begin up to `near` bytes later. Finding the next can take
+    /// as long as the line is, so this ends early when it's `over`.
+    fn find(&self, line: &str, near: usize, mut over: impl FnMut() -> bool) -> Vec<(usize, usize)> {
+        let mut last = None;
+        let shown = |m: &(usize, usize)| m.0 <= *last.get_or_insert(m.0.saturating_add(near));
         match self {
-            Self::Text(t) => t.find(line),
-            Self::Regex(r) => r.find_iter(line).filter(|m| !m.is_empty()).map(|m| (m.start(), m.end())).collect(),
+            Self::Text(t) => t.find(line).into_iter().take_while(shown).collect(),
+            Self::Regex(r) => {
+                let line = &line[..line.floor_char_boundary(MAX_REGEX_LINE)];
+                let found = r.find_iter(line).take_while(|_| !over()).filter(|m| !m.is_empty());
+                found.map(|m| (m.start(), m.end())).take_while(shown).collect()
+            }
         }
     }
 
@@ -438,36 +458,85 @@ struct Target {
 #[derive(Default)]
 struct CancelOnDrop(Arc<AtomicBool>);
 
-impl CancelOnDrop {
-    /// The flag scans check before each file.
-    fn flag(&self) -> Arc<AtomicBool> {
-        self.0.clone()
-    }
-}
-
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
 }
 
+/// What a search may still take. Its files are read by one job after the
+/// other, each on a thread of its own.
+struct Budget {
+    bytes: usize,
+    /// Of the processor.
+    time: Duration,
+    /// When it's over in any case.
+    until: Instant,
+    /// Set when nobody waits for the results any more.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Budget {
+    fn new(cancel: &CancelOnDrop) -> Self {
+        Self { bytes: MAX_SCAN_BYTES, time: SCAN_TIME, until: Instant::now() + SCAN_ELAPSED, cancelled: cancel.0.clone() }
+    }
+}
+
+/// How much of that a job takes.
+struct Clock<'a> {
+    budget: &'a mut Budget,
+    /// The processor time that its thread had taken before.
+    before: Duration,
+    looked: Instant,
+    over: bool,
+}
+
+impl<'a> Clock<'a> {
+    fn start(budget: &'a mut Budget) -> Self {
+        Self { budget, before: thread_time(), looked: Instant::now(), over: false }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.budget.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Whether it has to stop. That's asked for each line and match, so it
+    /// only looks every now and then.
+    fn over(&mut self) -> bool {
+        if !self.over && self.looked.elapsed() >= LOOK_EVERY {
+            self.looked = Instant::now();
+            self.over = self.cancelled() || self.looked >= self.budget.until || self.taken() >= self.budget.time;
+        }
+        self.over
+    }
+
+    fn taken(&self) -> Duration {
+        thread_time().saturating_sub(self.before)
+    }
+}
+
+impl Drop for Clock<'_> {
+    fn drop(&mut self) {
+        self.budget.time = self.budget.time.saturating_sub(self.taken());
+    }
+}
+
 /// Looks for `matcher` in `files` (path and blob), up to `limit` matching
-/// files and `budget` bytes read, until `cancelled` is set. Returns
-/// whether it stopped early.
-#[allow(clippy::too_many_arguments)]
+/// files and as long as the `budget` allows. Returns whether it stopped
+/// early.
 fn scan(
     g: &GitRepo,
     matcher: &Matcher,
     files: impl IntoIterator<Item = (String, Oid)>,
     t: &Target,
     limit: usize,
-    budget: &mut usize,
-    cancelled: &AtomicBool,
+    budget: &mut Budget,
     out: &mut Vec<FileResult>,
 ) -> bool {
+    let mut clock = Clock::start(budget);
     let mut cached: HashMap<Oid, Option<(usize, Vec<LineMatch>)>> = HashMap::new();
     for (path, blob) in files {
-        if out.len() >= limit || *budget == 0 || cancelled.load(Ordering::Relaxed) {
+        if out.len() >= limit || clock.budget.bytes == 0 || clock.cancelled() || clock.over() {
             return true;
         }
         let (total, lines) = match cached.get(&blob) {
@@ -486,7 +555,7 @@ fn scan(
                     cached.insert(blob, None);
                     continue;
                 };
-                *budget = budget.saturating_sub(size);
+                clock.budget.bytes = clock.budget.bytes.saturating_sub(size);
                 if binary {
                     cached.insert(blob, None);
                     continue;
@@ -496,12 +565,17 @@ fn scan(
                 let mut total = 0usize;
                 let to_read = if matcher.may_be_in(&text) { &*text } else { "" };
                 for (i, line) in to_read.lines().enumerate() {
-                    let ranges = matcher.find(line);
+                    if clock.over() {
+                        break;
+                    }
+                    // The others are only counted.
+                    let shown = lines.len() < LINES_PER_FILE;
+                    let ranges = matcher.find(line, if shown { 4 * MAX_LINE_CHARS } else { 0 }, || clock.over());
                     if ranges.is_empty() {
                         continue;
                     }
                     total += 1;
-                    if lines.len() < LINES_PER_FILE {
+                    if shown {
                         lines.push(LineMatch { number: i + 1, html: highlight(line, &ranges) });
                     }
                 }
@@ -510,7 +584,7 @@ fn scan(
                 (total, lines)
             }
         };
-        if total == 0 && matcher.find(&path).is_empty() {
+        if total == 0 && matcher.find(&path, 0, || false).is_empty() {
             continue; // all trigrams present, but no match
         }
         let url = format!("{}/blob/{}/{}", t.base, t.rev, encode_path(&path));
@@ -524,7 +598,7 @@ fn scan(
             lines,
         });
     }
-    false
+    clock.over
 }
 
 /// What a search found.
@@ -537,8 +611,9 @@ struct Found {
     partial: bool,
 }
 
-/// Runs a query over the default branches of `repos`, using the index.
-async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> AppResult<Found> {
+/// Runs a query of `who` (`None`: anonymous) over the default branches of
+/// `repos`, using the index.
+async fn run_search(state: &AppState, who: Option<i64>, matcher: &Matcher, repos: Vec<Repo>) -> AppResult<Found> {
     let Some(index) = state.search.clone() else {
         return Ok(Found::default());
     };
@@ -572,30 +647,30 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
     }
     // Reading the candidates (up to MAX_SCAN_BYTES) is costly, and anyone
     // can search public repositories: only a few searches read at a time.
-    // The scans hold the slot too: one whose request is dropped (its client
-    // went away) finishes the file it's reading first.
-    let turn = Arc::new(state.scan_slots.clone().acquire_owned().await.map_err(|e| AppError::Internal(e.into()))?);
+    // The scans hold the turn too: one whose request is dropped (its client
+    // went away) goes on for a moment.
+    let turn = Arc::new(state.scan_turns.turn(who).await.map_err(|_| AppError::busy())?);
     let cancel = CancelOnDrop::default();
     let mut results: Vec<FileResult> = Vec::new();
-    let mut remaining_budget = MAX_SCAN_BYTES;
+    let mut budget = Budget::new(&cancel);
     for (full_name, repo, mut files) in repos {
         let wanted = (MAX_RESULTS + 1).saturating_sub(results.len());
         if wanted == 0 {
             break;
         }
         files.sort();
-        let (m, cancelled, turn) = (matcher.clone(), cancel.flag(), turn.clone());
+        let (m, turn) = (matcher.clone(), turn.clone());
         let base = format!("/{full_name}");
         let (found, left, stopped) = with_git(state, &repo, move |g: &GitRepo| {
             let _turn = turn; // held until the scan is done
             let rev = encode_path(&g.default_branch()?.unwrap_or_default());
             let t = Target { repo: full_name, base, rev };
-            let (mut out, mut budget) = (Vec::new(), remaining_budget);
-            let stopped = scan(g, &m, files, &t, wanted, &mut budget, &cancelled, &mut out);
+            let mut out = Vec::new();
+            let stopped = scan(g, &m, files, &t, wanted, &mut budget, &mut out);
             Ok((out, budget, stopped))
         })
         .await?;
-        remaining_budget = left;
+        budget = left;
         results.extend(found);
         if stopped {
             partial = true;
@@ -607,10 +682,10 @@ async fn run_search(state: &AppState, matcher: &Matcher, repos: Vec<Repo>) -> Ap
     Ok(Found { files: results, more, partial })
 }
 
-/// Searches one revision of a repository: files unchanged since the
-/// indexed commit come from the index, the rest (all of them, for a
+/// Searches one revision of a repository, for `who`: files unchanged since
+/// the indexed commit come from the index, the rest (all of them, for a
 /// regular expression without literal text or without an index) is read.
-async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: String) -> AppResult<Option<Found>> {
+async fn search_rev(state: &AppState, who: Option<i64>, matcher: &Matcher, repo: &Repo, rev: String) -> AppResult<Option<Found>> {
     let indexed = match &state.search {
         Some(_) => Oid::from_str(&state.core.search_state(repo.id).await?.commit_id).ok(),
         None => None,
@@ -658,9 +733,9 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
     // is costly, and anyone can ask for it in a public repository: only a
     // few searches read at a time, until their scans are done (see
     // `run_search`).
-    let turn = state.scan_slots.clone().acquire_owned().await.map_err(|e| AppError::Internal(e.into()))?;
+    let turn = state.scan_turns.turn(who).await.map_err(|_| AppError::busy())?;
     let cancel = CancelOnDrop::default();
-    let (m, cancelled) = (matcher.clone(), cancel.flag());
+    let (m, mut budget) = (matcher.clone(), Budget::new(&cancel));
     let t = Target { repo: format!("{}/{}", repo.owner, repo.name), base: format!("/{}/{}", repo.owner, repo.name), rev: target_rev };
     with_git(state, repo, move |g: &GitRepo| {
         let _turn = turn; // held until the scan is done
@@ -672,8 +747,7 @@ async fn search_rev(state: &AppState, matcher: &Matcher, repo: &Repo, rev: Strin
             }
         };
         let mut out = Vec::new();
-        let mut budget = MAX_SCAN_BYTES;
-        let stopped = scan(g, &m, files, &t, MAX_RESULTS + 1, &mut budget, &cancelled, &mut out);
+        let stopped = scan(g, &m, files, &t, MAX_RESULTS + 1, &mut budget, &mut out);
         let more = out.len() > MAX_RESULTS;
         out.truncate(MAX_RESULTS);
         Ok(Some(Found { files: out, more, partial: stopped || others }))
@@ -722,7 +796,7 @@ pub async fn global(State(state): State<AppState>, Viewer(viewer): Viewer, Query
     let found = match (&matcher, searched) {
         (Some(Ok(m)), true) => {
             let repos = state.core.visible_repos(viewer.as_ref()).await?;
-            run_search(&state, m, repos).await?
+            run_search(&state, viewer.as_ref().map(|v| v.id), m, repos).await?
         }
         _ => Found::default(),
     };
@@ -775,7 +849,7 @@ pub async fn in_repo(
     let matcher = if q.is_empty() { None } else { Some(Matcher::parse(&q, regex)) };
     let mut problem = matcher.as_ref().and_then(|m| m.as_ref().err().cloned());
     let found = match &matcher {
-        Some(Ok(m)) => match search_rev(&state, m, &repo, rev.clone()).await? {
+        Some(Ok(m)) => match search_rev(&state, viewer.as_ref().map(|v| v.id), m, &repo, rev.clone()).await? {
             Some(found) => found,
             None => {
                 problem = Some(format!("There's no branch, tag or commit “{rev}”."));
@@ -805,6 +879,7 @@ pub async fn in_repo(
 mod tests {
     use super::*;
     use crate::tests::{Scratch, git, scratch_state};
+    use crate::turns::{Turn, Turns};
 
     fn find_all(line: &str, needle: &str) -> Vec<(usize, usize)> {
         Text::new(needle).find(line)
@@ -844,8 +919,9 @@ mod tests {
 
     #[test]
     fn matchers() {
+        let all = |m: &Matcher, line: &str| m.find(line, usize::MAX, || false);
         let text = Matcher::parse("Main(", false).unwrap();
-        assert_eq!(text.find("fn main() {}"), [(3, 8)]);
+        assert_eq!(all(&text, "fn main() {}"), [(3, 8)]);
         assert!(Matcher::parse("ab", false).is_err(), "too short");
         assert!(Matcher::parse(&"é".repeat(MAX_QUERY_CHARS), false).is_ok());
         let long = "abc".repeat(100);
@@ -854,13 +930,22 @@ mod tests {
         }
 
         let re = Matcher::parse(r"fn\s+\w+\(", true).unwrap();
-        assert_eq!(re.find("pub fn  run(x)"), [(4, 12)]);
-        assert!(re.find("FN RUN(").is_empty(), "case-sensitive unless (?i)");
+        assert_eq!(all(&re, "pub fn  run(x)"), [(4, 12)]);
+        assert!(all(&re, "FN RUN(").is_empty(), "case-sensitive unless (?i)");
         assert_eq!(re.grams(), keel_search::trigrams("fn"), "too short for trigrams: scan everything");
         let slashed = Matcher::parse("/(?i)hello/", false).unwrap();
-        assert_eq!(slashed.find("say HELLO"), [(4, 9)]);
+        assert_eq!(all(&slashed, "say HELLO"), [(4, 9)]);
         assert_eq!(slashed.grams(), keel_search::trigrams("hello"));
-        assert!(Matcher::parse("x*", true).unwrap().find("abc").is_empty(), "empty matches don't count");
+        assert!(all(&Matcher::parse("x*", true).unwrap(), "abc").is_empty(), "empty matches don't count");
+        // Only those near the first one, and none once it's over.
+        for m in [Matcher::parse("abc", false).unwrap(), Matcher::parse("a.c", true).unwrap()] {
+            let line = "- abcabc abc";
+            assert_eq!((all(&m, line).len(), m.find(line, 3, || false).len(), m.find(line, 0, || false)), (3, 2, vec![(2, 5)]));
+        }
+        assert!(Matcher::parse("a.c", true).unwrap().find("abc", 0, || true).is_empty());
+        // The end of a very long line is left out, between two characters.
+        let long = format!("{}é1", "x".repeat(MAX_REGEX_LINE - 1));
+        assert_eq!(all(&Matcher::parse("[é1]", true).unwrap(), &long), []);
         assert!(Matcher::parse("(", true).unwrap_err().contains("valid regular expression"));
         assert!(Matcher::parse("a{1000}{1000}", true).unwrap_err().contains("too complex"));
     }
@@ -872,7 +957,7 @@ mod tests {
         let m = Matcher::parse(&"é".repeat(MAX_QUERY_CHARS), false).unwrap();
         let text = "ééé\n".repeat(20_000);
         let started = std::time::Instant::now();
-        assert!(text.lines().all(|l| m.find(l).is_empty()));
+        assert!(text.lines().all(|l| m.find(l, 0, || false).is_empty()));
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
     }
 
@@ -889,16 +974,48 @@ mod tests {
         let m = Matcher::parse("needle", false).unwrap();
         let t = Target { repo: "ada/x".into(), base: "/ada/x".into(), rev: "main".into() };
         // (stopped early, files found, bytes read)
-        let run = |cancelled: &AtomicBool| {
-            let (mut out, mut budget) = (Vec::new(), MAX_SCAN_BYTES);
-            let stopped = scan(&g, &m, files.clone(), &t, MAX_RESULTS, &mut budget, cancelled, &mut out);
-            (stopped, out.len(), MAX_SCAN_BYTES - budget)
+        let run = |budget: &mut Budget| {
+            let mut out = Vec::new();
+            let stopped = scan(&g, &m, files.clone(), &t, MAX_RESULTS, budget, &mut out);
+            (stopped, out.len(), MAX_SCAN_BYTES - budget.bytes)
         };
         let cancel = CancelOnDrop::default();
-        let flag = cancel.flag();
-        assert_eq!(run(&flag), (false, 2, 22));
+        let mut later = Budget::new(&cancel);
+        assert_eq!(run(&mut Budget::new(&cancel)), (false, 2, 22));
         drop(cancel); // with the request, when the client goes away
-        assert_eq!(run(&flag), (true, 0, 0), "nothing more is read");
+        assert_eq!(run(&mut later), (true, 0, 0), "nothing more is read");
+    }
+
+    /// Some expressions take as long for each match as the line is.
+    #[test]
+    fn scans_that_take_long() {
+        let dir = Scratch::new("search-long");
+        keel_git::create_bare(&dir.0, "main").unwrap();
+        let g = GitRepo::open(&dir.0).unwrap();
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        let text = format!("{}\n", "A".repeat(MAX_REGEX_LINE)).repeat(12);
+        let texts: Vec<_> = (0..20).map(|i| (format!("{i:02}.txt"), format!("{i}\n{text}"))).collect();
+        let changes: Vec<_> = texts.iter().map(|(path, text)| (path.as_str(), Some(text.as_bytes()))).collect();
+        let tip = g.commit_files("main", None, &changes, "long lines", &who).unwrap();
+        let files: Vec<(String, Oid)> = g.files(tip, MAX_FILES).unwrap().0.into_iter().map(|f| (f.path, f.id)).collect();
+        let t = Target { repo: "ada/x".into(), base: "/ada/x".into(), rev: "main".into() };
+        let m = Matcher::parse(".*[^A-Z]|[A-Z]", true).unwrap();
+
+        let cancel = CancelOnDrop::default();
+        let mut budget = Budget { time: Duration::from_millis(300), ..Budget::new(&cancel) };
+        let (began, mut out) = (Instant::now(), Vec::new());
+        assert!(scan(&g, &m, files.clone(), &t, MAX_RESULTS, &mut budget, &mut out));
+        // What it had found until then is there.
+        assert!((1..files.len()).contains(&out.len()), "{}", out.len());
+        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        // The next job of the same search has no time left.
+        assert_eq!(budget.time, Duration::ZERO);
+        out.clear();
+        assert!(scan(&g, &m, files[..2].to_vec(), &t, MAX_RESULTS, &mut budget, &mut out));
+        // Nor has one that waits too long for the disk.
+        let mut late = Budget { until: Instant::now(), ..Budget::new(&cancel) };
+        assert!(scan(&g, &m, files, &t, MAX_RESULTS, &mut late, &mut out));
+        assert!(out.len() < 3);
     }
 
 
@@ -911,68 +1028,73 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1))
     }
 
-    /// Polls `search`, with every scan slot taken, until it's done or it
-    /// waits for a slot (`None`), which it's then given.
-    async fn until_waiting<F: Future>(slots: &tokio::sync::Semaphore, search: &mut std::pin::Pin<Box<F>>) -> Option<F::Output> {
+    /// Takes all turns, each for another account.
+    async fn all_turns(turns: &Turns) -> Vec<Turn> {
+        let mut taken = Vec::new();
+        while turns.running() < turns.limits().all {
+            taken.push(turns.turn(Some(1_000 + taken.len() as i64)).await.unwrap());
+        }
+        taken
+    }
+
+    /// Polls `search`, with every turn taken, until it's done or it waits for
+    /// one (`None`).
+    async fn until_waiting<F: Future>(turns: &Turns, search: &mut std::pin::Pin<Box<F>>) -> Option<F::Output> {
         for _ in 0..10_000 {
             if let std::task::Poll::Ready(out) = poll_once(search).await {
                 return Some(out);
             }
-            // A slot given back goes to the search if it's waiting.
-            slots.add_permits(1);
-            if slots.available_permits() == 0 {
+            if turns.waiting() > 0 {
                 return None;
             }
-            slots.forget_permits(1);
             pause().await;
         }
-        panic!("neither done nor waiting for a slot");
+        panic!("neither done nor waiting for a turn");
     }
 
-    /// Runs `search` until it has a scan slot and has handed its scan to
-    /// the only blocking thread, kept busy meanwhile, then drops it, as
-    /// when its client goes away. Returns how many slots were free then,
-    /// and once the scan was done.
-    async fn abandon(slots: &tokio::sync::Semaphore, search: impl Future) -> (usize, usize) {
-        let all = slots.forget_permits(usize::MAX);
+    /// Runs `search` until it has its turn and has handed its scan to the
+    /// only blocking thread, kept busy meanwhile, then drops it, as when its
+    /// client goes away. Returns how many turns it had then, and once the
+    /// scan was done.
+    async fn abandon(turns: &Turns, search: impl Future) -> (usize, usize) {
+        let mut others = all_turns(turns).await;
         let mut search = Box::pin(search);
-        assert!(until_waiting(slots, &mut search).await.is_none(), "it has files to read");
+        assert!(until_waiting(turns, &mut search).await.is_none(), "it has files to read");
+        others.pop();
         // The pool runs blocking work in order: the scan waits for this.
         let (go, busy) = std::sync::mpsc::channel::<()>();
         let busy = tokio::task::spawn_blocking(move || busy.recv());
-        assert!(poll_once(&mut search).await.is_pending(), "takes the slot, then waits for the scan");
+        assert!(poll_once(&mut search).await.is_pending(), "takes the turn, then waits for the scan");
         drop(search);
-        let held = slots.available_permits();
+        let held = turns.running() - others.len();
         go.send(()).unwrap();
         busy.await.unwrap().unwrap();
         for _ in 0..10_000 {
-            if slots.available_permits() > 0 {
+            if turns.running() == others.len() {
                 break; // the scan is done
             }
             pause().await;
         }
-        let freed = slots.available_permits();
-        slots.add_permits(all - 1);
-        (held, freed)
+        (held, turns.running() - others.len())
     }
 
     #[test]
-    fn abandoned_scans_keep_their_slot() {
+    fn abandoned_scans_keep_their_turn() {
         // With one blocking thread, kept busy, an abandoned search's scan
         // goes on after the request is gone, as one reading a large file
-        // does: it must keep its slot, or abandoning searches over and
+        // does: it must keep its turn, or abandoning searches over and
         // over would read many files at once.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
         runtime.block_on(async {
             let (state, repo, _dir) = scratch_state("search-slots", &[("a.txt", "needle\n")]).await;
             let m = Matcher::parse("needle", false).unwrap();
             // In the repository, reading every file (it isn't indexed yet).
-            let rev = search_rev(&state, &m, &repo, "main".into());
-            assert_eq!(abandon(&state.scan_slots, rev).await, (0, 1), "the scan holds the slot until it's done");
+            let rev = search_rev(&state, None, &m, &repo, "main".into());
+            assert_eq!(abandon(&state.scan_turns, rev).await, (1, 0), "the scan holds the turn until it's done");
             // In all repositories, through the index.
             index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
-            let all = run_search(&state, &m, vec![repo.clone()]);
-            assert_eq!(abandon(&state.scan_slots, all).await, (0, 1), "the scan holds the slot until it's done");
+            let all = run_search(&state, Some(1), &m, vec![repo.clone()]);
+            assert_eq!(abandon(&state.scan_turns, all).await, (1, 0), "the scan holds the turn until it's done");
         });
     }
 
@@ -1019,23 +1141,23 @@ mod tests {
         // Searching such a branch looks at as many files as there's time for.
         let many = crate::tests::endless(&path, 6, "needle");
         let m = Matcher::parse("needle", false).unwrap();
-        let found = search_rev(&state, &m, &repo, many.to_string()).await.unwrap().unwrap();
+        let found = search_rev(&state, None, &m, &repo, many.to_string()).await.unwrap().unwrap();
         assert_eq!((found.files.len(), found.more), (MAX_RESULTS, true));
     }
 
     #[tokio::test]
-    async fn searches_without_candidates_wait_for_no_slot() {
+    async fn searches_without_candidates_wait_for_no_turn() {
         let (state, repo, _dir) = scratch_state("search-none", &[("a.txt", "needle\n")]).await;
         index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
         let m = Matcher::parse("haystack", false).unwrap();
-        // Every slot taken by long scans: a search the index says has nothing
+        // Every turn taken by long scans: a search the index says has nothing
         // to read doesn't wait for them.
-        state.scan_slots.forget_permits(usize::MAX);
-        let mut rev = Box::pin(search_rev(&state, &m, &repo, "main".into()));
-        let found = until_waiting(&state.scan_slots, &mut rev).await.expect("waited for a slot").unwrap();
+        let _others = all_turns(&state.scan_turns).await;
+        let mut rev = Box::pin(search_rev(&state, None, &m, &repo, "main".into()));
+        let found = until_waiting(&state.scan_turns, &mut rev).await.expect("waited for a turn").unwrap();
         assert_eq!(found.map(|f| (f.files.len(), f.more, f.partial)), Some((0, false, false)));
-        let mut all = Box::pin(run_search(&state, &m, vec![repo.clone()]));
-        let found = until_waiting(&state.scan_slots, &mut all).await.expect("waited for a slot").unwrap();
+        let mut all = Box::pin(run_search(&state, None, &m, vec![repo.clone()]));
+        let found = until_waiting(&state.scan_turns, &mut all).await.expect("waited for a turn").unwrap();
         assert_eq!((found.files.len(), found.more, found.partial), (0, false, false));
     }
 
@@ -1075,8 +1197,8 @@ mod tests {
         let m = Matcher::parse("abcd", false).unwrap();
         let both = async || {
             index_repo(&state, state.search.as_ref().unwrap(), repo.id).await.unwrap();
-            let rev = search_rev(&state, &m, &repo, "main".into()).await.unwrap().unwrap();
-            let all = run_search(&state, &m, vec![repo.clone()]).await.unwrap();
+            let rev = search_rev(&state, None, &m, &repo, "main".into()).await.unwrap().unwrap();
+            let all = run_search(&state, None, &m, vec![repo.clone()]).await.unwrap();
             [rev, all].map(|f| (f.files.len(), f.more, f.partial))
         };
         // Only the longest has it: the index offers that one last.

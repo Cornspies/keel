@@ -40,6 +40,7 @@ mod issues;
 mod labels;
 mod lfs;
 mod limited;
+mod lookups;
 mod mail;
 mod metrics;
 mod names;
@@ -101,6 +102,7 @@ pub use insights::{Contributor, DAY, RepoActivity};
 pub use issues::{Comment, Edited, Issue, IssueCounts, IssueFilter, unchanged, validate_issue};
 pub use labels::{Chosen, LABEL_COLORS, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS};
 pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
+pub use lookups::look_up;
 pub use metrics::Metrics;
 pub use mail::Mail;
 pub use names::{validate_email, validate_repo_name, validate_username};
@@ -132,7 +134,7 @@ pub use tokens::{AccessToken, TokenRights, looks_like_token};
 pub use totp::{RECOVERY_CODES, SecondStep, UsedCode, totp_uri};
 pub use users::{OtherAccess, THEMES, User};
 pub use avatars::{MAX_AVATAR, identicon, image_type};
-pub use file_edits::{FileEdit, FileWrite, clean_path};
+pub use file_edits::{FileEdit, FileWrite, check_path, clean_path, editable_text};
 pub use imports::{
     Import, ImportOptions, ImportService, ImportSource, ImportedComment, ImportedIssue, ImportedLabel, ImportedMilestone,
     ImportedPull, ImportedRelease, import_source, label_color,
@@ -241,8 +243,8 @@ pub struct Core {
     /// See [`fork_commits`].
     fork_copies: Arc<fork_commits::ForkCopies>,
     contributions: Arc<profiles::Contributions>,
-    /// Commit counts for graphs, by repository id.
-    activity_cache: moka::sync::Cache<i64, Arc<insights::RepoActivity>>,
+    /// Commit counts for graphs.
+    counts: Arc<insights::Counts>,
     /// Cached unread notification counts per user id.
     unread_cache: moka::sync::Cache<i64, i64>,
     /// See [`signatures::SignatureCache`].
@@ -268,8 +270,10 @@ pub struct Core {
     webhook_throttle: moka::sync::Cache<(u8, i64), ()>,
     /// How much mail of some kinds there was for an account in this hour.
     mail_counts: moka::sync::Cache<(mail::Counted, i64), Arc<std::sync::atomic::AtomicU32>>,
-    /// See [`upkeep::Copies`].
-    copies: Arc<upkeep::Copies>,
+    /// Turns to copy a repository.
+    copies: Arc<upkeep::Turns>,
+    /// And to have a name looked up (see [`Core::check_mirror_host`]).
+    lookups: Arc<upkeep::Turns>,
     /// See [`upkeep::Packing`].
     packing: Arc<upkeep::Packing>,
     /// Turns for [`Core::maintain`].
@@ -483,7 +487,7 @@ impl Core {
             pull_sync: Arc::default(),
             fork_copies: Arc::default(),
             contributions: Arc::default(),
-            activity_cache: moka::sync::Cache::new(64),
+            counts: Arc::default(),
             unread_cache: moka::sync::Cache::builder()
                 .max_capacity(50_000)
                 .time_to_live(Duration::from_secs(30))
@@ -505,7 +509,8 @@ impl Core {
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(5))
                 .build(),
-            copies: Arc::default(),
+            copies: Arc::new(upkeep::Turns::to_copy()),
+            lookups: Arc::new(lookups::turns()),
             packing: Arc::default(),
             upkeep: Arc::new(tokio::sync::Semaphore::new(upkeep::upkeep_at_once())),
             creating: Arc::default(),

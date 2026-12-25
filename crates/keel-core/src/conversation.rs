@@ -415,11 +415,20 @@ mod tests {
         let most = add(&core, &issue, 1, &"𝕏".repeat(65_536), None).await[0];
         assert_eq!(core.comment(issue.id, most).await.unwrap().unwrap().body.chars().count(), 65_536);
 
-        // There's a last one.
-        add(&core, &issue, 2_500, "x", None).await;
-        crate::issues::touch(&mut core.db.acquire().await.unwrap(), issue.id).await.unwrap();
-        let refused = core.add_comment(&issue, &ada, "One more").await;
+        // There's a last one: later for people with write access, whom
+        // others can't keep from writing.
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let fill = async || {
+            add(&core, &issue, 2_500, "x", None).await;
+            crate::issues::touch(&mut core.db.acquire().await.unwrap(), issue.id).await.unwrap();
+            core.issue(issue.repo_id, issue.number).await.unwrap().unwrap()
+        };
+        let full = fill().await;
+        let refused = core.add_comment(&full, &bob, "One more").await;
         assert!(matches!(&refused, Err(crate::Error::Invalid(why)) if why.contains("2500 comments")), "{refused:?}");
+        core.add_comment(&full, &ada, "One more").await.unwrap();
+        let refused = core.add_comment(&fill().await, &ada, "One more").await;
+        assert!(matches!(&refused, Err(crate::Error::Invalid(why)) if why.contains("5000 comments")), "{refused:?}");
         core.set_issue_open(&issue, &ada, false).await.unwrap();
     }
 }

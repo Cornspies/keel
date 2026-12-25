@@ -24,7 +24,7 @@
     </div>
     {% if can_edit %}<a class="btn btn-small" href="{{ r.edit_url }}">Edit</a>{% endif %}
   </div>
-  {% if let Some(html) = r.notes.html() %}<div class="markdown release-notes">{{ html|safe }}</div>
+  {% if let Some(html) = r.notes.html() %}<article class="markdown release-notes">{{ html|safe }}</article>
   {% else if let Some(text) = r.notes.beginning() %}<p class="release-notes">{{ text }} <a href="{{ r.url }}">Show all notes</a></p>{% endif %}
   <div class="release-assets">
     <h3>Files</h3>

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use keel_git::RefChange;
 
 use crate::activity::Activity;
-use crate::issues::{digest, shown_text};
+use crate::issues::{digest, same_text, shown_text, unchanged};
 use crate::{Core, Error, Repo, Reservation, Result, User, file_bytes, invalid, now, one_line};
 
 const MAX_ASSETS: i64 = 100;
@@ -243,16 +243,41 @@ impl Core {
         Ok(published)
     }
 
-    /// Changes a release's title, notes and pre-release flag.
-    pub async fn edit_release(&self, release: &Release, actor: &User, title: &str, notes: &str, prerelease: bool) -> Result<Release> {
-        Self::validate_release(title, notes)?;
-        sqlx::query("UPDATE releases SET title = ?2, notes = ?3, prerelease = ?4 WHERE id = ?1")
+    /// Changes a release's title, notes and pre-release flag, those that are
+    /// given; `seen` is as for [`edit_issue`](Self::edit_issue).
+    pub async fn edit_release(
+        &self,
+        release: &Release,
+        actor: &User,
+        title: Option<&str>,
+        notes: Option<&str>,
+        prerelease: Option<bool>,
+        seen: Option<&str>,
+    ) -> Result<Release> {
+        let mut tx = self.write_tx().await?;
+        let now: Release = sqlx::query_as(concat!(release_select!(), "WHERE r.id = ?1"))
             .bind(release.id)
-            .bind(one_line(title))
-            .bind(notes.trim_end())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        // What isn't different isn't touched: of very long notes, only the
+        // beginning is shown.
+        let title = title.map(one_line).filter(|title| *title != now.title);
+        let notes = notes.map(str::trim_end).filter(|notes| !same_text(&now.notes, notes));
+        let prerelease = prerelease.filter(|is| *is != now.prerelease);
+        if title.is_none() && notes.is_none() && prerelease.is_none() {
+            return Ok(now);
+        }
+        unchanged(seen, &now.digest())?;
+        Self::validate_release(title.as_deref().unwrap_or_default(), notes.unwrap_or_default())?;
+        sqlx::query("UPDATE releases SET title = COALESCE(?2, title), notes = COALESCE(?3, notes), prerelease = COALESCE(?4, prerelease) WHERE id = ?1")
+            .bind(release.id)
+            .bind(title)
+            .bind(notes)
             .bind(prerelease)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         let edited = self.release(release.repo_id, release.id).await?.ok_or(Error::NotFound)?;
         if !edited.draft {
             self.record(Activity::Release { release: edited.clone(), actor: actor.id, action: ReleaseAction::Edited }).await;
@@ -495,7 +520,7 @@ mod tests {
         let one = core.publish_release(&repo, &draft, &ada).await.unwrap();
         assert!(core.git(repo.id, |g| Ok(g.ref_tip("refs/tags/v1.0"))).await.unwrap().is_some());
         assert_eq!(core.latest_release(repo.id).await.unwrap().unwrap().tag, "v1.0");
-        let edited = core.edit_release(&one, &ada, "One!", "Better", true).await.unwrap();
+        let edited = core.edit_release(&one, &ada, Some("One!"), Some("Better"), Some(true), None).await.unwrap();
         assert!(edited.prerelease);
         assert_eq!(core.latest_release(repo.id).await.unwrap().unwrap().tag, "v0.9", "pre-releases aren't latest");
         assert_eq!(core.release_count(repo.id).await.unwrap(), 2);

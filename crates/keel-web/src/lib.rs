@@ -152,8 +152,8 @@ pub struct Inner {
     last_commit_slots: Arc<tokio::sync::Semaphore>,
     last_commit_pages: Arc<tokio::sync::Semaphore>,
     /// Limits how many searches through history (for an author's commits, or
-    /// a file's) run at once.
-    history_slots: Arc<tokio::sync::Semaphore>,
+    /// a file's) run at once, by whose it is.
+    history_turns: turns::Turns,
     /// Languages per commit, for repositories' front pages.
     languages: Cache<Oid, Arc<Vec<repo_side::Language>>>,
     /// The newest commit that changed a path, per (commit, path).
@@ -163,7 +163,7 @@ pub struct Inner {
     /// Blame per (commit, path).
     blames: kept::Kept<(Oid, String), Arc<keel_git::Blame>>,
     /// Limits how many searches read files at once (see `search`).
-    scan_slots: Arc<tokio::sync::Semaphore>,
+    scan_turns: turns::Turns,
     /// The single sign-on provider, if configured.
     oidc: Option<oidc::Provider>,
     /// Fetches images for [`images`], a few at a time.
@@ -244,7 +244,10 @@ impl AppState {
             last_commit_jobs: std::sync::Mutex::default(),
             last_commit_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
             last_commit_pages: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get()))),
-            history_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
+            history_turns: turns::Turns::new(turns::Limits::for_work(
+                std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)),
+                repo::HISTORY_WAIT,
+            )),
             languages: Cache::new(10_000),
             latest_commits: Cache::builder()
                 .max_capacity(mib(8))
@@ -252,7 +255,10 @@ impl AppState {
                 .build(),
             comparisons: changes::Comparisons::new(),
             blames: blame::kept(),
-            scan_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
+            scan_turns: turns::Turns::new(turns::Limits::for_work(
+                std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)),
+                search::SCAN_WAIT,
+            )),
 
             unread: Cache::new(100_000),
             started: std::time::Instant::now(),
@@ -1034,8 +1040,15 @@ pub(crate) mod tests {
 
         /// Sends a form with files, all in the same `field`.
         pub(crate) async fn upload_all(&mut self, path: &str, field: &str, files: &[(&str, &[u8])]) -> Answer {
+            let parts: Vec<_> = files.iter().map(|&(name, content)| (field, name, content)).collect();
+            self.upload_parts(path, &parts).await
+        }
+
+        /// Sends a form with `parts`: the name of the field, that of the
+        /// file (of any, for other fields), and what's in it.
+        pub(crate) async fn upload_parts(&mut self, path: &str, parts: &[(&str, &str, &[u8])]) -> Answer {
             let mut body = Vec::new();
-            for (name, content) in files {
+            for (field, name, content) in parts {
                 let head = format!("--x\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\n\r\n");
                 body.extend_from_slice(&[head.as_bytes(), content, b"\r\n"].concat());
             }

@@ -511,7 +511,7 @@ pub fn as_written(src: &str, why: &str) -> String {
 
 /// "3 hours ago", "yesterday", "on 2024-03-01".
 pub fn relative_time(ts: i64) -> String {
-    let delta = crate::now() - ts;
+    let delta = crate::now().saturating_sub(ts);
     let plural = |n: i64, unit: &str| {
         if n == 1 {
             format!("1 {unit} ago")

@@ -19,15 +19,16 @@
       {% if let Some(d) = c.delete_url %}<details class="dropdown dropdown-right"><summary class="btn btn-small btn-danger">Delete</summary><form method="post" action="{{ d }}" class="dropdown-menu ask"><p>Delete this comment for good?</p><button class="btn btn-small btn-danger">Delete comment</button></form></details>{% endif %}
     </div>
     {% if let Some(html) = c.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
-    {% else if c.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ c.id }}#comment-{{ c.id }}">Show it</a></p>{% endif %}
+    {% else if c.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?{{ t.query }}at={{ c.id }}#comment-{{ c.id }}">Show it</a></p>{% endif %}
     {% let r = c.reactions %}{% include "issues/reactions.html" %}
     {% if let Some(u) = c.apply_url %}{% if !t.outdated %}
-    <form method="post" action="{{ u }}" class="suggestion-apply"><input type="hidden" name="expected" value="{{ c.suggestion_digest }}"><button class="btn btn-small btn-primary" title="Commit this change to the pull request's branch">Apply suggestion</button></form>
+    {% if let Some(version) = t.version %}<form method="post" action="{{ u }}" class="suggestion-apply"><input type="hidden" name="expected" value="{{ c.suggestion_digest }}"><input type="hidden" name="version" value="{{ version }}"><button class="btn btn-small btn-primary" title="Commit this change to the pull request's branch">Apply suggestion</button></form>
+    {% else %}<p class="suggestion-apply muted small">The file has changed since. <a href="{{ t.file_url }}&amp;at={{ c.id }}#comment-{{ c.id }}">See where this belongs now</a> to apply it.</p>{% endif %}
     {% endif %}{% endif %}
   </div>
-  {% if loop.first %}{% if let Some(g) = t.earlier %}<p class="gap" data-gap><a href="?at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}{% endif %}
+  {% if loop.first %}{% if let Some(g) = t.earlier %}<p class="gap" data-gap><a href="?{{ t.query }}at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}{% endif %}
   {% endfor %}
-  {% if let Some(g) = t.later %}<p class="gap" data-gap><a href="?at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}
+  {% if let Some(g) = t.later %}<p class="gap" data-gap><a href="?{{ t.query }}at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}
   {% if t.can_reply %}
   <form method="post" action="{{ t.reply_url }}" class="form thread-reply">
     <input type="hidden" name="back" value="{% if let Some(back) = t.in_diff %}{{ back }}{% endif %}">

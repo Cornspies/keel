@@ -226,21 +226,24 @@ pub struct MilestoneForm {
     was: String,
 }
 
+/// The milestone `id`, if it's not for a new one.
+async fn current(state: &AppState, repo: &Repo, id: Option<i64>) -> AppResult<Option<Milestone>> {
+    let Some(id) = id else { return Ok(None) };
+    state.core.milestone(repo.id, id).await?.ok_or(AppError::NotFound).map(Some)
+}
+
 async fn save(state: AppState, user: User, owner: String, name: String, id: Option<i64>, f: MilestoneForm) -> AppResult {
     let repo = writer_repo(&state, &user, &owner, &name).await?;
-    let before = match id {
-        Some(id) => Some(state.core.milestone(repo.id, id).await?.ok_or(AppError::NotFound)?),
-        None => None,
-    };
     let result = async {
-        if let Some(m) = &before {
-            keel_core::unchanged(Some(&f.was), &m.digest())?;
+        let due_on = parse_due_date(&f.due_on)?;
+        match id {
+            Some(id) => state.core.edit_milestone(repo.id, id, &f.title, &f.description, due_on, Some(&f.was)).await,
+            None => state.core.create_milestone(repo.id, &f.title, &f.description, due_on).await.map(drop),
         }
-        state.core.save_milestone(repo.id, id, &f.title, &f.description, parse_due_date(&f.due_on)?).await
     };
     match result.await {
-        Ok(_) => Ok(Redirect::to(&format!("/{}/{}/milestones", repo.owner, repo.name)).into_response()),
-        Err(e) => form_page(&state, user, &repo, before.as_ref(), Some((f, e))).await,
+        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/milestones", repo.owner, repo.name)).into_response()),
+        Err(e) => form_page(&state, user, &repo, current(&state, &repo, id).await?.as_ref(), Some((f, e))).await,
     }
 }
 
@@ -338,7 +341,7 @@ mod tests {
         git(&path, &["branch", "topic", "main"], "");
         open().commit_files("topic", Some(first), &[("b", Some(b"b"))], "second", &who).unwrap();
         let pull = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
-        let v1 = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        let v1 = core.create_milestone(repo.id, "v1", "", None).await.unwrap();
         let label = async |name: &str| core.label_by_name(repo.id, name).await.unwrap().unwrap().id;
         core.set_issue_milestone(&pull, &ada, Some(v1)).await.unwrap();
         core.set_issue_labels(&pull, &ada, &[label("bug").await, label("question").await]).await.unwrap();

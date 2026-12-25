@@ -358,9 +358,10 @@ pub async fn push(core: &Core, client: &reqwest::Client, id: i64, repo_id: i64) 
 }
 
 async fn push_within(core: &Core, client: &reqwest::Client, id: i64, repo_id: i64, clock: &Clock) {
-    let Ok(Some(remote)) = core.push_mirror_remote(id).await else { return };
     // Whether all of it is there now.
     let pushed: Result<bool, String> = async {
+        // Or it was removed.
+        let Some(remote) = core.push_mirror_remote(id).await.map_err(message)? else { return Ok(true) };
         let to_push = core.before_push(id, repo_id, &remote).await.map_err(message)?;
         if !lfs::upload(core, client, id, &remote, &to_push.files, clock).await.map_err(|e| format!("Git LFS: {e}"))? {
             return Ok(false);

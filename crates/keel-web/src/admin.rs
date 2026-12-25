@@ -150,6 +150,9 @@ struct UsersPage {
     notice: Option<String>,
     /// Organizations whose owners' accounts are all disabled.
     without_owner: Vec<String>,
+    /// Repositories whose deploy keys still work and were added by accounts
+    /// that are disabled.
+    keys_left: Vec<(String, String)>,
     /// The create-account form after an error.
     new_username: String,
     new_email: String,
@@ -208,6 +211,7 @@ async fn users_page_with(
         error,
         notice,
         without_owner: state.core.orgs_without_owner(20).await?,
+        keys_left: state.core.repos_with_keys_of_disabled(20).await?,
         new_username,
         new_email,
     })
@@ -421,5 +425,28 @@ mod tests {
         assert_eq!(disabled.to(), "/admin/users");
         browser.get("/admin/users").await.has(&["without an active owner", r#"href="/org/acme/settings">acme</a>"#]);
         browser.get("/org/acme/settings").await.has(&["bob"]);
+    }
+
+    #[tokio::test]
+    async fn keys_that_disabled_accounts_leave() {
+        let site = Site::start("keys-left", |_| {}).await;
+        let (core, ada, bob) = (&site.state.core, site.user("ada").await, site.user("bob").await);
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        core.set_org_member(&org, "bob", keel_core::OrgRole::Owner).await.unwrap();
+        for (owner, key) in [(&org, "KF"), (&bob, "KG")] {
+            let repo = core.create_repo(owner, "site", "", true).await.unwrap();
+            let key = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC6zoxk3Z5bwvcVFAgXzaj00HQ9WJq6OzV7DGgTKSw{key}");
+            core.add_deploy_key(&repo, &bob, "server", &key, true).await.unwrap();
+        }
+        let mut browser = site.signed_in("ada", 0).await;
+        let keys = "/acme/site/settings/keys";
+        browser.get(keys).await.has(&["by bob ·"]);
+        assert!(!browser.get("/admin/users").await.text.contains("Deploy keys"));
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        // Those of Bob's own repository don't work any more.
+        let page = browser.get("/admin/users").await;
+        page.has(&["Deploy keys", &format!(r#"href="{keys}">acme/site</a>"#)]);
+        assert!(!page.text.contains("bob/site"));
+        browser.get(keys).await.has(&["by bob, whose account is disabled ·"]);
     }
 }

@@ -10,7 +10,9 @@ use crate::{Access, Core, Error, Result, User, invalid, now, one_line};
 
 const MAX_TITLE: usize = 256;
 const MAX_BODY: usize = 65_536;
-/// Comments an issue or pull request can have, as on GitHub.
+/// Comments an issue or pull request can have, as on GitHub. After that,
+/// people with write access can add as many again: others can't fill it to
+/// keep them from writing there.
 pub(crate) const MAX_COMMENTS: i64 = 2_500;
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -271,7 +273,7 @@ pub(crate) use comment_select;
 
 /// Whether these are the same texts, line by line. Browsers send others line
 /// breaks than they were given.
-fn same_text(a: &str, b: &str) -> bool {
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
     a.lines().eq(b.lines())
 }
 
@@ -435,15 +437,16 @@ async fn put_entry(conn: &mut SqliteConnection, issue_id: i64, actor: i64, kind:
     touch(conn, issue_id).await
 }
 
-/// Refuses another comment on an issue that has as many as it can have.
-pub(crate) async fn ensure_room<'c>(db: impl sqlx::SqliteExecutor<'c>, issue_id: i64) -> Result<()> {
+/// Refuses another comment on an issue that has as many as it can have, which
+/// is `most` (see [`Core::most_comments`]).
+pub(crate) async fn ensure_room<'c>(db: impl sqlx::SqliteExecutor<'c>, issue_id: i64, most: i64) -> Result<()> {
     let full: Option<(bool,)> = sqlx::query_as("SELECT comment_count >= ?2 FROM issues WHERE id = ?1")
         .bind(issue_id)
-        .bind(MAX_COMMENTS)
+        .bind(most)
         .fetch_optional(db)
         .await?;
     match full {
-        Some((true,)) => invalid(format!("There are {MAX_COMMENTS} comments here, and no room for more. Open a new issue and link to this one.")),
+        Some((true,)) => invalid(format!("There are {most} comments here, and no room for more. Open a new issue and link to this one.")),
         _ => Ok(()),
     }
 }
@@ -587,10 +590,21 @@ impl Core {
         .await?)
     }
 
+    /// How many comments `issue` can have when `author` adds one.
+    pub(crate) async fn most_comments(&self, issue: &Issue, author: &User) -> Result<i64> {
+        if issue.comment_count < MAX_COMMENTS {
+            return Ok(MAX_COMMENTS);
+        }
+        let repo = self.repo_by_id(issue.repo_id).await?.ok_or(Error::NotFound)?;
+        let writer = self.access(&repo, Some(author)).await? >= Access::Write;
+        Ok(if writer { 2 * MAX_COMMENTS } else { MAX_COMMENTS })
+    }
+
     pub async fn add_comment(&self, issue: &Issue, author: &User, body: &str) -> Result<i64> {
         validate_comment(body)?;
+        let most = self.most_comments(issue, author).await?;
         let mut tx = self.write_tx().await?;
-        ensure_room(&mut *tx, issue.id).await?;
+        ensure_room(&mut *tx, issue.id, most).await?;
         let id = insert_comment(&mut tx, issue.id, Some(author.id), "comment", body).await?;
         tx.commit().await?;
         self.record(Activity::Comment { issue_id: issue.id, comment_id: id }).await;
@@ -671,7 +685,6 @@ impl Core {
         body: Option<&str>,
         seen: Option<&str>,
     ) -> Result<()> {
-        validate_issue(title, body)?;
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
         let (old_title, old_body): (String, String) =
@@ -680,12 +693,14 @@ impl Core {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-        // What isn't different isn't touched.
+        // What isn't different isn't touched, and can be longer than what
+        // people write: it may have been imported.
         let title = title.map(one_line).filter(|title| *title != old_title);
         let body = body.map(str::trim_end).filter(|body| !same_text(&old_body, body));
         if title.is_none() && body.is_none() {
             return Ok(());
         }
+        validate_issue(title.as_deref(), body)?;
         unchanged(seen, &digest(&[&old_title, &old_body]))?;
         sqlx::query(
             "UPDATE issues SET title = COALESCE(?2, title), updated_at = ?4, body = COALESCE(?3, body),
@@ -990,6 +1005,51 @@ mod tests {
         assert_ne!(digest(&["ab", "c"]), digest(&["a", "bc"]));
     }
 
+    /// Of those who change a text at the same moment, one does, and the
+    /// others hear of it.
+    #[tokio::test]
+    async fn changes_at_the_same_moment() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let one_did = |results: [Result<()>; 3]| {
+            let done = results.iter().filter(|done| done.is_ok()).count();
+            let refused = results.iter().filter(|done| matches!(done, Err(Error::Conflict(_)))).count();
+            assert_eq!((done, refused), (1, 2), "{results:?}");
+        };
+
+        let issue = core.create_issue(repo.id, &ada, "Crash", "On start").await.unwrap();
+        let seen = issue.digest();
+        let edit = |text: &'static str| core.edit_issue(&issue, &ada, None, Some(text), Some(&seen));
+        one_did(tokio::join!(edit("a"), edit("b"), edit("c")).into());
+
+        let id = core.create_milestone(repo.id, "v1", "First", None).await.unwrap();
+        let seen = core.milestone(repo.id, id).await.unwrap().unwrap().digest();
+        let edit = |text: &'static str| core.edit_milestone(repo.id, id, "v1", text, None, Some(&seen));
+        one_did(tokio::join!(edit("a"), edit("b"), edit("c")).into());
+        // Sent twice, it's the same as once.
+        let now = core.milestone(repo.id, id).await.unwrap().unwrap();
+        core.edit_milestone(repo.id, id, " v1 ", &format!("{}\r\n", now.description), None, Some(&seen)).await.unwrap();
+
+        let board = core.create_project(crate::ProjectOwner::Repo(repo.id), &ada, "Plan", "First", true).await.unwrap();
+        let seen = board.digest();
+        let edit = |text: &'static str| core.edit_project(&board, "Plan", text, &ada, Some(&seen));
+        one_did(tokio::join!(edit("a"), edit("b"), edit("c")).into());
+        let column = core.project_columns(board.id).await.unwrap()[0].id;
+        let card = core.add_note_card(&board, column, "Tea", &ada).await.unwrap();
+        let seen = digest(&["Tea"]);
+        let edit = |text: &'static str| core.edit_note_card(&board, card, text, &ada, Some(&seen));
+        one_did(tokio::join!(edit("a"), edit("b"), edit("c")).into());
+
+        let file = crate::FileWrite { path: "a".into(), content: Some(b"a".to_vec()), from: None, new: true };
+        let first = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "a".into(), files: vec![file] };
+        core.commit_file_edit(&repo, &ada, first).await.unwrap();
+        let release = core.create_release(&repo, &ada, "v1", "main", "One", "First", false, false).await.unwrap();
+        let seen = release.digest();
+        let edit = async |text: &'static str| core.edit_release(&release, &ada, None, Some(text), None, Some(&seen)).await.map(drop);
+        one_did(tokio::join!(edit("a"), edit("b"), edit("c")).into());
+    }
+
     #[tokio::test]
     async fn titles_are_one_line() {
         let (core, _dir) = Core::for_tests().await;
@@ -1018,12 +1078,47 @@ mod tests {
         core.save_label(repo.id, None, "a\nb", "red", "c\td").await.unwrap();
         assert_eq!(core.label_by_name(repo.id, "a b").await.unwrap().unwrap().description, "c d");
         assert!(core.save_label(repo.id, None, "\0", "red", "").await.is_err());
-        let milestone = core.save_milestone(repo.id, None, "v1\n", "Two\nlines", None).await.unwrap();
+        let milestone = core.create_milestone(repo.id, "v1\n", "Two\nlines", None).await.unwrap();
         let milestone = core.milestone(repo.id, milestone).await.unwrap().unwrap();
         assert_eq!((milestone.title.as_str(), milestone.description.as_str()), ("v1", "Two\nlines"));
         let board = core.create_project(crate::ProjectOwner::Repo(repo.id), &ada, "Road\nmap", "", false).await.unwrap();
         core.add_project_column(&board, "To\ndo", &ada).await.unwrap();
         assert_eq!((board.title.as_str(), core.project_columns(board.id).await.unwrap()[0].name.as_str()), ("Road map", "To do"));
+    }
+
+    /// Imported texts can be longer than those that people write, and longer
+    /// than what's shown of them. They stay when something else is changed.
+    #[tokio::test]
+    async fn long_texts_stay() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let id = core.create_issue(repo.id, &ada, "Crash", "").await.unwrap().id;
+        let file = crate::FileWrite { path: "a".into(), content: Some(b"a".to_vec()), from: None, new: true };
+        let first = crate::FileEdit { branch: "main".into(), base: None, new_branch: None, message: "a".into(), files: vec![file] };
+        core.commit_file_edit(&repo, &ada, first).await.unwrap();
+        let release = core.create_release(&repo, &ada, "v1", "main", "", "", false, false).await.unwrap();
+        for len in [150_000, 400_000] {
+            let long = "x".repeat(len);
+            sqlx::query("UPDATE issues SET body = ?1").bind(&long).execute(&core.db).await.unwrap();
+            sqlx::query("UPDATE releases SET notes = ?1").bind(&long).execute(&core.db).await.unwrap();
+            let title = format!("{len}");
+            // As the forms send it: all that they show.
+            let issue = core.issue(repo.id, 1).await.unwrap().unwrap();
+            core.edit_issue(&issue, &ada, Some(&title), Some(&issue.body), Some(&issue.digest())).await.unwrap();
+            let shown = core.release(repo.id, release.id).await.unwrap().unwrap();
+            let edited = core.edit_release(&shown, &ada, Some(&title), Some(&shown.notes), Some(true), Some(&shown.digest())).await.unwrap();
+            assert_eq!((edited.title, edited.notes, edited.prerelease), (title.clone(), shown.notes.clone(), true));
+            let stored: (String, String, String) =
+                sqlx::query_as("SELECT title, body, (SELECT notes FROM releases) FROM issues WHERE id = ?1").bind(id).fetch_one(&core.db).await.unwrap();
+            assert!(stored == (title, long.clone(), long), "{len}");
+            // Others have to fit.
+            let other = "y".repeat(len);
+            let err = core.edit_issue(&issue, &ada, None, Some(&other), None).await.unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+            let err = core.edit_release(&shown, &ada, None, Some(&other), None, None).await.unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+        }
     }
 
     #[tokio::test]

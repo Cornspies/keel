@@ -1,0 +1,9 @@
+<form method="post" action="{{ pr.url }}/merge" class="form form-inline merge-form">
+  <input type="hidden" name="head" value="{{ head_sha }}">
+  <select name="style" aria-label="Merge method">
+    {% for (value, label) in MERGE_STYLES %}<option value="{{ value }}"{% if value == merge_style %} selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select>
+  {% if can_delete_branch %}<label class="check"><input type="checkbox" name="delete_branch" checked> Delete <span class="branch">{{ pr.head_label }}</span> afterwards</label>{% endif %}
+  <button class="btn btn-primary"{% if merge_blocked %} disabled{% endif %}>Merge pull request</button>
+  {% if merge_blocked && auto_merge.is_none() %}<button class="btn" formaction="{{ pr.url }}/auto-merge" title="Merge once the requirements above are met">Enable auto-merge</button>{% endif %}
+</form>

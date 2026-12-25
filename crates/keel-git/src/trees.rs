@@ -7,6 +7,7 @@
 //! there are limits.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex};
 
 use git2::{ObjectType, Oid, Tree};
@@ -22,7 +23,7 @@ const MAX_WAY: usize = 2 * MAX_FOLDER;
 /// The longest paths that are looked up, as on Linux, and how many folders
 /// they can go through.
 pub(crate) const MAX_PATH: usize = 4096;
-pub(crate) const MAX_DEPTH: usize = 64;
+pub const MAX_DEPTH: usize = 64;
 
 /// Reading a folder of this size takes no permission.
 const SMALL: usize = 256 << 10;
@@ -367,6 +368,46 @@ impl GitRepo {
         }
         done.held = sizes.iter().sum();
         Ok(done)
+    }
+
+    /// The objects that the folder `root` needs, itself included, and that
+    /// the folders `known` don't have. They may have some of those too, in
+    /// other places.
+    pub(crate) fn new_in(&self, root: Oid, known: &[Oid]) -> Result<Vec<Oid>> {
+        let (mut new, mut old, mut seen) = (Vec::new(), HashSet::new(), HashSet::new());
+        let known: Vec<Option<Oid>> = if known.is_empty() { vec![None] } else { known.iter().copied().map(Some).collect() };
+        let mut next = vec![(root, known)];
+        while let Some((id, known)) = next.pop() {
+            // Once each, however often it's there.
+            if known.contains(&Some(id)) || !seen.insert(id) {
+                continue;
+            }
+            new.push(id);
+            // What isn't the same in the others, and what each has there.
+            let mut entries: HashMap<Vec<u8>, (Item, Vec<Option<Oid>>)> = HashMap::new();
+            for other in &known {
+                let size = self.folder_size(id)? + other.map_or(Ok(0), |id| self.folder_size(id))?;
+                let room = Room::for_bytes(size);
+                let (pairs, _) = self.different([*other, Some(id)], usize::MAX, |_| true)?;
+                drop(room);
+                for pair in pairs {
+                    let was = pair.old.map(|item| item.id);
+                    old.extend(was);
+                    if let Some(item) = pair.new {
+                        entries.entry(pair.name).or_insert((item, Vec::new())).1.push(was);
+                    }
+                }
+            }
+            for (item, was) in entries.into_values().filter(|(_, was)| was.len() >= known.len()) {
+                match item.kind() {
+                    EntryKind::Dir => next.push((item.id, was)),
+                    EntryKind::Submodule => {}
+                    _ => new.push(item.id),
+                }
+            }
+        }
+        new.retain(|id| !old.contains(id));
+        Ok(new)
     }
 
     /// The first `max` entries that aren't the same in two folders, sorted

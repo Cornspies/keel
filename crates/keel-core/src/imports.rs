@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mirrors::{FETCH_LIMIT, MirrorRemote, Turn, account, account_of_repo, fits, json_ids, parse_mirror_url};
+use crate::mirrors::{Errand, FETCH_LIMIT, MirrorRemote, account, account_of_repo, fits, json_ids, parse_mirror_url};
 use crate::secrets::Purpose;
+use crate::users::in_use;
 use crate::{Core, Release, Repo, Result, User, invalid, now, one_line};
 
 /// Where a repository is imported from.
@@ -305,9 +306,10 @@ impl Core {
         token: &str,
         options: ImportOptions,
     ) -> Result<Repo> {
-        self.check_mirror_host(&parse_mirror_url(&source.git_url)?).await?;
-        if source.api_url != source.git_url {
-            self.check_mirror_host(&parse_mirror_url(&source.api_url)?).await?;
+        let (git, api) = (parse_mirror_url(&source.git_url)?, parse_mirror_url(&source.api_url)?);
+        self.check_mirror_host(&git, Some(by.id)).await?;
+        if api.host != git.host {
+            self.check_mirror_host(&api, Some(by.id)).await?;
         }
         self.check_storage(owner.id, 1).await?;
         let repo = self.create_repo(owner, name, description, is_private).await?;
@@ -360,6 +362,8 @@ impl Core {
              WHERE repo_id = (SELECT i.repo_id FROM imports i JOIN repositories r ON r.id = i.repo_id
                               JOIN users u ON u.id = r.owner_id
                               WHERE i.status = 'queued' AND ",
+            in_use!(),
+            "                   AND ",
             account!(),
             " NOT IN (SELECT value FROM json_each(?1))
                               ORDER BY i.created_at LIMIT 1)
@@ -384,13 +388,46 @@ impl Core {
         Ok(())
     }
 
-    /// Says what the import into `repo_id` is doing. An error if there's no
-    /// such import any more, which must then stop: its repository was
-    /// deleted.
+    /// Says what the import into `repo_id` is doing. An error if it must
+    /// stop.
     pub async fn set_import_progress(&self, repo_id: i64, progress: &str) -> Result<()> {
-        let updated =
-            sqlx::query("UPDATE imports SET progress = ?2 WHERE repo_id = ?1").bind(repo_id).bind(progress).execute(&self.db).await?;
-        if updated.rows_affected() == 0 { invalid("The repository was deleted.") } else { Ok(()) }
+        if let Err(why) = self.import_goes_on(repo_id).await? {
+            return invalid(why);
+        }
+        sqlx::query("UPDATE imports SET progress = ?2 WHERE repo_id = ?1").bind(repo_id).bind(progress).execute(&self.db).await?;
+        Ok(())
+    }
+
+    /// Whether the import into `repo_id`, which is running, is to go on, or
+    /// why not.
+    pub(crate) async fn import_goes_on(&self, repo_id: i64) -> Result<Result<(), &'static str>> {
+        let row: Option<(bool,)> = sqlx::query_as(concat!(
+            "SELECT ",
+            in_use!(),
+            " FROM imports i JOIN repositories r ON r.id = i.repo_id JOIN users u ON u.id = r.owner_id WHERE i.repo_id = ?1"
+        ))
+        .bind(repo_id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(match row {
+            Some((true,)) => Ok(()),
+            Some((false,)) => Err("The account that owns the repository was disabled."),
+            None => Err("The repository was deleted."),
+        })
+    }
+
+    /// [`with_remote`](Self::with_remote) for an import, which can end while
+    /// it waits.
+    async fn import_from<T: Send + 'static>(
+        &self,
+        repo_id: i64,
+        remote: &MirrorRemote,
+        f: impl FnOnce(&keel_git::Remote<'_>) -> keel_git::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        match self.with_remote(repo_id, remote, Errand::Import, f).await? {
+            Some(done) => Ok(done),
+            None => invalid(self.import_goes_on(repo_id).await?.err().unwrap_or("The import was stopped.")),
+        }
     }
 
     /// Records how the import ended, forgetting its token.
@@ -420,7 +457,7 @@ impl Core {
 
     /// Fetches the branches and tags, and with `pulls` the heads of pull
     /// requests, handled like a push. Returns the Git LFS files the commits
-    /// need.
+    /// need. Fails if somebody pushed to the repository before that.
     pub async fn import_git(&self, repo_id: i64, remote: &MirrorRemote, pulls: bool) -> Result<Vec<(String, u64)>> {
         // git has no size limit for fetches (as it has for pushes), so the
         // fetch is refused, keeping nothing, if it brings more than the
@@ -429,7 +466,7 @@ impl Core {
         let before = self.ref_snapshot(repo_id).await?;
         let path = self.config.repo_path(repo_id);
         let fetch = move |r: &keel_git::Remote<'_>| Ok((keel_git::import_fetch(&path, r, FETCH_LIMIT, pulls, fits(&room))?, room));
-        let (wanted, room) = self.with_remote(repo_id, remote, Turn::Patient, fetch).await?;
+        let (wanted, room) = self.import_from(repo_id, remote, fetch).await?;
         self.count_arrived(repo_id, Some(&room)).await;
         let changes = keel_git::ref_changes(&before, &self.ref_snapshot(repo_id).await?);
         self.after_push(repo_id, None, changes).await?;
@@ -441,7 +478,7 @@ impl Core {
         let wiki_url = format!("{}.wiki.git", remote.url.strip_suffix(".git").unwrap_or(&remote.url));
         let wiki = MirrorRemote { url: wiki_url, ..remote.clone() };
         let path = self.config.repo_path(repo.id);
-        match self.with_remote(repo.id, &wiki, Turn::Patient, move |r| keel_git::ls_remote(&path, r)).await {
+        match self.import_from(repo.id, &wiki, move |r| keel_git::ls_remote(&path, r)).await {
             Ok(refs) if !refs.is_empty() => {}
             // No wiki (or an empty one).
             _ => return Ok(false),
@@ -450,8 +487,8 @@ impl Core {
         let git = self.wiki_path(repo.id);
         let room = self.reserve_growing(self.owner_of(repo.id).await?, 1).await?;
         // (Wikis have no Git LFS files.)
-        let fetch = move |r: &keel_git::Remote<'_>| keel_git::mirror_fetch(&git, r, FETCH_LIMIT, fits(&room)).map(|_| room);
-        let room = self.with_remote(repo.id, &wiki, Turn::Patient, fetch).await?;
+        let fetch = move |r: &keel_git::Remote<'_>| keel_git::import_fetch(&git, r, FETCH_LIMIT, false, fits(&room)).map(|_| room);
+        let room = self.import_from(repo.id, &wiki, fetch).await?;
         // Maintenance (and a HEAD pointing at an existing branch).
         self.after_wiki_change(repo, None, Vec::new(), Some(Arc::new(room))).await;
         Ok(true)

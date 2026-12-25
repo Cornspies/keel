@@ -307,13 +307,13 @@ pub async fn edit(
 ) -> AppResult {
     let home = Home::writable(&state, &user, &w).await?;
     let p = home.project(&state, w.number()?).await?;
-    let done = match keel_core::unchanged(Some(&f.was), &p.digest()) {
-        Ok(()) => state.core.edit_project(&p, &f.title, &f.description, &user).await,
-        stale => stale,
-    };
-    match done {
+    match state.core.edit_project(&p, &f.title, &f.description, &user, Some(&f.was)).await {
         Ok(()) => Ok(Redirect::to(&home.project_url(p.number)).into_response()),
-        Err(e) => form_page(&state, user, &home, Some(&p), Some((f, e))).await,
+        Err(e) => {
+            // It may have been changed just now.
+            let p = home.project(&state, p.number).await?;
+            form_page(&state, user, &home, Some(&p), Some((f, e))).await
+        }
     }
 }
 

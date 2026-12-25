@@ -6,28 +6,47 @@
 //! resolve to loopback or private addresses are refused, checked on the
 //! addresses actually connected to so DNS tricks can't get around it.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keel_core::{Attempt, Core, Delivery, Outbound, Webhook, sign};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
-/// Deliveries sent at the same time.
-const BATCH: i64 = 8;
+/// Deliveries sent at the same time, and those of them for one account: a
+/// server that doesn't answer keeps each of its own for [`TIMEOUT`].
+const AT_ONCE: usize = 8;
+const PER_ACCOUNT: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Response bytes kept for the delivery log.
 const MAX_RESPONSE: usize = 4096;
 
+/// How many names a client has looked up at once (see
+/// [`keel_core::look_up`]).
+const LOOKUPS: usize = 32;
+
 /// Resolves names, dropping addresses `Outbound` doesn't allow (private
 /// ones, unless they are allowed, and blocked networks).
-struct Allowed(Arc<Outbound>);
+struct Allowed {
+    outbound: Outbound,
+    lookups: Arc<Semaphore>,
+}
+
+impl Allowed {
+    fn new(outbound: &Outbound) -> Self {
+        Self { outbound: outbound.clone(), lookups: Arc::new(Semaphore::new(LOOKUPS)) }
+    }
+}
 
 impl Resolve for Allowed {
     fn resolve(&self, name: Name) -> Resolving {
-        let outbound = self.0.clone();
+        let (outbound, lookups) = (self.outbound.clone(), self.lookups.clone());
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            let turn = lookups.acquire_owned().await?;
+            let addrs = keel_core::look_up(name.as_str(), 0, turn).await?;
             let public: Vec<SocketAddr> = addrs.into_iter().filter(|a| outbound.allows(a.ip())).collect();
             if public.is_empty() {
                 return Err(format!("{} resolves only to private or blocked addresses", name.as_str()).into());
@@ -47,7 +66,7 @@ pub fn safe_client_builder(outbound: &Outbound) -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
-        .dns_resolver(Arc::new(Allowed(Arc::new(outbound.clone()))))
+        .dns_resolver(Arc::new(Allowed::new(outbound)))
 }
 
 /// Whether `url` may be requested by a [`safe_client_builder`] client:
@@ -89,73 +108,87 @@ pub fn client(outbound: &Outbound) -> reqwest::Client {
 }
 
 /// Starts the delivery worker (needs a Tokio runtime).
-/// Starts the worker (needs a Tokio runtime).
 pub fn start(core: Core) {
     let outbound = Arc::new(core.config.outbound());
     let client = client(&outbound);
-    tokio::spawn(async move {
-        let wakeup = core.hook_wakeup();
-        let max_in_flight = BATCH as usize;
-        let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-        loop {
-            while let Some(res) = in_flight.try_join_next() {
-                if let Err(e) = res {
-                    tracing::warn!("webhook task failed: {e}");
+    tokio::spawn(work(core, client, outbound));
+}
+
+/// Sends what's due, for ever.
+async fn work(core: Core, client: reqwest::Client, outbound: Arc<Outbound>) {
+    let wakeup = core.hook_wakeup();
+    let mut tasks = JoinSet::new();
+    // Which accounts those under way are for, by their tasks.
+    let mut under_way: HashMap<tokio::task::Id, i64> = HashMap::new();
+    let mut served = Vec::new();
+    loop {
+        let mut wait = Duration::from_secs(60);
+        while under_way.len() < AT_ONCE {
+            let mut busy: Vec<i64> = under_way.values().copied().collect();
+            busy.retain(|account| under_way.values().filter(|a| *a == account).count() >= PER_ACCOUNT);
+            match next(&core, &busy, &mut served).await {
+                Ok(Some((delivery, hook, account))) => {
+                    let task = tasks.spawn(send(core.clone(), client.clone(), outbound.clone(), delivery, hook));
+                    under_way.insert(task.id(), account);
                 }
-            }
-            if in_flight.len() < max_in_flight {
-                let want = (max_in_flight - in_flight.len()) as i64;
-                match core.claim_deliveries(want).await {
-                    Ok(batch) if !batch.is_empty() => {
-                        for (delivery, hook) in batch {
-                            let (core, client, outbound) = (core.clone(), client.clone(), outbound.clone());
-                            in_flight.spawn(async move {
-                                let attempt = deliver(&client, &delivery, &hook, &outbound).await;
-                                if !attempt.succeeded() {
-                                    tracing::info!(
-                                        hook = hook.id,
-                                        delivery = delivery.id,
-                                        "webhook delivery failed: {}",
-                                        attempt.error.clone().unwrap_or_else(|| format!("HTTP {}", attempt.status.unwrap_or(0)))
-                                    );
-                                }
-                                if let Err(e) = core.finish_delivery(&delivery, &attempt).await {
-                                    tracing::warn!("recording webhook delivery: {e}");
-                                }
-                            });
-                        }
-                        if in_flight.len() < max_in_flight {
-                            continue;
-                        }
+                Ok(None) => {
+                    if let Ok(Some(due)) = core.next_delivery_due(&busy).await {
+                        wait = Duration::from_secs((due - now()).clamp(1, 60) as u64);
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("claiming webhook deliveries: {e}"),
+                    break;
                 }
-            }
-            if in_flight.len() >= max_in_flight {
-                if let Some(Err(e)) = in_flight.join_next().await {
-                    tracing::warn!("webhook task failed: {e}");
+                Err(e) => {
+                    tracing::warn!("claiming webhook deliveries: {e}");
+                    break;
                 }
-                continue;
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            let wait = match core.next_delivery_due().await {
-                Ok(Some(due)) => (due - now).clamp(1, 60),
-                _ => 60,
-            };
-            tokio::select! {
-                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Err(e) = res {
-                        tracing::warn!("webhook task failed: {e}");
-                    }
-                }
-                _ = wakeup.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
             }
         }
-    });
+        tokio::select! {
+            Some(ended) = tasks.join_next_with_id() => {
+                let task = match ended {
+                    Ok((task, ())) => task,
+                    Err(e) => {
+                        tracing::warn!("webhook task failed: {e}");
+                        e.id()
+                    }
+                };
+                under_way.remove(&task);
+            }
+            () = wakeup.notified() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Takes the next delivery, except for the accounts `busy`. An account that
+/// was `served` gets another one after everybody else who waits, or somebody
+/// with many of them that are overdue would always be first.
+async fn next(core: &Core, busy: &[i64], served: &mut Vec<i64>) -> keel_core::Result<Option<(Delivery, Webhook, i64)>> {
+    let mut next = None;
+    if !served.is_empty() {
+        next = core.claim_delivery(&[busy, served].concat()).await?;
+    }
+    if next.is_none() {
+        served.clear();
+        next = core.claim_delivery(busy).await?;
+    }
+    served.extend(next.iter().map(|(.., account)| *account));
+    Ok(next)
+}
+
+async fn send(core: Core, client: reqwest::Client, outbound: Arc<Outbound>, delivery: Delivery, hook: Webhook) {
+    let attempt = deliver(&client, &delivery, &hook, &outbound).await;
+    if !attempt.succeeded() {
+        let why = attempt.error.clone().unwrap_or_else(|| format!("HTTP {}", attempt.status.unwrap_or(0)));
+        tracing::info!(hook = hook.id, delivery = delivery.id, "webhook delivery failed: {why}");
+    }
+    if let Err(e) = core.finish_delivery(&delivery, &attempt).await {
+        tracing::warn!("recording webhook delivery: {e}");
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The error and its causes, e.g. "error sending request: dns error: ...".
@@ -229,5 +262,23 @@ pub async fn deliver(client: &reqwest::Client, d: &Delivery, hook: &Webhook, out
         body: String::from_utf8_lossy(&body).into_owned(),
         error: None,
         duration_ms: started.elapsed().as_millis() as i64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn names_take_turns() {
+        let allowed = Allowed::new(&Outbound { allow_private: true, blocked: Vec::new() });
+        let find = || tokio::time::timeout(Duration::from_millis(200), allowed.resolve("localhost".parse().unwrap()));
+        assert!(find().await.unwrap().unwrap().all(|a| a.ip().is_loopback()));
+        // Slow ones are waited for.
+        let mut slow: Vec<_> = (0..LOOKUPS).map(|_| allowed.lookups.clone().try_acquire_owned().unwrap()).collect();
+        assert!(find().await.is_err());
+        slow.pop();
+        assert!(find().await.unwrap().is_ok());
+        assert_eq!(allowed.lookups.available_permits(), 1);
     }
 }

@@ -12,12 +12,13 @@ use keel_core::{Access, Repo, User, WikiContent, WikiEdit};
 use keel_git::Oid;
 use serde::Deserialize;
 
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::extract::{Path, Query};
 use crate::render::{datetime, relative_time};
 use crate::repo::{RAW_CSP, RepoView, encode_path, file_response, load};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::Renderer;
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 const HISTORY_PAGE: usize = 30;
@@ -319,8 +320,10 @@ struct EditView {
     title: String,
     text: String,
     message: String,
-    base: String,
-    error: Option<String>,
+    /// [`Editing::was`] is the commit that the editor began with.
+    edit: Editing,
+    /// Why the page can't be edited here, if it can't.
+    fixed: Option<&'static str>,
 }
 
 async fn writer_repo(state: &AppState, user: &User, owner: &str, name: &str) -> AppResult<(Repo, Access)> {
@@ -331,14 +334,16 @@ async fn writer_repo(state: &AppState, user: &User, owner: &str, name: &str) -> 
     Ok((repo, access))
 }
 
+#[derive(Default)]
 struct Draft {
     title: String,
     text: String,
     message: String,
-    base: String,
+    edit: Editing,
+    fixed: Option<&'static str>,
 }
 
-async fn edit_page(state: &AppState, user: User, repo: &Repo, access: Access, editing: Option<String>, d: Draft, error: Option<String>) -> AppResult {
+async fn edit_page(state: &AppState, user: User, repo: &Repo, access: Access, editing: Option<String>, d: Draft) -> AppResult {
     let url = editing.as_deref().map(|name| page_url(repo, name));
     let action = url.as_ref().map_or_else(|| base(repo), |url| format!("{url}/edit"));
     let heading = match &editing {
@@ -354,8 +359,8 @@ async fn edit_page(state: &AppState, user: User, repo: &Repo, access: Access, ed
         title: d.title,
         text: d.text,
         message: d.message,
-        base: d.base,
-        error,
+        edit: d.edit,
+        fixed: d.fixed,
     })
 }
 
@@ -374,8 +379,7 @@ pub async fn new_form(
     // The first page is the front page.
     let first = state.core.wiki_pages(repo.id).await?.is_empty();
     let title = q.title.unwrap_or_else(|| if first { "Home".into() } else { String::new() });
-    let d = Draft { title, text: String::new(), message: String::new(), base: String::new() };
-    edit_page(&state, user, &repo, access, None, d, None).await
+    edit_page(&state, user, &repo, access, None, Draft { title, ..Draft::default() }).await
 }
 
 #[derive(Deserialize)]
@@ -406,8 +410,9 @@ pub async fn edit_form(
 ) -> AppResult {
     let (repo, access) = writer_repo(&state, &user, &owner, &name).await?;
     let content = state.core.wiki_page(repo.id, &page, None).await?.ok_or(AppError::NotFound)?;
-    let d = Draft { title: content.page.title(), text: content.text, message: String::new(), base: content.commit.to_string() };
-    edit_page(&state, user, &repo, access, Some(content.page.name), d, None).await
+    let edit = Editing { was: content.commit.to_string(), ..Editing::default() };
+    let d = Draft { title: content.page.title(), text: content.text, message: String::new(), edit, fixed: content.fixed };
+    edit_page(&state, user, &repo, access, Some(content.page.name), d).await
 }
 
 pub async fn update(
@@ -430,11 +435,24 @@ async fn save(state: &AppState, user: User, repo: &Repo, access: Access, editing
     };
     match state.core.save_wiki_page(repo, &user, edit).await {
         Ok(saved) => Ok(Redirect::to(&page_url(repo, &saved)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            let d = Draft { title: f.title, text: f.text, message: f.message, base: f.base };
-            edit_page(state, user, repo, access, editing, d, Some(msg)).await
+        Err(e) => {
+            // Someone else changed it, or it's gone.
+            let changed = matches!(e, keel_core::Error::Conflict(_));
+            let now = match &editing {
+                Some(name) if changed => state.core.wiki_page(repo.id, name, None).await?.filter(|now| now.page.name.eq_ignore_ascii_case(name)),
+                _ => None,
+            };
+            let (editing, edit) = match now {
+                Some(now) => {
+                    let edit = Editing::new(now.commit.to_string(), Some((f.base, e)), || vec![Written::new("Content", now.text)])?;
+                    (editing, edit)
+                }
+                None if changed => (None, Editing { error: Some(format!("{} Saving makes it a new page.", why(e)?)), ..Editing::default() }),
+                None => (editing, Editing { was: f.base, error: Some(why(e)?), now: Vec::new() }),
+            };
+            let d = Draft { title: f.title, text: f.text, message: f.message, edit, fixed: None };
+            edit_page(state, user, repo, access, editing, d).await
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -446,4 +464,72 @@ pub async fn delete(
     let (repo, _) = writer_repo(&state, &user, &owner, &name).await?;
     state.core.delete_wiki_page(&repo, &user, &page).await?;
     Ok(Redirect::to(&base(&repo)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::{Site, git};
+
+    /// Someone else changes a page while somebody is changing it, who is told
+    /// what it says now and can go on from there.
+    #[tokio::test]
+    async fn changed_by_someone_else() {
+        let site = Site::start("wiki-both-change-it", |_| {}).await;
+        let core = &site.state.core;
+        let repo = core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let path = core.wiki_path(repo.id);
+        let mut ada = site.signed_in("ada", 0).await;
+        let tip = || git(&path, &["rev-parse", "main"], "");
+        let text = || git(&path, &["show", "main:Home.md"], "");
+        ada.post("/ada/x/wiki", &[("title", "Home"), ("text", "one")]).await;
+
+        let edit = "/ada/x/wiki/Home/edit";
+        let base = ada.get(edit).await.field("base").to_owned();
+        assert_eq!(base, tip());
+        // It's still what they began with if the attempt fails for a reason of its own.
+        let page = ada.post(edit, &[("title", "a/b"), ("text", "mine"), ("base", &base)]).await;
+        page.has(&["Page titles can&#39;t start with", "\nmine</textarea>", "action=\"/ada/x/wiki/Home/edit\""]);
+        assert_eq!((page.field("base"), page.text.contains("What it says now")), (base.as_str(), false));
+        ada.post(edit, &[("title", "Home"), ("text", "<theirs>")]).await;
+        let page = ada.post(edit, &[("title", "Home"), ("text", "mine"), ("base", &base), ("message", "Better")]).await;
+        page.has(&[
+            "Someone else changed this page while you were editing it. What it says now is below, and saving again replaces that.",
+            "\nmine</textarea>",
+            "What it says now</h3>",
+            "readonly>\n&#60;theirs&#62;</textarea>",
+            "name=\"message\" value=\"Better\"",
+        ]);
+        assert_eq!((page.status, page.field("base"), text().as_str()), (200, tip().as_str(), "<theirs>"));
+        let base = page.field("base").to_owned();
+        assert_eq!(ada.post(edit, &[("title", "Home"), ("text", "mine"), ("base", &base)]).await.to(), "/ada/x/wiki/Home");
+        assert_eq!(text(), "mine");
+
+        // Deleted meanwhile: what they wrote can become a new page.
+        let base = tip();
+        ada.post("/ada/x/wiki/Home/delete", &[]).await;
+        let page = ada.post(edit, &[("title", "Home"), ("text", "mine again"), ("base", &base)]).await;
+        page.has(&[
+            "Someone deleted or renamed this page while you were editing it. Saving makes it a new page.",
+            "action=\"/ada/x/wiki\"",
+            "\nmine again</textarea>",
+        ]);
+        let base = page.field("base").to_owned();
+        assert_eq!(ada.post("/ada/x/wiki", &[("title", "Home"), ("text", "mine again"), ("base", &base)]).await.to(), "/ada/x/wiki/Home");
+        assert_eq!(text(), "mine again");
+
+        // What only git can change says so, and can still be deleted.
+        let latin = path.join("latin");
+        std::fs::write(&latin, b"gr\xfcn").unwrap();
+        let blob = git(&path, &["hash-object", "-w", latin.to_str().unwrap()], "");
+        let top = git(&path, &["mktree"], &format!("100644 blob {blob}\tLatin.md\n"));
+        let commit = git(&path, &["commit-tree", "-m", "latin", &top], "");
+        git(&path, &["update-ref", "refs/heads/main", &commit], "");
+        let page = ada.get("/ada/x/wiki/Latin/edit").await;
+        page.has(&["This page can't be edited in the browser: its text isn&#39;t in UTF-8, and would be changed.", "action=\"/ada/x/wiki/Latin/delete\""]);
+        assert!(!page.text.contains("name=\"text\""));
+        let page = ada.post("/ada/x/wiki/Latin/edit", &[("title", "Latin"), ("text", "green"), ("base", &commit)]).await;
+        page.has(&["This page can&#39;t be edited in the browser", "\ngreen</textarea>"]);
+        assert_eq!(tip(), commit);
+        assert_eq!(ada.post("/ada/x/wiki/Latin/delete", &[]).await.to(), "/ada/x/wiki");
+    }
 }

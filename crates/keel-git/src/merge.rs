@@ -122,9 +122,20 @@ const AUTHORS_OF: usize = 20_000;
 const TRAILERS: usize = 8 * 1024;
 
 /// Most merge bases that are merged into one (see [`GitRepo::joined`]). Two
-/// are common in histories where branches are merged both ways, and more
-/// than a few aren't.
-const MAX_MERGE_BASES: usize = 16;
+/// branches that both get the same topic branches, each for itself, have one
+/// for each of those since they were last merged with each other.
+pub const MAX_MERGE_BASES: usize = 1000;
+/// How long that may take before something is compared, all of them together:
+/// a page waits for it.
+const JOIN_TIME: Duration = Duration::from_secs(20);
+
+fn few_enough(bases: &[Oid]) -> Result<()> {
+    if bases.len() > MAX_MERGE_BASES {
+        let why = format!("more than {MAX_MERGE_BASES} branches were merged into both since they were merged with each other");
+        return Err(Error::Refused(why));
+    }
+    Ok(())
+}
 
 fn short(id: Oid) -> String {
     id.to_string()[..10].to_owned()
@@ -133,6 +144,13 @@ fn short(id: Oid) -> String {
 const GIT_MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MERGE_STDOUT: usize = 8 * 1024 * 1024;
 const MAX_MERGE_STDERR: usize = 256 * 1024;
+
+/// How git ends if it doesn't know an option, e.g. as it's too old for that.
+const UNKNOWN_OPTION: i32 = 129;
+
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
 
 /// The author of `commit` as it's written there, with the time: libgit2
 /// leaves out quotes at the end of a name, and takes none that's empty.
@@ -225,7 +243,8 @@ impl GitRepo {
             return self.diff(bases.first().copied(), head, max_files, max_lines, only);
         }
         let scratch = self.scratch()?;
-        scratch.diff(scratch.joined(bases)?, head, max_files, max_lines, only)
+        let joined = scratch.joined(bases, true, Instant::now() + JOIN_TIME)?;
+        scratch.diff(joined, head, max_files, max_lines, only)
     }
 
     /// What changes since `bases` (see [`merge_bases`](Self::merge_bases))
@@ -236,21 +255,29 @@ impl GitRepo {
     /// so the same happens here, or keel would show other changes than it
     /// merges (undoing a fix that's in only one of them, say). The commit
     /// returned is then one made for this, with the others as its parents.
-    fn joined(&self, bases: &[Oid]) -> Result<Option<Oid>> {
-        if bases.len() > MAX_MERGE_BASES {
-            return Err(Error::Other(format!("{} commits are the newest that both have", bases.len())));
-        }
+    ///
+    /// Where they conflict with each other it has both versions, with
+    /// conflict markers, or, to be `shown`, the first: a merge without
+    /// conflicts changes nothing there.
+    fn joined(&self, bases: &[Oid], shown: bool, until: Instant) -> Result<Option<Oid>> {
+        few_enough(bases)?;
         let Some((&first, others)) = bases.split_first() else { return Ok(None) };
-        others.iter().try_fold(first, |a, &b| self.join(a, b)).map(Some)
+        others.iter().try_fold(first, |a, &b| self.join(a, b, shown, until)).map(Some)
     }
 
     /// `a` and `b` merged, conflicts included, as git merges several merge
     /// bases. The same two always make the same commit.
-    fn join(&self, a: Oid, b: Oid) -> Result<Oid> {
-        let mut cmd = self.command();
-        cmd.args(["merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories"]);
-        cmd.arg(a.to_string()).arg(b.to_string());
-        let out = crate::run_bounded(&mut cmd, GIT_MERGE_TIMEOUT, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
+    fn join(&self, a: Oid, b: Oid, shown: bool, until: Instant) -> Result<Oid> {
+        let merge = |options: &[&str]| {
+            let mut cmd = self.command();
+            cmd.args(["merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories"]).args(options);
+            cmd.arg(a.to_string()).arg(b.to_string());
+            crate::run_bounded(&mut cmd, left(until), MAX_MERGE_STDOUT, MAX_MERGE_STDERR)
+        };
+        let mut out = merge(if shown { &["-Xours"] } else { &[] })?;
+        if shown && out.status.code() == Some(UNKNOWN_OPTION) {
+            out = merge(&[])?;
+        }
         let tree = String::from_utf8_lossy(&out.stdout).lines().next().and_then(|l| Oid::from_str(l.trim()).ok());
         let (Some(0 | 1), Some(tree)) = (out.status.code(), tree) else {
             return Err(Error::Other(format!("git merge-tree: {}", String::from_utf8_lossy(&out.stderr).trim())));
@@ -379,20 +406,48 @@ impl GitRepo {
 
     /// `head` merged into `base`.
     fn merged(&self, base: Oid, head: Oid) -> Result<Mergeability> {
+        let until = Instant::now() + GIT_MERGE_TIMEOUT;
         let bases = self.merge_bases(base, head)?;
         // Nothing changed on one side since: the other is the result.
         if bases == [base] || bases == [head] {
             let changed = if bases == [base] { head } else { base };
             return Ok(Mergeability::Clean(self.repo.find_commit(changed)?.tree_id()));
         }
-        let Some(from) = self.joined(&bases)? else { return Ok(Mergeability::Unrelated) };
-        // git finds a single one itself, and before 2.40 can't be told
-        // which to take. It then joins several itself, much as here.
-        if bases.len() > 1 && let Some(result) = self.merge_tree(Some(from), base, head, GIT_MERGE_TIMEOUT)? {
+        few_enough(&bases)?;
+        let result = match bases.len() {
+            0 => Some(Mergeability::Unrelated),
+            _ => self.merge_tree(None, base, head, left(until))?,
+        };
+        let result = result.ok_or_else(|| Error::Other("git merge-tree takes no commits".into()))?;
+        let Mergeability::Clean(tree) = result else { return Ok(result) };
+        if bases.len() < 2 {
             return Ok(result);
         }
-        self.merge_tree(None, base, head, GIT_MERGE_TIMEOUT)?
-            .ok_or_else(|| Error::Other("git merge-tree takes no commits".into()))
+        // git joins several merge bases much as `joined` does, which is what
+        // the changes shown are compared with. But where two of them
+        // conflict, in a file that isn't text or that one doesn't have, it
+        // goes back to what they had before, and so finds conflicts that
+        // would go unnoticed here: one side's version would be lost. Where
+        // the two ways don't come to the same, somebody has to decide.
+        let Some(from) = self.joined(&bases, false, until)? else { return Ok(Mergeability::Unrelated) };
+        Ok(match self.merge_tree(Some(from), base, head, left(until))? {
+            Some(Mergeability::Clean(other)) if other != tree => Mergeability::Conflicts(self.differing(tree, other)?),
+            Some(other) => other,
+            // git before 2.40 can't be told which to take.
+            None => result,
+        })
+    }
+
+    /// The files that differ between two trees, as those with conflicts.
+    fn differing(&self, a: Oid, b: Oid) -> Result<Conflicts> {
+        let (a, b) = (self.repo.find_tree(a)?, self.repo.find_tree(b)?);
+        let diff = self.repo.diff_tree_to_tree(Some(&a), Some(&b), None)?;
+        let mut names = diff.deltas().filter_map(|file| {
+            let path = file.new_file().path_bytes().or(file.old_file().path_bytes())?;
+            Some(String::from_utf8_lossy(path).into_owned())
+        });
+        let files = names.by_ref().take(MAX_CONFLICTS).collect();
+        Ok(Conflicts { files, more: names.count() })
     }
 
     /// Merges commit `theirs` into `ours`, from their merge base or from
@@ -424,8 +479,7 @@ impl GitRepo {
                 let files = names.by_ref().take(MAX_CONFLICTS).map(str::to_owned).collect();
                 Ok(Some(Mergeability::Conflicts(Conflicts { files, more: names.count() })))
             }
-            // How git says that it doesn't know an option.
-            (Some(129), _) if merge_base.is_some() => Ok(None),
+            (Some(UNKNOWN_OPTION), _) if merge_base.is_some() => Ok(None),
             _ => Err(Error::Other(format!(
                 "git merge-tree: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -463,6 +517,7 @@ impl GitRepo {
         }
         // Pushes don't check this tree: e.g. a `.gitmodules` git refuses.
         self.fsck_new_files(tree, &[ours.tree_id(), theirs.tree_id()])?;
+        self.write_anew(tree, &[ours.tree_id(), theirs.tree_id()])?;
         let mut parents = vec![ours];
         if style == MergeStyle::Merge {
             parents.push(theirs);
@@ -524,6 +579,7 @@ impl GitRepo {
             }
             // Each commit lands, not just the last one.
             self.fsck_new_files(tree, &[tip.tree_id(), commit.tree_id()])?;
+            self.write_anew(tree, &[tip.tree_id(), commit.tree_id()])?;
             let message = decode(&commit, commit.message_raw_bytes());
             let new = self.commit_content(&committer, &committer, &message, tree, &[&tip])?;
             let new = author_line(&commit).and_then(|author| with_author(&new, &author));
@@ -1085,6 +1141,106 @@ mod tests {
         let done = repo.diff_range(Some(main), merged, 10, 100).unwrap();
         assert_eq!(done.files.iter().map(|f| f.path()).collect::<Vec<_>>(), files);
         assert_eq!(done.files[1].hunks[0].lines.len(), shown.files[1].hunks[0].lines.len());
+    }
+
+    /// Two branches that each merged what the other had, and have versions
+    /// of the file `f` of their own since: `was` is what both began with,
+    /// `made` what each made of it, and `kept` what each has after that.
+    /// `None` is no file, and `->x` a link to `x`.
+    fn crossed(was: Option<&str>, made: [Option<&str>; 2], kept: [Option<&str>; 2]) -> (Scratch, Oid, Oid) {
+        let s = Scratch::new();
+        s.write("readme", "x\n");
+        let file = s.dir.path().join("f");
+        let commit = |version: Option<&str>, parents: &[Oid]| {
+            let _ = std::fs::remove_file(&file);
+            match version.map(|v| (v, v.strip_prefix("->"))) {
+                Some((_, Some(to))) => std::os::unix::fs::symlink(to, &file).unwrap(),
+                Some((text, None)) => std::fs::write(&file, text).unwrap(),
+                None => {}
+            }
+            s.git(&["add", "-A"]);
+            let (tree, parents) = (s.git(&["write-tree"]), parents.iter().map(Oid::to_string).collect::<Vec<_>>());
+            let mut args = vec!["commit-tree", &tree, "-m", "m"];
+            args.extend(parents.iter().flat_map(|p| ["-p", p]));
+            Oid::from_str(&s.git(&args)).unwrap()
+        };
+        let first = commit(was, &[]);
+        let (a, b) = (commit(made[0], &[first]), commit(made[1], &[first]));
+        let (main, topic) = (commit(kept[0], &[a, b]), commit(kept[1], &[b, a]));
+        s.git(&["update-ref", "refs/heads/main", &main.to_string()]);
+        (s, main, topic)
+    }
+
+    /// What the branches have in common conflicts with itself: then no
+    /// side's version may win unnoticed.
+    #[test]
+    fn conflicting_merge_bases() {
+        let who = Identity::new("Ada", "ada@example.com");
+        let kept = |was, made| crossed(was, made, made);
+        for (what, (s, main, topic)) in [
+            ("a binary file", kept(Some("0\0"), [Some("1\0"), Some("2\0")])),
+            ("a link", kept(Some("->a"), [Some("->b"), Some("->c")])),
+            ("deleted by one", kept(Some("a\nb\n"), [Some("a\nb\nc\n"), None])),
+            ("deleted by the other", kept(Some("a\nb\n"), [None, Some("a\nb\nc\n")])),
+            ("a text", kept(Some("a\n"), [Some("b\n"), Some("c\n")])),
+            // For git the second goes back to what it was, and for what's
+            // shown it undoes what the first did.
+            ("neither", crossed(Some("a\n"), [Some("b\n"), None], [Some("b\n"), Some("a\n")])),
+        ] {
+            let repo = s.open();
+            assert_eq!(repo.merge_bases(main, topic).unwrap().len(), 2, "{what}");
+            let found = repo.mergeability(main, topic).unwrap();
+            assert_eq!(found, Mergeability::Conflicts(Conflicts { files: vec!["f".into()], more: 0 }), "{what}");
+            let merged = repo.merge("main", main, topic, MergeStyle::Merge, "m", &who);
+            assert!(matches!(merged, Err(Error::Conflicts)), "{what}: {merged:?}");
+        }
+        // Both came to the same: nobody has to do it again, and what's shown
+        // has no conflict markers.
+        let (s, main, topic) = crossed(Some("a\n"), [Some("b\n"), Some("c\n")], [Some("d\n"), Some("d\n")]);
+        let repo = s.open();
+        let tree = repo.repo.find_commit(main).unwrap().tree_id();
+        assert_eq!(repo.mergeability(main, topic).unwrap(), Mergeability::Clean(tree));
+        let shown = repo.diff_since(&repo.merge_bases(main, topic).unwrap(), topic, 10, 100).unwrap();
+        let lines: Vec<&str> = shown.files[0].hunks[0].lines.iter().map(|l| l.content.trim_end()).collect();
+        assert!(matches!(lines[..], ["b" | "c", "d"]), "{lines:?}");
+    }
+
+    /// Two branches that both get the same topic branches, each for itself.
+    #[test]
+    fn many_merge_bases() {
+        let s = Scratch::new();
+        s.write("readme", "x\n");
+        let first = s.commit("first");
+        let blob = s.git(&["hash-object", "-w", "readme"]);
+        let repo = s.open();
+        let who = git2::Signature::now("Ada", "ada@example.com").unwrap();
+        let commit = |files: &[String], parents: &[Oid], message: &str| {
+            let mut tree = repo.repo.treebuilder(None).unwrap();
+            for name in files {
+                tree.insert(name, Oid::from_str(&blob).unwrap(), 0o100644).unwrap();
+            }
+            let tree = repo.repo.find_tree(tree.write().unwrap()).unwrap();
+            let parents: Vec<_> = parents.iter().map(|id| repo.repo.find_commit(*id).unwrap()).collect();
+            repo.repo.commit(None, &who, &who, message, &tree, &parents.iter().collect::<Vec<_>>()).unwrap()
+        };
+        let both = |topics: usize| {
+            let names: Vec<String> = (0..topics).map(|i| format!("topic {i}")).collect();
+            let commits: Vec<Oid> = names.iter().map(|name| commit(std::slice::from_ref(name), &[first], name)).collect();
+            let more = [&names[..], &["more".to_owned()]].concat();
+            (commit(&names, &commits, "main"), commit(&more, &commits, "staging"))
+        };
+        let (main, staging) = both(20);
+        let bases = repo.merge_bases(main, staging).unwrap();
+        assert_eq!(bases.len(), 20);
+        let shown = repo.diff_since(&bases, staging, 10, 100).unwrap();
+        assert_eq!(shown.files.iter().map(|f| f.path()).collect::<Vec<_>>(), ["more"]);
+        let tree = repo.repo.find_commit(staging).unwrap().tree_id();
+        assert_eq!(repo.mergeability(main, staging).unwrap(), Mergeability::Clean(tree));
+
+        let (main, staging) = both(MAX_MERGE_BASES + 1);
+        let bases = repo.merge_bases(main, staging).unwrap();
+        assert!(matches!(repo.diff_since(&bases, staging, 10, 100), Err(Error::Refused(_))));
+        assert!(matches!(repo.mergeability(main, staging), Err(Error::Refused(_))));
     }
 
     #[test]

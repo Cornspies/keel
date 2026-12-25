@@ -7,19 +7,24 @@ use askama::Template;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_git::{Blame, Oid};
-use tokio::sync::Semaphore;
 
 use crate::error::{AppResult, html};
 use crate::extract::Path;
-use crate::kept::Kept;
+use crate::kept::{Kept, Source};
 use crate::render::{datetime, relative_time};
-use crate::repo::{Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, count_lines, crumbs, encode_path, highlighted, load, with_git};
+use crate::repo::{
+    Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, count_lines, crumbs, encode_path, highlighted, load, only_in_pull, with_git,
+};
 use crate::session::Viewer;
+use crate::turns::{Limits, Turns};
 use crate::{AppError, AppState, Page};
 
 /// Longer blames are stopped, and the page says so; most take well under a
 /// second thanks to the commit-graph's Bloom filters.
 const BLAME_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a page waits for its turn, or for the same blame that another
+/// one asked for.
+const BLAME_WAIT: Duration = Duration::from_secs(25);
 /// Lines shown of a file: each can have a commit's details beside it.
 const MAX_LINES: usize = 20_000;
 
@@ -98,10 +103,11 @@ pub async fn blame(
         let blob = if file.size <= MAX_DISPLAY_BYTES { Some(g.read_blob(file.id)?) } else { None };
         let refs = RefNames::load(&st, g, &link_base, "tree", &r.rev)?;
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
-        Ok(Ok((r, blob, refs, g.default_branch()?.unwrap_or_default(), tree)))
+        let pull = if r.by_id() { only_in_pull(&st, g, r.commit)? } else { None };
+        Ok(Ok((r, blob, refs, g.default_branch()?.unwrap_or_default(), tree, pull)))
     })
     .await?;
-    let (r, blob, refs, default_branch, tree) = match found {
+    let (r, blob, refs, default_branch, tree, pull) = match found {
         Ok(v) => v,
         Err(r) => {
             return Ok(Redirect::to(&format!("{base}/tree/{}/{}", encode_path(&r.rev), encode_path(&r.path)))
@@ -116,7 +122,7 @@ pub async fn blame(
         Some(blob) if blob.binary || keel_core::parse_pointer(&blob.data).is_some() => {
             BlameContent::Unavailable("Binary files can't be blamed.")
         }
-        Some(blob) => match blame_of(&state, &repo, r.commit, &r.path).await? {
+        Some(blob) => match blame_of(&state, crate::pulls::source_of(&state, &repo, pull).await?, r.commit, &r.path).await? {
             Some(b) => {
                 commit_count = b.commits.len();
                 let history = format!("{base}/commits/{}/{}", encode_path(&r.rev), encode_path(&r.path));
@@ -157,19 +163,20 @@ pub async fn blame(
 /// a few at a time.
 pub(crate) fn kept() -> Kept<(Oid, String), Arc<Blame>> {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    Kept::new(64 * 1024 * 1024, &Arc::new(Semaphore::new(cores.div_ceil(2))), |(_, path): &(Oid, String), blame: &Arc<Blame>| {
+    let turns = Turns::new(Limits::for_work(cores.div_ceil(2), BLAME_WAIT));
+    Kept::new(64 * 1024 * 1024, &turns, |(_, path): &(Oid, String), blame: &Arc<Blame>| {
         let commits: usize = blame.commits.values().map(|c| c.summary.len() + c.author.len() + c.email.len() + 64).sum();
         path.len() + commits + blame.hunks.iter().map(|h| h.orig_path.len() + 96).sum::<usize>()
     })
 }
 
 /// The blame of `path` at `commit`. `None` if git took too long, or fails.
-async fn blame_of(state: &AppState, repo: &keel_core::Repo, commit: Oid, path: &str) -> AppResult<Option<Arc<Blame>>> {
+async fn blame_of(state: &AppState, source: Source<'_>, commit: Oid, path: &str) -> AppResult<Option<Arc<Blame>>> {
     let blame = |g: &keel_git::GitRepo, (commit, path): &(Oid, String)| match g.blame(*commit, path, BLAME_TIMEOUT)? {
         Some(blame) => Ok(Arc::new(blame)),
         None => Err(keel_git::Error::TimedOut),
     };
-    state.blames.get(state, repo, repo, (commit, path.to_owned()), blame).await
+    state.blames.get(state, source, (commit, path.to_owned()), blame).await
 }
 
 /// One row per line, with the commit's details on the first line of each
@@ -191,7 +198,9 @@ fn rows(base: &str, history: &str, blame: &Blame, lines: &[String]) -> Vec<Blame
         }
         covered_to = h.start - 1 + rows;
         let row = &mut out[h.start - 1];
-        let age = if newest > oldest { ((c.time - oldest) * 9 / (newest - oldest)) as u8 } else { 9 };
+        // Dates can be any number.
+        let since = |time: i64| i128::from(time) - i128::from(oldest);
+        let age = if newest > oldest { (since(c.time) * 9 / since(newest)) as u8 } else { 9 };
         row.hunk = Some(HunkView {
             rows,
             url: format!("{base}/commit/{}", h.commit),

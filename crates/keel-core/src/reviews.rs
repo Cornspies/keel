@@ -203,9 +203,10 @@ impl Core {
             return Err(Error::NotFound);
         }
         validate_comment(body)?;
+        let most = self.most_comments(issue, author).await?;
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
-        ensure_room(&mut *tx, issue.id).await?;
+        ensure_room(&mut *tx, issue.id, most).await?;
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at,
                 path, side, line, commit_id, blob_id, hunk)
@@ -237,9 +238,10 @@ impl Core {
         }
         validate_comment(body)?;
         let root = to.reply_to.unwrap_or(to.id);
+        let most = self.most_comments(issue, author).await?;
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
-        ensure_room(&mut *tx, issue.id).await?;
+        ensure_room(&mut *tx, issue.id, most).await?;
         // The excerpt is only kept with the first comment.
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at,
@@ -303,10 +305,11 @@ impl Core {
         {
             return conflict("New commits were pushed since you loaded this pull request.");
         }
+        let most = self.most_comments(issue, author).await?;
         let mut tx = self.write_tx().await?;
         // An approval without a word always has room.
         if !body.trim().is_empty() {
-            ensure_room(&mut *tx, issue.id).await?;
+            ensure_room(&mut *tx, issue.id, most).await?;
         }
         let id = insert_comment(&mut tx, issue.id, Some(author.id), verdict.as_str(), body).await?;
         // An administrator with an access token that isn't for that is
@@ -481,19 +484,21 @@ impl Core {
 
     /// Commits the change suggested in inline comment `comment` to the pull
     /// request's head branch, as `user` (who needs write access to the
-    /// repository that branch is in). Returns the new commit.
+    /// repository that branch is in). Returns the new commit. `seen` is what
+    /// they looked at: the comment's [`suggestion_digest`], and the version
+    /// of the file (its blob) in which they saw where it belongs.
     pub async fn apply_suggestion(
         &self,
         issue: &Issue,
         comment: &Comment,
         user: &User,
-        expected_digest: Option<&str>,
+        seen: Option<(&str, &str)>,
     ) -> Result<Oid> {
         if comment.kind != "inline" || comment.issue_id != issue.id {
             return Err(Error::NotFound);
         }
-        if let Some(expected) = expected_digest
-            && suggestion_digest(&comment.body).as_deref() != Some(expected)
+        if let Some((digest, _)) = seen
+            && suggestion_digest(&comment.body).as_deref() != Some(digest)
         {
             return conflict("The suggestion was edited since you loaded the page.");
         }
@@ -533,32 +538,41 @@ impl Core {
         let suggester = comment.author.clone().unwrap_or_else(|| "ghost".into());
         let message = format!("Apply suggestion from code review\n\nSuggested by @{suggester} in #{}.", issue.number);
         let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
-        let branch = pull.head_ref.clone();
+        let (branch, version) = (pull.head_ref.clone(), seen.map(|(_, version)| version.to_owned()));
         let edited = self
             .git(head_repo.id, move |g| {
                 let Some(tip) = g.branch_tip(&branch) else {
                     return Ok(conflict("The branch of this pull request no longer exists."));
                 };
-                let mut found = false;
+                // So it is if the file is gone, too.
+                let mut problem = Some("The line changed since this was suggested.");
                 let who = Identity::new(&name, &email).signed_by(&*signer);
                 let result = g.commit_file_edit(&branch, tip, &path, &message, &who, |text, now| {
-                    // The rest of the file can have changed since.
-                    let line = if now == blob { Some(line) } else { g.line_map(blob, now)?.and_then(|map| map.line(line)) };
-                    let text = std::str::from_utf8(text).ok();
-                    let new = text.zip(line).and_then(|(text, line)| replace_line(text, line as usize, &replacement));
-                    found = new.is_some();
-                    new.map(String::into_bytes).ok_or_else(|| keel_git::Error::Other("the line changed".into()))
+                    let new = if version.as_ref().is_some_and(|seen| *seen != now.to_string()) {
+                        // The same line can be somewhere else than where
+                        // they saw it: a bracket, say.
+                        problem = Some("The file changed since you loaded the page. Look again where this belongs now.");
+                        None
+                    } else {
+                        // The rest of the file can have changed since it was
+                        // suggested.
+                        let line = if now == blob { Some(line) } else { g.line_map(blob, now)?.and_then(|map| map.line(line)) };
+                        let text = std::str::from_utf8(text).ok();
+                        text.zip(line).and_then(|(text, line)| replace_line(text, line as usize, &replacement))
+                    };
+                    let new = new.ok_or_else(|| keel_git::Error::Other("the line changed".into()))?;
+                    problem = None;
+                    Ok(new.into_bytes())
                 });
-                Ok(match result {
-                    Ok(commit) => Ok((tip, commit)),
-                    // Or the file is gone.
-                    Err(keel_git::Error::Other(_)) if !found => conflict("The line changed since this was suggested."),
-                    Err(keel_git::Error::Moved) => {
+                Ok(match (result, problem) {
+                    (Ok(commit), _) => Ok((tip, commit)),
+                    (Err(keel_git::Error::Other(_)), Some(problem)) => conflict(problem),
+                    (Err(keel_git::Error::Moved), _) => {
                         conflict(format!("Somebody pushed to {branch} at the same moment. Reload and try again."))
                     }
                     // E.g. a `.gitmodules` git would refuse in a push.
-                    Err(keel_git::Error::Refused(why)) => invalid(format!("Can't apply this suggestion: {why}.")),
-                    Err(e) => Err(e.into()),
+                    (Err(keel_git::Error::Refused(why)), _) => invalid(format!("Can't apply this suggestion: {why}.")),
+                    (Err(e), _) => Err(e.into()),
                 })
             })
             .await;

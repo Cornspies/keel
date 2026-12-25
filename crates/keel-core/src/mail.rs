@@ -25,6 +25,7 @@ const RETRY_DELAYS: &[i64] = &[60, 300, 1800, 7200, 6 * HOUR, 6 * HOUR, 6 * HOUR
 const LEASE_SECS: i64 = 300;
 const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
+const WEEK: i64 = 7 * DAY;
 /// An account gets this many links of a kind at an address, this many
 /// seconds apart, and more only every so often ([`Link::apart`]).
 const LINKS_AT_FIRST: i64 = 3;
@@ -257,7 +258,7 @@ impl Core {
             Ok(None) => return,
             Err(e) => return tracing::warn!("telling somebody about their account: {e}"),
         };
-        let otherwise = "change your password, and remove the keys and access tokens that aren't yours";
+        let otherwise = "change your password, and remove the keys, access tokens and connected sign-ins that aren't yours";
         self.tell_owner(&user, subject, what, otherwise, "/settings/security").await;
     }
 
@@ -423,10 +424,13 @@ impl Core {
             .bind(current - HOUR)
             .fetch_one(&mut *conn)
             .await?;
-            if account >= UNVERIFIED_PER_DAY || address >= UNVERIFIED_PER_DAY {
+            // Somebody who has been here for a while gets a link even if
+            // strangers signed up only to use them all up.
+            let times = if sent == 0 && user.created_at < current - WEEK { 2 } else { 1 };
+            if account >= times * UNVERIFIED_PER_DAY || address >= times * UNVERIFIED_PER_DAY {
                 return Ok(None);
             }
-            if all >= UNVERIFIED_PER_HOUR {
+            if all >= times * UNVERIFIED_PER_HOUR {
                 if self.count_mail(Counted::LinksRefused, 0) == 1 {
                     tracing::warn!(
                         "{all} links were emailed to addresses that aren't verified in the last hour, the most keel sends: \
@@ -618,7 +622,11 @@ impl Core {
     /// It is if nobody had shown before that the address is theirs: then it
     /// may be a stranger who signed up with it, added a key or an access
     /// token, and waited for its owner to come and take the account over.
-    /// Otherwise they'd be the owner's own.
+    /// Otherwise they'd be the owner's own. So they are on an
+    /// administrator's account, which no stranger can make. And if somebody
+    /// with two-factor authentication changed a verified address, the link
+    /// may have gone to a mistyped one: whoever reads that can't sign in
+    /// without a code, nor undo anything.
     pub async fn reset_password(&self, token: &str, new: &str) -> Result<(User, bool)> {
         validate_password(new)?;
         if self.token_user(token, "reset").await?.is_none() {
@@ -627,8 +635,10 @@ impl Core {
         let hash = hash_password(new.to_owned()).await?;
         let current = now();
         let mut tx = self.write_tx().await?;
-        let row: Option<(i64, bool)> = sqlx::query_as(
-            "SELECT u.id, u.email_verified_at IS NOT NULL FROM email_tokens t JOIN users u ON u.id = t.user_id
+        let row: Option<(i64, bool, bool)> = sqlx::query_as(
+            "SELECT u.id, u.email_verified_at IS NOT NULL,
+                u.email_verified_at IS NOT NULL OR u.is_admin OR (u.had_verified_email AND u.totp_secret IS NOT NULL)
+             FROM email_tokens t JOIN users u ON u.id = t.user_id
              WHERE t.token_hash = ?1 AND t.purpose = 'reset' AND t.used_at IS NULL AND t.expires_at > ?2
                AND lower(u.email) = lower(t.email) AND u.disabled_at IS NULL",
         )
@@ -636,7 +646,7 @@ impl Core {
         .bind(current)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, verified)) = row else { return invalid(BAD_RESET_LINK) };
+        let Some((user_id, verified, owners)) = row else { return invalid(BAD_RESET_LINK) };
         sqlx::query("UPDATE users SET password_hash = ?2, email_verified_at = COALESCE(email_verified_at, ?3) WHERE id = ?1")
             .bind(user_id)
             .bind(hash)
@@ -644,10 +654,9 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         let mut removed = 0;
-        if !verified {
+        if !owners {
             removed += Self::remove_other_access_in(&mut tx, user_id).await?;
             for sql in [
-                "DELETE FROM external_identities WHERE user_id = ?1",
                 "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0
                  WHERE id = ?1 AND (totp_secret IS NOT NULL OR totp_pending IS NOT NULL)",
                 "DELETE FROM recovery_codes WHERE user_id = ?1",
@@ -668,7 +677,7 @@ impl Core {
 
     pub(crate) async fn tell_of_new_password(&self, user: &User) {
         let what = format!("The password of your account on {} was just changed.", self.config.site_name);
-        let otherwise = "choose another one with a link by email, and then remove the keys and access tokens that aren't yours";
+        let otherwise = "choose another one with a link by email, and then remove the keys, access tokens and connected sign-ins that aren't yours";
         self.tell_owner(user, "Your password was changed", &what, otherwise, "/password/forgot").await;
     }
 
@@ -764,6 +773,14 @@ mod tests {
         let config = Config {
             data_dir: dir.path().to_owned(),
             mail: Some(MailConfig { smtp_url: "smtp://localhost:25".into(), from: "keel <git@example.com>".into() }),
+            oidc: Some(crate::OidcConfig {
+                issuer: "id".into(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                name: "single sign-on".into(),
+                allow_signup: false,
+                link_by_email: false,
+            }),
             ..Config::default()
         };
         (Core::open(config).await.unwrap(), dir)
@@ -1034,12 +1051,19 @@ mod tests {
         core.disable_totp(bob.id).await.unwrap();
         let mail: Vec<String> = core.claim_mail(100).await.unwrap().into_iter().map(|m| m.subject).collect();
         assert!(matches!(&mail[..], [a, b] if a.contains("password was changed") && b.contains("Two-factor")), "{mail:?}");
-        // They can remove what they don't know. How they sign in stays.
+        // They can remove what they don't know.
         core.create_token(ada.id, "hers", false, false, false, None).await.unwrap();
+        assert_eq!(core.other_access(bob.id).await.unwrap(), crate::OtherAccess { tokens: 1, ssh_keys: 1, gpg_keys: 0, sign_ins: 1 });
         core.remove_other_access(bob.id).await.unwrap();
-        assert_eq!(access(&bob).await, (0, 0, 1, false));
+        assert_eq!(access(&bob).await, (0, 0, 0, false));
         assert_eq!(core.other_access(bob.id).await.unwrap(), crate::OtherAccess::default());
         assert_eq!(core.other_access(ada.id).await.unwrap(), crate::OtherAccess { tokens: 1, ..Default::default() });
+        // Without a password, they couldn't sign in any more.
+        core.link_identity(&bob, &claims("7f")).await.unwrap();
+        sqlx::query("UPDATE users SET password_hash = '' WHERE id = ?1").bind(bob.id).execute(&core.db).await.unwrap();
+        core.remove_other_access(bob.id).await.unwrap();
+        assert_eq!(access(&bob).await, (0, 0, 1, false));
+        core.claim_mail(100).await.unwrap();
         core.add_ssh_key(bob.id, "laptop", &key("7f")).await.unwrap();
         // Not all day, if somebody adds and removes them over and over.
         for _ in 0..2 * WARNED_PER_HOUR {
@@ -1048,6 +1072,87 @@ mod tests {
             core.add_ssh_key(bob.id, "laptop", &key("7f")).await.unwrap();
         }
         assert!(core.claim_mail(100).await.unwrap().len() < WARNED_PER_HOUR as usize);
+    }
+
+    /// Accounts whose address isn't verified, but that no stranger can have
+    /// made for its owner.
+    #[tokio::test]
+    async fn resets_at_addresses_that_were_changed() {
+        let (core, _dir) = mail_core().await;
+        // The administrator may be from before keel could send mail.
+        let sysop = core.register("sysop", "sysop@example.com", "password1").await.unwrap();
+        let [ada, bob] = verified(&core, ["ada", "bob"]).await;
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        for user in [&ada, &bob, &eve] {
+            core.set_email(user, &format!("{}@example.org", user.username)).await.unwrap();
+            // Only once more; that one hadn't been verified.
+            core.set_email(user, &format!("{}@example.net", user.username)).await.unwrap();
+        }
+        for user in [&sysop, &ada, &bob, &eve] {
+            core.create_token(user.id, "ci", true, false, false, None).await.unwrap();
+            if user.id != bob.id {
+                sqlx::query("UPDATE users SET totp_secret = 'x' WHERE id = ?1").bind(user.id).execute(&core.db).await.unwrap();
+            }
+        }
+        // Whoever reads what goes to Ada's new address still needs a code.
+        // Bob's account could be a stranger's who had shown an address of
+        // their own before, as he has none; and Eve's all the more.
+        for (user, theirs) in [(&sysop, true), (&ada, true), (&bob, false), (&eve, false)] {
+            let user = core.user_by_id(user.id).await.unwrap().unwrap();
+            assert!(!user.email_verified);
+            core.claim_mail(100).await.unwrap();
+            core.request_password_reset(&user.email).await.unwrap();
+            let token = token_in(&core.claim_mail(100).await.unwrap()[0].body);
+            let (after, removed) = core.reset_password(&token, "a new password").await.unwrap();
+            assert_eq!((removed, after.totp_enabled), (!theirs, theirs), "{}", user.username);
+            assert_eq!(core.tokens(user.id).await.unwrap().is_empty(), !theirs, "{}", user.username);
+            assert!(after.email_verified);
+        }
+    }
+
+    /// Strangers can't use up all the links of somebody who has been here
+    /// for longer.
+    #[tokio::test]
+    async fn links_that_strangers_leave() {
+        let (core, _dir) = mail_core().await;
+        core.register("sysop", "sysop@example.com", "password1").await.unwrap();
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        links(&core).await;
+        let mut strangers = Vec::new();
+        for n in 0..3 * UNVERIFIED_PER_DAY {
+            strangers.push(core.register(&format!("s{n}"), &format!("ada+{n}@example.com"), "password1").await.unwrap());
+        }
+        let ask = async |user: &User| {
+            core.request_password_reset(&user.email).await.unwrap();
+            links(&core).await as i64
+        };
+        let ask_all = async || {
+            let mut sent = 0;
+            for user in &strangers {
+                sent += ask(user).await;
+            }
+            sent
+        };
+        assert_eq!((ask_all().await, ask(&ada).await), (UNVERIFIED_PER_DAY, 0), "she's as new as they are");
+        sqlx::query("UPDATE users SET created_at = created_at - ?1 WHERE id = ?2").bind(WEEK + 1).bind(ada.id).execute(&core.db).await.unwrap();
+        assert_eq!((ask(&ada).await, ask(&ada).await), (1, 0));
+        // Those who waited get no more than twice as many, all together.
+        sqlx::query("UPDATE users SET created_at = created_at - ?1").bind(WEEK + 1).execute(&core.db).await.unwrap();
+        assert_eq!(ask_all().await, UNVERIFIED_PER_DAY - 1);
+        // The same goes for what all addresses get.
+        sqlx::query("DELETE FROM email_tokens").execute(&core.db).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO email_tokens (token_hash, user_id, purpose, email, mailbox, created_at, expires_at)
+             SELECT CAST(i AS BLOB), 1, 'verify', 'x' || i, 'x' || i, ?1, ?1 + 999999 FROM n",
+        )
+        .bind(now())
+        .bind(UNVERIFIED_PER_HOUR)
+        .execute(&core.db)
+        .await
+        .unwrap();
+        let new = core.register("sam", "sam@example.com", "password1").await.unwrap();
+        assert_eq!((ask(&new).await, ask(&ada).await), (0, 1));
     }
 
     /// Commits made here for somebody who didn't show that the address of

@@ -3,7 +3,8 @@
 <h1>Accounts</h1>
 {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 {% if let Some(n) = notice %}<p class="flash">{{ n }}</p>{% endif %}
-{% if !without_owner.is_empty() %}<p class="flash">Organizations without an active owner: {% for name in without_owner %}<a href="/org/{{ name }}/settings">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}. Their members can’t manage them until you add one.</p>{% endif %}
+{% if !without_owner.is_empty() %}<p class="flash">Organizations without an active owner: {% for name in without_owner %}<a href="/org/{{ name }}/settings">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}. Their members can’t manage them until you add one, and their deploy keys, mirrors and imports are paused.</p>{% endif %}
+{% if !keys_left.is_empty() %}<p class="flash">Deploy keys that disabled accounts added still work in {% for (owner, name) in keys_left %}<a href="/{{ owner }}/{{ name }}/settings/keys">{{ owner }}/{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}. Delete those that only these people have.</p>{% endif %}
 <form method="get" action="/admin/users" class="form form-inline admin-search">
   <input name="q" value="{{ q }}" placeholder="Find by name or email" aria-label="Find accounts">
   <button class="btn">Search</button>

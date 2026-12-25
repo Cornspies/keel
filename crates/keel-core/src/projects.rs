@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
 use crate::activity::time;
-use crate::issues::{digest, insert_comment, unchanged};
+use crate::issues::{digest, insert_comment, same_text, unchanged};
 use crate::{Core, Error, Issue, Repo, Result, User, invalid, now, one_line};
 
 /// Boards a repository or an organization can have, open and closed.
@@ -397,17 +397,30 @@ impl Core {
         Ok(project)
     }
 
-    pub async fn edit_project(&self, project: &Project, title: &str, description: &str, user: &User) -> Result<()> {
+    /// Changes a board's title and description; `seen` is as for
+    /// [`edit_issue`](Self::edit_issue).
+    pub async fn edit_project(&self, project: &Project, title: &str, description: &str, user: &User, seen: Option<&str>) -> Result<()> {
         self.ensure_board_writable(project).await?;
         let title = one_line(title);
         validate_project(&title, description)?;
+        let mut tx = self.write_tx().await?;
+        let (old_title, old_description): (String, String) = sqlx::query_as("SELECT title, description FROM projects WHERE id = ?1")
+            .bind(project.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if old_title == title && same_text(&old_description, description.trim_end()) {
+            return Ok(());
+        }
+        unchanged(seen, &digest(&[&old_title, &old_description]))?;
         sqlx::query("UPDATE projects SET title = ?2, description = ?3, updated_at = ?4 WHERE id = ?1")
             .bind(project.id)
             .bind(&title)
             .bind(description.trim_end())
             .bind(now())
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         let edited = Project { title, description: description.trim_end().to_owned(), ..project.clone() };
         self.changed(&edited, Change::Project("edited"), Some(user.id)).await;
         Ok(())
@@ -697,18 +710,21 @@ impl Core {
     /// began to.
     pub async fn edit_note_card(&self, project: &Project, card_id: i64, note: &str, user: &User, seen: Option<&str>) -> Result<()> {
         self.ensure_board_writable(project).await?;
-        let before = self.card_row(project, card_id).await?;
         let note = note.trim();
         if !(1..=MAX_NOTE).contains(&note.chars().count()) {
             return invalid(format!("Notes need 1 to {MAX_NOTE} characters."));
         }
-        let Some(old) = before.note.filter(|old| old != note) else { return Ok(()) };
-        unchanged(seen, &digest(&[&old]))?;
-        sqlx::query("UPDATE project_cards SET note = ?2 WHERE id = ?1 AND note IS NOT NULL")
+        let mut tx = self.write_tx().await?;
+        let (old,): (Option<String>,) = sqlx::query_as("SELECT note FROM project_cards WHERE id = ?1 AND project_id = ?2")
             .bind(card_id)
-            .bind(note)
-            .execute(&self.db)
-            .await?;
+            .bind(project.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let Some(old) = old.filter(|old| !same_text(old, note)) else { return Ok(()) };
+        unchanged(seen, &digest(&[&old]))?;
+        sqlx::query("UPDATE project_cards SET note = ?2 WHERE id = ?1").bind(card_id).bind(note).execute(&mut *tx).await?;
+        tx.commit().await?;
         let card = self.card_row(project, card_id).await?;
         self.changed(project, Change::Card(&card, CardChange::Edited(old)), Some(user.id)).await;
         Ok(())

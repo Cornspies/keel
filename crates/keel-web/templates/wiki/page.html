@@ -16,11 +16,11 @@
       {% endif %}
     </div>
     {% if let Some(r) = old_rev %}<p class="flash small">Revision <span class="mono">{{ r }}</span>. <a href="{{ url }}">View current</a></p>{% endif %}
-    <div class="box"><div class="markdown wiki-body">{% if html.is_empty() %}<p class="muted">This page is empty.</p>{% else %}{{ html|safe }}{% endif %}</div></div>
-    {% if !footer.is_empty() %}<div class="box wiki-footer"><div class="markdown">{{ footer|safe }}</div></div>{% endif %}
+    <div class="box"><article class="markdown wiki-body">{% if html.is_empty() %}<p class="muted">This page is empty.</p>{% else %}{{ html|safe }}{% endif %}</article></div>
+    {% if !footer.is_empty() %}<div class="box wiki-footer"><article class="markdown">{{ footer|safe }}</article></div>{% endif %}
   </article>
   <aside class="wiki-side">
-    {% if !sidebar.is_empty() %}<div class="box wiki-sidebar"><div class="markdown">{{ sidebar|safe }}</div></div>{% endif %}
+    {% if !sidebar.is_empty() %}<div class="box wiki-sidebar"><article class="markdown">{{ sidebar|safe }}</article></div>{% endif %}
     {% include "wiki/side.html" %}
     {% if wiki.can_write %}<p class="small muted">Shared: <a href="{{ wiki.base }}/_Sidebar">sidebar</a> · <a href="{{ wiki.base }}/_Footer">footer</a></p>{% endif %}
   </aside>

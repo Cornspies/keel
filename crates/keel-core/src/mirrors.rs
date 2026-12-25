@@ -18,8 +18,10 @@ use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 
 use crate::imports::short_error;
 use crate::lfs::{LFS_SEARCH, LfsFile};
+use crate::lookups::{LOOKUP_TIME, look_up};
 use crate::per_id::PerId;
 use crate::secrets::Purpose;
+use crate::users::in_use;
 use crate::{Core, Error, Repo, Reservation, Result, User, invalid, is_private_ip, now};
 
 /// How often a mirror can sync: (seconds, label).
@@ -31,6 +33,8 @@ const MAX_PUSH_MIRRORS: i64 = 10;
 const PUSH_RETRY_SECS: &[i64] = &[60, 300, 1800, 7200, 21_600];
 /// After a failure, try again within this long at the latest.
 const RETRY_SECS: i64 = 3600;
+/// Why nothing is pushed to a push mirror after all.
+const NOT_WANTED: &str = "The mirror was removed, changed or paused meanwhile.";
 /// Until when a push that was started has to end, or it was cut off.
 const PUSH_SECS: i64 = 1800;
 /// The most missing Git LFS files that are written down. If a mirror lacks
@@ -54,14 +58,16 @@ macro_rules! account_of_repo {
 pub(crate) use {account, account_of_repo};
 
 /// SQL for a mirror or push mirror `m` that runs: not while its repository
-/// is archived, nor once the account that owns it is disabled. And not now
-/// if it's for one of the `$busy` [accounts](account) (a JSON list of ids).
+/// is archived, nor once the account that owns it isn't [in use](in_use) any
+/// more. And not now if it's for one of the `$busy` [accounts](account) (a
+/// JSON list of ids).
 macro_rules! syncs {
     ($busy:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM repositories r JOIN users u ON u.id = r.owner_id
-                     WHERE r.id = m.repo_id AND r.archived_at IS NULL AND u.disabled_at IS NULL
-                       AND ",
+                     WHERE r.id = m.repo_id AND r.archived_at IS NULL AND ",
+            in_use!(),
+            "          AND ",
             account!(),
             " NOT IN (SELECT value FROM json_each(",
             $busy,
@@ -106,18 +112,19 @@ impl Default for RemoteTurns {
     }
 }
 
-/// Who gets a turn to talk to another server.
+/// What another server is needed for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Turn {
+pub(crate) enum Errand {
     /// A mirror's fetch: it gives way if it's [slow](RemoteTurns::slow).
     Mirror,
-    /// A push, or an import.
-    Patient,
+    /// Something for the push mirror with this id.
+    Push(i64),
+    Import,
 }
 
 impl RemoteTurns {
     /// Waits for a turn, which lasts until what this returns is dropped.
-    async fn wait(&self, account: i64, turn: Turn) -> (OwnedMutexGuard<()>, Option<SemaphorePermit<'_>>, SemaphorePermit<'_>) {
+    async fn wait(&self, account: i64, errand: Errand) -> (OwnedMutexGuard<()>, Option<SemaphorePermit<'_>>, SemaphorePermit<'_>) {
         struct Waits<'a>(&'a AtomicUsize);
         impl Drop for Waits<'_> {
             fn drop(&mut self) {
@@ -125,9 +132,9 @@ impl RemoteTurns {
             }
         }
         let own = self.accounts.of(account).lock_owned().await;
-        let patient = match turn {
-            Turn::Mirror => None,
-            Turn::Patient => Some(self.patient.acquire().await.expect("never closed")),
+        let patient = match errand {
+            Errand::Mirror => None,
+            Errand::Push(_) | Errand::Import => Some(self.patient.acquire().await.expect("never closed")),
         };
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let _waits = Waits(&self.waiting);
@@ -312,7 +319,8 @@ impl Core {
         let parsed = parse_mirror_url(url)?;
         self.check_interval(interval_secs)?;
         self.check_storage(owner.id, 1).await?;
-        self.check_mirror_host(&parsed).await?;
+        let account = self.account_behind(owner.id).await?;
+        self.check_mirror_host(&parsed, Some(account)).await?;
         let repo = self.create_repo(owner, name, description, is_private).await?;
         let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
         let password = parsed.password.clone().unwrap_or_else(|| password.to_owned());
@@ -337,15 +345,20 @@ impl Core {
     }
 
     /// The addresses `url` may be fetched from (all of its host's, which
-    /// must be public unless private addresses are allowed).
-    pub(crate) async fn check_mirror_host(&self, url: &MirrorUrl) -> Result<Vec<IpAddr>> {
+    /// must be public unless private addresses are allowed). If somebody
+    /// waits for them it's for their `account`, which has one name looked up
+    /// at a time.
+    pub(crate) async fn check_mirror_host(&self, url: &MirrorUrl, account: Option<i64>) -> Result<Vec<IpAddr>> {
         let addrs: Vec<IpAddr> = match url.host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => tokio::net::lookup_host((url.host.as_str(), url.port))
-                .await
-                .map_err(|_| Error::Invalid(format!("{} can't be found.", url.host)))?
-                .map(|a| a.ip())
-                .collect(),
+            Err(_) => {
+                let turn = match account {
+                    Some(account) => Some(self.lookups.turn(account).await?),
+                    None => None,
+                };
+                let found = tokio::time::timeout(LOOKUP_TIME, look_up(&url.host, url.port, turn)).await;
+                found.ok().and_then(Result::ok).unwrap_or_default().iter().map(|a| a.ip()).collect()
+            }
         };
         if addrs.is_empty() {
             return invalid(format!("{} can't be found.", url.host));
@@ -386,7 +399,7 @@ impl Core {
     pub async fn update_mirror(&self, repo_id: i64, url: &str, username: &str, password: Option<&str>, interval_secs: i64) -> Result<()> {
         let parsed = parse_mirror_url(url)?;
         self.check_interval(interval_secs)?;
-        self.check_mirror_host(&parsed).await?;
+        self.check_mirror_host(&parsed, Some(self.account_of(repo_id).await?)).await?;
         let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
         let password = parsed.password.as_deref().or(password);
         sqlx::query(
@@ -470,10 +483,10 @@ impl Core {
 
     /// Fetches a mirror's branches and tags, then handles what changed
     /// like a push (webhooks, search, caches). Returns where it fetched from
-    /// and the LFS files it needs and doesn't have; `None` if it isn't a
-    /// mirror (any more). Errors are for the mirror's page; a fetch that
-    /// fails changes nothing, so the next sync brings (and handles) all of
-    /// it.
+    /// and the LFS files it needs and doesn't have; `None` if it isn't to be
+    /// synced any more, or from somewhere else. Errors are for the mirror's
+    /// page; a fetch that fails changes nothing, so the next sync brings (and
+    /// handles) all of it.
     pub async fn fetch_mirror(&self, repo_id: i64) -> Result<Option<(MirrorRemote, Vec<(String, u64)>)>> {
         let Some(remote) = self.mirror_remote(repo_id).await? else { return Ok(None) };
         // Refused, keeping nothing, if it brings more than the owner may
@@ -484,10 +497,14 @@ impl Core {
             sqlx::query_as("SELECT lfs_unknown FROM mirrors WHERE repo_id = ?1").bind(repo_id).fetch_one(&self.db).await?;
         let (core, runtime) = (self.clone(), tokio::runtime::Handle::current());
         // Whatever stops this once new commits are there, the next sync
-        // must not take it that their files are known.
+        // must not take it that their files are known. And if it's no mirror
+        // any more, what's in it now is its owner's work.
         let forget = move || {
             let forget = sqlx::query("UPDATE mirrors SET lfs_unknown = 1 WHERE repo_id = ?1").bind(repo_id).execute(&core.db);
-            runtime.block_on(forget).map(drop).map_err(|e| keel_git::Error::Io(std::io::Error::other(e)))
+            match runtime.block_on(forget) {
+                Ok(done) if done.rows_affected() == 0 => Err(keel_git::Error::Other("it isn't a mirror any more".into())),
+                done => done.map(drop).map_err(|e| keel_git::Error::Io(std::io::Error::other(e))),
+            }
         };
         let (path, turns) = (self.config.repo_path(repo_id), self.remote_turns.clone());
         let fetch = move |r: &keel_git::Remote<'_>| {
@@ -505,7 +522,7 @@ impl Core {
             drop(fits);
             Ok((arrived, room))
         };
-        let (arrived, room) = self.with_remote(repo_id, &remote, Turn::Mirror, fetch).await?;
+        let Some((arrived, room)) = self.with_remote(repo_id, &remote, Errand::Mirror, fetch).await? else { return Ok(None) };
         self.count_arrived(repo_id, Some(&room)).await;
         let after = self.ref_snapshot(repo_id).await?;
         let changes = keel_git::ref_changes(&before, &after);
@@ -604,27 +621,22 @@ impl Core {
     }
 
     /// Runs `f` (git, blocking) for the repository `repo_id` against a remote
-    /// once it's its `turn`, after checking its host, pinned to a checked
-    /// address. Errors are for people to read.
+    /// once it's its turn, after checking its host, pinned to a checked
+    /// address. Errors are for people to read. `None` if by then, which can
+    /// take a while, it isn't wanted any more.
     pub(crate) async fn with_remote<T: Send + 'static>(
         &self,
         repo_id: i64,
         remote: &MirrorRemote,
-        turn: Turn,
+        errand: Errand,
         f: impl FnOnce(&keel_git::Remote<'_>) -> keel_git::Result<T> + Send + 'static,
-    ) -> Result<T> {
+    ) -> Result<Option<T>> {
         let parsed = parse_mirror_url(&remote.url)?;
-        let (account,): (i64,) = sqlx::query_as(concat!(
-            "SELECT ",
-            account!(),
-            " FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = ?1"
-        ))
-        .bind(repo_id)
-        .fetch_optional(&self.db)
-        .await?
-        .ok_or(Error::NotFound)?;
-        let _turn = self.remote_turns.wait(account, turn).await;
-        let addrs = self.check_mirror_host(&parsed).await?;
+        let _turn = self.remote_turns.wait(self.account_of(repo_id).await?, errand).await;
+        if !self.still_wanted(repo_id, remote, errand).await? {
+            return Ok(None);
+        }
+        let addrs = self.check_mirror_host(&parsed, None).await?;
         let (user, pass) = (remote.username.clone(), remote.password.clone());
         let (host, port) = (parsed.host.clone(), parsed.port);
         let url = parsed.url.clone();
@@ -639,7 +651,31 @@ impl Core {
         })
         .await
         .map_err(anyhow::Error::from)?;
-        result.map_err(|e| Error::Invalid(e.to_string()))
+        result.map(Some).map_err(|e| Error::Invalid(e.to_string()))
+    }
+
+    /// Which [account] something is done for in the repository.
+    async fn account_of(&self, repo_id: i64) -> Result<i64> {
+        let sql = concat!("SELECT ", account!(), " FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = ?1");
+        let account: Option<(i64,)> = sqlx::query_as(sql).bind(repo_id).fetch_optional(&self.db).await?;
+        account.map(|(id,)| id).ok_or(Error::NotFound)
+    }
+
+    /// Whether what `remote` is needed for is still to be done, and there.
+    async fn still_wanted(&self, repo_id: i64, remote: &MirrorRemote, errand: Errand) -> Result<bool> {
+        let (sql, id, now) = match errand {
+            Errand::Mirror => {
+                let sql = concat!("SELECT EXISTS (SELECT 1 FROM mirrors m WHERE m.repo_id = ?1 AND ", syncs!("'[]'"), ")");
+                (sql, repo_id, self.mirror_remote(repo_id).await?)
+            }
+            Errand::Push(id) => {
+                let sql = concat!("SELECT EXISTS (SELECT 1 FROM push_mirrors m WHERE m.id = ?1 AND ", syncs!("'[]'"), ")");
+                (sql, id, self.push_mirror_remote(id).await?)
+            }
+            Errand::Import => return Ok(self.import_goes_on(repo_id).await?.is_ok()),
+        };
+        let (runs,): (bool,) = sqlx::query_as(sql).bind(id).fetch_one(&self.db).await?;
+        Ok(runs && now.as_ref() == Some(remote))
     }
 
     // -- Push mirrors -------------------------------------------------------
@@ -658,7 +694,7 @@ impl Core {
     /// Adds a remote that every change is pushed to (starting now).
     pub async fn add_push_mirror(&self, repo_id: i64, url: &str, username: &str, password: &str) -> Result<i64> {
         let parsed = parse_mirror_url(url)?;
-        self.check_mirror_host(&parsed).await?;
+        self.check_mirror_host(&parsed, Some(self.account_of(repo_id).await?)).await?;
         let username = parsed.username.clone().unwrap_or_else(|| username.trim().to_owned());
         let password = parsed.password.clone().unwrap_or_else(|| password.to_owned());
         let sealed = self.seal(Purpose::PushMirror, &password)?;
@@ -789,7 +825,8 @@ impl Core {
             (ours.values().copied().collect(), Vec::new())
         } else {
             let path = self.config.repo_path(repo_id);
-            let theirs = self.with_remote(repo_id, remote, Turn::Patient, move |r| keel_git::ls_remote(&path, r)).await?;
+            let theirs = self.with_remote(repo_id, remote, Errand::Push(id), move |r| keel_git::ls_remote(&path, r)).await?;
+            let Some(theirs) = theirs else { return invalid(NOT_WANTED) };
             let new = ours.iter().filter(|(name, id)| theirs.get(*name) != Some(id)).map(|(_, id)| *id).collect();
             (new, theirs.into_values().collect())
         };
@@ -807,8 +844,8 @@ impl Core {
     /// or changed since that was read, as finding out what to upload and
     /// uploading it takes a while.
     pub async fn push_to_mirror(&self, id: i64, repo_id: i64, remote: &MirrorRemote, pushed: &ToPush) -> Result<()> {
-        if self.push_mirror_remote(id).await?.as_ref() != Some(remote) {
-            return invalid("The mirror was removed or changed meanwhile.");
+        if !self.still_wanted(repo_id, remote, Errand::Push(id)).await? {
+            return invalid(NOT_WANTED);
         }
         let unknown = async |unknown: bool| {
             sqlx::query("UPDATE push_mirrors SET lfs_unknown = ?2 WHERE id = ?1").bind(id).bind(unknown).execute(&self.db).await
@@ -817,7 +854,11 @@ impl Core {
             unknown(true).await?;
         }
         let path = self.config.repo_path(repo_id);
-        let result = self.with_remote(repo_id, remote, Turn::Patient, move |r| keel_git::mirror_push(&path, r, FETCH_LIMIT)).await;
+        let push = move |r: &keel_git::Remote<'_>| keel_git::mirror_push(&path, r, FETCH_LIMIT);
+        let result = match self.with_remote(repo_id, remote, Errand::Push(id), push).await {
+            Ok(None) => invalid(NOT_WANTED),
+            done => done.map(drop),
+        };
         // Unless others pushed here meanwhile, and it brought their commits
         // along, without their files.
         if let Some(refs) = &pushed.refs
@@ -935,6 +976,44 @@ mod tests {
         assert_eq!(claim(&[]).await, (None, None));
     }
 
+    /// So do those of organizations whose owners all are.
+    #[tokio::test]
+    async fn mirrors_of_organizations_left_alone_stop() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        let org = core.create_org(&eve, "acme").await.unwrap();
+        let [from, to, new] = ["from", "to", "new"];
+        let mut ids = Vec::new();
+        for name in [from, to, new] {
+            ids.push(core.create_repo(&org, name, "", false).await.unwrap().id);
+        }
+        for (sql, id) in [
+            ("INSERT INTO mirrors (repo_id, url, interval_secs, next_sync_at, created_at) VALUES (?1, 'https://x/y', 3600, 5, 5)", ids[0]),
+            ("INSERT INTO push_mirrors (repo_id, url, pending, next_attempt_at, created_at) VALUES (?1, 'https://x/y', 1, 5, 5)", ids[1]),
+            ("INSERT INTO imports (repo_id, service, url, api_url, created_at) VALUES (?1, 'gitea', 'https://x/y', 'https://x/y', 5)", ids[2]),
+        ] {
+            sqlx::query(sql).bind(id).execute(&core.db).await.unwrap();
+        }
+        let claim = async || {
+            let [pull, push, import] = [core.claim_mirror(&[]).await, core.claim_push_mirror(&[]).await.map(|p| p.map(|(_, repo, by)| (repo, by))), core.claim_import(&[]).await];
+            [pull.unwrap(), push.unwrap(), import.unwrap()].map(|claimed| claimed.map(|(repo, _)| repo))
+        };
+        core.set_disabled(&ada, &eve, true).await.unwrap();
+        assert_eq!(claim().await, [None; 3]);
+        // An administrator adds somebody else.
+        core.set_org_member(&org, "bob", crate::OrgRole::Member).await.unwrap();
+        assert_eq!(claim().await, [None; 3]);
+        core.set_org_member(&org, "bob", crate::OrgRole::Owner).await.unwrap();
+        assert_eq!(claim().await, [0, 1, 2].map(|i| Some(ids[i])));
+        // An import that's running then ends at its next step.
+        core.set_import_progress(ids[2], "Issues").await.unwrap();
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        let e = core.set_import_progress(ids[2], "Releases").await.unwrap_err().to_string();
+        assert_eq!((e.as_str(), core.import(ids[2]).await.unwrap().unwrap().progress.as_str()), ("The account that owns the repository was disabled.", "Issues"));
+    }
+
     #[tokio::test]
     async fn pushes_that_were_cut_off_are_started_again() {
         let (core, _dir) = Core::for_tests().await;
@@ -1006,25 +1085,28 @@ mod tests {
         let to_push = core.before_push(id, src.id, &remote).await.unwrap();
         core.delete_push_mirror(src.id, id).await.unwrap();
         let e = core.push_to_mirror(id, src.id, &remote, &to_push).await.unwrap_err();
-        assert!(matches!(&e, Error::Invalid(m) if m.contains("was removed or changed")), "{e:?}");
+        assert!(matches!(&e, Error::Invalid(m) if m == NOT_WANTED), "{e:?}");
     }
+
+    /// Called with what a server is asked for, before it answers.
+    type Asked = Arc<dyn Fn(&str) + Send + Sync>;
 
     /// Serves the repositories in `root` with `git http-backend` (git's
     /// smart HTTP), one request per connection. Returns the URL.
-    fn serve(root: &std::path::Path) -> String {
+    fn serve(root: &std::path::Path, asked: Asked) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let root = root.to_owned();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let root = root.clone();
-                std::thread::spawn(move || respond(&root, stream));
+                let (root, asked) = (root.clone(), asked.clone());
+                std::thread::spawn(move || respond(&root, stream, &*asked));
             }
         });
         url
     }
 
-    fn respond(root: &std::path::Path, mut stream: std::net::TcpStream) {
+    fn respond(root: &std::path::Path, mut stream: std::net::TcpStream, asked: &dyn Fn(&str)) {
         use std::io::{BufRead, Read, Write};
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         let mut request = String::new();
@@ -1045,6 +1127,7 @@ mod tests {
         }
         let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
         reader.read_exact(&mut body).unwrap();
+        asked(target);
         let mut cgi = std::process::Command::new("git")
             .arg("http-backend")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1083,9 +1166,13 @@ mod tests {
 
     impl Upstream {
         fn new() -> Self {
+            Self::with(Arc::new(|_| ()))
+        }
+
+        fn with(asked: Asked) -> Self {
             let root = tempfile::tempdir().unwrap();
             std::fs::create_dir(root.path().join("work")).unwrap();
-            let url = format!("{}/up.git", serve(root.path()));
+            let url = format!("{}/up.git", serve(root.path(), asked));
             let upstream = Self { root, url };
             upstream.git(&["init", "-q", "-b", "main"]);
             upstream.git(&["init", "-q", "--bare", "-b", "main", "../up.git"]);
@@ -1173,6 +1260,11 @@ mod tests {
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
         let mirror = core.create_mirror(&bob, "m", "", false, &url, "", "", 3600).await.unwrap();
         let imported = core.create_repo(&bob, "imported", "", false).await.unwrap();
+        sqlx::query("INSERT INTO imports (repo_id, service, url, api_url, status, created_at) VALUES (?1, 'gitea', '', '', 'running', 5)")
+            .bind(imported.id)
+            .execute(&core.db)
+            .await
+            .unwrap();
         // Bob has room for all of it but a byte: something else is on its
         // way.
         core.measure_repos().await.unwrap();
@@ -1263,7 +1355,7 @@ mod tests {
         let (path, core2) = (core.config.repo_path(mirror), core.clone());
         let remote = core.mirror_remote(mirror).await.unwrap().unwrap();
         let fetch = move |r: &keel_git::Remote<'_>| keel_git::mirror_fetch(&path, r, FETCH_LIMIT, |_| Ok(()));
-        core2.with_remote(mirror, &remote, Turn::Mirror, fetch).await.unwrap();
+        core2.with_remote(mirror, &remote, Errand::Mirror, fetch).await.unwrap().unwrap();
         sqlx::query("UPDATE mirrors SET lfs_unknown = 1").execute(&core.db).await.unwrap();
         core.sync_mirror(mirror).await.unwrap();
         assert_eq!(state().await, (wants(&[1, 3, 4, 5, 6]), false, None));
@@ -1317,6 +1409,120 @@ mod tests {
         assert_eq!(sizes, [1, 2, 3, 5, 6]);
         core.push_to_mirror(id, repo, &remote, &to_push).await.unwrap();
         assert_eq!(before().await.1, [0; 0]);
+    }
+
+    /// Somebody's own work in what was a mirror stays, whenever it stopped
+    /// being one.
+    #[tokio::test]
+    async fn syncs_of_what_is_no_mirror_any_more() {
+        // Holds back answers to requests for lists of branches, from the
+        // `n`th on.
+        let hold = Arc::new((AtomicUsize::new(usize::MAX), AtomicUsize::new(0)));
+        let holding = hold.clone();
+        let up = Upstream::with(Arc::new(move |target| {
+            let (from, asked) = &*holding;
+            if target.contains("info/refs") {
+                let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                while n >= from.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }));
+        up.write("a.txt", "a");
+        up.publish("first");
+        let core = up.core(None).await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let own_work = async |repo: i64| {
+            let who = keel_git::Identity::new("ada", "ada@example.com");
+            let commit = move |g: &keel_git::GitRepo| g.commit_files("main", g.branch_tip("main"), &[("own.txt", Some(b"own".as_slice()))], "own", &who);
+            core.git(repo, commit).await.unwrap();
+            core.ref_snapshot(repo).await.unwrap()
+        };
+        let mirror = async |name: &str| {
+            let id = core.create_mirror(&ada, name, "", false, &up.url, "", "", 3600).await.unwrap().id;
+            core.sync_mirror(id).await.unwrap();
+            id
+        };
+        let sync = |repo: i64| {
+            let core = core.clone();
+            tokio::spawn(async move { core.fetch_mirror(repo).await.map(|synced| synced.is_some()) })
+        };
+        let [waits, runs, archived] = [mirror("waits").await, mirror("runs").await, mirror("archived").await];
+        up.write("a.txt", "b");
+        up.publish("second");
+
+        // While it waits for its turn, because of something else of hers.
+        let turn = core.remote_turns.wait(ada.id, Errand::Mirror).await;
+        let (first, second) = (sync(waits), sync(archived));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        core.stop_mirroring(waits).await.unwrap();
+        let theirs = own_work(waits).await;
+        sqlx::query("UPDATE repositories SET archived_at = 5 WHERE id = ?1").bind(archived).execute(&core.db).await.unwrap();
+        let before = core.ref_snapshot(archived).await.unwrap();
+        drop(turn);
+        assert!(!first.await.unwrap().unwrap() && !second.await.unwrap().unwrap());
+        assert_eq!(core.ref_snapshot(waits).await.unwrap(), theirs);
+        assert_eq!(core.ref_snapshot(archived).await.unwrap(), before);
+
+        // When everything has arrived, before it moves in: git asks for the
+        // default branch last.
+        hold.1.store(0, Ordering::SeqCst);
+        hold.0.store(2, Ordering::SeqCst);
+        let last = sync(runs);
+        while hold.1.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sqlx::query("DELETE FROM mirrors WHERE repo_id = ?1").bind(runs).execute(&core.db).await.unwrap();
+        let theirs = own_work(runs).await;
+        hold.0.store(usize::MAX, Ordering::SeqCst);
+        let e = last.await.unwrap().unwrap_err().to_string();
+        assert_eq!(e, "it isn't a mirror any more");
+        assert_eq!(core.ref_snapshot(runs).await.unwrap(), theirs);
+    }
+
+    /// Nor does anything go to a push mirror that was removed while a push
+    /// to it waited, or come into an import whose owner was disabled.
+    #[tokio::test]
+    async fn waiting_for_nothing() {
+        let up = Upstream::new();
+        up.write("a.txt", "a");
+        up.publish("first");
+        let core = up.core(None).await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&bob, "engine", "", false).await.unwrap().id;
+        let id = core.add_push_mirror(repo, &up.url, "", "").await.unwrap();
+        let remote = core.push_mirror_remote(id).await.unwrap().unwrap();
+        let imported = core.create_repo(&bob, "imported", "", false).await.unwrap().id;
+        sqlx::query("INSERT INTO imports (repo_id, service, url, api_url, status, created_at) VALUES (?1, 'gitea', '', '', 'running', 5)")
+            .bind(imported)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        let turn = core.remote_turns.wait(bob.id, Errand::Mirror).await;
+        let nothing = ToPush { files: Vec::new(), refs: None };
+        let push = core.push_to_mirror(id, repo, &remote, &nothing);
+        let import = core.import_git(imported, &remote, false);
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            core.delete_push_mirror(repo, id).await.unwrap();
+            core.set_disabled(&ada, &bob, true).await.unwrap();
+            drop(turn);
+        };
+        let (push, import, ()) = tokio::join!(push, import, meanwhile);
+        assert_eq!(push.unwrap_err().to_string(), NOT_WANTED);
+        assert_eq!(import.unwrap_err().to_string(), "The account that owns the repository was disabled.");
+        // (Pushing nothing would have removed its branch.)
+        assert!(up.git(&["ls-remote", "../up.git"]).contains("refs/heads/main"));
+        assert!(core.ref_snapshot(imported).await.unwrap().is_empty());
+        // Nor into an import that somebody pushed to before it began.
+        core.set_disabled(&ada, &bob, false).await.unwrap();
+        let who = keel_git::Identity::new("bob", "bob@example.com");
+        core.git(imported, move |g| g.commit_files("main", None, &[("own.txt", Some(b"own".as_slice()))], "own", &who)).await.unwrap();
+        let theirs = core.ref_snapshot(imported).await.unwrap();
+        let e = core.import_git(imported, &remote, false).await.unwrap_err().to_string();
+        assert!(e.starts_with("something was added here"), "{e}");
+        assert_eq!(core.ref_snapshot(imported).await.unwrap(), theirs);
     }
 
     #[tokio::test]

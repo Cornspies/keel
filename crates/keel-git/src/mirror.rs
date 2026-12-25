@@ -113,8 +113,8 @@ fn run(mut cmd: Command, limit: Duration, watch: impl FnMut() -> Result<()>) -> 
 pub enum Fetching {
     /// So many bytes arrived so far.
     Arrived(u64),
-    /// All of it arrived and is fine, and moves into the repository now.
-    /// (Not said if nothing did.)
+    /// All of it arrived and is fine, and the repository changes now. (Not
+    /// said if nothing in it does.)
     MovingIn,
 }
 
@@ -130,11 +130,12 @@ pub fn mirror_fetch(
     limit: Duration,
     watch: impl FnMut(Fetching) -> Result<()>,
 ) -> Result<Vec<(String, u64)>> {
-    fetch_refs(path, remote, limit, watch, MAX_REFS, &["refs/heads/*", "refs/tags/*"])
+    fetch_refs(path, remote, limit, watch, MAX_REFS, &["refs/heads/*", "refs/tags/*"], false)
 }
 
 /// Like [`mirror_fetch`], for an import: with `pulls`, also fetches the
-/// heads of pull requests ([`PULLS`]).
+/// heads of pull requests ([`PULLS`]). Fails if there are such refs in the
+/// repository already: they're somebody's work, not the source's.
 pub fn import_fetch(
     path: &Path,
     remote: &Remote<'_>,
@@ -143,7 +144,7 @@ pub fn import_fetch(
     watch: impl FnMut(Fetching) -> Result<()>,
 ) -> Result<Vec<(String, u64)>> {
     let patterns = ["refs/heads/*", "refs/tags/*", PULLS];
-    fetch_refs(path, remote, limit, watch, MAX_REFS, if pulls { &patterns } else { &patterns[..2] })
+    fetch_refs(path, remote, limit, watch, MAX_REFS, if pulls { &patterns } else { &patterns[..2] }, true)
 }
 
 /// Where GitHub and Gitea have the heads of pull requests.
@@ -151,8 +152,8 @@ const PULLS: &str = "refs/pull/*/head";
 
 /// Fetches the remote's refs that match `patterns` (if there are at most
 /// `max_refs`) to the same names, replacing those here and deleting the
-/// ones it doesn't have. Returns the Git LFS files that what arrived points
-/// to.
+/// ones it doesn't have; or if it's the `first` time, fails if there are
+/// any here. Returns the Git LFS files that what arrived points to.
 ///
 /// git fetches into a quarantine ([`Incoming`]), and the repository only
 /// changes once everything arrived and is fine: then the objects move in,
@@ -166,8 +167,12 @@ fn fetch_refs(
     mut watch: impl FnMut(Fetching) -> Result<()>,
     max_refs: usize,
     patterns: &[&str],
+    first: bool,
 ) -> Result<Vec<(String, u64)>> {
     let ours = matching_refs(path, patterns)?;
+    if first && !ours.is_empty() {
+        return Err(Error::Other("something was added here meanwhile, which the import would replace".into()));
+    }
     let incoming = Incoming::create(path, INCOMING, &[])?;
     // git takes a name that begins with `/`, and nothing else.
     let trace = std::path::absolute(incoming.0.join("trace"))?;
@@ -215,7 +220,7 @@ fn fetch_refs(
         .find_map(|l| l.strip_prefix("ref: ")?.strip_suffix("\tHEAD"))
         .map(str::to_owned);
 
-    if !objects.is_empty() {
+    if !objects.is_empty() || ours != theirs {
         watch(Fetching::MovingIn)?;
     }
     incoming.move_objects(path, &objects)?;
@@ -610,6 +615,47 @@ mod tests {
         assert!(fetch(&real).unwrap().is_empty(), "nothing new");
     }
 
+    /// Imports only fill empty repositories, and mirrors change nothing
+    /// that their caller doesn't let them, whether commits came or not.
+    #[test]
+    fn what_is_here_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let (s, up) = upstream(root.path());
+        s.write("a.txt", "a");
+        let first = s.commit("first");
+        s.write("a.txt", "b");
+        let second = s.commit("second");
+        s.git(&["push", "-q", "--mirror", up.to_str().unwrap()]);
+        let url = format!("{}/up.git", serve(root.path()));
+        let remote = Remote { url: &url, auth: None, pin: None };
+        let path = root.path().join("m.git");
+        crate::create_bare(&path, "main").unwrap();
+        let tip = || crate::GitRepo::open(&path).unwrap().branch_tip("main");
+        let import = || import_fetch(&path, &remote, Duration::from_secs(60), true, |_| Ok(()));
+        s.git(&["push", "-q", path.to_str().unwrap(), &format!("{first}:refs/heads/main")]);
+        let e = import().unwrap_err().to_string();
+        assert!(e.starts_with("something was added here"), "{e}");
+        assert_eq!(tip(), Some(first));
+        s.git(&["--git-dir", path.to_str().unwrap(), "update-ref", "-d", "refs/heads/main"]);
+        import().unwrap();
+        assert_eq!(tip(), Some(second));
+
+        // Everything that the other one has now is here already.
+        s.git(&["push", "-q", "--force", up.to_str().unwrap(), &format!("{first}:refs/heads/main")]);
+        let mirror = |mut may: Option<Error>| {
+            mirror_fetch(&path, &remote, Duration::from_secs(60), move |fetching| match fetching {
+                Fetching::MovingIn => may.take().map_or(Ok(()), Err),
+                Fetching::Arrived(_) => Ok(()),
+            })
+        };
+        let e = mirror(Some(Error::Other("not now".into()))).unwrap_err().to_string();
+        assert_eq!((e.as_str(), tip()), ("not now", Some(second)));
+        mirror(None).unwrap();
+        assert_eq!(tip(), Some(first));
+        // Nothing to change, nothing to ask.
+        mirror(Some(Error::Other("not now".into()))).unwrap();
+    }
+
     #[test]
     fn too_many_branches() {
         let root = tempfile::tempdir().unwrap();
@@ -625,7 +671,7 @@ mod tests {
         let url = format!("{}/up.git", serve(root.path()));
         let fetch = |max| {
             let remote = Remote { url: &url, auth: None, pin: None };
-            fetch_refs(&path, &remote, Duration::from_secs(60), |_| Ok(()), max, &["refs/heads/*", "refs/tags/*"])
+            fetch_refs(&path, &remote, Duration::from_secs(60), |_| Ok(()), max, &["refs/heads/*", "refs/tags/*"], false)
         };
         let e = fetch(99).unwrap_err().to_string();
         assert_eq!(e, "it has more than 99 branches and tags, the most that keel takes");
@@ -810,14 +856,15 @@ mod tests {
         let mirror = git2::Repository::open_bare(&path).unwrap();
         assert_eq!(mirror.find_reference("HEAD").unwrap().symbolic_target().unwrap(), Some("refs/heads/topic/next"));
 
-        // Imports bring pull requests' heads too (and only the remote's),
-        // if they're wanted.
-        import_fetch(&path, &remote, limit, false, |_| Ok(())).unwrap();
-        assert!(!refs(&path, &["refs/pull/*/head"]).contains_key(&b"refs/pull/1/head"[..]));
-        import_fetch(&path, &remote, limit, true, |_| Ok(())).unwrap();
+        // Imports bring pull requests' heads too, if they're wanted.
         let patterns = ["refs/heads/*", "refs/tags/*", "refs/pull/*/head"];
-        assert_eq!(refs(&path, &patterns), refs(&up, &patterns));
-        assert_eq!(refs(&path, &["refs/pull/*/head"])[&b"refs/pull/1/head"[..]], first);
+        for pulls in [false, true] {
+            let path = root.path().join(format!("import-{pulls}.git"));
+            crate::create_bare(&path, "main").unwrap();
+            import_fetch(&path, &remote, limit, pulls, |_| Ok(())).unwrap();
+            assert_eq!(refs(&path, &["refs/*"]), refs(&up, if pulls { &patterns } else { &mirrored }));
+            assert_eq!(refs(&path, &["refs/pull/*/head"]).get(&b"refs/pull/1/head"[..]), pulls.then_some(&first));
+        }
     }
 
     #[test]

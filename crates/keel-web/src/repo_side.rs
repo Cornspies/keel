@@ -7,12 +7,15 @@ use std::sync::Arc;
 use keel_core::Repo;
 use keel_git::Oid;
 
-use crate::render::{datetime, relative_time};
+use crate::changes::count;
+use crate::render::{datetime, number, relative_time};
 use crate::repo::{RepoView, encode_path};
 use crate::{AppError, AppResult, AppState};
 
 /// Contributors listed by name; the rest are counted.
 const CONTRIBUTORS_SHOWN: usize = 8;
+/// How long the page waits until the commits are counted.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Languages listed by name; the rest are "Other".
 const LANGUAGES_SHOWN: usize = 6;
 
@@ -235,7 +238,11 @@ pub(crate) struct RepoSide {
     /// the Content Security Policy).
     pub language_bar: String,
     pub people: Vec<PersonView>,
-    pub people_total: usize,
+    pub people_total: String,
+    /// How many people aren't shown, if any.
+    pub more_people: Option<String>,
+    /// It isn't known yet who made the commits.
+    pub counting: bool,
 }
 
 /// The languages at `commit`, cached by commit.
@@ -307,10 +314,20 @@ pub(crate) async fn load(
         })
         .collect();
 
-    let (mut people, mut people_total) = (Vec::new(), 0);
-    if let Some(a) = state.core.repo_activity(repo).await? {
-        let found = state.core.contributors(&a, CONTRIBUTORS_SHOWN).await?;
-        people_total = found.total;
+    let activity = match state.core.repo_activity(repo, COUNT_WAIT).await {
+        Ok(activity) => Ok(activity),
+        // It's not what the page is for.
+        Err(keel_core::Error::Busy(_)) => Err(()),
+        Err(e) => {
+            tracing::warn!(repo = repo.id, "counting commits: {e}");
+            Err(())
+        }
+    };
+    let (mut people, mut people_total, mut more_people) = (Vec::new(), String::new(), None);
+    if let Ok(Some(a)) = &activity {
+        let found = state.core.contributors(a, CONTRIBUTORS_SHOWN).await?;
+        people_total = count(found.total, found.more);
+        more_people = Some(found.total - found.top.len()).filter(|n| *n > 0).map(number);
         people = found
             .top
             .into_iter()
@@ -335,6 +352,8 @@ pub(crate) async fn load(
         language_bar,
         people,
         people_total,
+        more_people,
+        counting: activity.is_err(),
     })
 }
 

@@ -349,10 +349,10 @@ mod tests {
         let mut browser = site.signed_in("ada", 0).await;
         let stale = ["This was changed while you were writing. What it says now is below", "What it says now</h3>"];
 
-        let id = core.save_milestone(repo.id, None, "v1", "Soon", None).await.unwrap();
+        let id = core.create_milestone(repo.id, "v1", "Soon", None).await.unwrap();
         let edit = format!("/ada/x/milestones/{id}/edit");
         let was = browser.get(&edit).await.field("was").to_owned();
-        core.save_milestone(repo.id, Some(id), "v1", "Later", Some(1_800_000_000)).await.unwrap();
+        core.edit_milestone(repo.id, id, "v1", "Later", Some(1_800_000_000), None).await.unwrap();
         let mine = |was| [("title", "v1.0"), ("description", "Now"), ("due_on", ""), ("was", was)];
         let page = browser.post(&edit, &mine(&was)).await;
         page.has(&stale);
@@ -365,7 +365,7 @@ mod tests {
 
         let board = core.create_project(keel_core::ProjectOwner::Repo(repo.id), &ada, "Plan", "A", true).await.unwrap();
         let was = browser.get("/ada/x/projects/1/edit").await.field("was").to_owned();
-        core.edit_project(&board, "Plan", "B", &ada).await.unwrap();
+        core.edit_project(&board, "Plan", "B", &ada, None).await.unwrap();
         let mine = |was| [("title", "Plan"), ("description", "C"), ("was", was)];
         let page = browser.post("/ada/x/projects/1/edit", &mine(&was)).await;
         page.has(&stale);
@@ -393,7 +393,7 @@ mod tests {
         let release = core.create_release(&repo, &ada, "v1", "main", "One", "Old", true, false).await.unwrap();
         let edit = format!("/ada/x/releases/{}/edit", release.id);
         let was = browser.get(&edit).await.field("was").to_owned();
-        core.edit_release(&release, &ada, "One", "Newer", true).await.unwrap();
+        core.edit_release(&release, &ada, None, Some("Newer"), Some(true), None).await.unwrap();
         let mine = |was, action| [("title", "One"), ("notes", "Mine"), ("was", was), ("action", action)];
         let page = browser.post(&edit, &mine(&was, "publish")).await;
         page.has(&stale);

@@ -380,8 +380,8 @@ pub async fn update(
     let (repo, mut release) = writable_release(&state, &user, &owner, &name, id).await?;
     let mut was = f.was;
     let result = async {
-        keel_core::unchanged(Some(&was), &release.digest())?;
-        release = state.core.edit_release(&release, &user, &f.title, &f.notes, f.prerelease.is_some()).await?;
+        let prerelease = Some(f.prerelease.is_some());
+        release = state.core.edit_release(&release, &user, Some(&f.title), Some(&f.notes), prerelease, Some(&was)).await?;
         was = release.digest();
         if f.action == "publish" {
             return state.core.publish_release(&repo, &release, &user).await;
@@ -393,6 +393,8 @@ pub async fn update(
         Ok(r) if r.draft => Ok(Redirect::to(&format!("{}/releases/{}/edit", base(&repo), r.id)).into_response()),
         Ok(r) => Ok(Redirect::to(&format!("{}/releases/tag/{}", base(&repo), encode_path(&r.tag))).into_response()),
         Err(e) => {
+            // It may have been changed just now.
+            let release = state.core.release(repo.id, id).await?.ok_or(AppError::NotFound)?;
             let d = Draft { tag: release.tag.clone(), target: release.target.clone(), title: f.title, notes: f.notes, prerelease: f.prerelease.is_some() };
             form_page(&state, user, &repo, Some(&release), d, Some((was, e))).await
         }

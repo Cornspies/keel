@@ -350,12 +350,11 @@ impl Core {
     /// Organizations that nobody can manage, except site administrators:
     /// the accounts of their owners are disabled. At most `limit`.
     pub async fn orgs_without_owner(&self, limit: i64) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT o.username FROM users o WHERE o.kind = 'org'
-               AND NOT EXISTS (SELECT 1 FROM org_members m JOIN users u ON u.id = m.user_id
-                               WHERE m.org_id = o.id AND m.role = 'owner' AND u.disabled_at IS NULL)
-             ORDER BY o.username LIMIT ?1",
-        )
+        let rows: Vec<(String,)> = sqlx::query_as(concat!(
+            "SELECT u.username FROM users u WHERE u.kind = 'org' AND NOT ",
+            crate::users::in_use!(),
+            " ORDER BY u.username LIMIT ?1"
+        ))
         .bind(limit)
         .fetch_all(&self.db)
         .await?;

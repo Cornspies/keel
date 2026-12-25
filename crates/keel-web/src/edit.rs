@@ -15,12 +15,13 @@ use keel_core::{Access, FileEdit, FileWrite, Repo, User};
 use keel_git::Oid;
 use serde::Deserialize;
 
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::extract::Path;
 use crate::render::human_size;
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, still_signed_in};
 use crate::turns::{Busy, Limits, Progress, Stop};
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 /// Bigger files aren't edited in the browser.
@@ -108,8 +109,12 @@ async fn spot(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppRe
         Ok((branch, tip, path, is_link, suggested))
     })
     .await?;
-    if !has_real_name(&path) {
-        return Err(AppError::BadRequest(format!("The name of {path} isn't in UTF-8, so this takes git.")));
+    if !path.is_empty() && let Err(e) = keel_core::check_path(&path) {
+        return Err(AppError::BadRequest(if path.contains('\u{FFFD}') {
+            format!("The name of {path} isn't in UTF-8, so this takes git.")
+        } else {
+            format!("{} So this takes git.", why(e)?)
+        }));
     }
     Ok(Spot {
         protected: !state.core.may_update_branch(repo.id, &branch, false, false).await?,
@@ -163,15 +168,19 @@ impl CommitBox {
         }
     }
 
-    /// After a failed attempt: what the person entered.
-    fn keep(mut self, f: &CommitFields) -> Self {
+    /// After a failed attempt: what the person entered. If someone else
+    /// `changed` the files since they began, they know now, and the next
+    /// attempt is one to change what's there.
+    fn keep(mut self, f: &CommitFields, changed: bool) -> Self {
         self.summary = f.summary.clone();
         self.description = f.description.clone();
         self.to_new_branch = f.target == "branch" || self.protected;
         if !f.new_branch.trim().is_empty() {
             self.new_branch = f.new_branch.clone();
         }
-        self.base = f.base.clone();
+        if !changed {
+            self.base = f.base.clone();
+        }
         self
     }
 }
@@ -247,7 +256,7 @@ struct EditFilePage {
     /// The file used Windows line endings, which are kept.
     crlf: bool,
     commit: CommitBox,
-    error: Option<String>,
+    edit: Editing,
 }
 
 pub async fn edit_form(
@@ -280,7 +289,26 @@ pub async fn edit_form(
         path: s.path,
         crlf,
         commit,
-        error: None,
+        edit: Editing::default(),
+    })
+}
+
+/// What the file at `s` says now, for someone who was changing it while
+/// somebody else did, and what comes of it if they commit theirs.
+async fn as_it_is(state: &AppState, repo: &Repo, s: &Spot) -> AppResult<(&'static str, Vec<Written>)> {
+    let (tip, path) = (s.tip, s.path.clone());
+    let text = with_git(state, repo, move |g| {
+        let Some(file) = tip.map_or(Ok(None), |tip| g.blob_info(tip, &path))? else { return Ok(None) };
+        if file.size > MAX_EDIT {
+            return Ok(Some(None));
+        }
+        Ok(Some(text_to_edit(&g.read_blob(file.id)?).ok().map(|(text, _)| text.to_owned())))
+    })
+    .await?;
+    Ok(match text {
+        None => ("It isn't there any more, and committing again makes it anew.", Vec::new()),
+        Some(None) => ("Committing again replaces what's there now.", Vec::new()),
+        Some(Some(text)) => ("What it says now is below, and committing again replaces that.", vec![Written::new("Contents", text)]),
     })
 }
 
@@ -296,24 +324,14 @@ pub(crate) fn text_to_edit(blob: &keel_git::Blob) -> Result<(&str, bool), &'stat
     if keel_core::parse_pointer(&blob.data).is_some() {
         return Err("it's stored with Git LFS");
     }
-    let text = std::str::from_utf8(&blob.data).map_err(|_| "its text isn't in UTF-8, and would be changed")?;
-    let crlf = mostly_crlf(text).ok_or("its line endings would be changed")?;
-    Ok((text, crlf))
+    keel_core::editable_text(&blob.data)
 }
 
-/// Whether what's shown as `path` is called that. What isn't UTF-8 in a name
-/// is shown as `\u{FFFD}`, and a file written there would be another one.
-pub(crate) fn has_real_name(path: &str) -> bool {
-    !path.contains('\u{FFFD}')
-}
-
-/// Whether most lines end with `\r\n`. Browsers have one kind of line ending
-/// for a whole text, so in a file with both, the lines with the other kind
-/// change. `None` if there's also `\r` alone, as in very old files.
-fn mostly_crlf(text: &str) -> Option<bool> {
-    let count = |ending: &str| text.matches(ending).count();
-    let crlf = count("\r\n");
-    (count("\r") == crlf).then(|| 2 * crlf > count("\n"))
+/// Whether files at `path`, or in the folder there, can be changed here.
+/// (Some names only git can write: what's typed for them, or shown, is
+/// another one.)
+pub(crate) fn is_changeable(path: &str) -> bool {
+    path.is_empty() || keel_core::check_path(path).is_ok()
 }
 
 #[derive(Deserialize)]
@@ -344,8 +362,8 @@ pub async fn save(
     Form(f): Form<FileForm>,
 ) -> AppResult {
     let (repo, access) = writer(&state, &user, &owner, &name).await?;
-    let s = editable(&state, &repo, &user, rest).await?;
-    let new_path = if f.path.trim().is_empty() { s.path.clone() } else { f.path.trim().trim_matches('/').to_owned() };
+    let s = editable(&state, &repo, &user, rest.clone()).await?;
+    let new_path = if f.path.trim().is_empty() { s.path.clone() } else { typed_path(&f.path) };
     let renamed = new_path != s.path;
     let default_message = if renamed {
         format!("Rename {} to {}", s.path, new_path)
@@ -355,12 +373,19 @@ pub async fn save(
     let file = FileWrite { path: new_path.clone(), content: Some(f.content()), from: renamed.then(|| s.path.clone()), new: false };
     let edit = f.commit.edit(&s, &default_message, vec![file]);
     match state.core.commit_file_edit(&repo, &user, edit).await {
-        Ok((branch, _)) => {
-            let path = keel_core::clean_path(&new_path).unwrap_or(new_path);
-            Ok(after_commit(&repo, &s, &branch, &format!("blob/{}/{}", encode_path(&branch), encode_path(&path))))
-        }
-        Err(keel_core::Error::Invalid(msg)) => {
-            let commit = CommitBox::new(&s, format!("Update {}", file_name(&s.path))).keep(&f.commit);
+        Ok((branch, _)) => Ok(after_commit(&repo, &s, &branch, &format!("blob/{}/{}", encode_path(&branch), encode_path(&new_path)))),
+        Err(e) => {
+            let changed = matches!(e, keel_core::Error::Conflict(_));
+            let mut why = why(e)?;
+            let (s, now) = if changed {
+                let s = editable(&state, &repo, &user, rest).await?;
+                let (then, now) = as_it_is(&state, &repo, &s).await?;
+                why = format!("{why} {then}");
+                (s, now)
+            } else {
+                (s, Vec::new())
+            };
+            let commit = CommitBox::new(&s, format!("Update {}", file_name(&s.path))).keep(&f.commit, changed);
             html(EditFilePage {
                 repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
                 page: Page::new(&state, Some(user), format!("Editing {} · {}/{}", s.path, repo.owner, repo.name)),
@@ -371,11 +396,16 @@ pub async fn save(
                 text: f.text,
                 crlf: f.crlf.is_some(),
                 commit,
-                error: Some(msg),
+                edit: Editing { error: Some(why), now, ..Editing::default() },
             })
         }
-        Err(e) => Err(e.into()),
     }
+}
+
+/// The path that a form has for a file; if there can be none, as it was
+/// typed, so that it's refused.
+fn typed_path(path: &str) -> String {
+    keel_core::clean_path(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The folder `s.path` names (it must not be a file).
@@ -408,12 +438,14 @@ pub async fn new_form(
         text: String::new(),
         crlf: false,
         commit,
-        error: None,
+        edit: Editing::default(),
     })
 }
 
+/// `a/b`, or the one of them that isn't empty.
 fn join(a: &str, b: &str) -> String {
-    if b.is_empty() { a.to_owned() } else { format!("{a}/{b}") }
+    let slash = if a.is_empty() || b.is_empty() { "" } else { "/" };
+    format!("{a}{slash}{b}")
 }
 
 pub async fn create(
@@ -425,16 +457,14 @@ pub async fn create(
     let (repo, access) = writer(&state, &user, &owner, &name).await?;
     let s = spot(&state, &repo, &user, rest).await?;
     folder(&state, &repo, &s).await?;
-    let path = f.path.trim().trim_matches('/').to_owned();
+    let path = typed_path(&f.path);
     let file = FileWrite { path: path.clone(), content: Some(f.content()), from: None, new: true };
     let edit = f.commit.edit(&s, &format!("Create {}", file_name(&path)), vec![file]);
     match state.core.commit_file_edit(&repo, &user, edit).await {
-        Ok((branch, _)) => {
-            let path = keel_core::clean_path(&path).unwrap_or(path);
-            Ok(after_commit(&repo, &s, &branch, &format!("blob/{}/{}", encode_path(&branch), encode_path(&path))))
-        }
-        Err(keel_core::Error::Invalid(msg)) => {
-            let commit = CommitBox::new(&s, "Create new file".into()).keep(&f.commit);
+        Ok((branch, _)) => Ok(after_commit(&repo, &s, &branch, &format!("blob/{}/{}", encode_path(&branch), encode_path(&path)))),
+        Err(e) => {
+            let edit = Editing { error: Some(why(e)?), ..Editing::default() };
+            let commit = CommitBox::new(&s, "Create new file".into()).keep(&f.commit, false);
             html(EditFilePage {
                 repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
                 page: Page::new(&state, Some(user), format!("New file · {}/{}", repo.owner, repo.name)),
@@ -445,10 +475,9 @@ pub async fn create(
                 text: f.text,
                 crlf: false,
                 commit,
-                error: Some(msg),
+                edit,
             })
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -502,7 +531,7 @@ pub async fn delete(
     Form(f): Form<CommitFields>,
 ) -> AppResult {
     let (repo, access) = writer(&state, &user, &owner, &name).await?;
-    let s = spot(&state, &repo, &user, rest).await?;
+    let s = spot(&state, &repo, &user, rest.clone()).await?;
     if s.path.is_empty() {
         return Err(AppError::NotFound);
     }
@@ -513,11 +542,17 @@ pub async fn delete(
             let dir = s.path.rsplit_once('/').map_or("", |(d, _)| d);
             Ok(after_commit(&repo, &s, &branch, &tree_page(&branch, dir)))
         }
-        Err(keel_core::Error::Invalid(msg)) => {
-            let commit = CommitBox::new(&s, default_message).keep(&f);
-            delete_page(&state, user, &repo, access, &s, commit, Some(msg)).await
+        Err(e) => {
+            let changed = matches!(e, keel_core::Error::Conflict(_));
+            let mut why = why(e)?;
+            let mut s = s;
+            if changed {
+                s = spot(&state, &repo, &user, rest).await?;
+                why += " Committing again deletes it as it is now.";
+            }
+            let commit = CommitBox::new(&s, default_message).keep(&f, changed);
+            delete_page(&state, user, &repo, access, &s, commit, Some(why)).await
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -680,7 +715,7 @@ pub async fn upload(
     mut form: Multipart,
 ) -> AppResult {
     let (repo, _) = writer(&state, &user, &owner, &name).await?;
-    let s = spot(&state, &repo, &user, rest).await?;
+    let s = spot(&state, &repo, &user, rest.clone()).await?;
     folder(&state, &repo, &s).await?;
     // Nothing is read before it's this upload's turn.
     let mut turn = state.upload_turns.turn(Some(user.id)).await.map_err(|why| {
@@ -716,11 +751,17 @@ pub async fn upload(
         Ok((branch, _)) => {
             Ok(after_commit(&repo, &s, &branch, &tree_page(&branch, &s.path)))
         }
-        Err(keel_core::Error::Invalid(msg)) => {
-            let commit = CommitBox::new(&s, default_message.into()).keep(&fields);
-            upload_page(&state, user, &repo, access, &s, commit, Some(msg)).await
+        Err(e) => {
+            let changed = matches!(e, keel_core::Error::Conflict(_));
+            let mut why = why(e)?;
+            let mut s = s;
+            if changed {
+                s = spot(&state, &repo, &user, rest).await?;
+                why += " To replace what's there now, choose your files again.";
+            }
+            let commit = CommitBox::new(&s, default_message.into()).keep(&fields, changed);
+            upload_page(&state, user, &repo, access, &s, commit, Some(why)).await
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -728,15 +769,6 @@ pub async fn upload(
 mod tests {
     use super::*;
     use crate::tests::{Site, git};
-
-    #[test]
-    fn line_endings() {
-        assert_eq!(mostly_crlf("a\r\nb\r\nc"), Some(true));
-        assert_eq!(mostly_crlf("a\nb\r\nc\r\n"), Some(true));
-        assert_eq!(mostly_crlf("a\nb\r\n"), Some(false));
-        assert_eq!((mostly_crlf(""), mostly_crlf("a\n")), (Some(false), Some(false)));
-        assert_eq!((mostly_crlf("a\rb"), mostly_crlf("a\r\r\nb")), (None, None));
-    }
 
     /// Whatever the editor opens can be saved again.
     #[tokio::test]
@@ -876,5 +908,107 @@ mod tests {
             page.has(&["The name of \u{FFFD}ber/gr\u{FFFD}n isn&#39;t in UTF-8, so this takes git."]);
             assert_eq!(page.status, 400);
         }
+
+        // Nor those that begin or end with a space, which would be another
+        // file once somebody types them.
+        let other = git(&path, &["hash-object", "-w", "--stdin"], "other\n");
+        let folder = git(&path, &["mktree"], &format!("100644 blob {blob}\t a\n100644 blob {other}\ta\n"));
+        let top = git(&path, &["mktree"], &format!("100644 blob {blob}\t a\n100644 blob {other}\ta\n040000 tree {folder}\tdir\n040000 tree {folder}\tend \n"));
+        let commit = git(&path, &["commit-tree", "-m", "spaces", &top], "");
+        git(&path, &["update-ref", "refs/heads/main", &commit], "");
+        for (path, changeable) in [("%20a", false), ("a", true), ("dir/%20a", true), ("end%20/a", true)] {
+            let page = browser.get(&format!("/ada/x/blob/main/{path}")).await;
+            page.has(&[if path.contains("%20a") { "hello" } else { "other" }]);
+            assert_eq!(page.text.contains("/ada/x/edit/"), changeable, "{path}");
+            assert_eq!(page.text.contains("/ada/x/delete/"), changeable, "{path}");
+            for page in ["edit", "delete"] {
+                let page = browser.get(&format!("/ada/x/{page}/main/{path}")).await;
+                assert_eq!(page.status, if changeable { 200 } else { 400 }, "{path}");
+                assert_eq!(page.text.contains("“ a” begins or ends with a space. So this takes git."), !changeable, "{path}");
+            }
+            let deleted = browser.post(&format!("/ada/x/delete/main/{path}"), &[("target", "branch"), ("new_branch", &format!("without-{}", path.replace('%', "")))]).await;
+            assert_eq!(deleted.status, if changeable { 303 } else { 400 }, "{path}");
+        }
+        assert_eq!(git(&path, &["ls-tree", "-r", "--name-only", "without-dir/20a"], ""), " a\na\ndir/a\nend / a\nend /a");
+        assert!(!browser.get("/ada/x/tree/main/end%20").await.text.contains("/ada/x/new/main"));
+        assert_eq!(browser.get("/ada/x/new/main/end%20").await.status, 400);
+    }
+
+    /// Someone else changes a file while somebody is changing it, who is told
+    /// what it says now and can go on from there.
+    #[tokio::test]
+    async fn changed_by_someone_else() {
+        let site = Site::start("both-change-it", |_| {}).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        let theirs = |files: Vec<(&'static str, Option<&'static [u8]>)>| {
+            let edit = FileEdit {
+                branch: "main".into(),
+                base: None,
+                new_branch: None,
+                message: "Theirs".into(),
+                files: files.into_iter().map(|(path, text)| FileWrite { path: path.into(), content: text.map(<[u8]>::to_vec), from: None, new: false }).collect(),
+            };
+            async { core.commit_file_edit(&repo, &ada, edit).await.unwrap() }
+        };
+        let text = |name: &str| git(&path, &["show", &format!("main:{name}")], "");
+        let tip = || git(&path, &["rev-parse", "main"], "");
+        theirs(vec![("a", Some(b"one\n")), ("b", Some(b"b\n")), ("c", Some(b"c\n"))]).await;
+        let mut browser = site.signed_in("ada", 0).await;
+
+        let edit = "/ada/x/edit/main/a";
+        let base = browser.get(edit).await.field("base").to_owned();
+        assert_eq!(base, tip());
+        // It's still what they began with if the attempt fails for a reason of its own.
+        let page = browser.post(edit, &[("path", "b"), ("text", "mine\n"), ("base", &base)]).await;
+        page.has(&["A file named b already exists.", "\nmine\n</textarea>"]);
+        assert_eq!((page.field("base"), page.text.contains("What it says now")), (base.as_str(), false));
+        theirs(vec![("a", Some(b"<theirs>\r\n"))]).await;
+        let page = browser.post(edit, &[("path", "a"), ("text", "mine\n"), ("base", &base), ("summary", "Better")]).await;
+        page.has(&[
+            "a changed while you were working. What it says now is below, and committing again replaces that.",
+            "\nmine\n</textarea>",
+            "What it says now</h3>",
+            "readonly>\n&#60;theirs&#62;",
+            "name=\"summary\" value=\"Better\"",
+        ]);
+        assert_eq!((page.status, page.field("base"), text("a").as_str()), (200, tip().as_str(), "<theirs>"));
+        let base = page.field("base").to_owned();
+        assert_eq!(browser.post(edit, &[("path", "a"), ("text", "mine\n"), ("base", &base)]).await.to(), "/ada/x/blob/main/a");
+        assert_eq!(text("a"), "mine");
+
+        // Not a text any more, or not there.
+        let base = tip();
+        theirs(vec![("a", Some(b"a\0b"))]).await;
+        let page = browser.post(edit, &[("path", "a"), ("text", "2"), ("base", &base)]).await;
+        page.has(&["a changed while you were working. Committing again replaces what&#39;s there now."]);
+        theirs(vec![("a", None)]).await;
+        let page = browser.post(edit, &[("path", "a"), ("text", "2"), ("base", &base)]).await;
+        page.has(&["a changed while you were working. It isn&#39;t there any more, and committing again makes it anew."]);
+        assert!(!page.text.contains("What it says now"));
+        // Moving it isn't possible then, but what they wrote gets there.
+        let base = page.field("base").to_owned();
+        assert_eq!(browser.post(edit, &[("path", "d"), ("text", "2"), ("base", &base)]).await.to(), "/ada/x/blob/main/d");
+
+        // Deleting, and uploading over it.
+        let base = tip();
+        theirs(vec![("b", Some(b"b2\n")), ("c", Some(b"c2\n"))]).await;
+        let page = browser.post("/ada/x/delete/main/b", &[("base", &base)]).await;
+        page.has(&["b changed while you were working. Committing again deletes it as it is now."]);
+        assert_eq!(page.field("base"), tip());
+        let base = page.field("base").to_owned();
+        assert_eq!(browser.post("/ada/x/delete/main/b", &[("base", &base)]).await.to(), "/ada/x/tree/main");
+        let base = browser.get("/ada/x/upload/main").await.field("base").to_owned();
+        theirs(vec![("c", Some(b"c3\n"))]).await;
+        browser.on = "/ada/x/upload/main".into();
+        let page = browser.upload_parts("/ada/x/upload/main", &[("base", "", base.as_bytes()), ("files", "c", b"c4")]).await;
+        page.has(&["c changed while you were working. To replace what&#39;s there now, choose your files again."]);
+        let base = page.field("base").to_owned();
+        assert_eq!((base.as_str(), text("c").as_str()), (tip().as_str(), "c3"));
+        let page = browser.upload_parts("/ada/x/upload/main", &[("base", "", base.as_bytes()), ("files", "c", b"c4")]).await;
+        assert_eq!(page.to(), "/ada/x/tree/main");
+        assert_eq!(text("c"), "c4");
     }
 }

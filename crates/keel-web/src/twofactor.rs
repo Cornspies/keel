@@ -10,6 +10,7 @@ use base64::Engine;
 use keel_core::{OtherAccess, SecondStep, User, totp_uri};
 use serde::Deserialize;
 
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::extract::Query;
 use crate::session::{SignedIn, confirmed, cookie, cookie_name, login_url, safe_next, site_cookie};
@@ -186,14 +187,15 @@ pub struct SavedQuery {
 pub async fn security(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<SavedQuery>) -> AppResult {
     let notice = match q.saved.as_deref() {
         Some("reset") => Some(
-            "Your password was changed. The access tokens and keys below still work: if you chose a new password because \
-             somebody else may have been in your account, remove those that you don't know.",
+            "Your password was changed. The access tokens, keys and connected sign-ins below still work: if you chose a new \
+             password because somebody else may have been in your account, remove those that you don't know.",
         ),
         Some("reset-removed") => Some(
             "Your password was set. Nobody had shown before that this email address is theirs, so the access tokens, keys, \
              connected sign-ins and two-factor authentication that the account had were removed.",
         ),
         Some("removed") => Some("All access tokens, SSH keys and GPG keys were removed."),
+        Some("removed-sso") => Some("All access tokens, SSH keys and GPG keys were removed, and your account isn't connected any more."),
         Some("sso") => Some("Your account is connected: you can sign in with it now."),
         Some("sso-off") => Some("Your account isn't connected any more."),
         _ => None,
@@ -202,10 +204,13 @@ pub async fn security(State(state): State<AppState>, SignedIn(user): SignedIn, Q
 }
 
 /// `POST /settings/security/remove-access`: removes all access tokens and
-/// keys, as anyone signed in could one by one.
-pub async fn remove_access(State(state): State<AppState>, SignedIn(user): SignedIn) -> AppResult {
+/// keys, and disconnects the account from the single sign-on provider if it
+/// has a password.
+pub async fn remove_access(State(state): State<AppState>, Confirmed(user, _): Confirmed<axum::body::Bytes>) -> AppResult {
+    let connected = state.core.other_access(user.id).await?.sign_ins > 0 && user.has_password();
     state.core.remove_other_access(user.id).await?;
-    Ok(Redirect::to("/settings/security?saved=removed").into_response())
+    let saved = if connected { "removed-sso" } else { "removed" };
+    Ok(Redirect::to(&format!("/settings/security?saved={saved}")).into_response())
 }
 
 /// Back to the security page, or what's wrong.
@@ -309,7 +314,9 @@ mod tests {
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICfostx/oKp+O+xjcX255z9zQFvnoQ+vdTuFIYxBV87f";
         core.add_ssh_key(bob.id, "laptop", key).await.unwrap();
         browser.get("/settings/security?saved=reset").await.has(&["2 access tokens</a>", "1 SSH key</a>", "0 GPG keys</a>", "still work"]);
-        assert_eq!(browser.post("/settings/security/remove-access", &[]).await.to(), "/settings/security?saved=removed");
+        browser.post("/settings/security/remove-access", &[]).await.has(&["Confirm it’s you"]);
+        let removed = browser.post("/settings/security/remove-access", &[("confirm_password", "password1")]).await;
+        assert_eq!(removed.to(), "/settings/security?saved=removed");
         browser.get("/settings/security?saved=removed").await.has(&["You have none.", "were removed."]);
         assert_eq!(core.other_access(bob.id).await.unwrap(), Default::default());
         for token in tokens {

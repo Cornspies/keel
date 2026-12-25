@@ -81,7 +81,7 @@
 <p>You have <a href="/settings/tokens">{{ other.tokens }} access token{% if other.tokens != 1 %}s{% endif %}</a>, <a href="/settings/keys">{{ other.ssh_keys }} SSH key{% if other.ssh_keys != 1 %}s{% endif %}</a> and <a href="/settings/keys#gpg">{{ other.gpg_keys }} GPG key{% if other.gpg_keys != 1 %}s{% endif %}</a>. Changing your password doesn’t end their access.</p>
 <details class="remove-access">
   <summary>Remove them all…</summary>
-  <p class="muted">Git over SSH, scripts and other programs that use them stop working until you add new ones.</p>
+  <p class="muted">Git over SSH, scripts and other programs that use them stop working until you add new ones.{% if other.sign_ins > 0 && page.has_password %} Your account is disconnected from single sign-on too.{% endif %}</p>
   <form method="post" action="/settings/security/remove-access"><button class="btn btn-danger">Remove all tokens and keys</button></form>
 </details>
 {% endif %}

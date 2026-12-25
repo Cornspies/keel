@@ -63,12 +63,20 @@ enum With {
 /// `git-lfs-authenticate`), so after a `write` check it means a deploy key.
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn authorize(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, write: bool) -> Result<(Repo, Option<User>), Response> {
-    admit(state, headers, owner, name, write).await.map(|(repo, user, _)| (repo, user))
+    admit(state, headers, owner, name, write, crate::now()).await.map(|(repo, user, _)| (repo, user))
 }
 
-/// [`authorize`], and how the client showed who they are.
+/// [`authorize`], and how the client showed who they are. A token from here
+/// has to be one that hadn't expired `since` then.
 #[allow(clippy::result_large_err)]
-async fn admit(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, write: bool) -> Result<(Repo, Option<User>, With), Response> {
+async fn admit(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: &str,
+    name: &str,
+    write: bool,
+    since: i64,
+) -> Result<(Repo, Option<User>, With), Response> {
     let name = name.strip_suffix(".git").unwrap_or(name);
     let repo = state.core.repo_or_redirect(owner, name).await.map_err(internal)?;
     let bearer = headers
@@ -78,7 +86,7 @@ async fn admit(state: &AppState, headers: &HeaderMap, owner: &str, name: &str, w
     let (user, can_write, with) = match bearer {
         Some(token) => {
             let found = match &repo {
-                Some(repo) => state.core.check_lfs_token(token.trim(), repo).await.map_err(internal)?,
+                Some(repo) => state.core.check_lfs_token(token.trim(), repo, since).await.map_err(internal)?,
                 None => None,
             };
             let Some(LfsAccess { user, write, expires_at }) = found else {
@@ -163,7 +171,7 @@ pub async fn batch(
     if req.objects.len() > MAX_BATCH {
         return fail(StatusCode::UNPROCESSABLE_ENTITY, "Too many objects in one request");
     }
-    let (repo, _, with) = match admit(&state, &headers, &owner, &name, upload).await {
+    let (repo, _, with) = match admit(&state, &headers, &owner, &name, upload, crate::now()).await {
         Ok(r) => r,
         Err(res) => return res,
     };
@@ -264,7 +272,7 @@ pub async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let started = std::time::Instant::now();
+    let (started, since) = (std::time::Instant::now(), crate::now());
     let (mut repo, _) = match authorize(&state, &headers, &owner, &name, true).await {
         Ok(r) => r,
         Err(res) => return res,
@@ -284,10 +292,12 @@ pub async fn upload(
     match receive(&state, &oid, body, &room).await {
         Ok(Ok((tmp, size))) => {
             // If receiving it took a while, the repository may have been
-            // deleted, or whoever sends it may have lost their access.
+            // deleted, or whoever sends it may have lost their access. (That
+            // their token was only good for so long doesn't matter: a large
+            // file can take hours.)
             if started.elapsed() > std::time::Duration::from_secs(5) {
-                repo = match authorize(&state, &headers, &owner, &name, true).await {
-                    Ok((repo, _)) => repo,
+                repo = match admit(&state, &headers, &owner, &name, true, since).await {
+                    Ok((repo, ..)) => repo,
                     Err(res) => return res,
                 };
             }

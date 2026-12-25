@@ -10,6 +10,7 @@ use std::net::IpAddr;
 
 use sha2::{Digest, Sha256};
 
+use crate::mirrors::{account, json_ids};
 use crate::secrets::Purpose;
 use crate::{Core, Error, Result, conflict, invalid, now};
 
@@ -34,10 +35,13 @@ pub const WEBHOOK_EVENTS: &[(&str, &str)] = &[
 /// Retry delays after each failed attempt; after the last one the delivery
 /// is given up.
 const RETRY_DELAYS: &[i64] = &[30, 120, 600, 3600];
-/// Deliveries kept per hook for the log.
+/// Deliveries kept per hook for the log, and how much they may say (each
+/// has the whole text of an issue and a comment, say).
 const KEEP_DELIVERIES: i64 = 100;
-/// Most deliveries that wait for one hook. What comes on top isn't sent.
+const KEEP_BYTES: i64 = 8 << 20;
+/// The same for those that wait for one hook. What comes on top isn't sent.
 const MAX_PENDING_DELIVERIES: i64 = 500;
+const MAX_PENDING_BYTES: i64 = 16 << 20;
 /// Why a delivery wasn't sent, or not again.
 const TOO_MANY_WAITED: &str = "Too many deliveries were waiting for this webhook already.";
 const SWITCHED_OFF: &str = "The webhook was switched off.";
@@ -200,6 +204,7 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || (a, b, c) == (192, 0, 0) // IETF protocol assignments
                 || (a, b, c) == (192, 88, 99) // 6to4 relays (deprecated)
                 || (a == 198 && (18..20).contains(&b)) // benchmarking
+                || v4.octets() == [168, 63, 129, 16] // what manages virtual machines on Azure, for those only
                 || a >= 224 // multicast and reserved
         }
         IpAddr::V6(v6) => {
@@ -353,6 +358,22 @@ macro_rules! delivery_columns {
     () => {
         "id, hook_id, guid, event, action, payload, status, attempts, next_attempt_at, response_status,
          response_body, error, duration_ms, created_at, delivered_at"
+    };
+}
+
+/// SQL for the ids of the hooks that are for one of the `$busy`
+/// [accounts](account) (a JSON list of ids).
+macro_rules! hooks_of {
+    ($busy:literal) => {
+        concat!(
+            "(SELECT w.id FROM webhooks w LEFT JOIN repositories r ON r.id = w.repo_id
+                  JOIN users u ON u.id = COALESCE(w.org_id, r.owner_id)
+              WHERE ",
+            account!(),
+            " IN (SELECT value FROM json_each(",
+            $busy,
+            ")))"
+        )
     };
 }
 
@@ -568,21 +589,20 @@ impl Core {
 
     /// Whether as many deliveries wait for a hook as may.
     async fn is_queue_full(&self, hook_id: i64) -> Result<bool> {
-        let (pending,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM webhook_deliveries WHERE hook_id = ?1 AND status = 'pending'",
+        let (pending, bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(payload)), 0) FROM webhook_deliveries
+             WHERE hook_id = ?1 AND status = 'pending'",
         )
         .bind(hook_id)
         .fetch_one(&self.db)
         .await?;
-        Ok(pending >= MAX_PENDING_DELIVERIES)
+        Ok(pending >= MAX_PENDING_DELIVERIES || bytes >= MAX_PENDING_BYTES)
     }
 
     /// For deliveries that somebody asks for.
     async fn ensure_room(&self, hook_id: i64) -> Result<()> {
         if self.is_queue_full(hook_id).await? {
-            return conflict(format!(
-                "{MAX_PENDING_DELIVERIES} deliveries are waiting for this webhook already. Try again once its server answers."
-            ));
+            return conflict("Too many deliveries are waiting for this webhook already. Try again once its server answers.");
         }
         Ok(())
     }
@@ -609,10 +629,14 @@ impl Core {
         // Keep the log bounded (but never drop what's still queued).
         sqlx::query(
             "DELETE FROM webhook_deliveries WHERE hook_id = ?1 AND status != 'pending' AND id <= (
-                SELECT id FROM webhook_deliveries WHERE hook_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                SELECT id FROM (
+                    SELECT id, row_number() OVER newest AS n, SUM(octet_length(payload)) OVER newest AS bytes
+                    FROM webhook_deliveries WHERE hook_id = ?1 WINDOW newest AS (ORDER BY id DESC))
+                WHERE n > ?2 OR bytes > ?3 ORDER BY id DESC LIMIT 1)",
         )
         .bind(hook_id)
         .bind(KEEP_DELIVERIES)
+        .bind(KEEP_BYTES)
         .execute(&self.db)
         .await?;
         self.hook_wakeup.notify_one();
@@ -658,49 +682,66 @@ impl Core {
         self.hook_wakeup.clone()
     }
 
-    /// Reserves up to `limit` due deliveries (with their hooks) for sending.
-    pub async fn claim_deliveries(&self, limit: i64) -> Result<Vec<(Delivery, Webhook)>> {
-        let now = now();
-        let due: Vec<Delivery> = sqlx::query_as(concat!(
-            "UPDATE webhook_deliveries SET next_attempt_at = ?1 + ?3
-             WHERE id IN (SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ?1
-                          ORDER BY next_attempt_at LIMIT ?2)
-             RETURNING ",
-            delivery_columns!()
-        ))
-        .bind(now)
-        .bind(limit)
-        .bind(LEASE_SECS)
-        .fetch_all(&self.db)
-        .await?;
-        if due.is_empty() {
-            return Ok(Vec::new());
+    /// Reserves the due delivery that has waited longest for sending, except
+    /// those for the accounts `busy`: with its hook, and which account it's
+    /// for (see [`account!`]).
+    pub async fn claim_delivery(&self, busy: &[i64]) -> Result<Option<(Delivery, Webhook, i64)>> {
+        #[derive(sqlx::FromRow)]
+        struct For {
+            #[sqlx(flatten)]
+            hook: Webhook,
+            account: i64,
         }
-        let mut ids: Vec<i64> = due.iter().map(|d| d.hook_id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let hooks: Vec<Webhook> = sqlx::query_as(
-            "SELECT * FROM webhooks WHERE id IN (SELECT value FROM json_each(?1))",
-        )
-        .bind(serde_json::to_string(&ids).map_err(anyhow::Error::from)?)
-        .fetch_all(&self.db)
-        .await?;
-        let mut by_id = std::collections::HashMap::with_capacity(hooks.len());
-        for hook in hooks {
-            by_id.insert(hook.id, self.reveal_hook(hook)?);
+        let busy = json_ids(busy)?;
+        loop {
+            let next: Option<(i64,)> = sqlx::query_as(concat!(
+                "SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ?1 AND hook_id NOT IN ",
+                hooks_of!("?2"),
+                " ORDER BY next_attempt_at LIMIT 1"
+            ))
+            .bind(now())
+            .bind(&busy)
+            .fetch_optional(&self.db)
+            .await?;
+            let Some((id,)) = next else { return Ok(None) };
+            let claimed: Option<Delivery> = sqlx::query_as(concat!(
+                "UPDATE webhook_deliveries SET next_attempt_at = ?2 + ?3 WHERE id = ?1 AND status = 'pending' AND next_attempt_at <= ?2
+                 RETURNING ",
+                delivery_columns!()
+            ))
+            .bind(id)
+            .bind(now())
+            .bind(LEASE_SECS)
+            .fetch_optional(&self.db)
+            .await?;
+            // Unless its hook was switched off or deleted just now.
+            let Some(delivery) = claimed else { continue };
+            let hook: Option<For> = sqlx::query_as(concat!(
+                "SELECT w.*, ",
+                account!(),
+                " AS account FROM webhooks w LEFT JOIN repositories r ON r.id = w.repo_id
+                      JOIN users u ON u.id = COALESCE(w.org_id, r.owner_id)
+                 WHERE w.id = ?1"
+            ))
+            .bind(delivery.hook_id)
+            .fetch_optional(&self.db)
+            .await?;
+            if let Some(For { hook, account }) = hook {
+                return Ok(Some((delivery, self.reveal_hook(hook)?, account)));
+            }
         }
-        Ok(due
-            .into_iter()
-            .filter_map(|d| by_id.get(&d.hook_id).cloned().map(|hook| (d, hook)))
-            .collect())
     }
 
-    /// When the next queued delivery is due, if any.
-    pub async fn next_delivery_due(&self) -> Result<Option<i64>> {
-        let (due,): (Option<i64>,) =
-            sqlx::query_as("SELECT MIN(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending'")
-                .fetch_one(&self.db)
-                .await?;
+    /// When the next queued delivery is due, if any, except those for the
+    /// accounts `busy`.
+    pub async fn next_delivery_due(&self, busy: &[i64]) -> Result<Option<i64>> {
+        let (due,): (Option<i64>,) = sqlx::query_as(concat!(
+            "SELECT MIN(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending' AND hook_id NOT IN ",
+            hooks_of!("?1")
+        ))
+        .bind(json_ids(busy)?)
+        .fetch_one(&self.db)
+        .await?;
         Ok(due)
     }
 
@@ -757,7 +798,7 @@ mod tests {
 
     #[test]
     fn private_addresses() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.0.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1"] {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.0.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "168.63.129.16"] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
@@ -796,6 +837,38 @@ mod tests {
         assert!(validate_url("http://93.184.217.9/x", &blocked).is_ok());
     }
 
+    /// Claims everything that's due.
+    async fn claim_all(core: &Core) -> Vec<(Delivery, Webhook)> {
+        let mut all = Vec::new();
+        while let Some((delivery, hook, _)) = core.claim_delivery(&[]).await.unwrap() {
+            all.push((delivery, hook));
+        }
+        all
+    }
+
+    /// What waits for one account's servers doesn't hold up the others'.
+    #[tokio::test]
+    async fn busy_accounts() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        let mut hooks = Vec::new();
+        for owner in [&ada, &org, &bob] {
+            let of = if owner.is_org() { HookOwner::Org(org.id) } else { HookOwner::Repo(core.create_repo(owner, "x", "", false).await.unwrap().id) };
+            hooks.push(core.create_webhook(of, "https://ci.example.com", "s3cret", &["push".into()], true).await.unwrap().id);
+        }
+        // An organization's are for whoever created it.
+        let claim = async |busy: &[i64]| core.claim_delivery(busy).await.unwrap().map(|(d, hook, account)| (d.hook_id, hook.secret, account));
+        assert_eq!(core.next_delivery_due(&[ada.id, bob.id]).await.unwrap(), None);
+        assert_eq!(claim(&[ada.id, bob.id]).await, None);
+        assert!(core.next_delivery_due(&[ada.id]).await.unwrap().is_some());
+        assert_eq!(claim(&[ada.id]).await, Some((hooks[2], "s3cret".into(), bob.id)));
+        assert_eq!(claim(&[]).await, Some((hooks[0], "s3cret".into(), ada.id)));
+        assert_eq!(claim(&[bob.id]).await, Some((hooks[1], "s3cret".into(), ada.id)));
+        assert_eq!(claim(&[]).await, None);
+    }
+
     #[tokio::test]
     async fn queue_retry_and_give_up() {
         let (core, _dir) = Core::for_tests().await;
@@ -809,10 +882,10 @@ mod tests {
         assert!(hook.wants("push") && !hook.wants("issues"));
 
         // Creating a hook pings it.
-        let claimed = core.claim_deliveries(10).await.unwrap();
+        let claimed = claim_all(&core).await;
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].0.event, "ping");
-        assert!(core.claim_deliveries(10).await.unwrap().is_empty(), "leased");
+        assert!(claim_all(&core).await.is_empty(), "leased");
 
         let failed = Attempt { status: Some(500), body: "oops".into(), error: None, duration_ms: 3 };
         core.finish_delivery(&claimed[0].0, &failed).await.unwrap();
@@ -837,12 +910,12 @@ mod tests {
         assert_ne!(all[0].guid, all[1].guid);
 
         let ok = Attempt { status: Some(204), body: String::new(), error: None, duration_ms: 1 };
-        let claimed = core.claim_deliveries(10).await.unwrap();
+        let claimed = claim_all(&core).await;
         assert_eq!(claimed.len(), 2);
         for (d, _) in &claimed {
             core.finish_delivery(d, &ok).await.unwrap();
         }
-        assert_eq!(core.next_delivery_due().await.unwrap(), None);
+        assert_eq!(core.next_delivery_due(&[]).await.unwrap(), None);
     }
 
     /// What waits for a webhook that's switched off isn't sent any more.
@@ -854,10 +927,10 @@ mod tests {
         let (url, events) = ("https://ci.example.com/hook", ["push".to_owned()]);
         let hook = core.create_webhook(HookOwner::Repo(repo.id), url, "", &events, true).await.unwrap();
         core.enqueue_webhooks(repo.id, "push", "", &serde_json::json!({"n": 1})).await.unwrap();
-        let under_way = core.claim_deliveries(1).await.unwrap().remove(0).0;
+        let under_way = core.claim_delivery(&[]).await.unwrap().unwrap().0;
         core.update_webhook(&hook, url, None, &events, false).await.unwrap();
-        assert!(core.claim_deliveries(10).await.unwrap().is_empty());
-        assert_eq!(core.next_delivery_due().await.unwrap(), None);
+        assert!(claim_all(&core).await.is_empty());
+        assert_eq!(core.next_delivery_due(&[]).await.unwrap(), None);
         let all = core.deliveries(hook.id, 10).await.unwrap();
         assert!(all.iter().all(|d| (d.status.as_str(), d.error.as_deref()) == ("failed", Some(SWITCHED_OFF))), "{all:?}");
 
@@ -867,7 +940,7 @@ mod tests {
         core.finish_delivery(&under_way, &failed).await.unwrap();
         let hook = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
         core.ping_webhook(&hook).await.unwrap();
-        let (ping, _) = core.claim_deliveries(10).await.unwrap().remove(0);
+        let (ping, ..) = core.claim_delivery(&[]).await.unwrap().unwrap();
         core.finish_delivery(&ping, &failed).await.unwrap();
         for id in [under_way.id, ping.id] {
             let d = core.delivery(hook.id, id).await.unwrap().unwrap();
@@ -891,14 +964,48 @@ mod tests {
         let said: Vec<_> = last.iter().map(|d| (d.status.as_str(), d.error.as_deref())).collect();
         assert_eq!(said, [("failed", Some(TOO_MANY_WAITED)), ("failed", Some(TOO_MANY_WAITED)), ("pending", None)]);
         for refused in [core.redeliver(&last[0]).await, core.ping_webhook(&hook).await] {
-            assert!(matches!(refused, Err(Error::Conflict(why)) if why.contains("500 deliveries")));
+            assert!(matches!(refused, Err(Error::Conflict(why)) if why.starts_with("Too many deliveries")));
         }
         let ok = Attempt { status: Some(200), body: String::new(), error: None, duration_ms: 3 };
-        let (first, _) = core.claim_deliveries(1).await.unwrap().remove(0);
+        let (first, ..) = core.claim_delivery(&[]).await.unwrap().unwrap();
         core.finish_delivery(&first, &ok).await.unwrap();
         core.redeliver(&last[0]).await.unwrap();
         let again = core.deliveries(hook.id, 1).await.unwrap().remove(0);
         assert_eq!((again.status.as_str(), &again.payload), ("pending", &last[0].payload));
+    }
+
+    /// Nor may they say too much, which takes fewer long ones.
+    #[tokio::test]
+    async fn long_ones_that_wait() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let events = ["push".to_owned()];
+        let hook = core.create_webhook(HookOwner::Repo(repo.id), "https://ci.example.com", "", &events, true).await.unwrap();
+        let bytes = async |status: &str| {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(octet_length(payload)), 0) FROM webhook_deliveries WHERE (status = 'pending') = ?1";
+            sqlx::query_as::<_, (i64, i64)>(sql).bind(status == "pending").fetch_one(&core.db).await.unwrap()
+        };
+        let long = "\u{e9}".repeat(256 << 10);
+        for n in 0..50 {
+            core.enqueue_webhooks(repo.id, "push", "", &serde_json::json!({ "n": n, "text": &long })).await.unwrap();
+        }
+        // The first is the ping that each new one gets.
+        let (waiting, size) = bytes("pending").await;
+        assert!(waiting == 1 + 32 && size < MAX_PENDING_BYTES + (1 << 20), "{waiting}: {size}");
+        // Of what's written down only, the newest stay.
+        let (noted, size) = bytes("failed").await;
+        assert!(noted == 15 && size <= KEEP_BYTES, "{noted}: {size}");
+        let kept = core.deliveries(hook.id, 100).await.unwrap();
+        assert!(kept[0].payload.starts_with(r#"{"n":49,"#) && kept[0].error.as_deref() == Some(TOO_MANY_WAITED));
+        assert!(matches!(core.ping_webhook(&hook).await, Err(Error::Conflict(_))));
+        // It goes on once some are through.
+        let ok = Attempt { status: Some(200), body: String::new(), error: None, duration_ms: 3 };
+        for _ in 0..2 {
+            let (first, ..) = core.claim_delivery(&[]).await.unwrap().unwrap();
+            core.finish_delivery(&first, &ok).await.unwrap();
+        }
+        core.ping_webhook(&hook).await.unwrap();
     }
 
     #[tokio::test]

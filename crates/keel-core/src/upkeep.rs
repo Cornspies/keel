@@ -17,32 +17,35 @@ const COPIES: usize = 2;
 /// How long somebody waits for their turn: they're looking at the page.
 const COPY_WAIT: Duration = Duration::from_secs(30);
 
-/// Turns to copy a repository.
-pub(crate) struct Copies {
+/// Turns for something that takes a while, and that somebody waits for.
+pub(crate) struct Turns {
     /// Each account has one at a time.
     accounts: PerId<Mutex<()>>,
     all: Arc<Semaphore>,
     wait: Duration,
-}
-
-impl Default for Copies {
-    fn default() -> Self {
-        Self { accounts: PerId::default(), all: Arc::new(Semaphore::new(COPIES)), wait: COPY_WAIT }
-    }
+    /// What they're told if it isn't their turn by then.
+    busy: &'static str,
 }
 
 /// Lasts until it's dropped.
-pub(crate) type CopyTurn = (OwnedMutexGuard<()>, OwnedSemaphorePermit);
+pub(crate) type Turn = (OwnedMutexGuard<()>, OwnedSemaphorePermit);
 
-impl Copies {
-    async fn turn(&self, account: i64) -> Result<CopyTurn> {
+impl Turns {
+    pub(crate) fn new(all: usize, wait: Duration, busy: &'static str) -> Self {
+        Self { accounts: PerId::default(), all: Arc::new(Semaphore::new(all)), wait, busy }
+    }
+
+    /// To copy a repository.
+    pub(crate) fn to_copy() -> Self {
+        Self::new(COPIES, COPY_WAIT, "Many repositories are being copied at the moment. Try again in a few minutes.")
+    }
+
+    pub(crate) async fn turn(&self, account: i64) -> Result<Turn> {
         let turn = async {
             let own = self.accounts.of(account).lock_owned().await;
             (own, self.all.clone().acquire_owned().await.expect("never closed"))
         };
-        tokio::time::timeout(self.wait, turn)
-            .await
-            .map_err(|_| Error::Busy("Many repositories are being copied at the moment. Try again in a few minutes.".into()))
+        tokio::time::timeout(self.wait, turn).await.map_err(|_| Error::Busy(self.busy.into()))
     }
 }
 
@@ -90,12 +93,8 @@ pub(crate) fn upkeep_at_once() -> usize {
 impl Core {
     /// Waits for a turn to copy a repository into the account `owner_id`.
     /// Organizations count as whoever created them.
-    pub(crate) async fn copy_turn(&self, owner_id: i64) -> Result<CopyTurn> {
-        let (account,): (i64,) = sqlx::query_as(concat!("SELECT ", crate::mirrors::account!(), " FROM users u WHERE u.id = ?1"))
-            .bind(owner_id)
-            .fetch_one(&self.db)
-            .await?;
-        self.copies.turn(account).await
+    pub(crate) async fn copy_turn(&self, owner_id: i64) -> Result<Turn> {
+        self.copies.turn(self.account_behind(owner_id).await?).await
     }
 
     /// What a repository (or wiki) at `path` needs right after a push (see
@@ -148,7 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn copies_take_turns() {
-        let copies = Copies { wait: Duration::from_millis(100), ..Copies::default() };
+        let copies = Turns { wait: Duration::from_millis(100), ..Turns::to_copy() };
         let ada = copies.turn(1).await.unwrap();
         let busy = copies.turn(1).await;
         assert!(matches!(&busy, Err(Error::Busy(why)) if why.contains("being copied")), "one for each account");

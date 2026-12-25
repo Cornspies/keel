@@ -2,6 +2,9 @@
 //! takes: git for clones, fetches and pushes, archives, and files uploaded
 //! in the browser. Only so many have one at a time. The others wait for
 //! theirs, and requests of slow clients give way to them.
+//!
+//! What's worked out from a repository for a page takes turns as well (see
+//! [`Limits::for_work`]): how long that takes is up to whose content it is.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -53,6 +56,24 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
+    /// For work that no client can slow down: `all` at once, and at most half
+    /// of them for the same account. There are always two, so that nobody has
+    /// them all.
+    pub(crate) fn for_work(all: usize, wait: Duration) -> Self {
+        let all = all.max(2);
+        Self {
+            all,
+            anonymous: all / 2,
+            per_account: all / 2,
+            wait,
+            slow_rate: 1,
+            idle: Duration::MAX,
+            lead: 1,
+            unread: Duration::MAX,
+            longest: Duration::MAX,
+        }
+    }
+
     /// How many turns `who` may have.
     fn cap(&self, who: Option<i64>) -> usize {
         if who.is_some() { self.per_account } else { self.anonymous }
@@ -228,6 +249,12 @@ impl Turns {
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
         self.0.lock().running
+    }
+
+    /// And how many wait for one.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.0.lock().waiting.len()
     }
 }
 

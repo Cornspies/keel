@@ -23,7 +23,7 @@
     <div class="milestone-main">
       <a class="milestone-title" href="{{ m.issues_url }}">{{ m.title }}</a>
       {% if !m.due.is_empty() %}<div class="small{% if m.overdue %} overdue{% else %} muted{% endif %}">{{ m.due }}</div>{% endif %}
-      {% if let Some(html) = m.description.html() %}<div class="markdown milestone-desc">{{ html|safe }}</div>
+      {% if let Some(html) = m.description.html() %}<article class="markdown milestone-desc">{{ html|safe }}</article>
       {% else if let Some(text) = m.description.beginning() %}<p class="milestone-desc">{{ text }}</p>{% endif %}
     </div>
     <div class="milestone-side">

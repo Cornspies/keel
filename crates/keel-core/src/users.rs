@@ -330,13 +330,26 @@ impl User {
     }
 }
 
-/// How many keys and tokens there are that sign in to an account, or sign in
-/// its name, whatever its password is.
+/// SQL for an account `u` that somebody uses: it isn't disabled, and if it's
+/// an organization, not all of its owners are.
+macro_rules! in_use {
+    () => {
+        "(u.disabled_at IS NULL
+          AND (u.kind != 'org' OR EXISTS (SELECT 1 FROM org_members om JOIN users owner ON owner.id = om.user_id
+                                          WHERE om.org_id = u.id AND om.role = 'owner' AND owner.disabled_at IS NULL)))"
+    };
+}
+pub(crate) use in_use;
+
+/// How many keys, tokens and connected sign-ins there are that sign in to an
+/// account, or sign in its name, whatever its password is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, sqlx::FromRow)]
 pub struct OtherAccess {
     pub tokens: i64,
     pub ssh_keys: i64,
     pub gpg_keys: i64,
+    /// Accounts at the single sign-on provider: one, or none.
+    pub sign_ins: i64,
 }
 
 /// Whether `new` can be a password.
@@ -651,14 +664,18 @@ impl Core {
         Ok(sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM access_tokens WHERE user_id = ?1) AS tokens,
                     (SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?1) AS ssh_keys,
-                    (SELECT COUNT(*) FROM gpg_keys WHERE user_id = ?1) AS gpg_keys",
+                    (SELECT COUNT(*) FROM gpg_keys WHERE user_id = ?1) AS gpg_keys,
+                    (SELECT COUNT(*) FROM external_identities WHERE user_id = ?1 AND issuer = ?2) AS sign_ins",
         )
         .bind(user_id)
+        .bind(self.config.oidc.as_ref().map(|o| o.issuer.as_str()))
         .fetch_one(&self.db)
         .await?)
     }
 
-    /// Removes them all, for an owner who doesn't know whose they are.
+    /// Removes them all, for an owner who doesn't know whose they are. (If
+    /// the account has no password, its connected sign-in stays, or nobody
+    /// could sign in any more.)
     pub async fn remove_other_access(&self, user_id: i64) -> Result<()> {
         let mut tx = self.write_tx().await?;
         Self::remove_other_access_in(&mut tx, user_id).await?;
@@ -672,6 +689,7 @@ impl Core {
             "DELETE FROM access_tokens WHERE user_id = ?1",
             "DELETE FROM ssh_keys WHERE user_id = ?1",
             "DELETE FROM gpg_keys WHERE user_id = ?1",
+            "DELETE FROM external_identities WHERE user_id IN (SELECT id FROM users WHERE id = ?1 AND password_hash != '')",
         ] {
             removed += sqlx::query(sql).bind(user_id).execute(&mut *conn).await?.rows_affected();
         }
@@ -712,7 +730,8 @@ impl Core {
         let Some(before) = before else { return Err(Error::NotFound) };
         let result = sqlx::query(
             "UPDATE users SET email = ?2,
-                email_verified_at = CASE WHEN email = ?2 THEN email_verified_at END
+                email_verified_at = CASE WHEN email = ?2 THEN email_verified_at END,
+                had_verified_email = had_verified_email OR email_verified_at IS NOT NULL
              WHERE id = ?1",
         )
         .bind(user.id)

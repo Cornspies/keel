@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use keel_git::{GitRepo, Oid, Repacked};
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 
 use crate::issues::ensure_unarchived;
+use crate::per_id::PerId;
 use crate::pulls::{PullRequest, private_into_public, pull_ref};
-use crate::{Access, Core, Error, Issue, Reservation, Result, conflict, invalid, now};
+use crate::{Access, Core, Error, Issue, Reservation, Result, invalid, now};
 
 /// How many pull requests' commits are copied at once. Each takes a core
 /// and the disk.
@@ -74,6 +75,9 @@ impl Behind {
 }
 
 pub(crate) struct ForkCopies {
+    /// Whoever opened several pull requests has the commits of one copied
+    /// at a time, so that nobody takes all turns.
+    authors: PerId<tokio::sync::Mutex<()>>,
     slots: Semaphore,
     /// The pull requests (ids of their issues) whose commits are being
     /// copied, or wait for their turn. What's received ends when it's over.
@@ -85,6 +89,7 @@ pub(crate) struct ForkCopies {
 impl Default for ForkCopies {
     fn default() -> Self {
         Self {
+            authors: PerId::default(),
             slots: Semaphore::new(AT_ONCE),
             under_way: Mutex::default(),
             failed: moka::sync::Cache::builder().max_capacity(10_000).time_to_live(RETRY_AFTER).build(),
@@ -97,15 +102,22 @@ impl ForkCopies {
         self.under_way.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits until fewer than [`AT_ONCE`] others are copied, for a pull
-    /// request that's being opened.
-    pub(crate) async fn turn(&self) -> Result<SemaphorePermit<'_>> {
-        match tokio::time::timeout(OPENING_WAITS, self.slots.acquire()).await {
-            Ok(Ok(turn)) => Ok(turn),
-            _ => conflict("Too many commits are being copied at the moment. Try again in a minute."),
-        }
+    /// Waits until fewer than [`AT_ONCE`] others are copied, and none of
+    /// `author`'s.
+    async fn turn(&self, author: i64) -> CopyTurn<'_> {
+        let own = self.authors.of(author).lock_owned().await;
+        (own, self.slots.acquire().await.expect("never closed"))
+    }
+
+    /// [`turn`](Self::turn) for a pull request that `author` is opening.
+    pub(crate) async fn turn_to_open(&self, author: i64) -> Result<CopyTurn<'_>> {
+        let turn = tokio::time::timeout(OPENING_WAITS, self.turn(author)).await;
+        turn.map_err(|_| Error::Busy("Too many commits are being copied at the moment. Try again in a minute.".into()))
     }
 }
+
+/// Lasts until it's dropped.
+type CopyTurn<'a> = (OwnedMutexGuard<()>, SemaphorePermit<'a>);
 
 /// Held while a pull request's commits are copied. When it's dropped, also
 /// after a panic, those who wait for it go on.
@@ -227,10 +239,10 @@ impl Core {
         under_way.insert(issue.id, copying.clone());
         drop(under_way);
         let held = UnderWay { copies: self.fork_copies.clone(), issue_id: issue.id, _over: over };
-        let (core, repo_id, number) = (self.clone(), issue.repo_id, issue.number);
+        let (core, repo_id, number, author) = (self.clone(), issue.repo_id, issue.number, issue.author_id);
         tokio::spawn(async move {
             let _held = held;
-            let _slot = core.fork_copies.slots.acquire().await;
+            let _turn = core.fork_copies.turn(author.unwrap_or_default()).await;
             if let Err(e) = core.copy_newest(repo_id, number).await {
                 tracing::warn!(repo = repo_id, "copying the commits of pull request #{number}: {e}");
             }
@@ -464,6 +476,20 @@ mod tests {
         assert_eq!(counted(&core, &issue).await, None);
         core.measure_repo(repo.id).await.unwrap();
         assert!(near(used(&eve).await, eves) && near(used(&bob).await, bobs + copied));
+    }
+
+    #[tokio::test]
+    async fn nobody_takes_all_turns() {
+        let copies = ForkCopies::default();
+        let waits = async |author| tokio::time::timeout(Duration::from_millis(50), copies.turn(author)).await.is_err();
+        let first = copies.turn(1).await;
+        assert!(waits(1).await, "their second one");
+        let second = copies.turn(2).await;
+        assert!(waits(3).await, "there are two at once");
+        drop(first);
+        assert!(!waits(3).await);
+        assert!(!waits(1).await);
+        drop(second);
     }
 
     #[tokio::test]

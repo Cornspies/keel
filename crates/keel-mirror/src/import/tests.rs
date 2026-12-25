@@ -151,6 +151,10 @@ fn comments_on_lines() {
     // What's quoted doesn't end the quote.
     let c = comment(" 1\n ```\n ````\n+4\n+5");
     assert_eq!(c.body, "**`src/a.rs`** line 3:\n\n`````diff\n ```\n ````\n+4\n+5\n`````\n\nWhy?");
+    // Nor is there more than somebody wants to read, or than is quick to find.
+    let c = comment(&format!("{}{}\n+é{}", "\n".repeat(1_000_000), "`".repeat(1_000_000), "é".repeat(600)));
+    let fence = "`".repeat(501);
+    assert_eq!(c.body, format!("**`src/a.rs`** line 3:\n\n{fence}diff\n\n\n{}…\n+{}…\n{fence}\n\nWhy?", "`".repeat(500), "é".repeat(499)));
     let old = json!({ "pull_request_url": "https://x/pulls/5", "path": "a", "line": null, "body": "b" });
     assert_eq!(from::<Remark>(old).into_line_comment(WEB).unwrap().body, "**`a`**:\n\n```diff\n\n```\n\nb");
 }
@@ -483,8 +487,11 @@ async fn imports_that_end_early() {
     let client = crate::client(&core.config.outbound());
 
     // Once the time is up.
-    let first = importing(&core, &client, &ada, &there, Clock::of(Duration::ZERO)).await;
+    let mut first = importing(&core, &client, &ada, &there, Clock::of(Duration::ZERO)).await;
     let repo = first.repo.id;
+    // Names of files that come from there are in what it's doing.
+    assert!(first.progress("é".repeat(1_000)).await.is_ok());
+    assert_eq!(core.import(repo).await.unwrap().unwrap().progress, format!("{}…", "é".repeat(200)));
     assert_eq!(
         first.run().await.unwrap(),
         "The import took too long, so it was stopped at “Fetching the wiki”. What had arrived by then was kept."

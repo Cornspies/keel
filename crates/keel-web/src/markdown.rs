@@ -56,7 +56,12 @@ pub(crate) struct Links {
 pub(crate) fn markdown(src: &str, links: &Arc<Links>, ids: &str, max: usize) -> Option<String> {
     let options = if links.kind == Kind::Wiki { MARKDOWN | Options::ENABLE_WIKILINKS } else { MARKDOWN };
     let events = with_links(src, Parser::new_ext(src, options).into_offset_iter(), &links.repo);
+    let mut written_as_html = false;
     let events = wiki_links(events, &links.pages).map(|event| match event {
+        Event::Html(_) | Event::InlineHtml(_) => {
+            written_as_html = true;
+            event
+        }
         // A note called "1" isn't the heading "1".
         Event::FootnoteReference(name) => Event::FootnoteReference(format!("fn-{name}").into()),
         Event::Start(Tag::FootnoteDefinition(name)) => Event::Start(Tag::FootnoteDefinition(format!("fn-{name}").into())),
@@ -75,9 +80,13 @@ pub(crate) fn markdown(src: &str, links: &Arc<Links>, ids: &str, max: usize) -> 
         }
     }
     let prefix = format!("{ID_PREFIX}{ids}");
+    let mut html = clean(&html, links, &prefix);
+    if written_as_html {
+        html = settled(html, max)?;
+    }
     // It can get longer still: images get addresses of the image proxy, and
     // headings get ids.
-    Some(with_anchors(&clean(&html, links, &prefix), &prefix)).filter(|html| html.len() <= max)
+    Some(with_anchors(&html, &prefix)).filter(|html| html.len() <= max)
 }
 
 /// HTML that ends in an error where it gets longer than `max`.
@@ -127,6 +136,39 @@ fn clean(html: &str, links: &Arc<Links>, prefix: &str) -> String {
         _ => Some(value.into()),
     });
     builder.clean(html).to_string()
+}
+
+/// How often [`settled`] reads a text.
+const READINGS: usize = 4;
+
+/// What [`clean`] wrote, so that browsers find in it what it says. Without the
+/// elements that were left out, others can mean something else: in
+/// `<li><section><li>` the second one is inside the first, but in `<li><li>`
+/// it's after it, and would end the one of the page that the text is in.
+/// `None` if it's still something else each time it's read.
+fn settled(mut html: String, max: usize) -> Option<String> {
+    // Everything that `clean` leaves.
+    static SAME: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder
+            .add_tags(["input"])
+            .add_tag_attributes("input", ["checked", "type", "disabled"])
+            .add_tag_attributes("a", ["name", "rel"])
+            .add_generic_attributes(["id", "class", "align"])
+            .link_rel(None);
+        builder
+    });
+    for _ in 0..READINGS {
+        if !crate::html_cost::is_fine(&html, max) {
+            return None;
+        }
+        let read = SAME.clean(&html).to_string();
+        if read == html {
+            return Some(html);
+        }
+        html = read;
+    }
+    None
 }
 
 impl Links {
@@ -610,6 +652,64 @@ mod tests {
         let table = html("| a | b |\n|--:|:-:|\n| 1 | 2 |\n\n`\" style=\"text-align: right\">`", &file());
         assert!(table.contains("<td align=\"right\">1</td><td align=\"center\">2</td>"), "{table}");
         assert!(table.contains("<code>\" style=\"text-align: right\"&gt;</code>"), "{table}");
+    }
+
+    /// Whatever is written, it doesn't get out of the element of the page that
+    /// it's in, and only what was left out changes how the rest is read.
+    #[test]
+    fn texts_stay_in_their_boxes() {
+        let page = |before: &str, html: &str, after: &str| {
+            let page = settled(format!("{before}{html}{after}"), 1 << 20).unwrap();
+            page.strip_prefix(before).and_then(|page| page.strip_suffix(after)).map(str::to_owned)
+        };
+        let boxes = [
+            ("<ul><li><article>", "</article><p>END</p></li></ul>"),
+            ("<div><article>", "</article><p>END</p></div>"),
+            ("<table><tbody><tr><td><article>", "</article><p>END</p></td></tr></tbody></table>"),
+        ];
+        let stays = |src: &str, html: &str| {
+            for (before, after) in boxes {
+                assert_eq!(page(before, html, after).as_deref(), Some(html), "{before} {src:?}");
+            }
+        };
+        assert_eq!(html("<li><section><li>x", &comment()), "<li></li><li>x</li>");
+        for src in ["<li><section><li>x", "<ul><li><button><div><li>x", "<p><button><p>x", "<li><section><li><section><li>x</div></article>"] {
+            stays(src, &html(src, &comment()));
+        }
+
+        // Any of these after each other.
+        let markdown_pieces = [
+            "a", " ", "\n", "\n\n", "    ", "# ", "- ", "1. ", "> ", "- [ ] ", "| a | b |\n|:-:|--:|\n| c | d |\n", "[", "](", ")", "![", "[[", "]]", "|", "`", "```", "*", "_",
+            "~~", "&lt;", "&", "\"", "[^1]", "[^1]: ", "#1", "@ada", "www.x.org", "https://x.org/a_b", "a@b.c", "{#own}", "\u{202e}", "\r", "\t", "é", "x",
+        ];
+        let html_pieces = [
+            "<a href=x>", "</a>", "<div>", "</div>", "<p>", "</p>", "<li>", "</li>", "<ul>", "</ul>", "<section>", "</section>", "<button>", "</button>", "<table>", "<tr>", "<td>",
+            "</td>", "</table>", "<h1>", "</h1>", "<b>", "</b>", "<i>", "<svg>", "<math>", "<mi>", "<style>", "</style>", "<title>", "<script>", "</script>", "<textarea>",
+            "</textarea>", "<template>", "<select>", "<option>", "<form>", "<object>", "<article>", "</article>", "<details>", "<summary>", "<pre>", "<dl>", "<dt>", "<dd>", "<center>",
+            "</body>", "<!--", "-->", "<br>", "<hr>", "<input>", "<ruby>", "<rt>", "<caption>", "<colgroup>",
+        ];
+        let mut random = 5_u64;
+        let mut below = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random % n as u64) as usize
+        };
+        let (mut shown, mut settling) = (0, 0);
+        for n in 0..4_000 {
+            let with_html = n % 2 == 0;
+            let src: String = (0..below(24) + 1)
+                .map(|_| if with_html && below(3) > 0 { html_pieces[below(html_pieces.len())] } else { markdown_pieces[below(markdown_pieces.len())] })
+                .collect();
+            let Some(html) = markdown(&src, &comment(), "", 1 << 20) else {
+                assert!(with_html, "{src:?}");
+                settling += 1;
+                continue;
+            };
+            stays(&src, &html);
+            shown += 1;
+        }
+        assert!(shown > 3_900, "{shown} shown, {settling} not");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use git2::{Oid, Repository, Sort};
 
-use crate::trees::{MAX_DEPTH, MAX_PATH};
+use crate::trees::{Item, MAX_DEPTH, MAX_PATH};
 use crate::{Error, Result};
 
 /// A bare repository opened for reading.
@@ -397,6 +397,9 @@ impl GitRepo {
     /// that names a branch, its tip and the remaining path.
     pub fn resolve_branch_path(&self, rest: &str) -> Option<(String, Oid, String)> {
         let segments: Vec<&str> = rest.trim_matches('/').split('/').collect();
+        if segments.len() > MAX_DEPTH {
+            return None;
+        }
         (1..=segments.len()).rev().find_map(|i| {
             let branch = segments[..i].join("/");
             let tip = self.branch_tip(&branch)?;
@@ -550,6 +553,11 @@ impl GitRepo {
 
     pub fn is_dir(&self, commit: Oid, path: &str) -> Result<bool> {
         Ok(self.dir(commit, path)?.is_some())
+    }
+
+    /// What's at `path`; `None` if there's nothing.
+    pub fn kind_at(&self, commit: Oid, path: &str) -> Result<Option<EntryKind>> {
+        Ok(self.item_at(self.root(commit)?, path)?.map(Item::kind))
     }
 
     /// The entries of the folder at `path`, `take` of them after the first
@@ -799,7 +807,7 @@ pub(crate) mod tests {
         let blame = repo.blame(id, "a.txt", GIT_READ_TIMEOUT).unwrap().unwrap();
         let of = &blame.commits[&id];
         assert_eq!((of.summary.chars().count(), of.author.chars().count(), of.email.chars().count()), (301, 201, 201));
-        let stamps = repo.commit_stamps(id, None).unwrap();
+        let stamps = crate::stats::tests::stamps_of(&repo, id, None);
         assert_eq!((stamps[0].name.chars().count(), stamps[0].email.chars().count()), (201, 201));
 
         // The commit itself: what the first line was cut at, and then the
@@ -890,7 +898,7 @@ pub(crate) mod tests {
         let mapped = s.commit("a mailmap");
         let repo = s.open();
         // Whose commits they are goes by the mailmap, as in the statistics.
-        assert_eq!(repo.commit_stamps(mapped, None).unwrap()[1].email, "countess@example.com");
+        assert_eq!(crate::stats::tests::stamps_of(&repo, mapped, None)[1].email, "countess@example.com");
         let by = |repo: &GitRepo, tip, email| repo.log_by(tip, "", email, 0, 10).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(by(&repo, mapped, "countess@example.com"), [mapped, first]);
         // Links have the address that's in the commit.
@@ -900,7 +908,7 @@ pub(crate) mod tests {
         s.write(".mailmap", &"Ada Lovelace <countess@example.com> <ada@example.com>\n".repeat(10_000));
         let huge = s.commit("a huge mailmap");
         let repo = s.open();
-        assert_eq!(repo.commit_stamps(huge, None).unwrap()[2].email, "ada@example.com");
+        assert_eq!(crate::stats::tests::stamps_of(&repo, huge, None)[2].email, "ada@example.com");
         assert_eq!(by(&repo, huge, "ada@example.com"), [huge, mapped, first]);
     }
 

@@ -756,14 +756,18 @@ APPLY=$(grep -o 'pull/[0-9]*/comments/[0-9]*/apply' <<<"$FILES_VIEW" | head -1)
 EXPECTED=$(grep -o 'name="expected" value="[0-9a-f]*"' <<<"$FILES_VIEW" | head -1 | cut -d'"' -f4)
 APPLY2=$(grep -o 'pull/[0-9]*/comments/[0-9]*/apply' <<<"$FILES_VIEW" | tail -1)
 EXPECTED2=$(grep -o 'name="expected" value="[0-9a-f]*"' <<<"$FILES_VIEW" | tail -1 | cut -d'"' -f4)
+SEEN=version=$(grep -o 'name="version" value="[0-9a-f]*"' <<<"$FILES_VIEW" | head -1 | cut -d'"' -f4)
 check "wrong expected digest doesn't apply it" contains "$(curl -s -b "$T/ada" -H "$O" -d expected=0000000000000000000000000000000000000000000000000000000000000000 "$B/ada/engine/$APPLY")" "edited"
 check "and leaves the branch unchanged" bash -c "! curl -s '$B/ada/engine/raw/tune/config.txt' | grep -q 'speed = 2'"
-check "ada applies it" is "$(post "$T/ada" "/ada/engine/$APPLY" "expected=$EXPECTED")" 303
+check "ada applies it" is "$(post "$T/ada" "/ada/engine/$APPLY" "expected=$EXPECTED" "$SEEN")" 303
 check "the branch has the change" is "$(curl -s "$B/ada/engine/raw/tune/config.txt" | tr '\n' ' ')" "# Fast speed = 2 size = 1 "
-check "applying twice is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED" "$B/ada/engine/$APPLY")" "The line changed since"
+check "applying it to a file that changed is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED2" -d "$SEEN" "$B/ada/engine/$APPLY2")" "The file changed since you loaded the page"
+check "the conversation leads to where it belongs now" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP")" "files?file=config.txt&amp;at="
 FILES_VIEW=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP/files")
+SEEN=version=$(grep -o 'name="version" value="[0-9a-f]*"' <<<"$FILES_VIEW" | head -1 | cut -d'"' -f4)
+check "applying twice is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED" -d "$SEEN" "$B/ada/engine/$APPLY")" "The line changed since"
 check "the other one moved along with its line" is "$(grep -o 'comments/[0-9]*/apply' <<<"$FILES_VIEW")" "${APPLY2#pull/*/}"
-check "and can be applied, too" is "$(post "$T/ada" "/ada/engine/$APPLY2" "expected=$EXPECTED2")" 303
+check "and can be applied, too" is "$(post "$T/ada" "/ada/engine/$APPLY2" "expected=$EXPECTED2" "$SEEN")" 303
 check "the branch has both" is "$(curl -s "$B/ada/engine/raw/tune/config.txt" | tr '\n' ' ')" "# Fast speed = 2 size = 2 "
 check "stale head is rejected on web review" contains "$(curl -s -b "$T/bob" -H "$O" -d verdict=approve -d head=0000000000000000000000000000000000000000 "$B/ada/engine/pull/$PP/review")" "New commits were pushed"
 check "bob approves" is "$(post "$T/bob" /ada/engine/pull/$PP/review verdict=approve)" 303
@@ -1375,7 +1379,7 @@ check "readers can't edit" is "$(status -b "$T/eve2" "$B/ada/tracker/edit/main/R
 TB1=$(git ls-remote "$B/ada/tracker.git" refs/heads/main | cut -f1)
 check "edit it" is "$(post "$T/ada" /ada/tracker/edit/main/README.md path=README.md "text="$'# Tracker\r\nAll the issues\r\n' "base=$TB1" "summary=Describe it")" 303
 check "browsers' line endings are fixed" is "$(curl -s "$B/ada/tracker/raw/main/README.md" | od -c | grep -c '\\r')" 0
-check "edits based on old versions are refused" contains "$(curl -s -b "$T/ada" -H "$O" -d path=README.md -d text=x -d "base=$TB1" "$B/ada/tracker/edit/main/README.md")" "Someone changed"
+check "edits based on old versions are refused" contains "$(curl -s -b "$T/ada" -H "$O" -d path=README.md -d text=x -d "base=$TB1" "$B/ada/tracker/edit/main/README.md")" "README.md changed while you were working. What it says now is below"
 check "names Windows takes for .git are refused" contains "$(curl -s -b "$T/ada" -H "$O" --data-urlencode "path=.git./config" -d text=x "$B/ada/tracker/new/main")" "a valid path"
 check "and names macOS does" contains "$(curl -s -b "$T/ada" -H "$O" --data-urlencode "path=$(printf '.g\xe2\x80\x8cit')/config" -d text=x "$B/ada/tracker/new/main")" "a valid path"
 TB2=$(git ls-remote "$B/ada/tracker.git" refs/heads/main | cut -f1)
@@ -1953,7 +1957,10 @@ LONG_PAGE=$(curl -s "$B/ada/long/issues/1")
 check "it isn't longer than that takes" small "$LONG_PAGE" 6000000
 check "and says which comments are left out" contains "$LONG_PAGE" "data-left-out>This comment isn’t shown"
 comments "$LONG_ISSUE" 2200 "'more'"
-check "at some point there's no room for more" contains "$(curl -s -b "$T/ada" -H "$O" -d body=x "$B/ada/long/issues/1/comments")" "no room for more"
+check "at some point there's no room for more" contains "$(curl -s -b "$T/bob" -H "$O" -d body=x "$B/ada/long/issues/1/comments")" "There are 2500 comments here, and no room for more"
+check "but for people with write access" is "$(post "$T/ada" /ada/long/issues/1/comments body=x)" 303
+comments "$LONG_ISSUE" 2500 "'even more'"
+check "up to twice as many" contains "$(curl -s -b "$T/ada" -H "$O" -d body=x "$B/ada/long/issues/1/comments")" "There are 5000 comments here, and no room for more"
 check "closing it still works" is "$(post "$T/ada" /ada/long/issues/1/comments body= action=close)" 303
 
 sql "WITH RECURSIVE n(i) AS (SELECT 101 UNION ALL SELECT i + 1 FROM n WHERE i < 130)
@@ -2134,6 +2141,10 @@ check "then the branch can go" git -C "$RACEW" push -q "$RACE" :checked
 check "no notes on pushes are left" is "$(ls "$T/data/repos/tmp" 2>/dev/null | wc -l)" 0
 
 echo "== stopping and starting again"
+(cd "$T" && exec "$BIN" serve --data-dir no-ssh --no-ssh --http-addr "127.0.0.1:$((HTTP_PORT + 7))" >"$T/no-ssh.log" 2>&1) & NO_SSH=$!
+for _ in $(seq 1 100); do grep -q "web UI listening" "$T/no-ssh.log" && break; sleep 0.1; done
+kill $NO_SSH; wait $NO_SSH
+check "without SSH, it stops as it should" is "$? $(grep -ci "panic" "$T/no-ssh.log")" "0 0"
 check "a second keel waits for the first" contains "$(cd "$T" && timeout 2 "$BIN" serve --data-dir data --no-ssh --http-addr "127.0.0.1:$((HTTP_PORT + 7))" 2>&1)" "another keel uses data"
 # Two pushes are under way when keel is told to stop: one over HTTP that has
 # sent the start, and one over SSH whose client runs its hook just then.

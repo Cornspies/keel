@@ -14,7 +14,7 @@
       <div>
         <strong>{{ k.title }}</strong> {% if k.can_write %}<span class="badge">read &amp; write</span>{% else %}<span class="badge">read-only</span>{% endif %}
         <div class="mono muted small">{{ k.fingerprint }}</div>
-        <div class="muted small">Added {{ k.added }}{% if let Some(who) = k.added_by %} by {{ who }}{% endif %} · {% if let Some(u) = k.last_used %}Last used {{ u }}{% else %}Never used{% endif %}</div>
+        <div class="muted small">Added {{ k.added }}{% if let Some(who) = k.added_by %} by {{ who }}{% if k.disabled %}, whose account is disabled{% endif %}{% endif %} · {% if let Some(u) = k.last_used %}Last used {{ u }}{% else %}Never used{% endif %}</div>
       </div>
       <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/settings/keys/{{ k.id }}/delete"><button class="btn btn-small btn-danger">Delete</button></form>
     </li>

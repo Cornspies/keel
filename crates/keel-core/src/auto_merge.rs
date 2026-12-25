@@ -7,7 +7,7 @@ use keel_git::MergeStyle;
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
-use crate::pulls::ensure_open;
+use crate::pulls::{Merging, ensure_open};
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
 /// Merging the pull requests of a repository automatically.
@@ -281,7 +281,8 @@ impl Core {
             return Ok(());
         }
         let style = parse_style(&pull.auto_merge_style).unwrap_or(MergeStyle::Merge);
-        match self.merge_pull(&repo, &issue, &user, style, pull.auto_merge_delete, Some(&head_str)).await {
+        let how = Merging { style, delete_branch: pull.auto_merge_delete, head: Some(&head_str), auto: true };
+        match self.merge_as(&repo, &issue, &user, how).await {
             Ok(_) => tracing::info!("auto-merged {}/{}#{number}", repo.owner, repo.name),
             Err(Error::Invalid(why)) => {
                 tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name);
@@ -298,6 +299,7 @@ impl Core {
                 tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name);
                 self.unmergeable.insert((base, head), ());
             }
+            Err(Error::Busy(why)) => tracing::debug!("{}/{}#{number} not auto-merged yet: {why}", repo.owner, repo.name),
             Err(e) => return Err(e),
         }
         Ok(())
@@ -609,6 +611,37 @@ mod tests {
         assert_eq!(state(&core, &six).await, waits, "it's in none of bob's");
         core.auto_merge_soon_in(None);
         assert_eq!(state(&core, &six).await, merged);
+    }
+
+    /// Somebody can turn it off, or pick another way, while another pull
+    /// request is merged.
+    #[tokio::test]
+    async fn turned_off_while_it_waits() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        let issue = open(&core, &work, &repo, &ada, "topic").await;
+        let head = work.tip();
+        core.finish().await;
+        let enable = async |style| core.enable_auto_merge(&repo, &issue, &ada, style, false, None).await.unwrap();
+        for (again, becomes) in [(false, "open"), (true, "merged")] {
+            let sync = core.pull_sync.of(repo.id);
+            let others = sync.merging.lock().await;
+            // Nothing else is in the way.
+            enable(MergeStyle::Merge).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            core.disable_auto_merge(&repo, &issue, &ada).await.unwrap();
+            if again {
+                enable(MergeStyle::Squash).await;
+            }
+            drop(others);
+            assert_eq!(state(&core, &issue).await, (becomes.into(), None));
+        }
+        let merged = core.pull(issue.id).await.unwrap().unwrap().merge_commit.unwrap();
+        let merged = keel_git::Oid::from_str(&merged).unwrap();
+        assert!(!core.git(repo.id, move |g| g.is_ancestor(head, merged)).await.unwrap(), "squashed");
     }
 
     /// Whoever turns it on can be a moment later than whoever closes it.

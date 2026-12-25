@@ -667,7 +667,7 @@ impl Core {
         }
         tx.commit().await?;
         self.unread_cache.invalidate_all();
-        self.activity_cache.invalidate(&id);
+        self.counts.forget(id);
         self.emit(crate::RepoEvent::Deleted { repo_id: id });
         if let Err(e) = self.remove_files(id).await {
             tracing::warn!(repo = id, "removing the deleted repository's files: {e}");
@@ -1436,6 +1436,7 @@ mod tests {
         let oid = "a".repeat(64);
         let room = core.reserve_storage(ada.id, 7).await.unwrap();
         assert!(matches!(core.lfs_store(old.id, &tmp, &oid, 7, room).await, Err(Error::NotFound)));
+        assert!(tmp.exists() && !core.lfs_path(&oid).exists(), "nobody would have it");
         assert_eq!(core.lfs_usage(new.id).await.unwrap(), (0, 0));
         assert!(matches!(core.set_import_progress(old.id, "Issues").await, Err(Error::Invalid(_))));
         core.ensure_wiki(old.id).await.unwrap();
