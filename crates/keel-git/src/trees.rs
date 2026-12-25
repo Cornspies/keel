@@ -180,7 +180,7 @@ fn too_large() -> Error {
 
 impl GitRepo {
     /// The size of the folder `id`, unless it's too large to be read.
-    fn folder_size(&self, id: Oid) -> Result<usize> {
+    pub(crate) fn folder_size(&self, id: Oid) -> Result<usize> {
         let (size, kind) = self.repo.odb()?.read_header(id)?;
         if kind != ObjectType::Tree {
             return Err(Error::Other(format!("{id} isn't a folder")));
@@ -356,7 +356,7 @@ impl GitRepo {
                 None => sizes.push(size),
             }
             let room = Room::for_bytes(size);
-            let (pairs, all) = self.different(sides, limits.entries, |name| wanted(&path, name))?;
+            let (pairs, all) = self.different(sides, limits.entries, |pair| pair.is_folder() || wanted(&path, &pair.name))?;
             drop(room);
             let start = path.len();
             next.extend(pairs.into_iter().rev().map(|pair| Next { pair, start, depth: depth + 1 }));
@@ -410,10 +410,22 @@ impl GitRepo {
         Ok(new)
     }
 
+    /// Takes those of the `names` out that aren't the same in the folders
+    /// `old` and `new`, which are of the size `size` together.
+    pub(crate) fn take_changed(&self, old: Oid, new: Oid, size: usize, names: &mut HashSet<String>) -> Result<HashSet<String>> {
+        let _room = Room::for_bytes(size);
+        let mut changed = HashSet::new();
+        self.different([Some(old), Some(new)], usize::MAX, |pair| {
+            changed.extend(std::str::from_utf8(&pair.name).ok().and_then(|name| names.take(name)));
+            false
+        })?;
+        Ok(changed)
+    }
+
     /// The first `max` entries that aren't the same in two folders, sorted
-    /// as git does, without files whose names aren't `wanted`; and whether
-    /// that's all. Take [`Room`] for them first.
-    fn different(&self, sides: [Option<Oid>; 2], max: usize, wanted: impl Fn(&[u8]) -> bool) -> Result<(Vec<Pair>, bool)> {
+    /// as git does, without those that aren't `wanted`; and whether that's
+    /// all. Take [`Room`] for them first.
+    fn different(&self, sides: [Option<Oid>; 2], max: usize, mut wanted: impl FnMut(&Pair) -> bool) -> Result<(Vec<Pair>, bool)> {
         let [old, new] = sides.map(|id| id.map(|id| self.repo.find_tree(id)).transpose());
         let (old, new) = (old?, new?);
         let mut olds = old.iter().flat_map(Tree::iter).peekable();
@@ -439,7 +451,7 @@ impl GitRepo {
                 return Err(Error::Other(format!("a folder with a slash in the name {:?}", String::from_utf8_lossy(name))));
             }
             let pair = Pair { name: name.to_vec(), old: was, new: is };
-            if !pair.is_folder() && !wanted(name) {
+            if !wanted(&pair) {
                 continue;
             }
             if out.len() == max {

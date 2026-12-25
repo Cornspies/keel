@@ -1,14 +1,15 @@
 //! Which commit last changed each entry of a folder.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use git2::Oid;
 
-use crate::read::{CommitSummary, git_log};
+use crate::read::{CommitSummary, EntryKind, git_log};
 use crate::{Error, GitRepo, Result, Timed};
 
 /// For the entries of folders with more than this, it isn't looked for.
@@ -23,6 +24,13 @@ const MAX_MEMORY: u64 = 256 << 20;
 /// more, going through as many commits as this first often finds most.
 const FEW_FOLDERS: usize = 16;
 const FEW_COMMITS: usize = 500;
+
+/// How many commits [`last_commits_nearby`](GitRepo::last_commits_nearby)
+/// goes back through, and how much it reads of their folders: that takes it
+/// about 20 ms at most. Farther back git is faster: it knows which files a
+/// commit may have changed without reading its folders.
+pub const NEARBY: usize = 1_000;
+const NEARBY_READ: usize = 4 << 20;
 
 /// How much is done to find them.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +51,9 @@ pub struct LastCommits {
     /// Whether the [`Effort`] was enough for all of them.
     pub complete: bool,
 }
+
+/// What's known already: for a commit, the [`LastCommits`] of a folder there.
+pub type Known<'a> = dyn Fn(Oid) -> Option<Arc<LastCommits>> + 'a;
 
 /// The entries of a folder whose commit isn't known yet.
 struct Pending {
@@ -72,6 +83,86 @@ struct Walk {
 }
 
 impl GitRepo {
+    /// For the entries of the folder `path` at `commit`, the commits that
+    /// last changed them, if that isn't long ago, or it's `known` for a
+    /// commit not long ago. After a push it's known for the commit that the
+    /// branch was at before, so this takes next to nothing.
+    ///
+    /// Each entry is followed back, always to the first parent that has it
+    /// as it is, until there's none. That's what `git log -1` does, so it's
+    /// the same also where one change was made on several branches.
+    ///
+    /// It ends at the time `until` in any case: small folders can take long
+    /// to read, too, depending on how they're stored and where.
+    pub fn last_commits_nearby(&self, commit: Oid, path: &str, known: &Known<'_>, until: Instant) -> Result<LastCommits> {
+        self.follow_back(commit, path, known, [NEARBY, NEARBY_READ], until)
+    }
+
+    /// [`last_commits_nearby`](Self::last_commits_nearby), going back to
+    /// this many commits at `most` and reading as much of their folders.
+    fn follow_back(&self, commit: Oid, path: &str, known: &Known<'_>, most: [usize; 2], until: Instant) -> Result<LastCommits> {
+        let mut by_name = HashMap::new();
+        let (Some(pending), Some(folder)) = (self.pending(commit, path)?, self.dir(commit, path)?) else {
+            return Ok(LastCommits { by_name, complete: true });
+        };
+        let mut found: HashMap<String, Oid> = HashMap::new();
+        // The commits that some have been followed to, with the folder there.
+        // The newest is next, so that those on several lines of history are
+        // together again where the lines meet.
+        let mut at = HashMap::from([(commit, (folder, pending.entries.into_keys().collect::<HashSet<String>>()))]);
+        let mut next = BinaryHeap::from([(i64::MAX, commit)]);
+        let (mut commits, mut read) = (0, 0);
+        let mut complete = true;
+        'back: while let Some((_, id)) = next.pop() {
+            let Some((folder, mut names)) = at.remove(&id) else { continue };
+            if let Some(known) = known(id) {
+                names.retain(|name| match known.by_name.get(name) {
+                    Some(c) => {
+                        by_name.insert(name.clone(), c.clone());
+                        false
+                    }
+                    None => true,
+                });
+            }
+            if names.is_empty() {
+                continue;
+            }
+            for parent in self.repo.find_commit(id)?.parent_ids() {
+                let parent = self.repo.find_commit(parent)?;
+                let (before, way) = self.way(parent.tree_id(), path)?;
+                let before = before.filter(|item| item.kind() == EntryKind::Dir).map(|item| item.id);
+                let size = match before {
+                    Some(before) if before != folder => self.folder_size(before)? + self.folder_size(folder)?,
+                    _ => 0,
+                };
+                (commits, read) = (commits + 1, read + way + size);
+                if commits > most[0] || read > most[1] || Instant::now() >= until {
+                    complete = false;
+                    break 'back;
+                }
+                let Some(before) = before else { continue };
+                let changed = if before == folder { HashSet::new() } else { self.take_changed(before, folder, size, &mut names)? };
+                let same = std::mem::replace(&mut names, changed);
+                if !same.is_empty() {
+                    match at.entry(parent.id()) {
+                        Entry::Occupied(mut there) => there.get_mut().1.extend(same),
+                        Entry::Vacant(new) => {
+                            new.insert((before, same));
+                            next.push((parent.time().seconds(), parent.id()));
+                        }
+                    }
+                }
+                if names.is_empty() {
+                    break;
+                }
+            }
+            // No parent has these as they are.
+            found.extend(names.into_iter().map(|name| (name, id)));
+        }
+        by_name.extend(self.commit_summaries(found)?);
+        Ok(LastCommits { by_name, complete })
+    }
+
     /// For each entry of the folder `path` at `commit`, finds the most
     /// recent commit that changed it, like `git log -1 -- <path>/<entry>`
     /// would, but by going through history once for the whole folder. There
@@ -84,15 +175,17 @@ impl GitRepo {
     /// against the entry's current object id, so a change on a side branch
     /// that a merge discarded is not reported.
     ///
-    /// That is exact for files. A folder, however, can differ from every
-    /// parent of a merge even though each file inside it matches one of
-    /// them; only git's per-path history simplification gets those right.
-    /// Folders that aren't settled when all files are are therefore looked
-    /// up with `git log -1 -- <folder>` (cheap thanks to the Bloom
-    /// filters), a few at once. So are entries attributed to a merge: when
-    /// the same change reached history through several merges (e.g. into
-    /// `master` and a maintenance branch), git prefers the first-parent
-    /// line, which commits in the order of their dates don't tell.
+    /// That is exact for files, except that where one change was made on
+    /// several branches it can be another one's. A folder, however, can
+    /// differ from every parent of a merge even though each file inside it
+    /// matches one of them; only git's per-path history simplification gets
+    /// those right. Folders that aren't settled when all files are are
+    /// therefore looked up with `git log -1 -- <folder>` (cheap thanks to
+    /// the Bloom filters), a few at once. So are entries attributed to a
+    /// merge: when the same change reached history through several merges
+    /// (e.g. into `master` and a maintenance branch), git prefers the
+    /// first-parent line, which commits in the order of their dates don't
+    /// tell.
     pub fn last_commits(&self, commit: Oid, path: &str, effort: Effort) -> Result<LastCommits> {
         let Some(mut pending) = self.pending(commit, path)? else {
             return Ok(LastCommits { by_name: HashMap::new(), complete: true });
@@ -335,7 +428,10 @@ impl GitRepo {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
+
+    use git2::FileMode;
 
     use super::*;
     use crate::read::tests::Scratch;
@@ -486,6 +582,139 @@ mod tests {
             assert_eq!(found, by_git(&s, head, "top"));
             assert_eq!(all(&repo, head, "top"), found);
         }
+    }
+
+    /// What's in each file of a commit, and its mode.
+    type Files = BTreeMap<&'static str, (usize, FileMode)>;
+
+    /// Random histories, with merges, the same change on several branches,
+    /// changes that are taken back, and clocks that are wrong: it's what git
+    /// says, whatever is known for the commits before.
+    #[test]
+    fn like_git() {
+        let mut seed = 7u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as usize % below
+        };
+        for _ in 0..5 {
+            let s = Scratch::new();
+            let repo = s.open();
+            let nothing = repo.repo.find_tree(repo.repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+            let mut commits: Vec<(git2::Commit<'_>, Files)> = Vec::new();
+            for i in 0..16 {
+                let mut parents: Vec<usize> = (i > 0).then(|| i - 1 - random(i.min(3))).into_iter().collect();
+                let mut files = parents.first().map_or_else(Files::new, |one| commits[*one].1.clone());
+                if i > 3 && random(3) == 0 {
+                    let other = i - 1 - random(4);
+                    parents.extend((!parents.contains(&other)).then_some(other));
+                    // Each file from one of them.
+                    files.extend(commits[other].1.iter().filter(|_| random(2) == 0).map(|(name, file)| (*name, *file)));
+                }
+                for _ in 0..random(4) {
+                    let name = ["a", "b", "d", "d/a", "d/b", "e/a", "e/b", "e/c"][random(8)];
+                    files.insert(name, (random(2), if random(5) == 0 { FileMode::BlobExecutable } else { FileMode::Blob }));
+                    if random(4) == 0 {
+                        files.remove(name);
+                    }
+                }
+                // It can't be both a file and a folder.
+                match random(2) {
+                    0 => drop(files.remove("d")),
+                    _ if files.contains_key("d") => files.retain(|name, _| !name.starts_with("d/")),
+                    _ => {}
+                }
+                let mut tree = git2::build::TreeUpdateBuilder::new();
+                for (name, (content, mode)) in &files {
+                    tree.upsert(*name, repo.repo.blob(&[b'0' + *content as u8]).unwrap(), *mode).unwrap();
+                }
+                let tree = repo.repo.find_tree(tree.create_updated(&repo.repo, &nothing).unwrap()).unwrap();
+                let time = git2::Time::new(1_700_000_000 + 60 * i as i64 - if random(6) == 0 { 300 } else { 0 }, 0);
+                let who = git2::Signature::new("Ada", "ada@example.com", &time).unwrap();
+                let parents: Vec<_> = parents.iter().map(|parent| &commits[*parent].0).collect();
+                let id = repo.repo.commit(None, &who, &who, &i.to_string(), &tree, &parents).unwrap();
+                commits.push((repo.repo.find_commit(id).unwrap(), files));
+            }
+            for path in ["", "d", "e"] {
+                let mut known: HashMap<Oid, Arc<LastCommits>> = HashMap::new();
+                for id in commits.iter().map(|(commit, _)| commit.id()).filter(|id| repo.dir(*id, path).unwrap().is_some()) {
+                    let right = by_git(&s, id, path);
+                    for of in [0, 1, 2, 4] {
+                        // For none of them, all, or some.
+                        let some: HashSet<Oid> = known.keys().copied().filter(|_| of > 0 && random(of) == 0).collect();
+                        let found = repo.last_commits_nearby(id, path, &|id| known.get(&id).filter(|_| some.contains(&id)).cloned(), effort(0).until).unwrap();
+                        assert!(found.complete);
+                        assert_eq!(found.by_name.into_iter().map(|(name, c)| (name, c.id)).collect::<HashMap<_, _>>(), right, "{path:?} at {id}");
+                    }
+                    known.insert(id, Arc::new(LastCommits { by_name: repo.commit_summaries(right).unwrap(), complete: true }));
+                }
+            }
+        }
+    }
+
+    /// Of the same change on both sides of a merge, it's the first parent's.
+    /// What's followed along either side is together again before them.
+    #[test]
+    fn both_sides_of_a_merge() {
+        let s = Scratch::new();
+        for name in ["both", "neither", "taken back"] {
+            s.write(name, "1");
+        }
+        let base = s.commit("base");
+        s.git(&["checkout", "-q", "-b", "side"]);
+        s.write("both", "2");
+        s.commit("side");
+        s.git(&["checkout", "-q", "main"]);
+        s.write("both", "2");
+        s.write("taken back", "2");
+        let main = s.commit("main");
+        s.git(&["merge", "-q", "--no-commit", "side"]);
+        s.write("taken back", "1");
+        let merge = s.commit("merge");
+        let found = s.open().last_commits_nearby(merge, "", &|_| None, effort(0).until).unwrap();
+        assert!(found.complete);
+        let found: HashMap<String, Oid> = found.by_name.into_iter().map(|(name, c)| (name, c.id)).collect();
+        assert_eq!(found, [("both", main), ("neither", base), ("taken back", base)].map(|(name, id)| (name.to_owned(), id)).into());
+        assert_eq!(found, by_git(&s, merge, ""));
+    }
+
+    /// How far back it goes, and that what's known is taken as it is.
+    #[test]
+    fn nearby() {
+        let s = Scratch::new();
+        s.write("old", "1");
+        s.write("dir/a", "1");
+        let first = s.commit("first");
+        s.write("new", "1");
+        let second = s.commit("second");
+        s.write("new", "2");
+        let third = s.commit("third");
+        s.write("new", "3");
+        s.git(&["add", "-A"]);
+        let tree = s.git(&["write-tree"]);
+        let merge = ["commit-tree", "-m", "merge", "-p", &first.to_string(), "-p", &second.to_string(), "-p", &third.to_string(), &tree].map(str::to_owned);
+        let merge = Oid::from_str(&s.git(&merge.each_ref().map(String::as_str))).unwrap();
+        let repo = s.open();
+        let found = |commit, known: &Known<'_>, most, time| {
+            let found = repo.follow_back(commit, "", known, most, Instant::now() + time).unwrap();
+            (found.by_name.into_iter().map(|(name, c)| (name, c.id)).collect::<BTreeMap<_, _>>(), found.complete)
+        };
+        let are = |names: &[(&str, Oid)]| names.iter().map(|(name, id)| ((*name).to_owned(), *id)).collect::<BTreeMap<_, _>>();
+        let (long, none) = (Duration::from_secs(30), |_| None);
+        assert_eq!(found(third, &none, [2, 1000], long), (are(&[("dir", first), ("new", third), ("old", first)]), true));
+        assert_eq!(found(third, &none, [1, 1000], long), (are(&[("new", third)]), false));
+        assert_eq!(found(third, &none, [2, 100], long), (are(&[]), false));
+        assert_eq!(found(third, &none, [2, 1000], Duration::ZERO), (are(&[]), false));
+        // Each parent counts.
+        assert_eq!(found(merge, &none, [3, 1000], long), (are(&[("dir", first), ("new", merge), ("old", first)]), true));
+        assert_eq!(found(merge, &none, [2, 1000], long), (are(&[]), false));
+
+        let by_name = repo.commit_summaries([("dir".to_owned(), first), ("new".to_owned(), second), ("old".to_owned(), second)]).unwrap();
+        let known = Arc::new(LastCommits { by_name, complete: true });
+        let known = |id| (id == second).then(|| known.clone());
+        assert_eq!(found(third, &known, [1, 1000], long), (are(&[("dir", first), ("new", third), ("old", second)]), true));
     }
 
     #[test]

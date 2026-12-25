@@ -1,7 +1,8 @@
 //! "Last commit per directory entry", the slowest thing a tree page shows,
 //! served from three cache levels: memory, the database (survives
-//! restarts), and incremental updates from a stored result for an ancestor
-//! commit. Only when all of those miss is history walked from scratch.
+//! restarts), and incremental updates from a result for an ancestor commit,
+//! which nearly always is close by. Only when all of those miss is history
+//! walked from scratch.
 //!
 //! A page does a little for them, only as many at once as there are
 //! processor cores, and shows what that finds. All of them are then looked
@@ -157,7 +158,7 @@ fn job(state: &AppState, repo: &Repo, key: (Oid, String), limited: bool) -> Opti
 }
 
 /// The last commits for `key` (a commit and a directory) from the database,
-/// from a stored result for an ancestor, or by walking history as far as the
+/// from a result for an ancestor, or by walking history as far as the
 /// `budget` goes; kept if they're all there. Takes a `turn`, and holds it as
 /// long as git is at work, which it is also if nobody waits for it any more.
 async fn compute(state: &AppState, repo: &Repo, key: &(Oid, String), budget: Budget, turn: OwnedSemaphorePermit) -> AppResult<Found> {
@@ -167,26 +168,43 @@ async fn compute(state: &AppState, repo: &Repo, key: &(Oid, String), budget: Bud
         Some(_) => Vec::new(),
         None => state.core.recent_last_commits(repo.id, &path).await?,
     };
+    let st = state.clone();
     let (found, took) = with_git(state, repo, move |g| {
         let _turn = turn;
         if let Some(by_name) = stored.and_then(|stored| summaries(g, &stored)) {
             return Ok((LastCommits { by_name, complete: true }, Duration::ZERO));
         }
         let started = Instant::now();
+        let bases: Vec<(Oid, EntryCommits)> = bases.into_iter().filter_map(|(base, entries)| Some((Oid::from_str(&base).ok()?, entries))).collect();
+        let known = |commit: Oid| {
+            st.last_commits.get(&(commit, path.clone())).filter(|found| found.complete).or_else(|| {
+                let (_, entries) = bases.iter().find(|(base, _)| *base == commit)?;
+                Some(Arc::new(LastCommits { by_name: summaries(g, entries)?, complete: true }))
+            })
+        };
+        let nearby = g.last_commits_nearby(commit, &path, &known, started + budget.time / 10).unwrap_or_else(|e| {
+            tracing::debug!(%commit, path, "following last commits back: {e}");
+            LastCommits { by_name: HashMap::new(), complete: false }
+        });
+        if nearby.complete {
+            return Ok((nearby, started.elapsed()));
+        }
         let effort = keel_git::Effort { commits: budget.commits, lookups: budget.lookups, until: started + budget.time };
         for (base_commit, entries) in &bases {
-            let Ok(base_commit) = Oid::from_str(base_commit) else { continue };
             let ids = entries
                 .iter()
                 .filter_map(|(name, id)| Some((name.clone(), Oid::from_str(id).ok()?)))
                 .collect();
             let effort = keel_git::Effort { commits: INCREMENTAL_MAX_COMMITS, ..effort };
             // A base that no longer exists (force push + gc) just doesn't help.
-            if let Ok(Some(by_name)) = g.last_commits_since(commit, &path, base_commit, &ids, effort) {
+            if let Ok(Some(mut by_name)) = g.last_commits_since(commit, &path, *base_commit, &ids, effort) {
+                by_name.extend(nearby.by_name);
                 return Ok((LastCommits { by_name, complete: true }, started.elapsed()));
             }
         }
-        Ok((g.last_commits(commit, &path, effort)?, started.elapsed()))
+        let mut found = g.last_commits(commit, &path, effort)?;
+        found.by_name.extend(nearby.by_name);
+        Ok((found, started.elapsed()))
     })
     .await?;
 
@@ -263,7 +281,8 @@ mod tests {
             let text = i.to_string();
             format!("commit refs/heads/main\ncommitter Ada <ada@example.com> {} +0000\ndata 0\n{from}M 100644 inline new\ndata {}\n{text}\n", 2_000_000_000 + i, text.len())
         };
-        git(&path, &["fast-import", "--quiet"], &(0..=PAGE.commits).map(commit).collect::<String>());
+        let commits = PAGE.commits.max(keel_git::NEARBY);
+        git(&path, &["fast-import", "--quiet"], &(0..=commits).map(commit).collect::<String>());
         let tip: Oid = git(&path, &["rev-parse", "main"], "").parse().unwrap();
         let names = |found: &Found| {
             let mut names: Vec<(String, String)> = found.by_name.iter().map(|(name, c)| (name.clone(), c.id.to_string())).collect();
@@ -293,6 +312,42 @@ mod tests {
         // Folders that aren't there have none, and nothing is looked for.
         let (found, more) = for_page(&state, &repo, tip, "none", true).await;
         assert_eq!((found.unwrap().by_name.len(), more), (0, false));
+    }
+
+    /// After a push, only what it changed is looked for: the rest is what it
+    /// was for the commit before, from memory or the database.
+    #[tokio::test]
+    async fn after_a_push() {
+        let (state, repo, _dir) = scratch_state("last-commits-push", &[("a", "1\n"), ("b", "1\n")]).await;
+        let path = state.core.repo_path(&repo);
+        let first: Oid = git(&path, &["rev-parse", "main"], "").parse().unwrap();
+        let commit = |from: Oid, text: &str| -> Oid {
+            let commit = "commit refs/heads/main\ncommitter Ada <ada@example.com> 2000000000 +0000\ndata 0";
+            git(&path, &["fast-import", "--quiet"], &format!("{commit}\nfrom {from}\nM 100644 inline b\ndata 2\n{text}\n"));
+            git(&path, &["rev-parse", "main"], "").parse().unwrap()
+        };
+        let before = commit(first, "2");
+        let after = commit(before, "3");
+        let found = async || {
+            state.last_commits.invalidate(&(after, String::new()));
+            let found = all(&state, &repo, after, "").await.unwrap();
+            assert_eq!((found.by_name.len(), found.by_name["b"].id), (2, after));
+            found.by_name["a"].id
+        };
+        assert_eq!(found().await, first);
+
+        // One that isn't right, which shows that it's used.
+        let ids = [("a", before), ("b", before)].map(|(name, id)| (name.to_owned(), id));
+        let by_name = with_git(&state, &repo, { let ids = ids.clone(); move |g| Ok(g.commit_summaries(ids)?) }).await.unwrap();
+        for complete in [false, true] {
+            state.last_commits.insert((before, String::new()), Arc::new(LastCommits { by_name: by_name.clone(), complete }));
+            assert_eq!(found().await, if complete { before } else { first });
+        }
+        state.last_commits.invalidate(&(before, String::new()));
+        assert_eq!(found().await, first);
+        let ids = ids.into_iter().map(|(name, id)| (name, id.to_string())).collect();
+        state.core.store_last_commits(repo.id, "", &before.to_string(), &ids).await.unwrap();
+        assert_eq!(found().await, before);
     }
 
     #[tokio::test]

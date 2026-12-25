@@ -36,7 +36,7 @@ pub use read::{
 pub use edit::{FileChange, replace_line};
 pub use files::{FileChanges, FileRef, MAX_FILES, cat_blob_command};
 pub use incoming::{check_objects, copy_commits};
-pub use last_commits::{Effort, LastCommits};
+pub use last_commits::{Effort, LastCommits, NEARBY};
 pub use lfs::parse_lfs_pointer;
 pub use lines::LineMap;
 pub use memory::{Stopped, Watched, Whose, at_once, stop_running, total_memory, watch};
