@@ -8,6 +8,7 @@ use keel_git::{Identity, Oid, RefChange, replace_line};
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, ensure_room, insert_comment, touch, validate_comment};
+use crate::labels::{Chosen, writers_and};
 use crate::protection::pinned_head;
 use crate::pulls::ensure_open;
 use crate::{Access, Behind, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
@@ -418,28 +419,34 @@ impl Core {
     /// Who can be ticked as asked to review: people with write access other
     /// than the author, and those who were asked before they lost it.
     pub async fn reviewer_choices(&self, repo: &Repo, issue: &Issue) -> Result<Vec<User>> {
-        let mut users = self.writers_and(repo, None, Some(issue.id)).await?;
+        let mut users = writers_and(&self.db, repo, None, Some(issue.id)).await?;
         users.retain(|u| !issue.is_author(u));
         Ok(users)
     }
 
     /// Sets who is asked to review (ignoring people who can't be) and
     /// records what changed.
-    pub async fn set_review_requests(&self, repo: &Repo, issue: &Issue, actor: &User, user_ids: &[i64]) -> Result<()> {
+    pub async fn set_review_requests(&self, repo: &Repo, issue: &Issue, actor: &User, chosen: impl Into<Chosen<'_>>) -> Result<()> {
         if !issue.is_pull {
             return Err(Error::NotFound);
         }
-        if user_ids.len() > MAX_REVIEWERS {
-            return invalid(format!("At most {MAX_REVIEWERS} people can be asked to review."));
-        }
-        let candidates = self.reviewer_choices(repo, issue).await?;
-        let current: Vec<i64> = self.review_requests(issue.id).await?.into_iter().map(|(id, _)| id).collect();
+        let chosen = chosen.into();
         let mut tx = self.write_tx().await?;
         ensure_issue_unarchived(&mut *tx, issue.id).await?;
+        let mut candidates = writers_and(&mut *tx, repo, None, Some(issue.id)).await?;
+        candidates.retain(|u| !issue.is_author(u));
+        let current: Vec<(i64,)> = sqlx::query_as("SELECT user_id FROM review_requests WHERE issue_id = ?1")
+            .bind(issue.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let was = |user: &User| current.contains(&(user.id,));
+        if candidates.iter().filter(|user| chosen.includes(user.id, was(user))).count() > MAX_REVIEWERS {
+            return invalid(format!("At most {MAX_REVIEWERS} people can be asked to review."));
+        }
         let mut changed = Vec::new();
         for user in candidates {
-            let (was, is) = (current.contains(&user.id), user_ids.contains(&user.id));
-            if was == is {
+            let is = chosen.includes(user.id, was(&user));
+            if was(&user) == is {
                 continue;
             }
             if is {
@@ -604,13 +611,14 @@ mod tests {
         assert_eq!(hunks, [root.hunk.clone(), None, None]);
 
         // Without its first comment, the next one starts the thread.
-        core.delete_comment(&root).await.unwrap();
+        core.delete_comment(&root, &bob).await.unwrap();
         let left = core.comments(pull.id).await.unwrap();
         let left: Vec<_> = left.iter().map(|c| (c.id, c.reply_to, c.hunk.as_deref())).collect();
         assert_eq!(left, [(reply.id, None, root.hunk.as_deref()), (again, Some(reply.id), None)]);
         for id in [again, reply.id] {
             let comment = core.comment(pull.id, id).await.unwrap().unwrap();
-            core.delete_comment(&comment).await.unwrap();
+            let author = if comment.author_id == Some(ada.id) { &ada } else { &bob };
+            core.delete_comment(&comment, author).await.unwrap();
         }
         assert!(core.comments(pull.id).await.unwrap().is_empty());
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 0);
@@ -620,7 +628,7 @@ mod tests {
         let id = core.add_inline_comment(&pull, &bob, &long, "Hm").await.unwrap();
         let cut = core.comment(pull.id, id).await.unwrap().unwrap();
         assert_eq!(cut.hunk, Some(format!("@@ -1 +1 @@\n-{}…\n+short", "ä".repeat(MAX_HUNK_LINE - 1))));
-        core.delete_comment(&cut).await.unwrap();
+        core.delete_comment(&cut, &bob).await.unwrap();
 
         // Reviews.
         assert!(core.add_review(&pull, &ada, Verdict::Approved, "", None).await.is_err(), "own pull request");
@@ -672,7 +680,11 @@ mod tests {
         // Also when they can't write any more.
         core.set_collaborator(&repo, "bob", crate::Access::Read).await.unwrap();
         assert_eq!(core.reviewer_choices(&repo, &pull).await.unwrap().len(), 1);
+        // What somebody else has changed since stays.
+        core.set_review_requests(&repo, &pull, &ada, Chosen { ids: &[bob.id], before: Some(&[bob.id]) }).await.unwrap();
         core.set_review_requests(&repo, &pull, &ada, &[]).await.unwrap();
+        core.set_review_requests(&repo, &pull, &ada, Chosen { ids: &[bob.id], before: Some(&[bob.id]) }).await.unwrap();
+        assert!(core.review_requests(pull.id).await.unwrap().is_empty());
         assert!(core.reviewer_choices(&repo, &pull).await.unwrap().is_empty());
         let kinds: Vec<String> = core.comments(pull.id).await.unwrap().into_iter().map(|c| c.kind).collect();
         assert!(kinds.ends_with(&["review_requested".into(), "approved".into(), "review_requested".into(), "review_request_removed".into()]));

@@ -1,0 +1,1 @@
+{% if let Some(e) = edited %} · <span title="{{ e.when }}">edited{% if let Some(who) = e.by %} by <a href="{{ who.url }}">{{ who.name }}</a>{% endif %}</span>{% endif %}

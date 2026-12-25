@@ -5,10 +5,10 @@
   {% if item.kind == "comment" || item.kind == "description" %}
   <div class="box comment" id="{% if item.kind == "description" %}description{% else %}comment-{{ item.id }}{% endif %}">
     <div class="box-head comment-head">
-      <span><a href="{{ item.author.url }}"{% if item.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %} tabindex="-1" aria-hidden="true"><img class="avatar" src="{{ item.author.avatar }}" width="20" height="20" alt=""></a><strong><a href="{{ item.author.url }}"{% if item.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %}>{{ item.author.name }}</a></strong>{% if item.author.elsewhere %} <span class="badge" title="Imported along with the repository; {{ item.author.name }} has no account here">imported</span>{% endif %} <span class="muted">{% if item.kind == "description" %}opened{% else %}commented{% endif %} <a class="muted" href="#{% if item.kind == "description" %}description{% else %}comment-{{ item.id }}{% endif %}"><time title="{{ item.when_full }}">{{ item.when }}</time></a>{% if item.edited %} · edited{% endif %}</span></span>
+      <span><a href="{{ item.author.url }}"{% if item.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %} tabindex="-1" aria-hidden="true"><img class="avatar" src="{{ item.author.avatar }}" width="20" height="20" alt=""></a><strong><a href="{{ item.author.url }}"{% if item.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %}>{{ item.author.name }}</a></strong>{% if item.author.elsewhere %} <span class="badge" title="Imported along with the repository; {{ item.author.name }} has no account here">imported</span>{% endif %} <span class="muted">{% if item.kind == "description" %}opened{% else %}commented{% endif %} <a class="muted" href="#{% if item.kind == "description" %}description{% else %}comment-{{ item.id }}{% endif %}"><time title="{{ item.when_full }}">{{ item.when }}</time></a>{% let edited = item.edited %}{% include "issues/edited.html" %}</span></span>
       <span class="spacer"></span>
       {% if item.can_edit %}<a class="btn btn-small" href="{{ item.edit_url }}">Edit</a>{% endif %}
-      {% if let Some(d) = item.delete_url %}<form method="post" action="{{ d }}" class="inline"><button class="btn btn-small btn-danger">Delete</button></form>{% endif %}
+      {% if let Some(d) = item.delete_url %}<details class="dropdown dropdown-right"><summary class="btn btn-small btn-danger">Delete</summary><form method="post" action="{{ d }}" class="dropdown-menu ask"><p>Delete this comment for good?</p><button class="btn btn-small btn-danger">Delete comment</button></form></details>{% endif %}
     </div>
     {% if let Some(html) = item.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
     {% else if item.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ item.id }}#comment-{{ item.id }}">Show it</a></p>
@@ -73,6 +73,18 @@
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-label" aria-hidden="true"></span>
     {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "milestoned" %}added this to the{% else %}removed this from the{% endif %} <a href="{{ item.target_url }}"><strong>{{ item.target }}</strong></a> milestone
+    <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+  </div>
+  {% else if item.kind == "renamed" %}
+  <div class="event" id="event-{{ item.id }}">
+    <span class="state-dot state-label" aria-hidden="true"></span>
+    {% let who = item.author %}{% include "issues/author.html" %} changed the title{% if let Some((from, to)) = item.titles %} from <strong>{{ from }}</strong> to <strong>{{ to }}</strong>{% endif %}
+    <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+  </div>
+  {% else if item.kind == "comment_deleted" %}
+  <div class="event" id="event-{{ item.id }}">
+    <span class="state-dot state-label" aria-hidden="true"></span>
+    {% let who = item.author %}{% include "issues/author.html" %} deleted {% if let Some((whose, count)) = item.deleted %}{% if *count == 1 %}a comment{% else %}{{ count }} comments{% endif %} by {% let who = whose %}{% include "issues/author.html" %}{% else %}a comment{% endif %}
     <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   {% else if item.kind == "added_to_project" || item.kind == "moved_columns_in_project" || item.kind == "removed_from_project" %}

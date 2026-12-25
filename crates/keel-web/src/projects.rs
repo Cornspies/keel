@@ -13,13 +13,14 @@ use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Project, ProjectCard, ProjectOwner, Repo, User};
 use serde::Deserialize;
 
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::issues::{issue_url, load_issue};
 use crate::labels::LabelView;
 use crate::render::relative_time;
 use crate::repo::{RepoView, load};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::{Listed, Renderer};
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 25;
@@ -232,35 +233,38 @@ struct FormPage {
     title: String,
     description: String,
     kanban: bool,
-    error: Option<String>,
+    edit: Editing,
 }
 
-/// What the project form holds.
-#[derive(Default)]
-struct Fields {
-    number: Option<i64>,
-    title: String,
-    description: String,
-    kanban: bool,
-    error: Option<String>,
-}
-
-async fn form_page(state: &AppState, user: User, home: &Home, f: Fields) -> AppResult {
-    let heading = if f.number.is_some() { "Edit project" } else { "New project" };
+/// The form for a new project, or for changing one. If that was refused:
+/// what was `typed`, and why.
+async fn form_page(
+    state: &AppState,
+    user: User,
+    home: &Home,
+    project: Option<&Project>,
+    typed: Option<(ProjectForm, keel_core::Error)>,
+) -> AppResult {
+    let heading = if project.is_some() { "Edit project" } else { "New project" };
+    let (digest, title, description) =
+        project.map(|p| (p.digest(), p.title.as_str(), p.description.as_str())).unwrap_or_default();
+    let (typed, refused) = typed.map(|(f, e)| ((f.title, f.description, f.kanban.is_some()), (f.was, e))).unzip();
+    let edit = Editing::new(digest, refused, || vec![Written::new("Name", title), Written::new("Description", description)])?;
+    let (title, description, kanban) = typed.unwrap_or_else(|| (title.to_owned(), description.to_owned(), true));
     html(FormPage {
         home: home.view(state, Some(&user)).await?,
         page: Page::new(state, Some(user), format!("{heading} · {}", home.name())),
-        number: f.number,
-        title: f.title,
-        description: f.description,
-        kanban: f.kanban,
-        error: f.error,
+        number: project.map(|p| p.number),
+        title,
+        description,
+        kanban,
+        edit,
     })
 }
 
 pub async fn new_form(State(state): State<AppState>, SignedIn(user): SignedIn, Path(w): Path<Where>) -> AppResult {
     let home = Home::writable(&state, &user, &w).await?;
-    form_page(&state, user, &home, Fields { kanban: true, ..Default::default() }).await
+    form_page(&state, user, &home, None, None).await
 }
 
 #[derive(Deserialize)]
@@ -270,6 +274,9 @@ pub struct ProjectForm {
     description: String,
     /// New projects: start with To do, In progress and Done.
     kanban: Option<String>,
+    /// See [`Editing::was`].
+    #[serde(default)]
+    was: String,
 }
 
 pub async fn create(
@@ -281,20 +288,14 @@ pub async fn create(
     let home = Home::writable(&state, &user, &w).await?;
     match state.core.create_project(home.owner, &user, &f.title, &f.description, f.kanban.is_some()).await {
         Ok(p) => Ok(Redirect::to(&home.project_url(p.number)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            let kanban = f.kanban.is_some();
-            let fields = Fields { title: f.title, description: f.description, kanban, error: Some(msg), ..Default::default() };
-            form_page(&state, user, &home, fields).await
-        }
-        Err(e) => Err(e.into()),
+        Err(e) => form_page(&state, user, &home, None, Some((f, e))).await,
     }
 }
 
 pub async fn edit_form(State(state): State<AppState>, SignedIn(user): SignedIn, Path(w): Path<Where>) -> AppResult {
     let home = Home::writable(&state, &user, &w).await?;
     let p = home.project(&state, w.number()?).await?;
-    let fields = Fields { number: Some(p.number), title: p.title, description: p.description, ..Default::default() };
-    form_page(&state, user, &home, fields).await
+    form_page(&state, user, &home, Some(&p), None).await
 }
 
 pub async fn edit(
@@ -305,14 +306,13 @@ pub async fn edit(
 ) -> AppResult {
     let home = Home::writable(&state, &user, &w).await?;
     let p = home.project(&state, w.number()?).await?;
-    match state.core.edit_project(&p, &f.title, &f.description, &user).await {
+    let done = match keel_core::unchanged(Some(&f.was), &p.digest()) {
+        Ok(()) => state.core.edit_project(&p, &f.title, &f.description, &user).await,
+        stale => stale,
+    };
+    match done {
         Ok(()) => Ok(Redirect::to(&home.project_url(p.number)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            let fields =
-                Fields { number: Some(p.number), title: f.title, description: f.description, error: Some(msg), ..Default::default() };
-            form_page(&state, user, &home, fields).await
-        }
-        Err(e) => Err(e.into()),
+        Err(e) => form_page(&state, user, &home, Some(&p), Some((f, e))).await,
     }
 }
 
@@ -362,6 +362,10 @@ pub(crate) struct CardView {
     /// Note cards: as it was written, and as it's shown.
     pub note: Option<String>,
     pub shown_note: Listed,
+    /// Its digest, for [`keel_core::unchanged`].
+    pub was: String,
+    /// What was typed instead, if that was refused.
+    pub typed: Option<Refused>,
 }
 
 pub(crate) struct ColumnView {
@@ -370,6 +374,20 @@ pub(crate) struct ColumnView {
     pub is_done: bool,
     pub position: i64,
     pub cards: Vec<CardView>,
+    /// What was typed for a new card, if that was refused.
+    pub typed: Option<Refused>,
+}
+
+pub(crate) struct Refused {
+    pub text: String,
+    pub why: String,
+}
+
+/// What a form on the board said. If it was refused, it's shown again in its
+/// place, with the reason.
+enum Typed {
+    NewCard { column: i64, text: String },
+    Note { card: i64, text: String, was: String },
 }
 
 #[derive(Template)]
@@ -386,7 +404,27 @@ struct BoardPage {
     error: Option<String>,
 }
 
-async fn board_page(state: &AppState, viewer: Option<User>, home: &Home, project: &Project, error: Option<String>) -> AppResult {
+/// The board; after a refused change with the reason, and what was typed.
+async fn board_page(
+    state: &AppState,
+    viewer: Option<User>,
+    home: &Home,
+    project: &Project,
+    refused: Option<(keel_core::Error, Option<Typed>)>,
+) -> AppResult {
+    let (mut error, mut new_card, mut edited_note) = (None, None, None);
+    if let Some((e, typed)) = refused {
+        let stale = matches!(e, keel_core::Error::Conflict(_));
+        let mut why = why(e)?;
+        if stale {
+            why.push_str(" What it says now is on its card, and saving again replaces that.");
+        }
+        match typed {
+            Some(Typed::NewCard { column, text }) => new_card = Some((column, Refused { text, why })),
+            Some(Typed::Note { card, text, was }) => edited_note = Some((card, Refused { text, why }, (!stale).then_some(was))),
+            None => error = Some(why),
+        }
+    }
     let mut cards = state.core.project_cards(project.id).await?;
     if home.org.is_some() {
         readable_cards(state, viewer.as_ref(), &mut cards).await?;
@@ -400,22 +438,30 @@ async fn board_page(state: &AppState, viewer: Option<User>, home: &Home, project
     let description = texts.next().unwrap_or_default();
     let mut by_column: HashMap<i64, Vec<CardView>> = HashMap::new();
     for (c, note) in cards.into_iter().zip(texts) {
-        let view = card_view(home, &c, note, &mut labels, &mut assignees);
+        let mut view = card_view(home, &c, note, &mut labels, &mut assignees);
+        if let Some((_, typed, was)) = edited_note.take_if(|(card, ..)| *card == c.id) {
+            view.typed = Some(typed);
+            view.was = was.unwrap_or(view.was);
+        }
         by_column.entry(c.column_id).or_default().push(view);
     }
-    let columns = state
+    let columns: Vec<ColumnView> = state
         .core
         .project_columns(project.id)
         .await?
         .into_iter()
         .map(|c| ColumnView {
             cards: by_column.remove(&c.id).unwrap_or_default(),
+            typed: new_card.take_if(|(column, _)| *column == c.id).map(|(_, typed)| typed),
             id: c.id,
             name: c.name,
             is_done: c.is_done,
             position: c.position,
         })
         .collect();
+    if new_card.is_some() || edited_note.is_some() {
+        return Err(AppError::NotFound); // Its column or card is gone.
+    }
     html(BoardPage {
         home: home.view(state, viewer.as_ref()).await?,
         page: Page::new(state, viewer, format!("{} · Projects · {}", project.title, home.name())),
@@ -477,6 +523,8 @@ fn card_view(
         assignees: c.issue_id.and_then(|id| assignees.remove(&id)).unwrap_or_default(),
         shown_note,
         note: c.note.clone(),
+        was: if c.note.is_some() { c.digest() } else { String::new() },
+        typed: None,
     }
 }
 
@@ -487,12 +535,18 @@ pub async fn board(State(state): State<AppState>, Viewer(viewer): Viewer, Path(w
 }
 
 /// After a change from the board: back to it, or the board with what went
-/// wrong.
-async fn back(state: &AppState, user: User, home: &Home, project: &Project, done: keel_core::Result<()>) -> AppResult {
+/// wrong, and what was typed.
+async fn back(
+    state: &AppState,
+    user: User,
+    home: &Home,
+    project: &Project,
+    done: keel_core::Result<()>,
+    typed: Option<Typed>,
+) -> AppResult {
     match done {
         Ok(()) => Ok(Redirect::to(&home.project_url(project.number)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => board_page(state, Some(user), home, project, Some(msg)).await,
-        Err(e) => Err(e.into()),
+        Err(e) => board_page(state, Some(user), home, project, Some((e, typed))).await,
     }
 }
 
@@ -517,7 +571,7 @@ pub async fn add_column(
 ) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
     let done = state.core.add_project_column(&p, &f.name, &user).await.map(|_| ());
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 pub async fn edit_column(
@@ -528,7 +582,7 @@ pub async fn edit_column(
 ) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
     let done = state.core.edit_project_column(&p, w.id()?, &f.name, f.done.is_some(), &user).await;
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 #[derive(Deserialize)]
@@ -548,13 +602,13 @@ pub async fn move_column(
 ) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
     let done = state.core.move_project_column(&p, w.id()?, f.position, &user).await;
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 pub async fn delete_column(State(state): State<AppState>, SignedIn(user): SignedIn, Path(w): Path<Where>) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
     let done = state.core.delete_project_column(&p, w.id()?, &user).await;
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 #[derive(Deserialize)]
@@ -616,7 +670,7 @@ pub async fn add_card(
         }
         None => state.core.add_note_card(&p, f.column, &f.text, &user).await.map(|_| ()),
     };
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, Some(Typed::NewCard { column: f.column, text: f.text })).await
 }
 
 pub async fn move_card(
@@ -632,12 +686,15 @@ pub async fn move_card(
         done?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 #[derive(Deserialize)]
 pub struct NoteForm {
     note: String,
+    /// What it was before; see [`CardView::was`].
+    #[serde(default)]
+    was: String,
 }
 
 pub async fn edit_note(
@@ -647,14 +704,15 @@ pub async fn edit_note(
     Form(f): Form<NoteForm>,
 ) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
-    let done = state.core.edit_note_card(&p, w.id()?, &f.note, &user).await;
-    back(&state, user, &home, &p, done).await
+    let card = w.id()?;
+    let done = state.core.edit_note_card(&p, card, &f.note, &user, Some(&f.was)).await;
+    back(&state, user, &home, &p, done, Some(Typed::Note { card, text: f.note, was: f.was })).await
 }
 
 pub async fn delete_card(State(state): State<AppState>, SignedIn(user): SignedIn, Path(w): Path<Where>) -> AppResult {
     let (home, p) = writable_project(&state, &user, &w).await?;
     let done = state.core.delete_card(&p, w.id()?, &user).await;
-    back(&state, user, &home, &p, done).await
+    back(&state, user, &home, &p, done, None).await
 }
 
 #[derive(Deserialize)]

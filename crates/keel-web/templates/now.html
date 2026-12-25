@@ -1,0 +1,4 @@
+{% if !edit.now.is_empty() %}
+<h3 id="now">What it says now</h3>
+{% let written = edit.now %}{% include "written.html" %}
+{% endif %}

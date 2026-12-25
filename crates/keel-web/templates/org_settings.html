@@ -25,8 +25,8 @@
     {% endfor %}
   </ul>
   <form method="post" action="/org/{{ name }}/members" class="form form-inline">
-    <input name="username" placeholder="Username" aria-label="Username" required>
-    <select name="role" aria-label="Role"><option value="member">Member</option><option value="owner">Owner</option></select>
+    <input name="username" value="{{ add.username }}" placeholder="Username" aria-label="Username" required>
+    <select name="role" aria-label="Role"><option value="member">Member</option><option value="owner"{% if add.role == "owner" %} selected{% endif %}>Owner</option></select>
     <button class="btn">Add member</button>
   </form>
 
@@ -36,7 +36,9 @@
   <h2 class="danger-title">Delete organization</h2>
   <div class="box danger-zone">
     <p>Permanent action; delete all repositories in <strong>{{ name }}</strong> first.</p>
-    <form method="post" action="/org/{{ name }}/delete" class="form"><button class="btn btn-danger">Delete this organization</button></form>
+    <details class="dropdown"><summary class="btn btn-danger">Delete this organization</summary>
+      <form method="post" action="/org/{{ name }}/delete" class="dropdown-menu ask"><p>Delete {{ name }} with its members, projects and webhooks for good?</p><button class="btn btn-small btn-danger">Delete organization</button></form>
+    </details>
   </div>
 </div>
 {% endblock %}

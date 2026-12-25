@@ -19,6 +19,7 @@ use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer, still_signed_in};
 use crate::stored::{self, Stored};
 use crate::texts::{Listed, Renderer};
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 10;
@@ -224,7 +225,7 @@ struct FormPage {
     title: String,
     notes: String,
     prerelease: bool,
-    error: Option<String>,
+    edit: Editing,
     max_size: String,
 }
 
@@ -245,7 +246,21 @@ struct Draft {
     prerelease: bool,
 }
 
-async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&Release>, d: Draft, error: Option<String>) -> AppResult {
+/// The form for a new release or for changing one, which says what `d` does.
+/// After a `refused` change: see [`Editing::new`].
+async fn form_page(
+    state: &AppState,
+    user: User,
+    repo: &Repo,
+    release: Option<&Release>,
+    d: Draft,
+    refused: Option<(String, keel_core::Error)>,
+) -> AppResult {
+    let edit = Editing::new(release.map(Release::digest).unwrap_or_default(), refused, || {
+        let Some(r) = release else { return Vec::new() };
+        let kind = if r.prerelease { "Pre-release" } else { "Release" };
+        vec![Written::new("Title", &r.title), Written::new("Notes", &r.notes), Written::new("Kind", kind)]
+    })?;
     let (st, chosen) = (state.clone(), d.target.clone());
     let (tags, branches, target) = with_git(state, repo, move |g| {
         let names = ref_names(&st, g)?;
@@ -274,7 +289,7 @@ async fn form_page(state: &AppState, user: User, repo: &Repo, release: Option<&R
         title: d.title,
         notes: d.notes,
         prerelease: d.prerelease,
-        error,
+        edit,
         max_size: human_size(state.core.config.lfs_max_bytes as usize),
     })
 }
@@ -302,6 +317,9 @@ pub struct ReleaseForm {
     /// `publish`, or `draft` (save without publishing).
     #[serde(default)]
     action: String,
+    /// See [`Editing::was`].
+    #[serde(default)]
+    was: String,
 }
 
 pub async fn create(
@@ -319,11 +337,10 @@ pub async fn create(
     match result {
         Ok(r) if r.draft => Ok(Redirect::to(&format!("{}/releases/{}/edit", base(&repo), r.id)).into_response()),
         Ok(r) => Ok(Redirect::to(&format!("{}/releases/tag/{}", base(&repo), encode_path(&r.tag))).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
+        Err(e) => {
             let d = Draft { tag: f.tag, target: f.target, title: f.title, notes: f.notes, prerelease: f.prerelease.is_some() };
-            form_page(&state, user, &repo, None, d, Some(msg)).await
+            form_page(&state, user, &repo, None, d, Some((f.was, e))).await
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -355,23 +372,25 @@ pub async fn update(
     Path((owner, name, id)): Path<(String, String, i64)>,
     Form(f): Form<ReleaseForm>,
 ) -> AppResult {
-    let (repo, release) = writable_release(&state, &user, &owner, &name, id).await?;
+    let (repo, mut release) = writable_release(&state, &user, &owner, &name, id).await?;
+    let mut was = f.was;
     let result = async {
-        let edited = state.core.edit_release(&release, &user, &f.title, &f.notes, f.prerelease.is_some()).await?;
+        keel_core::unchanged(Some(&was), &release.digest())?;
+        release = state.core.edit_release(&release, &user, &f.title, &f.notes, f.prerelease.is_some()).await?;
+        was = release.digest();
         if f.action == "publish" {
-            return state.core.publish_release(&repo, &edited, &user).await;
+            return state.core.publish_release(&repo, &release, &user).await;
         }
-        Ok(edited)
+        Ok(release.clone())
     }
     .await;
     match result {
         Ok(r) if r.draft => Ok(Redirect::to(&format!("{}/releases/{}/edit", base(&repo), r.id)).into_response()),
         Ok(r) => Ok(Redirect::to(&format!("{}/releases/tag/{}", base(&repo), encode_path(&r.tag))).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
+        Err(e) => {
             let d = Draft { tag: release.tag.clone(), target: release.target.clone(), title: f.title, notes: f.notes, prerelease: f.prerelease.is_some() };
-            form_page(&state, user, &repo, Some(&release), d, Some(msg)).await
+            form_page(&state, user, &repo, Some(&release), d, Some((was, e))).await
         }
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -481,7 +500,7 @@ pub async fn upload(
                 notes: release.notes.clone(),
                 prerelease: release.prerelease,
             };
-            form_page(&state, user, &repo, Some(&release), d, Some(msg)).await
+            form_page(&state, user, &repo, Some(&release), d, Some((release.digest(), keel_core::Error::Invalid(msg)))).await
         }
     }
 }

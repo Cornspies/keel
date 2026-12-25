@@ -15,10 +15,10 @@ use keel_git::{CommitDiff, Conflicts, DiffLineKind, FileDiff, MergeStyle, Mergea
 use serde::Deserialize;
 
 use crate::changes::{self, DiffView, count, file_query, find_line};
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::issues::{
-    AtQuery, Bodies, Body, Conversation, ListQuery, Reactions, comment_url, conversation, conversation_head, issue_url, list_page,
-    load_issue,
+    AtQuery, Bodies, Body, Conversation, EditedView, ListQuery, NotSaved, Problem, Reactions, comment_url, conversation, conversation_head,
+    issue_url, list_page, load_issue,
 };
 use crate::render::{code, datetime, relative_time};
 use crate::repo::{CommitView, RepoView, choices, encode_path, load, ref_names, with_git};
@@ -531,14 +531,14 @@ pub async fn show(
     show_page(&state, viewer, &repo, access, number, q.id(), None).await
 }
 
-async fn show_page(
+pub(crate) async fn show_page(
     state: &AppState,
     viewer: Option<User>,
     repo: &Repo,
     access: Access,
     number: i64,
     at: Option<i64>,
-    error: Option<String>,
+    problem: Option<Problem>,
 ) -> AppResult {
     let issue = load_issue(state, repo, number).await?;
     if !issue.is_pull {
@@ -556,7 +556,8 @@ async fn show_page(
         head: l.head.map(|h| h.to_string()),
         reviews: state.core.review_states(repo, &l.issue).await?,
     };
-    let conv = conversation(state, repo, access, &l.issue, viewer.as_ref(), at, Some(&shown)).await?;
+    let mut conv = conversation(state, repo, access, &l.issue, viewer.as_ref(), at, Some(&shown)).await?;
+    let error = conv.say(problem);
     let can_delete_branch = match &viewer {
         Some(user) if l.issue.is_open() => state.core.head_to_delete(&l.issue, &l.pull, user).await?.is_some(),
         _ => false,
@@ -655,11 +656,9 @@ pub async fn apply_suggestion(
 /// The answer to what somebody did to a pull request: on to the address, or
 /// its page saying why not.
 async fn answer(state: &AppState, user: User, repo: &Repo, access: Access, number: i64, done: keel_core::Result<String>) -> AppResult {
-    use keel_core::Error::{Busy, Conflict, Invalid};
     match done {
         Ok(to) => Ok(Redirect::to(&to).into_response()),
-        Err(Invalid(why) | Conflict(why) | Busy(why)) => show_page(state, Some(user), repo, access, number, None, Some(why)).await,
-        Err(e) => Err(e.into()),
+        Err(e) => show_page(state, Some(user), repo, access, number, None, Some(Problem::Other(why(e)?))).await,
     }
 }
 
@@ -785,8 +784,10 @@ pub(crate) struct InlineCtx {
     pub head: String,
     /// Signed in, so lines get a comment button.
     pub can_comment: bool,
-    /// Row to show a new-comment form below (without JavaScript).
+    /// Row to show a new-comment form below (without JavaScript, or if it
+    /// wasn't saved).
     pub form_at: String,
+    pub not_saved: Option<NotSaved>,
 }
 
 pub(crate) struct InlineView {
@@ -795,7 +796,7 @@ pub(crate) struct InlineView {
     pub when: String,
     pub when_full: String,
     pub body: Body,
-    pub edited: bool,
+    pub edited: Option<EditedView>,
     pub edit_url: Option<String>,
     pub delete_url: Option<String>,
     /// Applies the change the comment suggests.
@@ -943,7 +944,7 @@ impl Threads<'_> {
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
             body: if c.text_left_out { Body::LEFT_OUT } else { self.bodies.of(c.id) },
-            edited: c.updated_at > c.created_at,
+            edited: EditedView::new(c.edited(), c.updated_at),
             edit_url: editable.then(|| format!("{issue_base}/comments/{}/edit", c.id)),
             delete_url: editable.then(|| format!("{issue_base}/comments/{}/delete", c.id)),
             apply_url: digest.is_some().then(|| format!("{}/comments/{}/apply", issue_url(self.repo, self.issue), c.id)),
@@ -1054,9 +1055,23 @@ struct FilesTab<'a> {
     can_review: bool,
     signed_in: bool,
     head_sha: String,
+    /// A review that wasn't saved, and the verdict that was picked.
+    review: Option<NotSaved>,
+    verdict: String,
+    /// Something that wasn't saved and that there's no form for any more:
+    /// what it was, and its text.
+    lost: Option<(String, NotSaved)>,
 }
 
-#[derive(Deserialize)]
+/// What wasn't saved on the page with the changes.
+enum Unsaved {
+    /// With the verdict that was picked.
+    Review(NotSaved, String),
+    /// On the line of the changes as they were when it was written.
+    Comment(NotSaved, ThreadPlace),
+}
+
+#[derive(Default, Deserialize)]
 pub struct FilesQuery {
     /// The file to show, if not all.
     file: Option<String>,
@@ -1079,12 +1094,23 @@ pub async fn files(
         return Ok(Redirect::to(&issue_url(&repo, &issue)).into_response());
     }
     let l = load_pull(&state, &repo, issue).await?;
-    let pr = header(&state, &repo, viewer.as_ref(), &l, "files").await?;
-    let conv = conversation_head(&state, &repo, access, &l.issue, viewer.as_ref()).await?;
+    files_page(&state, viewer, (&repo, access), &l, q, None).await
+}
+
+async fn files_page(
+    state: &AppState,
+    viewer: Option<User>,
+    (repo, access): (&Repo, Access),
+    l: &Loaded,
+    q: FilesQuery,
+    unsaved: Option<Unsaved>,
+) -> AppResult {
+    let pr = header(state, repo, viewer.as_ref(), l, "files").await?;
+    let conv = conversation_head(state, repo, access, &l.issue, viewer.as_ref()).await?;
     let signed_in = viewer.is_some();
     let head = l.head.map_or_else(String::new, |h| h.to_string());
     let one = match &q.file {
-        Some(file) => Some(l.file(&state, &repo, file).await?),
+        Some(file) => Some(l.file(state, repo, file).await?),
         None => None,
     };
     let shown = one.as_ref().map_or(l.diff.as_deref(), |one| one.as_deref());
@@ -1093,9 +1119,30 @@ pub async fn files(
         .zip(l.diff.as_deref())
         .map(|(shown, whole)| DiffView::new(&files, &head, &format!("{}/files", pr.url), whole, one.is_some().then_some(shown)));
 
+    // What wasn't saved goes back to where it was written.
+    let (mut review, mut verdict, mut lost) = (None, String::new(), None);
+    let mut form = (q.comment.unwrap_or_default(), None);
+    match unsaved {
+        Some(Unsaved::Review(text, picked)) if signed_in && l.issue.is_open() => (review, verdict) = (Some(text), picked),
+        Some(Unsaved::Review(text, _)) => lost = Some(("Your review".into(), text)),
+        Some(Unsaved::Comment(text, place)) => {
+            let spot = place_threads(state, repo, shown, std::slice::from_ref(&place)).await?.remove(&place.id);
+            match (spot, &diff) {
+                (Some(Spot::Shown(file, hunk, line)), Some(diff)) if !repo.is_archived() => {
+                    form = (diff.files[file].hunks[hunk].lines[line].anchor.clone(), Some(text));
+                }
+                _ => {
+                    let what = format!("Your comment on line {} of {}", place.line.unwrap_or_default(), place.path.unwrap_or_default());
+                    lost = Some((what, text));
+                }
+            }
+        }
+        None => {}
+    }
+
     let mut places = state.core.thread_places(l.issue.id).await?;
     places.retain(|c| q.file.is_none() || c.path == q.file);
-    let spots = place_threads(&state, &repo, shown, &places).await?;
+    let spots = place_threads(state, repo, shown, &places).await?;
     let outdated = places.len() - spots.len();
     let placed: HashMap<i64, (usize, usize, usize)> = spots
         .iter()
@@ -1116,11 +1163,11 @@ pub async fn files(
     let more = spots.len() - ids.len();
     let threads = state.core.with_replies(l.issue.id, &ids, at).await?;
     let ids: Vec<i64> = threads.iter().flat_map(|t| std::iter::once(&t.comment).chain(&t.replies)).map(|c| c.id).collect();
-    let reactions = Reactions::load(&state, &repo, &l.issue, &ids, viewer.as_ref()).await?;
-    let renderer = Renderer::new(&state, &repo).await?;
-    let bodies = Bodies::render(&state, &renderer, threads.iter().flat_map(thread_texts).collect(), at).await?;
-    let can_apply = can_apply_suggestions(&state, &repo, &l.issue, viewer.as_ref()).await?;
-    let views = Threads { repo: &repo, issue: &l.issue, viewer: viewer.as_ref(), access, can_apply, bodies: &bodies, reactions: &reactions };
+    let reactions = Reactions::load(state, repo, &l.issue, &ids, viewer.as_ref()).await?;
+    let renderer = Renderer::new(state, repo).await?;
+    let bodies = Bodies::render(state, &renderer, threads.iter().flat_map(thread_texts).collect(), at).await?;
+    let can_apply = can_apply_suggestions(state, repo, &l.issue, viewer.as_ref()).await?;
+    let views = Threads { repo, issue: &l.issue, viewer: viewer.as_ref(), access, can_apply, bodies: &bodies, reactions: &reactions };
     let back = if one.is_some() { "file" } else { "files" };
     if let Some(diff) = &mut diff {
         for thread in &threads {
@@ -1140,15 +1187,19 @@ pub async fn files(
             query: q.file.as_deref().map_or_else(String::new, |file| format!("{}&", file_query(file))),
             head: head.clone(),
             can_comment: signed_in && !repo.is_archived(),
-            form_at: q.comment.unwrap_or_default(),
+            form_at: form.0,
+            not_saved: form.1,
         });
     }
     html(FilesTab {
-        repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "pulls", "").await?,
+        repo: RepoView::new(state, repo, access, viewer.as_ref(), "pulls", "").await?,
         can_review: viewer.as_ref().is_some_and(|v| !l.issue.is_author(v)) && l.issue.is_open() && !repo.is_archived(),
         signed_in,
         head_sha: head,
-        page: Page::new(&state, viewer, format!("Files changed · Pull request #{number}")),
+        page: Page::new(state, viewer, format!("Files changed · Pull request #{}", l.issue.number)),
+        review,
+        verdict,
+        lost,
         diff,
         pr,
         conv,
@@ -1170,6 +1221,26 @@ pub struct InlineForm {
     back: String,
 }
 
+/// The version of a file that somebody commented on when `head` was the
+/// newest commit, as its blob: the new one, or the one it had before.
+async fn version_seen(state: &AppState, repo: &Repo, l: &Loaded, head: &str, path: &str, new: bool) -> AppResult<Option<Oid>> {
+    let (Ok(head), Some(base)) = (Oid::from_str(head), l.tips.as_ref().and_then(|tips| tips.base)) else { return Ok(None) };
+    // Kept for a while, also if the branch was replaced.
+    if !with_git(state, repo, move |g| Ok(g.has_commit(head))).await? {
+        return Ok(None);
+    }
+    let Some(bases) = changes::merge_bases(state, repo, repo, base, head).await? else { return Ok(None) };
+    let Some(whole) = changes::diff(state, repo, repo, &bases, head).await? else { return Ok(None) };
+    let one = match whole.position(path, new) {
+        Some(_) => Some(whole),
+        None => match changes::file_diff(state, repo, repo, &bases, head, path, &whole).await {
+            Err(AppError::NotFound) => None,
+            one => one?,
+        },
+    };
+    Ok(one.and_then(|diff| diff.files[diff.position(path, new)?].side(new)))
+}
+
 /// Adds a comment on a line of the diff.
 pub async fn inline_comment(
     State(state): State<AppState>,
@@ -1177,26 +1248,30 @@ pub async fn inline_comment(
     Path((owner, name, number)): Path<(String, String, i64)>,
     Form(f): Form<InlineForm>,
 ) -> AppResult {
-    let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
+    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     if !issue.is_pull {
         return Err(AppError::NotFound);
-    }
-    let l = load_pull(&state, &repo, issue).await?;
-    let Some(head) = l.head else {
-        return Err(AppError::NotFound);
-    };
-    if head.to_string() != f.head {
-        return Err(AppError::BadRequest(
-            "The pull request changed since you loaded it. Go back, reload and comment again.".into(),
-        ));
     }
     let new_side = match f.side.as_str() {
         "new" => true,
         "old" => false,
         _ => return Err(AppError::BadRequest("Unknown side".into())),
     };
-    let one = if f.back == "file" { l.file(&state, &repo, &f.path).await? } else { None };
+    let l = load_pull(&state, &repo, issue).await?;
+    let one_file = f.back == "file";
+    // The page again, if it isn't saved.
+    let mut place = ThreadPlace { id: 0, path: Some(f.path.clone()), side: Some(f.side), line: Some(f.line.into()), blob_id: None };
+    let refused = async |user: User, place: ThreadPlace, why: String, text: String| {
+        let q = FilesQuery { file: one_file.then(|| f.path.clone()), ..FilesQuery::default() };
+        files_page(&state, Some(user), (&repo, access), &l, q, Some(Unsaved::Comment(NotSaved { why, text }, place))).await
+    };
+    let Some(head) = l.head.filter(|head| head.to_string() == f.head) else {
+        place.blob_id = version_seen(&state, &repo, &l, &f.head, &f.path, new_side).await?.map(|id| id.to_string());
+        let why = "New commits were pushed while you were writing, so this wasn’t saved. Does it still fit? Then send it again.";
+        return refused(user, place, why.into(), f.body).await;
+    };
+    let one = if one_file { l.file(&state, &repo, &f.path).await? } else { None };
     let anchor = one.as_deref().or(l.diff.as_deref()).and_then(|diff| {
         let file = &diff.files[diff.position(&f.path, new_side)?];
         let (hunk, at) = find_line(file, new_side, f.line)?;
@@ -1213,14 +1288,15 @@ pub async fn inline_comment(
         Some((file.side(new_side)?, excerpt.join("\n")))
     });
     let Some((blob_id, hunk)) = anchor else {
-        return Err(AppError::BadRequest("That line isn't part of this pull request's changes.".into()));
+        let why = "That line isn’t part of this pull request’s changes, so this wasn’t saved.";
+        return refused(user, place, why.into(), f.body).await;
     };
-    let anchor = InlineAnchor { path: f.path, new_side, line: i64::from(f.line), commit_id: head, blob_id, hunk };
-    let tab = tab_of(if f.back == "file" { "file" } else { "files" }, Some(&anchor.path));
+    place.blob_id = Some(blob_id.to_string());
+    let anchor = InlineAnchor { path: f.path.clone(), new_side, line: i64::from(f.line), commit_id: head, blob_id, hunk };
+    let tab = tab_of(if one_file { "file" } else { "files" }, Some(&anchor.path));
     match state.core.add_inline_comment(&l.issue, &user, &anchor, &f.body).await {
         Ok(id) => Ok(Redirect::to(&comment_url(&repo, &l.issue, &tab, id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
+        Err(e) => refused(user, place, why(e)?, f.body).await,
     }
 }
 
@@ -1241,11 +1317,8 @@ pub async fn reply(
     let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let to = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
-    match state.core.reply_inline(&issue, &to, &user, &f.body).await {
-        Ok(id) => Ok(Redirect::to(&comment_url(&repo, &issue, &tab_of(&f.back, to.path.as_deref()), id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
-    }
+    let id = state.core.reply_inline(&issue, &to, &user, &f.body).await?;
+    Ok(Redirect::to(&comment_url(&repo, &issue, &tab_of(&f.back, to.path.as_deref()), id)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1272,9 +1345,11 @@ pub async fn review(
     };
     match result {
         Ok(id) => Ok(Redirect::to(&comment_url(&repo, &issue, "", id)).into_response()),
-        Err(keel_core::Error::Conflict(msg)) => show_page(&state, Some(user), &repo, access, number, None, Some(msg)).await,
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
+        Err(e) => {
+            let unsaved = Unsaved::Review(NotSaved { why: why(e)?, text: f.body }, f.verdict);
+            let l = load_pull(&state, &repo, issue).await?;
+            files_page(&state, Some(user), (&repo, access), &l, FilesQuery::default(), Some(unsaved)).await
+        }
     }
 }
 
@@ -1543,10 +1618,11 @@ mod tests {
             assert_eq!(ada.get(&format!("/ada/large/pull/1/files?file={missing}")).await.status, 404, "{missing}");
         }
         let page = ada.get(&format!("{one}&comment=file-0-n10500")).await;
-        page.has(&["<input type=\"hidden\" name=\"line\" value=\"10500\">", "name=\"back\" value=\"file\"", "href=\"?file=long+%26+wide.txt&#38;#file-0-n10500\">Cancel"]);
+        page.has(&["<input type=\"hidden\" name=\"line\" value=\"10500\">", "name=\"back\" value=\"file\"", "href=\"?file=long+%26+wide.txt&#38;#file-0-n10500\" data-cancel>Cancel"]);
         let head = with_git(&site.state, &repo, |g| Ok(g.branch_tip("topic").unwrap().to_string())).await.unwrap();
         let line = |back| vec![("path", "long & wide.txt"), ("side", "new"), ("line", "10500"), ("head", head.as_str()), ("body", "Why?"), ("back", back)];
-        assert_eq!(ada.post("/ada/large/pull/1/comments", &line("files")).await.status, 400, "it isn't on that page");
+        // It isn't on the page with all changes.
+        ada.post("/ada/large/pull/1/comments", &line("files")).await.has(&["That line isn’t part of", "Why?</textarea>"]);
         let answer = ada.post("/ada/large/pull/1/comments", &line("file")).await;
         let id = answer.to().rsplit('-').next().unwrap().to_owned();
         assert_eq!(answer.to(), format!("{one}#comment-{id}"));
@@ -1653,9 +1729,9 @@ mod tests {
         let page = dave.get("/ada/reviewed/pull/1").await;
         page.has(&[&format!("action=\"{}\"", dismiss("dave"))]);
         assert!(!page.text.contains(&dismiss("bob")));
-        dave.post(&dismiss("bob"), &[]).await.has(&["<p class=\"flash flash-error\">Only people with write access can dismiss reviews.</p>"]);
+        dave.post(&dismiss("bob"), &[]).await.has(&["flash-error\" data-saved>Only people with write access can dismiss reviews.</p>"]);
         assert_eq!(ada.post(&dismiss("bob"), &[]).await.to(), "/ada/reviewed/pull/1");
-        ada.post(&dismiss("bob"), &[]).await.has(&["flash-error\">That review doesn’t count any more"]);
+        ada.post(&dismiss("bob"), &[]).await.has(&["flash-error\" data-saved>That review doesn’t count any more"]);
         assert_eq!(dave.post(&dismiss("dave"), &[]).await.to(), "/ada/reviewed/pull/1");
         let page = ada.get("/ada/reviewed/pull/1").await;
         page.has(&["Tests?", ">Dismissed</span>", "dismissed <strong>bob</strong>’s review", "dismissed their review", "No reviews yet"]);
@@ -1670,7 +1746,7 @@ mod tests {
         let page = ada.get("/ada/reviewed/pull/1").await;
         assert!(!page.text.contains("no write access") && !page.text.contains("/dismiss\""));
         ada.post("/ada/reviewed/pull/1/draft", &[]).await.has(&["flash-error"]);
-        ada.post("/ada/reviewed/pull/1/merge", &[("style", "merge")]).await.has(&["flash-error\">This pull request is merged already."]);
+        ada.post("/ada/reviewed/pull/1/merge", &[("style", "merge")]).await.has(&["flash-error\" data-saved>This pull request is merged already."]);
     }
 
     #[tokio::test]
@@ -1683,6 +1759,83 @@ mod tests {
         let shown = merge_box(&ada.get("/ada/started-over/pull/1").await.text);
         assert!(shown.starts_with("There’s nothing to merge. main already contains all commits of topic."), "{shown}");
         let page = ada.post("/ada/started-over/pull/1/merge", &[("style", "merge")]).await;
-        page.has(&["<p class=\"flash flash-error\">main already contains all commits of topic, so there’s nothing to merge.</p>"]);
+        page.has(&["flash-error\" data-saved>main already contains all commits of topic, so there’s nothing to merge.</p>"]);
+    }
+
+    #[tokio::test]
+    async fn commits_pushed_while_writing() {
+        let site = crate::tests::Site::start("pushed-while-writing", |_| ()).await;
+        let lines = |range: std::ops::RangeInclusive<i32>| range.map(|i| format!("line {i}\n")).collect::<String>();
+        let (repo, issue) = pull_with(&site, "moving", &[("b.txt".into(), lines(1..=30))]).await;
+        let mut bob = site.signed_in("bob", 0).await;
+        let first = bob.get("/ada/moving/pull/1/files").await.field("head").to_owned();
+        fn comment<'a>(line: &'a str, head: &'a str, body: &'a str) -> [(&'a str, &'a str); 6] {
+            [("path", "b.txt"), ("side", "new"), ("line", line), ("head", head), ("body", body), ("back", "files")]
+        }
+        let post = "/ada/moving/pull/1/comments";
+        // One that's too long is in its form again.
+        let long = format!("{}<end>", "x".repeat(65_536));
+        let page = bob.post(post, &comment("10", &first, &long)).await;
+        page.has(&["<p class=\"flash flash-error\">That comment is too long.</p>", "data-for=\"new:10:b.txt\"", "x&#60;end&#62;</textarea>"]);
+        assert_eq!(page.field("line"), "10");
+
+        // Three lines come in front, and one goes.
+        let changed = format!("a\nb\nc\n{}{}", lines(1..=19), lines(21..=30));
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("topic", g.branch_tip("topic"), &[("b.txt", Some(changed.as_bytes()))], "third", &who)?)
+        })
+        .await
+        .unwrap();
+        let page = bob.post(post, &comment("10", &first, "Is <this> right?")).await;
+        page.has(&["New commits were pushed while you were writing", "data-for=\"new:13:b.txt\"", "Is &#60;this&#62; right?</textarea>"]);
+        let now = page.field("head").to_owned();
+        assert_ne!(now, first);
+        assert!(bob.post(post, &comment("13", &now, "Is <this> right?")).await.to().starts_with("/ada/moving/pull/1/files#comment-"));
+        // What it was on is gone.
+        let page = bob.post(post, &comment("20", &first, "And this?")).await;
+        page.has(&["New commits were pushed", "Your comment on line 20 of b.txt <textarea rows=\"6\" readonly>\nAnd this?</textarea>"]);
+        assert!(!page.text.contains("data-for="));
+        // Nor was it ever there.
+        let page = bob.post(post, &comment("300", &now, "Or this?")).await;
+        page.has(&["That line isn’t part of this pull request’s changes", "Your comment on line 300 of b.txt", "Or this?</textarea>"]);
+
+        // A review is about what was looked at, too.
+        fn review<'a>(head: &'a str, body: &'a str, verdict: &'a str) -> [(&'a str, &'a str); 3] {
+            [("head", head), ("body", body), ("verdict", verdict)]
+        }
+        let page = bob.post("/ada/moving/pull/1/review", &review(&first, "Good & short", "approve")).await;
+        page.has(&["flash-error", "Good &#38; short</textarea>", "value=\"approve\" checked>"]);
+        assert!(!page.text.contains("value=\"comment\" checked"));
+        assert_eq!(page.field("head"), now);
+        assert!(bob.post("/ada/moving/pull/1/review", &review(&now, "Good & short", "approve")).await.to().contains("#comment-"));
+        let page = bob.post("/ada/moving/pull/1/review", &review(&now, " ", "comment")).await;
+        page.has(&["flash-error\">Write something first.", "value=\"comment\" checked>"]);
+        assert_eq!(site.state.core.timeline(issue.id, None).await.unwrap().entries.len(), 2);
+
+        // A reply has no form to go back to.
+        let to = bob.post(post, &comment("13", &now, "Hm")).await.to().rsplit('-').next().unwrap().to_owned();
+        let page = bob.post(&format!("/ada/moving/pull/1/comments/{to}/reply"), &[("body", &long)]).await;
+        assert_eq!(page.status, 400);
+        page.has(&["That comment is too long.", "to copy before you go on", "x&#60;end&#62;</textarea>"]);
+    }
+
+    #[tokio::test]
+    async fn comments_that_are_refused() {
+        let site = crate::tests::Site::start("refused-comments", |_| ()).await;
+        let core = &site.state.core;
+        let (repo, _) = pull_with(&site, "talk", &[("b.txt".into(), "b\n".into())]).await;
+        let mut ada = site.signed_in("ada", 0).await;
+        let post = "/ada/talk/issues/1/comments";
+        let long = format!("{}<end>", "x".repeat(65_536));
+        let page = ada.post(post, &[("body", &long), ("action", "close")]).await;
+        page.has(&["That comment is too long.", "x&#60;end&#62;</textarea>", "Topic"]);
+        assert!(core.issue(repo.id, 1).await.unwrap().unwrap().is_open(), "nor was it closed");
+
+        // In an archived repository there's no form.
+        let change = keel_core::RepoChange { archived: Some(true), ..Default::default() };
+        core.change_repo(repo.id, change, None).await.unwrap();
+        let page = ada.post(post, &[("body", "Too <late>"), ("action", "comment")]).await;
+        page.has(&["Archived repository; closed to new comments.", "Too &#60;late&#62;</textarea>"]);
     }
 }

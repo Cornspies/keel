@@ -5,7 +5,7 @@
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="/login/2fa" class="form">
     <input type="hidden" name="next" value="{{ next }}">
-    <label>Code from your authenticator app <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9A-Za-z -]{6,12}" required autofocus class="code-input"></label>
+    <label>Code from your authenticator app <input name="code" autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus class="code-input"></label>
     <button class="btn btn-primary">Verify</button>
   </form>
   <p class="muted">Or enter a recovery code.</p>

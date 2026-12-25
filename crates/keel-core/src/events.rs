@@ -61,7 +61,9 @@ macro_rules! event_select {
         concat!(
             "SELECT e.id, o.username AS owner, r.name AS repo, a.username AS actor, e.kind, e.ref_name,
                 i.number AS issue_number, i.title AS issue_title, i.is_pull, rl.tag AS release_tag,
-                rl.title AS release_title, substr(c.body, 1, 200) AS excerpt,
+                rl.title AS release_title,
+                -- Not under the name of its author if somebody else wrote it.
+                IIF(c.edited_by IS NULL OR c.edited_by IS c.author_id, substr(c.body, 1, 200), NULL) AS excerpt,
                 (SELECT po.username || '/' || p.name FROM repositories p JOIN users po ON po.id = p.owner_id
                  WHERE e.kind = 'fork' AND p.id = r.forked_from AND ", readable!("p"), ") AS parent,
                 e.data, e.created_at
@@ -213,9 +215,11 @@ mod tests {
         let excerpt = async || core.feed(&bob, None, 1).await.unwrap()[0].excerpt.clone();
         assert_eq!(excerpt().await.as_deref(), Some("Details"));
         let comment = core.comment(issue.id, comment).await.unwrap().unwrap();
-        core.edit_comment(&comment, "No details").await.unwrap();
+        core.edit_comment(&comment, &bob, "No details", None).await.unwrap();
         assert_eq!(excerpt().await.as_deref(), Some("No details"));
-        core.delete_comment(&comment).await.unwrap();
+        core.edit_comment(&comment, &ada, "I love ada", None).await.unwrap();
+        assert_eq!(excerpt().await, None, "bob didn't write that");
+        core.delete_comment(&comment, &ada).await.unwrap();
         assert_eq!(kinds(core.feed(&bob, None, 10).await.unwrap()), ["issue"]);
 
         // What was forked is only named to those who can read it.

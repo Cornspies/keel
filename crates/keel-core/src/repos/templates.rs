@@ -177,7 +177,7 @@ mod tests {
         assert!(err.to_string().contains("archived"), "{err}");
         assert!(core.add_comment(&issue, &bob, "Hi").await.is_err());
         assert!(core.set_issue_open(&issue, &ada, false).await.is_err());
-        assert!(core.edit_issue(&issue, &bob, "Bug!", "").await.is_err());
+        assert!(core.edit_issue(&issue, &bob, Some("Bug!"), Some(""), None).await.is_err());
         assert!(core.add_reaction(&issue, None, &bob, "+1").await.is_err());
 
         let q = crate::ExploreQuery::default();

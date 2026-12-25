@@ -3,6 +3,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 
 pub use crate::send::html;
+use crate::unsaved::Written;
 
 #[derive(Debug)]
 pub enum AppError {
@@ -26,6 +27,16 @@ impl AppError {
     /// Many others are given large pages.
     pub fn busy() -> Self {
         Self::Busy("The server is busy with many large pages. Try again in a few seconds.".into())
+    }
+}
+
+/// Why something wasn't done, for the page that it was to be done on: if it's
+/// for the one who asked to know. Other errors have a page of their own.
+pub(crate) fn why(e: keel_core::Error) -> AppResult<String> {
+    use keel_core::Error::{Busy, Conflict, Invalid};
+    match e {
+        Invalid(why) | Conflict(why) | Busy(why) => Ok(why),
+        e => Err(e.into()),
     }
 }
 
@@ -63,13 +74,39 @@ internal_from!(anyhow::Error, askama::Error, tokio::task::JoinError, std::io::Er
 
 #[derive(Template)]
 #[template(path = "error.html")]
-struct ErrorPage<'a> {
+struct ErrorTemplate<'a> {
     css_url: &'static str,
     /// From the theme cookie; the account isn't known here.
     theme: &'static str,
     status: u16,
     title: &'a str,
     message: &'a str,
+    /// From the form that this is the answer to.
+    written: &'a [Written],
+}
+
+/// What an error page says. It comes with the page, for
+/// [`crate::unsaved::run`].
+#[derive(Clone)]
+pub(crate) struct ErrorPage {
+    status: StatusCode,
+    title: &'static str,
+    message: String,
+}
+
+impl ErrorPage {
+    /// The page with what somebody wrote. (`None` if that can't be made.)
+    pub(crate) fn with(&self, written: Vec<Written>) -> Option<String> {
+        let page = ErrorTemplate {
+            css_url: crate::assets::css_url(),
+            theme: crate::theme::current(None),
+            status: self.status.as_u16(),
+            title: self.title,
+            message: &self.message,
+            written: &written,
+        };
+        page.render().ok()
+    }
 }
 
 impl IntoResponse for AppError {
@@ -103,20 +140,15 @@ impl IntoResponse for AppError {
                 )
             }
         };
-        let page = ErrorPage {
-            css_url: crate::assets::css_url(),
-            theme: crate::theme::current(None),
-            status: status.as_u16(),
-            title,
-            message,
-        };
-        let mut response = match page.render() {
-            Ok(html) => (status, Html(html)).into_response(),
-            Err(_) => (status, title.to_owned()).into_response(),
+        let page = ErrorPage { status, title, message: message.to_owned() };
+        let mut response = match page.with(Vec::new()) {
+            Some(html) => (status, Html(html)).into_response(),
+            None => (status, title).into_response(),
         };
         if matches!(self, Self::Busy(_)) {
             response.headers_mut().insert(header::RETRY_AFTER, RETRY_AFTER);
         }
+        response.extensions_mut().insert(page);
         response
     }
 }

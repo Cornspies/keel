@@ -5,7 +5,7 @@
 //! scanners recognise leaked tokens.
 
 use crate::auth::{hash_token, new_token};
-use crate::{Core, Error, Result, User, invalid, now};
+use crate::{Core, Error, Result, User, invalid, now, one_line};
 
 pub const TOKEN_PREFIX: &str = "keel_";
 
@@ -58,8 +58,8 @@ impl Core {
         manage_keys: bool,
         expires_in_days: Option<i64>,
     ) -> Result<(AccessToken, String)> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 100 {
+        let name = one_line(name);
+        if name.is_empty() || name.chars().count() > 100 {
             return invalid("Give the token a name (up to 100 characters).");
         }
         if manage_keys && !can_write {

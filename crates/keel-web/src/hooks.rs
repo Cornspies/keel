@@ -136,9 +136,11 @@ async fn org_scope(state: &AppState, user: &User, org: &str) -> AppResult<Scope>
 /// The form's fields: URL, secret, events and whether it's active.
 struct HookForm {
     url: String,
+    /// Never shown again.
     secret: String,
     events: Vec<String>,
     active: bool,
+    clear_secret: bool,
 }
 
 impl HookForm {
@@ -150,7 +152,18 @@ impl HookForm {
         } else if one("which") == "push" {
             events = vec!["push".into()];
         }
-        Self { url: one("url"), secret: one("secret"), events, active: !one("active").is_empty() }
+        Self {
+            url: one("url"),
+            secret: one("secret"),
+            events,
+            active: !one("active").is_empty(),
+            clear_secret: !one("clear_secret").is_empty(),
+        }
+    }
+
+    /// For a new one.
+    fn empty() -> Self {
+        Self { url: String::new(), secret: String::new(), events: vec!["push".into()], active: true, clear_secret: false }
     }
 }
 
@@ -169,20 +182,13 @@ struct HooksPage {
     settings_url: String,
     base_url: String,
     hooks: Vec<HookView>,
+    form: HookForm,
     events: EventChoices,
     error: Option<String>,
-    url: String,
     allow_private: bool,
 }
 
-async fn hooks_page(
-    state: &AppState,
-    user: User,
-    scope: &Scope,
-    error: Option<String>,
-    url: String,
-    chosen: Vec<String>,
-) -> AppResult {
+async fn hooks_page(state: &AppState, user: User, scope: &Scope, error: Option<String>, form: HookForm) -> AppResult {
     let mut hooks = Vec::new();
     for h in state.core.webhooks_summary(scope.owner()).await? {
         let last = match (h.last_status.as_deref(), h.last_attempts) {
@@ -208,22 +214,22 @@ async fn hooks_page(
         settings_url: scope.settings_url(),
         base_url: scope.base(),
         hooks,
-        events: EventChoices::new(&chosen),
+        events: EventChoices::new(&form.events),
+        form,
         error,
-        url,
         allow_private: state.core.config.webhook_allow_private,
     })
 }
 
 async fn index(state: AppState, user: User, scope: Scope) -> AppResult {
-    hooks_page(&state, user, &scope, None, String::new(), vec!["push".into()]).await
+    hooks_page(&state, user, &scope, None, HookForm::empty()).await
 }
 
 async fn create(state: AppState, user: User, scope: Scope, body: &[u8]) -> AppResult {
     let f = HookForm::parse(body);
     match state.core.create_webhook(scope.owner(), &f.url, &f.secret, &f.events, f.active).await {
         Ok(hook) => Ok(Redirect::to(&format!("{}/{}", scope.base(), hook.id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => hooks_page(&state, user, &scope, Some(msg), f.url, f.events).await,
+        Err(keel_core::Error::Invalid(msg)) => hooks_page(&state, user, &scope, Some(msg), f).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -240,6 +246,7 @@ struct HookPage {
     name: String,
     settings_url: String,
     hook: Webhook,
+    form: HookForm,
     events: EventChoices,
     deliveries: Vec<DeliveryView>,
     error: Option<String>,
@@ -251,14 +258,19 @@ async fn load_hook(state: &AppState, scope: &Scope, id: i64) -> AppResult<Webhoo
     state.core.webhook(scope.owner(), id).await?.ok_or(AppError::NotFound)
 }
 
-async fn hook_page(state: &AppState, user: User, scope: &Scope, hook: Webhook, error: Option<String>) -> AppResult {
+/// The page of a webhook; if a change to it was refused, with the reason and
+/// what the form said.
+async fn hook_page(state: &AppState, user: User, scope: &Scope, hook: Webhook, refused: Option<(String, HookForm)>) -> AppResult {
+    let as_it_is = || HookForm { url: hook.url.clone(), events: hook.event_list(), active: hook.active, ..HookForm::empty() };
+    let (error, form) = refused.map_or_else(|| (None, as_it_is()), |(why, form)| (Some(why), form));
     let deliveries = state.core.deliveries(hook.id, 30).await?.into_iter().map(DeliveryView::new).collect();
     html(HookPage {
         repo: scope.view(state, &user).await?,
         page: Page::new(state, Some(user), format!("Webhook · {}", scope.name())),
         name: scope.name(),
         settings_url: scope.settings_url(),
-        events: EventChoices::new(&hook.event_list()),
+        events: EventChoices::new(&form.events),
+        form,
         url: format!("{}/{}", scope.base(), hook.id),
         hooks_url: scope.base(),
         hook,
@@ -276,15 +288,14 @@ async fn update(state: AppState, user: User, scope: Scope, id: i64, body: &[u8])
     let hook = load_hook(&state, &scope, id).await?;
     let f = HookForm::parse(body);
     // An empty secret field keeps the secret; "remove" clears it.
-    let clear = !form_values(body, "clear_secret").is_empty();
-    let secret = match (clear, f.secret.is_empty()) {
+    let secret = match (f.clear_secret, f.secret.is_empty()) {
         (true, _) => Some(""),
         (false, true) => None,
         (false, false) => Some(f.secret.as_str()),
     };
     match state.core.update_webhook(&hook, &f.url, secret, &f.events, f.active).await {
         Ok(()) => Ok(Redirect::to(&format!("{}/{}", scope.base(), hook.id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => hook_page(&state, user, &scope, hook, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => hook_page(&state, user, &scope, hook, Some((msg, f))).await,
         Err(e) => Err(e.into()),
     }
 }

@@ -2,7 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
 
-use crate::{Core, Error, Result, User, invalid, now};
+use crate::{Core, Error, Result, User, invalid, now, one_line};
 
 const ALLOWED_TYPES: &[&str] = &[
     "ssh-ed25519",
@@ -94,9 +94,9 @@ pub(crate) fn rsa_bits(key: &ssh_key::public::RsaPublicKey) -> usize {
 impl Core {
     pub async fn add_ssh_key(&self, user_id: i64, name: &str, key: &str) -> Result<SshKey> {
         let parsed = parse_public_key(key)?;
-        let name: String = match name.trim() {
+        let name: String = match one_line(name).as_str() {
             "" if parsed.comment.is_empty() => "SSH key".into(),
-            "" => parsed.comment.chars().take(MAX_KEY_NAME).collect(),
+            "" => one_line(&parsed.comment).chars().take(MAX_KEY_NAME).collect(),
             n if n.chars().count() > MAX_KEY_NAME => {
                 return invalid(format!("Names of keys can be at most {MAX_KEY_NAME} characters long."));
             }

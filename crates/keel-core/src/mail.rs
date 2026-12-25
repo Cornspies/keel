@@ -154,6 +154,8 @@ fn what_happened(who: Option<&str>, activity: &str, what: &str) -> String {
         "assigned you" => format!("{who} assigned you to {what}"),
         "requested your review" => format!("{who} asked you to review {what}"),
         "dismissed your review" => format!("{who} dismissed your review of {what}"),
+        "changed the title" | "changed your description" | "changed the title and your description" => format!("{who} {activity} of {what}"),
+        "changed your comment" | "deleted your comment" => format!("{who} {activity} on {what}"),
         "marked ready for review" => format!("{who} marked {what} as ready for review"),
         _ => format!("{who} {activity} {what}"),
     }

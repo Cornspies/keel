@@ -1003,6 +1003,14 @@ pub(crate) mod tests {
             self.headers.get(header::LOCATION).map_or("", |to| to.to_str().unwrap())
         }
 
+        /// What the first field `name` with a `value` has.
+        #[track_caller]
+        pub(crate) fn field(&self, name: &str) -> &str {
+            let start = format!("name=\"{name}\" value=\"");
+            let Some((_, rest)) = self.text.split_once(&start) else { panic!("no field {name} in {} {}", self.status, self.text) };
+            rest.split('"').next().unwrap()
+        }
+
         /// Whether it has all these `parts`; fails naming the first that's
         /// missing.
         #[track_caller]

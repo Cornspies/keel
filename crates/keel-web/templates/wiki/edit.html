@@ -14,7 +14,7 @@
     <label>Edit message <span class="hint">(optional)</span> <input name="message" value="{{ message }}" maxlength="200" placeholder="{% if editing.is_some() %}Update {{ title }}{% else %}Create the page{% endif %}"></label>
     <div class="row-actions">
       <button class="btn btn-primary">{% if editing.is_some() %}Save page{% else %}Create page{% endif %}</button>
-      {% match editing %}{% when Some(url) %}<a class="btn" href="{{ url }}">Cancel</a>{% when None %}<a class="btn" href="{{ wiki.base }}">Cancel</a>{% endmatch %}
+      {% match editing %}{% when Some(url) %}<a class="btn" href="{{ url }}" data-cancel>Cancel</a>{% when None %}<a class="btn" href="{{ wiki.base }}" data-cancel>Cancel</a>{% endmatch %}
     </div>
   </form>
   {% if let Some(url) = editing %}

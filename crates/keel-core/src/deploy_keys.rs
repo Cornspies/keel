@@ -4,7 +4,7 @@
 //! and Git LFS (not for locking files, which belongs to people).
 
 use crate::ssh_keys::parse_public_key;
-use crate::{Core, Error, Repo, Result, User, invalid, now};
+use crate::{Core, Error, Repo, Result, User, invalid, now, one_line};
 
 /// Deploy keys a repository can have.
 pub const MAX_DEPLOY_KEYS: i64 = 50;
@@ -33,10 +33,10 @@ pub struct DeployKey {
 impl Core {
     pub async fn add_deploy_key(&self, repo: &Repo, creator: &User, title: &str, key: &str, can_write: bool) -> Result<DeployKey> {
         let parsed = parse_public_key(key)?;
-        let title = match title.trim() {
-            "" if parsed.comment.is_empty() => "Deploy key",
-            "" => parsed.comment.as_str(),
-            t => t,
+        let title = match one_line(title) {
+            title if !title.is_empty() => title,
+            _ if parsed.comment.is_empty() => "Deploy key".into(),
+            _ => one_line(&parsed.comment),
         };
         if title.chars().count() > 100 {
             return invalid("Titles are up to 100 characters.");

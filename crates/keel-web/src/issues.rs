@@ -8,10 +8,13 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect};
-use keel_core::{Access, Gap, Issue, IssueFilter, Label, ReactionGroup, Repo, ReviewState, User};
+use keel_core::{
+    Access, Comment, Edited, Error, Gap, Issue, IssueFilter, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS, ReactionGroup, Repo, ReviewState,
+    User,
+};
 use serde::Deserialize;
 
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::labels::LabelView;
 use crate::milestones::milestone_url;
 use crate::pulls::{Shown, ThreadView, Threads, tab_of, thread_texts};
@@ -19,6 +22,7 @@ use crate::render::{datetime, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::{Renderer, Text};
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 50;
@@ -96,9 +100,51 @@ pub(crate) fn person(author: &Option<String>, original: &Option<String>) -> Pers
     }
 }
 
+/// That a text was changed after it was written.
+pub(crate) struct EditedView {
+    /// Who that was, if it wasn't its author.
+    pub by: Option<Person>,
+    pub when: String,
+}
+
+impl EditedView {
+    /// The last time was `at`.
+    pub(crate) fn new(edited: Edited<'_>, at: i64) -> Option<Self> {
+        let by = match edited {
+            Edited::No => return None,
+            Edited::Yes => None,
+            Edited::By(name) => Some(person(&name.map(str::to_owned), &None)),
+        };
+        Some(Self { by, when: datetime(at) })
+    }
+}
+
+/// Why something that somebody did to an issue or a pull request couldn't be
+/// done, for its page.
+pub(crate) enum Problem {
+    Other(String),
+    /// A comment wasn't saved. Its text goes back into the form.
+    Comment(NotSaved),
+}
+
+/// What somebody wrote that couldn't be saved, and why.
+pub(crate) struct NotSaved {
+    pub why: String,
+    pub text: String,
+}
+
 pub(crate) fn issue_url(repo: &Repo, issue: &Issue) -> String {
     let kind = if issue.is_pull { "pull" } else { "issues" };
     format!("/{}/{}/{kind}/{}", repo.owner, repo.name, issue.number)
+}
+
+/// The author of a deleted comment, by what [`Comment::deleted`] says.
+fn whose(author: String) -> Person {
+    match author.as_str() {
+        "" => person(&None, &None),
+        _ if author.contains("://") => person(&None, &Some(author)),
+        _ => person(&Some(author), &None),
+    }
 }
 
 /// The address of a comment, on the page of the issue or on its `tab`. If
@@ -111,7 +157,7 @@ pub(crate) fn comment_url(repo: &Repo, issue: &Issue, tab: &str, id: i64) -> Str
 
 /// Which comment of a long conversation is wanted: it's shown with those
 /// around it.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct AtQuery {
     at: Option<String>,
 }
@@ -220,14 +266,14 @@ pub(crate) struct TimelineItem {
     /// The one that was asked for.
     pub here: bool,
     pub id: i64,
-    /// `description` or a comment kind (see [`keel_core::Comment`]).
+    /// `description` or a comment kind (see [`Comment`]).
     pub kind: String,
     pub author: Person,
     pub when: String,
     pub when_full: String,
     /// For comments and reviews.
     pub body: Body,
-    pub edited: bool,
+    pub edited: Option<EditedView>,
     pub can_edit: bool,
     pub edit_url: String,
     pub delete_url: Option<String>,
@@ -244,6 +290,10 @@ pub(crate) struct TimelineItem {
     /// For board events: the column, and the one it moved from.
     pub column: String,
     pub from_column: String,
+    /// For `renamed`: the title before, and the one after.
+    pub titles: Option<(String, String)>,
+    /// For `comment_deleted`: whose comments, and how many.
+    pub deleted: Option<(Person, i64)>,
     /// For reviews and new commits: the short id of the commit, and its page.
     pub commit: Option<(String, String)>,
     /// For reviews: there are newer commits since.
@@ -288,6 +338,7 @@ pub(crate) struct Conversation {
     pub gap: Option<Gap>,
     /// Signed in with read access.
     pub can_comment: bool,
+    pub not_saved: Option<NotSaved>,
     /// Open boards it's on: title, column and URL.
     pub projects: Vec<(String, String, String)>,
     /// Boards it could be added to: the form value (`12`, or `org:12` for
@@ -323,6 +374,20 @@ pub(crate) struct Conversation {
     pub milestone_choices: Vec<(i64, String, bool)>,
 }
 
+impl Conversation {
+    /// Takes the text of a comment that couldn't be saved; what else there
+    /// is to say goes to the top of the page.
+    pub(crate) fn say(&mut self, problem: Option<Problem>) -> Option<String> {
+        match problem? {
+            Problem::Other(why) => Some(why),
+            Problem::Comment(comment) => {
+                self.not_saved = Some(comment);
+                None
+            }
+        }
+    }
+}
+
 /// Builds the conversation of an issue or pull request for `viewer`: if
 /// it's long, the part around `at`. For a pull request, `shown` says which
 /// comments and reviews are outdated.
@@ -354,7 +419,7 @@ pub(crate) async fn conversation(
     let reactions = Reactions::load(state, repo, issue, &ids, viewer).await?;
     // Like a description, and unlike an event, whose body says what
     // happened.
-    let has_text = |c: &keel_core::Comment| matches!(c.kind.as_str(), "comment" | "approved" | "changes_requested") && !c.body.is_empty();
+    let has_text = |c: &Comment| matches!(c.kind.as_str(), "comment" | "approved" | "changes_requested") && !c.body.is_empty();
     let mut texts: Vec<(i64, Text)> = Vec::new();
     for e in &part.entries {
         if e.comment.kind == "inline" {
@@ -393,7 +458,7 @@ pub(crate) async fn conversation(
         when: relative_time(issue.created_at),
         when_full: datetime(issue.created_at),
         body: bodies.of(0),
-        edited: false,
+        edited: EditedView::new(issue.edited(), issue.edited_at.unwrap_or_default()),
         can_edit: is_author || writer,
         edit_url: format!("{base_url}/edit"),
         delete_url: None,
@@ -403,6 +468,8 @@ pub(crate) async fn conversation(
         target_url: String::new(),
         column: String::new(),
         from_column: String::new(),
+        titles: None,
+        deleted: None,
         commit: None,
         outdated: false,
         dismissed: false,
@@ -471,7 +538,7 @@ pub(crate) async fn conversation(
             when: relative_time(c.created_at),
             when_full: datetime(c.created_at),
             body: if c.text_left_out { Body::LEFT_OUT } else { bodies.of(c.id) },
-            edited: c.updated_at > c.created_at,
+            edited: EditedView::new(c.edited(), c.updated_at),
             can_edit: editable,
             edit_url: format!("{base_url}/comments/{}/edit", c.id),
             delete_url: editable.then(|| format!("{base_url}/comments/{}/delete", c.id)),
@@ -485,6 +552,8 @@ pub(crate) async fn conversation(
             reactions: reactions.view(Some(c.id)),
             column: text("column"),
             from_column: text("from"),
+            titles: c.titles(),
+            deleted: c.deleted().map(|(of, count)| (whose(of), count)),
             target: if board.is_some() { text("project") } else { c.body },
             kind: c.kind,
         });
@@ -607,6 +676,7 @@ pub(crate) async fn conversation(
         timeline,
         gap: part.gap,
         can_comment: viewer.is_some() && !repo.is_archived(),
+        not_saved: None,
         projects,
         project_choices,
         archived: repo.is_archived(),
@@ -660,6 +730,7 @@ pub(crate) async fn conversation_head(
         timeline: Vec::new(),
         gap: None,
         can_comment: viewer.is_some() && !repo.is_archived(),
+        not_saved: None,
         projects: Vec::new(),
         project_choices: Vec::new(),
         archived: repo.is_archived(),
@@ -1006,32 +1077,30 @@ pub async fn new_form(
     })
 }
 
-/// Labels and assignees a template asks for, of those that exist.
-async fn apply_template(state: &AppState, repo: &Repo, issue: &Issue, user: &User, file: &str) -> AppResult<()> {
+/// Sets the labels and assignees that a template asks for: those that there
+/// are, and no more than an issue can have.
+async fn apply_template(state: &AppState, repo: &Repo, issue: &Issue, user: &User, file: &str) -> keel_core::Result<()> {
     let templates = state.core.issue_templates(repo.id).await?;
     let Some(t) = templates.find(file) else { return Ok(()) };
+    // In the template's order, and each once.
+    let choose = |names: &[String], ids: HashMap<String, i64>, max: usize| {
+        let mut chosen = Vec::new();
+        for id in names.iter().filter_map(|name| ids.get(&name.to_ascii_lowercase())) {
+            if chosen.len() < max && !chosen.contains(id) {
+                chosen.push(*id);
+            }
+        }
+        chosen
+    };
     if !t.labels.is_empty() {
-        let ids: Vec<i64> = state
-            .core
-            .labels(repo.id)
-            .await?
-            .into_iter()
-            .filter(|l| t.labels.iter().any(|n| n.eq_ignore_ascii_case(&l.name)))
-            .map(|l| l.id)
-            .collect();
-        if !ids.is_empty() {
-            state.core.set_issue_labels(issue, user, &ids).await?;
-        }
+        let labels = state.core.labels(repo.id).await?.into_iter().map(|l| (l.name.to_ascii_lowercase(), l.id)).collect();
+        let labels = choose(&t.labels, labels, MAX_ISSUE_LABELS);
+        state.core.set_issue_labels(issue, user, &labels).await?;
     }
-    let mut ids = Vec::new();
-    for name in &t.assignees {
-        if let Some(u) = state.core.user_by_name(name).await? {
-            ids.push(u.id);
-        }
-    }
-    if !ids.is_empty() {
-        // Only people who can be assigned are.
-        state.core.set_assignees(repo, issue, user, &ids).await?;
+    if !t.assignees.is_empty() {
+        let people = state.core.assignable_users(repo).await?.into_iter().map(|u| (u.username.to_ascii_lowercase(), u.id)).collect();
+        let people = choose(&t.assignees, people, MAX_ASSIGNEES);
+        state.core.set_assignees(repo, issue, user, &people).await?;
     }
     Ok(())
 }
@@ -1054,8 +1123,11 @@ pub async fn create(
     let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     match state.core.create_issue(repo.id, &user, &f.title, &f.body).await {
         Ok(issue) => {
-            if !f.template.is_empty() {
-                apply_template(&state, &repo, &issue, &user, &f.template).await?;
+            // The issue is there, whatever becomes of this.
+            if !f.template.is_empty()
+                && let Err(e) = apply_template(&state, &repo, &issue, &user, &f.template).await
+            {
+                tracing::warn!("couldn't apply the template {:?} of {}/{}: {e}", f.template, repo.owner, repo.name);
             }
             Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
         }
@@ -1101,6 +1173,16 @@ pub async fn show(
     show_page(&state, viewer, &repo, access, &issue, q.id(), None).await
 }
 
+/// The page of an issue or a pull request, saying that something couldn't be
+/// done.
+async fn page_with(state: &AppState, user: User, repo: &Repo, access: Access, issue: &Issue, problem: Problem) -> AppResult {
+    if issue.is_pull {
+        crate::pulls::show_page(state, Some(user), repo, access, issue.number, None, Some(problem)).await
+    } else {
+        show_page(state, Some(user), repo, access, issue, None, Some(problem)).await
+    }
+}
+
 async fn show_page(
     state: &AppState,
     viewer: Option<User>,
@@ -1108,9 +1190,10 @@ async fn show_page(
     access: Access,
     issue: &Issue,
     at: Option<i64>,
-    error: Option<String>,
+    problem: Option<Problem>,
 ) -> AppResult {
-    let conv = conversation(state, repo, access, issue, viewer.as_ref(), at, None).await?;
+    let mut conv = conversation(state, repo, access, issue, viewer.as_ref(), at, None).await?;
+    let error = conv.say(problem);
     html(IssuePage {
         repo: RepoView::new(state, repo, access, viewer.as_ref(), "issues", "").await?,
         page: Page::new(state, viewer, format!("{} · Issue #{} · {}/{}", issue.title, issue.number, repo.owner, repo.name)),
@@ -1156,18 +1239,21 @@ pub async fn comment(
     let anchor = if has_body {
         match state.core.add_comment(&issue, &user, &f.body).await {
             Ok(id) => format!("#comment-{id}"),
-            Err(keel_core::Error::Invalid(msg)) if !issue.is_pull => {
-                return show_page(&state, Some(user), &repo, access, &issue, None, Some(msg)).await;
+            Err(e) => {
+                let problem = Problem::Comment(NotSaved { why: why(e)?, text: f.body });
+                return page_with(&state, user, &repo, access, &issue, problem).await;
             }
-            Err(e) => return Err(e.into()),
         }
     } else if state_change.is_none() {
         return Ok(Redirect::to(&issue_url(&repo, &issue)).into_response());
     } else {
         String::new()
     };
-    if let Some(open) = state_change {
-        state.core.set_issue_open(&issue, &user, open).await?;
+    if let Some(open) = state_change
+        && let Err(e) = state.core.set_issue_open(&issue, &user, open).await
+    {
+        // (The comment is there already.)
+        return page_with(&state, user, &repo, access, &issue, Problem::Other(why(e)?)).await;
     }
     Ok(Redirect::to(&format!("{}{anchor}", issue_url(&repo, &issue))).into_response())
 }
@@ -1215,7 +1301,59 @@ struct EditPage {
     with_title: bool,
     title: String,
     body: String,
-    error: Option<String>,
+    edit: Editing,
+}
+
+#[derive(Deserialize)]
+pub struct EditForm {
+    #[serde(default)]
+    title: String,
+    body: String,
+    #[serde(default)]
+    was: String,
+}
+
+/// The form for changing an issue, or a `comment` there. If that was refused:
+/// what was `typed`, and why.
+async fn edit_page(
+    state: &AppState,
+    user: User,
+    (repo, access): (&Repo, Access),
+    issue: &Issue,
+    comment: Option<&Comment>,
+    typed: Option<(EditForm, Error)>,
+) -> AppResult {
+    let base = format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number);
+    let number = format!("Edit #{}", issue.number);
+    let (digest, text) = comment.map_or_else(|| (issue.digest(), &issue.body), |c| (c.digest(), &c.body));
+    let (typed, refused) = typed.map(|(f, e)| ((f.title, f.body), (f.was, e))).unzip();
+    let edit = Editing::new(digest, refused, || match comment {
+        Some(_) => vec![Written::new("Comment", text)],
+        None => vec![Written::new("Title", &issue.title), Written::new("Description", text)],
+    })?;
+    let (title, body) = typed.unwrap_or_else(|| (issue.title.clone(), text.clone()));
+    html(EditPage {
+        repo: RepoView::new(state, repo, access, Some(&user), if issue.is_pull { "pulls" } else { "issues" }, "").await?,
+        page: Page::new(state, Some(user), if comment.is_some() { "Edit comment" } else { &number }),
+        heading: if comment.is_some() { "Edit comment".into() } else { number },
+        action: comment.map_or_else(|| format!("{base}/edit"), |c| format!("{base}/comments/{}/edit", c.id)),
+        cancel_url: comment.map_or_else(|| issue_url(repo, issue), |c| comment_url(repo, issue, "", c.id)),
+        with_title: comment.is_none(),
+        title,
+        body,
+        edit,
+    })
+}
+
+/// Loads an issue or pull request whose title and description the user may
+/// edit.
+async fn own_issue(state: &AppState, user: &User, owner: &str, name: &str, number: i64) -> AppResult<(Repo, Access, Issue)> {
+    let (repo, access) = load(state, Some(user), owner, name).await?;
+    let issue = load_issue(state, &repo, number).await?;
+    if !(issue.is_author(user) || access >= Access::Write) {
+        return Err(AppError::Forbidden);
+    }
+    Ok((repo, access, issue))
 }
 
 pub async fn edit_form(
@@ -1223,50 +1361,24 @@ pub async fn edit_form(
     SignedIn(user): SignedIn,
     Path((owner, name, number)): Path<(String, String, i64)>,
 ) -> AppResult {
-    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
-    let issue = load_issue(&state, &repo, number).await?;
-    if !(issue.is_author(&user) || access >= Access::Write) {
-        return Err(AppError::Forbidden);
-    }
-    let tab = if issue.is_pull { "pulls" } else { "issues" };
-    html(EditPage {
-        repo: RepoView::new(&state, &repo, access, Some(&user), tab, "").await?,
-        page: Page::new(&state, Some(user), format!("Edit #{}", issue.number)),
-        heading: format!("Edit #{}", issue.number),
-        action: format!("/{}/{}/issues/{}/edit", repo.owner, repo.name, issue.number),
-        cancel_url: issue_url(&repo, &issue),
-        with_title: true,
-        title: issue.title,
-        body: issue.body,
-        error: None,
-    })
+    let (repo, access, issue) = own_issue(&state, &user, &owner, &name, number).await?;
+    edit_page(&state, user, (&repo, access), &issue, None, None).await
 }
 
 pub async fn edit(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name, number)): Path<(String, String, i64)>,
-    Form(f): Form<IssueForm>,
+    Form(f): Form<EditForm>,
 ) -> AppResult {
-    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
-    let issue = load_issue(&state, &repo, number).await?;
-    if !(issue.is_author(&user) || access >= Access::Write) {
-        return Err(AppError::Forbidden);
-    }
-    match state.core.edit_issue(&issue, &user, &f.title, &f.body).await {
+    let (repo, access, issue) = own_issue(&state, &user, &owner, &name, number).await?;
+    match state.core.edit_issue(&issue, &user, Some(&f.title), Some(&f.body), Some(&f.was)).await {
         Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => html(EditPage {
-            repo: RepoView::new(&state, &repo, access, Some(&user), "issues", "").await?,
-            page: Page::new(&state, Some(user), format!("Edit #{}", issue.number)),
-            heading: format!("Edit #{}", issue.number),
-            action: format!("/{}/{}/issues/{}/edit", repo.owner, repo.name, issue.number),
-            cancel_url: issue_url(&repo, &issue),
-            with_title: true,
-            title: f.title,
-            body: f.body,
-            error: Some(msg),
-        }),
-        Err(e) => Err(e.into()),
+        Err(e) => {
+            // It may have been changed just now.
+            let issue = load_issue(&state, &repo, number).await?;
+            edit_page(&state, user, (&repo, access), &issue, None, Some((f, e))).await
+        }
     }
 }
 
@@ -1278,14 +1390,14 @@ async fn own_comment(
     name: &str,
     number: i64,
     comment_id: i64,
-) -> AppResult<(Repo, Access, Issue, keel_core::Comment)> {
+) -> AppResult<(Repo, Access, Issue, Comment)> {
     let (repo, access) = load(state, Some(user), owner, name).await?;
     let issue = load_issue(state, &repo, number).await?;
     let comment = state
         .core
         .comment(issue.id, comment_id)
         .await?
-        .filter(keel_core::Comment::is_editable)
+        .filter(Comment::is_editable)
         .ok_or(AppError::NotFound)?;
     if comment.author_id != Some(user.id) && access < Access::Write {
         return Err(AppError::Forbidden);
@@ -1299,45 +1411,22 @@ pub async fn edit_comment_form(
     Path((owner, name, number, id)): Path<(String, String, i64, i64)>,
 ) -> AppResult {
     let (repo, access, issue, comment) = own_comment(&state, &user, &owner, &name, number, id).await?;
-    html(EditPage {
-        repo: RepoView::new(&state, &repo, access, Some(&user), if issue.is_pull { "pulls" } else { "issues" }, "").await?,
-        page: Page::new(&state, Some(user), "Edit comment"),
-        heading: "Edit comment".into(),
-        action: format!("/{}/{}/issues/{}/comments/{id}/edit", repo.owner, repo.name, number),
-        cancel_url: comment_url(&repo, &issue, "", id),
-        with_title: false,
-        title: String::new(),
-        body: comment.body,
-        error: None,
-    })
-}
-
-#[derive(Deserialize)]
-pub struct CommentEditForm {
-    body: String,
+    edit_page(&state, user, (&repo, access), &issue, Some(&comment), None).await
 }
 
 pub async fn edit_comment(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path((owner, name, number, id)): Path<(String, String, i64, i64)>,
-    Form(f): Form<CommentEditForm>,
+    Form(f): Form<EditForm>,
 ) -> AppResult {
     let (repo, access, issue, comment) = own_comment(&state, &user, &owner, &name, number, id).await?;
-    match state.core.edit_comment(&comment, &f.body).await {
+    match state.core.edit_comment(&comment, &user, &f.body, Some(&f.was)).await {
         Ok(()) => Ok(Redirect::to(&comment_url(&repo, &issue, "", id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => html(EditPage {
-            repo: RepoView::new(&state, &repo, access, Some(&user), "issues", "").await?,
-            page: Page::new(&state, Some(user), "Edit comment"),
-            heading: "Edit comment".into(),
-            action: format!("/{}/{}/issues/{}/comments/{id}/edit", repo.owner, repo.name, number),
-            cancel_url: issue_url(&repo, &issue),
-            with_title: false,
-            title: String::new(),
-            body: f.body,
-            error: Some(msg),
-        }),
-        Err(e) => Err(e.into()),
+        Err(e) => {
+            let comment = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
+            edit_page(&state, user, (&repo, access), &issue, Some(&comment), Some((f, e))).await
+        }
     }
 }
 
@@ -1347,6 +1436,142 @@ pub async fn delete_comment(
     Path((owner, name, number, id)): Path<(String, String, i64, i64)>,
 ) -> AppResult {
     let (repo, _, issue, comment) = own_comment(&state, &user, &owner, &name, number, id).await?;
-    state.core.delete_comment(&comment).await?;
+    state.core.delete_comment(&comment, &user).await?;
     Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Site;
+
+    #[tokio::test]
+    async fn texts_that_others_changed() {
+        let site = Site::start("stale-texts", |_| ()).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        let issue = core.create_issue(repo.id, &bob, "It <crashes>", "Sometimes").await.unwrap();
+        let mut writer = site.signed_in("ada", 0).await;
+        let form = writer.get("/ada/x/issues/1/edit").await;
+        let was = form.field("was").to_owned();
+
+        // One that isn't right is asked about, with what was typed.
+        let page = writer.post("/ada/x/issues/1/edit", &[("title", " "), ("body", "Mine"), ("was", &was)]).await;
+        page.has(&["Titles are 1–256 characters.", "Mine</textarea>"]);
+        assert_eq!(page.field("was"), was);
+        assert!(!page.text.contains("What it says now"));
+        // Meanwhile bob changes it.
+        core.edit_issue(&issue, &bob, None, Some("Always & everywhere"), None).await.unwrap();
+        let mine = |was| [("title", "It hangs"), ("body", "Mine"), ("was", was)];
+        let page = writer.post("/ada/x/issues/1/edit", &mine(&was)).await;
+        page.has(&["This was changed while you were writing. What it says now is below", "value=\"It hangs\"", "Mine</textarea>"]);
+        page.has(&["What it says now</h3>", "It &#60;crashes&#62;</textarea>", "Always &#38; everywhere</textarea>"]);
+        let now = page.field("was").to_owned();
+        assert_ne!(now, was);
+        assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().title, "It <crashes>");
+        assert_eq!(writer.post("/ada/x/issues/1/edit", &mine(&now)).await.to(), "/ada/x/issues/1");
+        let page = writer.get("/ada/x/issues/1").await;
+        page.has(&["edited by <a href=\"/ada\">ada</a>", "changed the title from", "It &#60;crashes&#62;"]);
+
+        // The same for a comment. Bob's own changes don't say his name.
+        let id = core.add_comment(&issue, &bob, "Here too").await.unwrap();
+        let edit = format!("/ada/x/issues/1/comments/{id}/edit");
+        let was = writer.get(&edit).await.field("was").to_owned();
+        let comment = core.comment(issue.id, id).await.unwrap().unwrap();
+        core.edit_comment(&comment, &bob, "Here not", None).await.unwrap();
+        let page = writer.get("/ada/x/issues/1").await;
+        assert_eq!((page.text.matches("\">edited</span>").count(), page.text.matches("\">edited by <a").count()), (1, 1));
+        let page = writer.post(&edit, &[("body", "Theirs"), ("was", &was)]).await;
+        page.has(&["This was changed while you were writing.", "Theirs</textarea>", "Comment <textarea rows=\"1\" readonly>\nHere not</textarea>"]);
+        let now = page.field("was").to_owned();
+        assert!(writer.post(&edit, &[("body", "Theirs"), ("was", &now)]).await.to().ends_with(&format!("#comment-{id}")));
+        assert_eq!(writer.get("/ada/x/issues/1").await.text.matches("edited by <a href=\"/ada\">").count(), 2);
+
+        // Deleting asks first. What somebody else deleted leaves a trace.
+        let delete = format!("/ada/x/issues/1/comments/{id}/delete");
+        writer.get("/ada/x/issues/1").await.has(&[&format!("Delete</summary><form method=\"post\" action=\"{delete}\" class=\"dropdown-menu ask\">")]);
+        assert_eq!(writer.post(&delete, &[]).await.to(), "/ada/x/issues/1");
+        let page = writer.get("/ada/x/issues/1").await;
+        page.has(&["deleted a comment by <a"]);
+        assert!(!page.text.contains("Theirs"));
+    }
+
+    #[tokio::test]
+    async fn only_what_was_ticked() {
+        let site = Site::start("ticked", |_| ()).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        let issue = core.create_issue(repo.id, &ada, "One", "").await.unwrap();
+        let ids: HashMap<String, i64> = core.labels(repo.id).await.unwrap().into_iter().map(|l| (l.name, l.id)).collect();
+        let id = |name: &str| ids[name].to_string();
+        let labels = async || {
+            let labels = core.labels_of(&[issue.id]).await.unwrap().remove(&issue.id).unwrap_or_default();
+            labels.into_iter().map(|l| l.name).collect::<Vec<_>>()
+        };
+        core.set_issue_labels(&issue, &ada, &[ids["bug"]]).await.unwrap();
+
+        // The form says what was set when it was made. Another label came
+        // since, and isn't taken off.
+        let mut browser = site.signed_in("ada", 0).await;
+        let page = browser.get("/ada/x/issues/1").await;
+        page.has(&[&format!("name=\"had\" value=\"{}\"", id("bug"))]);
+        core.set_issue_labels(&issue, &ada, &[ids["bug"], ids["question"]]).await.unwrap();
+        let (bug, wanted) = (id("bug"), id("help wanted"));
+        assert_eq!(browser.post("/ada/x/issues/1/labels", &[("had", ""), ("had", &bug), ("label", &wanted)]).await.to(), "/ada/x/issues/1");
+        assert_eq!(labels().await, ["help wanted", "question"]);
+        // Without that, as in forms from before an update, it's all of it.
+        browser.post("/ada/x/issues/1/labels", &[("label", &bug)]).await.to();
+        assert_eq!(labels().await, ["bug"]);
+
+        // People, and the milestone.
+        let bob = site.user("bob").await.id;
+        core.set_assignees(&repo, &issue, &ada, &[bob]).await.unwrap();
+        let ada_id = ada.id.to_string();
+        browser.post("/ada/x/issues/1/assignees", &[("had", ""), ("user", &ada_id)]).await.to();
+        assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["ada", "bob"]);
+        let milestone = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        core.set_issue_milestone(&issue, &ada, Some(milestone)).await.unwrap();
+        browser.post("/ada/x/issues/1/milestone", &[("had", ""), ("milestone", "")]).await.to();
+        assert_eq!(core.issue_milestone(&issue).await.unwrap().unwrap().id, milestone);
+        browser.post("/ada/x/issues/1/milestone", &[("had", &milestone.to_string()), ("milestone", "")]).await.to();
+        assert!(core.issue_milestone(&issue).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn templates_that_name_many() {
+        let site = Site::start("templates", |_| ()).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let names: Vec<String> = (0..120).map(|i| format!("label-{i:03}")).collect();
+        for name in &names {
+            core.save_label(repo.id, None, name, "red", "").await.unwrap();
+        }
+        // The last label first, one that isn't there, one twice; and people
+        // who have nothing to do with the repository.
+        let labels: Vec<&str> = names.iter().rev().map(String::as_str).chain(["nothing", "label-119"]).collect();
+        let text = format!("---\nname: All\nlabels: {}\nassignees: bob, nobody, Ada, ada\n---\nHello", labels.join(", "));
+        crate::repo::with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("main", None, &[(".github/ISSUE_TEMPLATE/all.md", Some(text.as_bytes()))], "x", &who)?)
+        })
+        .await
+        .unwrap();
+        let mut browser = site.signed_in("bob", 0).await;
+        let page = browser.get("/ada/x/issues/new?template=all.md").await;
+        page.has(&["Hello</textarea>"]);
+        assert_eq!(page.field("template"), "all.md");
+        page.has(&["data-for=\"all.md\""]);
+        let form = [("title", "One"), ("body", "Hello"), ("template", "all.md")];
+        assert_eq!(browser.post("/ada/x/issues", &form).await.to(), "/ada/x/issues/1");
+        let issue = core.issue(repo.id, 1).await.unwrap().unwrap();
+        let set = core.labels_of(&[issue.id]).await.unwrap().remove(&issue.id).unwrap();
+        assert_eq!(set.len(), MAX_ISSUE_LABELS);
+        assert!(set.iter().any(|l| l.name == "label-119") && !set.iter().any(|l| l.name == "label-000"));
+        assert_eq!(core.assignees_of(&[issue.id]).await.unwrap()[&issue.id], ["ada"]);
+    }
 }

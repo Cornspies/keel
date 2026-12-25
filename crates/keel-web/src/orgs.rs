@@ -76,10 +76,12 @@ struct OrgSettingsPage {
     name: String,
     members: Vec<MemberView>,
     error: Option<String>,
+    /// Who to add.
+    add: MemberForm,
 }
 
-async fn settings_page(state: &AppState, user: User, org: &User, error: Option<String>) -> AppResult {
-    let members = state
+async fn settings_page(state: &AppState, user: User, org: &User, error: Option<String>, mut add: MemberForm) -> AppResult {
+    let members: Vec<MemberView> = state
         .core
         .org_members(org.id)
         .await?
@@ -90,20 +92,25 @@ async fn settings_page(state: &AppState, user: User, org: &User, error: Option<S
             role: r.as_str(),
         })
         .collect();
+    if members.iter().any(|m| m.username.eq_ignore_ascii_case(&add.username)) {
+        // Only the role of somebody who is there already was to change.
+        add = MemberForm::default();
+    }
     html(OrgSettingsPage {
         page: Page::new(state, Some(user), format!("Settings · {}", org.username)),
         name: org.username.clone(),
         members,
         error,
+        add,
     })
 }
 
 pub async fn settings(State(state): State<AppState>, SignedIn(user): SignedIn, Path(name): Path<String>) -> AppResult {
     let org = owned_org(&state, &user, &name).await?;
-    settings_page(&state, user, &org, None).await
+    settings_page(&state, user, &org, None, MemberForm::default()).await
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct MemberForm {
     username: String,
     role: String,
@@ -118,7 +125,7 @@ pub async fn set_member(
     let role = OrgRole::parse(&f.role).ok_or_else(|| AppError::BadRequest("Unknown role".into()))?;
     match state.core.set_org_member(&org, &f.username, role).await {
         Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg), f).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -133,7 +140,7 @@ pub async fn remove_member(
     match state.core.remove_org_member(&org, member_id).await {
         Ok(()) if member_id == user.id => Ok(Redirect::to(&format!("/{}", org.username)).into_response()),
         Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg), MemberForm::default()).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -142,7 +149,7 @@ pub async fn delete(State(state): State<AppState>, Path(name): Path<String>, Con
     let org = owned_org(&state, &user, &name).await?;
     match state.core.delete_org(&org).await {
         Ok(()) => Ok(Redirect::to("/").into_response()),
-        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg)).await,
+        Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg), MemberForm::default()).await,
         Err(e) => Err(e.into()),
     }
 }

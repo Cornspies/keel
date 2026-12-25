@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::labels::insert_default_labels;
-use crate::{Core, Error, Reservation, Result, User, invalid, now, validate_repo_name};
+use crate::{Core, Error, Reservation, Result, User, invalid, now, one_line, validate_repo_name};
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Repo {
@@ -150,7 +150,7 @@ impl Core {
     ) -> Result<Repo> {
         let name = name.trim();
         validate_repo_name(name)?;
-        let description = description.trim();
+        let description = one_line(description);
         if description.chars().count() > 500 {
             return invalid("Descriptions can be at most 500 characters.");
         }

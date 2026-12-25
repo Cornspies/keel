@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde_json::json;
 use sqlx::{AssertSqlSafe, SqliteConnection};
 
+use crate::issues::{issue_columns, shown_text};
 use crate::{Core, Error, Issue, Result, User, invalid};
 
 /// Most words, and most labels, one search can have: each becomes a
@@ -335,14 +336,15 @@ impl IssueQuery {
 }
 
 /// The issues whose ids are in the JSON array `?1`, in its order.
-const HITS: &str = "SELECT i.id, i.repo_id, i.number, i.author_id, u.username AS author, i.title, i.body,
-        i.is_pull, i.state, i.comment_count, i.created_at, i.updated_at, i.closed_at, i.original_author,
-        i.is_pull AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.issue_id = i.id AND p.is_draft) AS is_draft,
-        ru.username AS repo_owner, r.name AS repo_name
+const HITS: &str = concat!(
+    "SELECT ",
+    issue_columns!(),
+    ", ru.username AS repo_owner, r.name AS repo_name
      FROM json_each(?1) j CROSS JOIN issues i ON i.id = j.value
      JOIN repositories r ON r.id = i.repo_id JOIN users ru ON ru.id = r.owner_id
      LEFT JOIN users u ON u.id = i.author_id
-     ORDER BY j.key";
+     ORDER BY j.key"
+);
 
 /// The values bound to an issue search.
 struct Bound {

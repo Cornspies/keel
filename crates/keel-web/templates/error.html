@@ -12,6 +12,10 @@
   <p class="error-code">{{ status }}</p>
   <h1>{{ title }}</h1>
   <p class="muted">{{ message }}</p>
+  {% if !written.is_empty() %}
+  <p>Here’s what you wrote, to copy before you go on:</p>
+  {% include "written.html" %}
+  {% endif %}
   <p><a class="btn" href="/">Go home</a></p>
 </main>
 </body>

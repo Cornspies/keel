@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use sqlx::SqliteConnection;
+use sqlx::{SqliteConnection, SqliteExecutor};
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
-use crate::{Core, Issue, Repo, Result, User, invalid, now};
+use crate::{Core, Issue, Repo, Result, User, invalid, now, one_line};
 
 /// The colors a label can have. A fixed palette (styled in CSS) keeps
 /// labels readable in light and dark mode.
@@ -23,12 +23,13 @@ const DEFAULT_LABELS: &[(&str, &str, &str)] = &[
     ("question", "pink", "Further information is requested"),
 ];
 
-const MAX_ASSIGNEES: usize = 10;
+/// People who can be assigned to an issue, as on GitHub.
+pub const MAX_ASSIGNEES: usize = 10;
 const TOO_MANY_ASSIGNEES: &str = "At most 10 people can be assigned.";
 /// Labels a repository can have.
 pub(crate) const MAX_LABELS: i64 = 1_000;
 /// And an issue, as on GitHub.
-pub(crate) const MAX_ISSUE_LABELS: usize = 100;
+pub const MAX_ISSUE_LABELS: usize = 100;
 const TOO_MANY_LABELS: &str = "An issue can have at most 100 labels.";
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -38,6 +39,45 @@ pub struct Label {
     pub name: String,
     pub color: String,
     pub description: String,
+}
+
+/// The labels or people that somebody ticked in a list.
+#[derive(Clone, Copy, Debug)]
+pub struct Chosen<'a> {
+    pub ids: &'a [i64],
+    /// The ones that were ticked when they got the list, if that's known.
+    /// Then only what they changed is changed, and what others changed in
+    /// the meantime stays.
+    pub before: Option<&'a [i64]>,
+}
+
+impl Chosen<'_> {
+    /// Whether `id` is chosen in the end, if it `was` until now.
+    pub(crate) fn includes(&self, id: i64, was: bool) -> bool {
+        let ticked = self.ids.contains(&id);
+        match self.before {
+            Some(before) if before.contains(&id) == ticked => was,
+            _ => ticked,
+        }
+    }
+}
+
+impl<'a> From<&'a [i64]> for Chosen<'a> {
+    fn from(ids: &'a [i64]) -> Self {
+        Self { ids, before: None }
+    }
+}
+
+impl<'a> From<&'a Vec<i64>> for Chosen<'a> {
+    fn from(ids: &'a Vec<i64>) -> Self {
+        ids.as_slice().into()
+    }
+}
+
+impl<'a, const N: usize> From<&'a [i64; N]> for Chosen<'a> {
+    fn from(ids: &'a [i64; N]) -> Self {
+        ids.as_slice().into()
+    }
 }
 
 pub(crate) async fn insert_default_labels(conn: &mut SqliteConnection, repo_id: i64) -> Result<()> {
@@ -55,7 +95,7 @@ pub(crate) async fn insert_default_labels(conn: &mut SqliteConnection, repo_id: 
 }
 
 fn validate_label(name: &str, color: &str, description: &str) -> Result<()> {
-    if name.trim().is_empty() || name.trim().chars().count() > 50 {
+    if name.is_empty() || name.chars().count() > 50 {
         return invalid("Label names are 1–50 characters.");
     }
     if name.contains(',') {
@@ -68,6 +108,34 @@ fn validate_label(name: &str, color: &str, description: &str) -> Result<()> {
         return invalid("Descriptions are at most 200 characters.");
     }
     Ok(())
+}
+
+/// People with write access to `repo`, those assigned to the issue
+/// `assigned`, and those asked to review the pull request `asked`.
+pub(crate) async fn writers_and<'c>(
+    db: impl SqliteExecutor<'c>,
+    repo: &Repo,
+    assigned: Option<i64>,
+    asked: Option<i64>,
+) -> Result<Vec<User>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        user_columns!(),
+        " FROM users WHERE kind = 'user' AND (
+            disabled_at IS NULL AND (
+                id = ?2
+                OR id IN (SELECT user_id FROM collaborators WHERE repo_id = ?1 AND role != 'read')
+                OR id IN (SELECT user_id FROM org_members WHERE org_id = ?2))
+            OR id IN (SELECT user_id FROM issue_assignees WHERE issue_id = ?3)
+            OR id IN (SELECT user_id FROM review_requests WHERE issue_id = ?4))
+         ORDER BY username"
+    ))
+    .bind(repo.id)
+    .bind(repo.owner_id)
+    .bind(assigned)
+    .bind(asked)
+    .fetch_all(db)
+    .await?)
 }
 
 impl Core {
@@ -100,7 +168,8 @@ impl Core {
         color: &str,
         description: &str,
     ) -> Result<()> {
-        validate_label(name, color, description)?;
+        let (name, description) = (one_line(name), one_line(description));
+        validate_label(&name, color, &description)?;
         let result = match id {
             None => {
                 let (count,): (i64,) =
@@ -112,9 +181,9 @@ impl Core {
                     "INSERT INTO labels (repo_id, name, color, description, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
                 .bind(repo_id)
-                .bind(name.trim())
+                .bind(&name)
                 .bind(color)
-                .bind(description.trim())
+                .bind(&description)
                 .bind(now())
                 .execute(&self.db)
                 .await
@@ -123,16 +192,16 @@ impl Core {
                 sqlx::query("UPDATE labels SET name = ?3, color = ?4, description = ?5 WHERE id = ?2 AND repo_id = ?1")
                     .bind(repo_id)
                     .bind(id)
-                    .bind(name.trim())
+                    .bind(&name)
                     .bind(color)
-                    .bind(description.trim())
+                    .bind(&description)
                     .execute(&self.db)
                     .await
             }
         };
         match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                invalid(format!("A label named “{}” already exists.", name.trim()))
+                invalid(format!("A label named “{name}” already exists."))
             }
             r => r.map(|_| ()).map_err(Into::into),
         }
@@ -213,26 +282,33 @@ impl Core {
             .collect()
     }
 
-    /// Sets the labels of an issue to `label_ids` (ignoring ids of other
+    /// Sets the labels of an issue to those `chosen` (ignoring ids of other
     /// repositories) and records what changed in the timeline.
-    pub async fn set_issue_labels(&self, issue: &Issue, actor: &User, label_ids: &[i64]) -> Result<()> {
-        if label_ids.len() > MAX_ISSUE_LABELS {
+    pub async fn set_issue_labels(&self, issue: &Issue, actor: &User, chosen: impl Into<Chosen<'_>>) -> Result<()> {
+        #[derive(sqlx::FromRow)]
+        struct Available {
+            #[sqlx(flatten)]
+            label: Label,
+            was: bool,
+        }
+        let chosen = chosen.into();
+        let mut tx = self.write_tx().await?;
+        let available: Vec<Available> = sqlx::query_as(
+            "SELECT l.id, l.repo_id, l.name, l.color, l.description,
+                EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = ?2 AND il.label_id = l.id) AS was
+             FROM labels l WHERE l.repo_id = ?1 ORDER BY l.name",
+        )
+        .bind(issue.repo_id)
+        .bind(issue.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if available.iter().filter(|a| chosen.includes(a.label.id, a.was)).count() > MAX_ISSUE_LABELS {
             return invalid(TOO_MANY_LABELS);
         }
-        let available = self.labels(issue.repo_id).await?;
-        let current: Vec<i64> = self
-            .labels_of(&[issue.id])
-            .await?
-            .remove(&issue.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| l.id)
-            .collect();
-        let mut tx = self.write_tx().await?;
         let mut changed = Vec::new();
-        for label in &available {
-            let (was, is) = (current.contains(&label.id), label_ids.contains(&label.id));
-            if was == is {
+        for Available { label, was } in &available {
+            let is = chosen.includes(label.id, *was);
+            if *was == is {
                 continue;
             }
             let sql = if is {
@@ -256,36 +332,13 @@ impl Core {
 
     /// People who can be assigned: everyone with write access.
     pub async fn assignable_users(&self, repo: &Repo) -> Result<Vec<User>> {
-        self.writers_and(repo, None, None).await
+        writers_and(&self.db, repo, None, None).await
     }
 
     /// Who can be ticked as assigned to an issue: people with write access,
     /// and those who were assigned before they lost it.
     pub async fn assignee_choices(&self, repo: &Repo, issue: &Issue) -> Result<Vec<User>> {
-        self.writers_and(repo, Some(issue.id), None).await
-    }
-
-    /// People with write access to `repo`, those assigned to the issue
-    /// `assigned`, and those asked to review the pull request `asked`.
-    pub(crate) async fn writers_and(&self, repo: &Repo, assigned: Option<i64>, asked: Option<i64>) -> Result<Vec<User>> {
-        Ok(sqlx::query_as(concat!(
-            "SELECT ",
-            user_columns!(),
-            " FROM users WHERE kind = 'user' AND (
-                disabled_at IS NULL AND (
-                    id = ?2
-                    OR id IN (SELECT user_id FROM collaborators WHERE repo_id = ?1 AND role != 'read')
-                    OR id IN (SELECT user_id FROM org_members WHERE org_id = ?2))
-                OR id IN (SELECT user_id FROM issue_assignees WHERE issue_id = ?3)
-                OR id IN (SELECT user_id FROM review_requests WHERE issue_id = ?4))
-             ORDER BY username"
-        ))
-        .bind(repo.id)
-        .bind(repo.owner_id)
-        .bind(assigned)
-        .bind(asked)
-        .fetch_all(&self.db)
-        .await?)
+        writers_and(&self.db, repo, Some(issue.id), None).await
     }
 
     /// Usernames assigned to each of `issues`, by issue id.
@@ -325,18 +378,23 @@ impl Core {
     }
 
     /// Sets who is assigned to an issue. Only people with write access can
-    /// be assigned; others in `user_ids` are ignored.
-    pub async fn set_assignees(&self, repo: &Repo, issue: &Issue, actor: &User, user_ids: &[i64]) -> Result<()> {
-        let candidates = self.assignee_choices(repo, issue).await?;
-        if user_ids.len() > MAX_ASSIGNEES {
+    /// be assigned; others who are `chosen` are ignored.
+    pub async fn set_assignees(&self, repo: &Repo, issue: &Issue, actor: &User, chosen: impl Into<Chosen<'_>>) -> Result<()> {
+        let chosen = chosen.into();
+        let mut tx = self.write_tx().await?;
+        let candidates = writers_and(&mut *tx, repo, Some(issue.id), None).await?;
+        let current: Vec<(i64,)> = sqlx::query_as("SELECT user_id FROM issue_assignees WHERE issue_id = ?1")
+            .bind(issue.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let was = |user: &User| current.contains(&(user.id,));
+        if candidates.iter().filter(|user| chosen.includes(user.id, was(user))).count() > MAX_ASSIGNEES {
             return invalid(TOO_MANY_ASSIGNEES);
         }
-        let current = self.assignees_of(&[issue.id]).await?.remove(&issue.id).unwrap_or_default();
-        let mut tx = self.write_tx().await?;
         let mut changed = Vec::new();
         for user in &candidates {
-            let (was, is) = (current.contains(&user.username), user_ids.contains(&user.id));
-            if was == is {
+            let is = chosen.includes(user.id, was(user));
+            if was(user) == is {
                 continue;
             }
             let sql = if is {
@@ -441,5 +499,87 @@ mod tests {
             ("unassigned".into(), "bob".into()),
         ]);
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 0, "events aren't comments");
+    }
+
+    #[tokio::test]
+    async fn only_what_was_ticked_changes() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", crate::Access::Write).await.unwrap();
+        let issue = core.create_issue(repo.id, &ada, "Slow", "").await.unwrap();
+        let labels = core.labels(repo.id).await.unwrap();
+        let id = |name: &str| labels.iter().find(|l| l.name == name).unwrap().id;
+        let (bug, question, enhancement) = (id("bug"), id("question"), id("enhancement"));
+        let on = async || -> Vec<String> {
+            core.labels_of(&[issue.id]).await.unwrap().remove(&issue.id).unwrap_or_default().into_iter().map(|l| l.name).collect()
+        };
+
+        // Both got the list when only `bug` was ticked. Ada adds a label,
+        // then bob takes `bug` off.
+        core.set_issue_labels(&issue, &ada, &[bug]).await.unwrap();
+        let before = [bug];
+        core.set_issue_labels(&issue, &ada, Chosen { ids: &[bug, question], before: Some(&before) }).await.unwrap();
+        core.set_issue_labels(&issue, &bob, Chosen { ids: &[], before: Some(&before) }).await.unwrap();
+        assert_eq!(on().await, ["question"]);
+        // Asking for what somebody else has done already.
+        core.set_issue_labels(&issue, &ada, Chosen { ids: &[enhancement], before: Some(&before) }).await.unwrap();
+        assert_eq!(on().await, ["enhancement", "question"]);
+        // Without the earlier list, everything is as ticked.
+        core.set_issue_labels(&issue, &ada, &[bug]).await.unwrap();
+        assert_eq!(on().await, ["bug"]);
+
+        // What's too many counts in the end, not what was asked for.
+        for n in 0..MAX_ISSUE_LABELS {
+            core.save_label(repo.id, None, &format!("l{n}"), "red", "").await.unwrap();
+        }
+        let many: Vec<i64> = core.labels(repo.id).await.unwrap().iter().filter(|l| l.name.starts_with('l')).map(|l| l.id).collect();
+        assert_eq!(many.len(), MAX_ISSUE_LABELS);
+        assert!(core.set_issue_labels(&issue, &ada, Chosen { ids: &many, before: Some(&[]) }).await.is_err());
+        core.set_issue_labels(&issue, &ada, Chosen { ids: &many, before: Some(&[bug]) }).await.unwrap();
+        assert!(core.set_issue_labels(&issue, &ada, Chosen { ids: &[bug], before: Some(&[]) }).await.is_err());
+        assert_eq!(on().await.len(), MAX_ISSUE_LABELS);
+
+        // Assignees are the same.
+        let assigned = async || core.assignees_of(&[issue.id]).await.unwrap().remove(&issue.id).unwrap_or_default();
+        core.set_assignees(&repo, &issue, &ada, Chosen { ids: &[ada.id], before: Some(&[]) }).await.unwrap();
+        core.set_assignees(&repo, &issue, &bob, Chosen { ids: &[bob.id], before: Some(&[]) }).await.unwrap();
+        assert_eq!(assigned().await, ["ada", "bob"]);
+        core.set_assignees(&repo, &issue, &bob, Chosen { ids: &[ada.id], before: Some(&[ada.id, bob.id]) }).await.unwrap();
+        assert_eq!(assigned().await, ["ada"]);
+    }
+
+    /// Changes that two or more people make at the same moment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_at_once() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", crate::Access::Write).await.unwrap();
+        let labels: Vec<i64> = core.labels(repo.id).await.unwrap().iter().map(|l| l.id).collect();
+        let milestone = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        let issue = core.create_issue(repo.id, &ada, "Slow", "").await.unwrap();
+        for round in 0..6 {
+            let set = round % 2 == 0;
+            let work = (0..8).map(|_| {
+                let (core, repo, issue, ada, bob) = (core.clone(), repo.clone(), issue.clone(), ada.clone(), bob.clone());
+                let (labels, people) = if set { (labels.clone(), vec![ada.id, bob.id]) } else { (vec![], vec![]) };
+                tokio::spawn(async move {
+                    core.set_issue_labels(&issue, &ada, &labels).await.unwrap();
+                    core.set_assignees(&repo, &issue, &bob, &people).await.unwrap();
+                    core.set_issue_milestone(&issue, &ada, set.then_some(milestone)).await.unwrap();
+                })
+            });
+            for task in work.collect::<Vec<_>>() {
+                task.await.unwrap();
+            }
+        }
+        // Each of the six rounds changed everything once.
+        let kinds: Vec<String> = core.comments(issue.id).await.unwrap().into_iter().map(|c| c.kind).collect();
+        let count = |kind: &str| kinds.iter().filter(|k| *k == kind).count();
+        assert_eq!([count("labeled"), count("unlabeled")], [3 * labels.len(); 2]);
+        assert_eq!([count("assigned"), count("unassigned"), count("milestoned"), count("demilestoned")], [6, 6, 3, 3]);
     }
 }

@@ -1,0 +1,5 @@
+<div class="form">
+  {% for w in written %}<label>{{ w.label }} <textarea rows="{{ w.lines }}" readonly>
+{{ w.text }}</textarea></label>
+  {% endfor %}
+</div>

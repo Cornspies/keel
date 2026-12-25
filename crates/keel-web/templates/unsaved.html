@@ -4,10 +4,7 @@
   <h1>You’re signed out</h1>
   <p>So nothing was saved.{% if !written.is_empty() %} Copy what you wrote before you go on:{% endif %}</p>
   {% if !written.is_empty() %}
-  <div class="form">
-    {% for (label, text, lines) in written %}<label>{{ label }} <textarea rows="{{ lines }}" readonly>{{ text }}</textarea></label>
-    {% endfor %}
-  </div>
+  {% include "written.html" %}
   {% endif %}
   <p><a class="btn btn-primary" href="{{ login_url }}"{% if !written.is_empty() %} target="_blank"{% endif %}>Sign in{% if !written.is_empty() %} in a new tab{% endif %}</a></p>
 </div>

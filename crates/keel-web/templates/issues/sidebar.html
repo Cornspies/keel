@@ -7,8 +7,9 @@
       <details class="dropdown dropdown-right">
         <summary class="btn btn-small" aria-label="Request reviews">Edit</summary>
         <form method="post" action="{{ conv.base_url }}/reviewers" class="dropdown-menu dropdown-wide checklist">
+          <input type="hidden" name="had">
           {% for (id, name, on) in conv.reviewer_choices %}
-          <label class="check"><input type="checkbox" name="user" value="{{ id }}"{% if *on %} checked{% endif %}> {{ name }}</label>
+          <label class="check"><input type="checkbox" name="user" value="{{ id }}"{% if *on %} checked{% endif %}> {{ name }}</label>{% if *on %}<input type="hidden" name="had" value="{{ id }}">{% endif %}
           {% endfor %}
           {% if conv.reviewer_choices.is_empty() %}<p class="muted small">Nobody else has write access yet.</p>{% endif %}
           <button class="btn btn-small btn-primary">Request</button>
@@ -27,8 +28,9 @@
       <details class="dropdown dropdown-right">
         <summary class="btn btn-small" aria-label="Edit assignees">Edit</summary>
         <form method="post" action="{{ conv.base_url }}/assignees" class="dropdown-menu dropdown-wide checklist">
+          <input type="hidden" name="had">
           {% for (id, name, on) in conv.assignee_choices %}
-          <label class="check"><input type="checkbox" name="user" value="{{ id }}"{% if *on %} checked{% endif %}> {{ name }}</label>
+          <label class="check"><input type="checkbox" name="user" value="{{ id }}"{% if *on %} checked{% endif %}> {{ name }}</label>{% if *on %}<input type="hidden" name="had" value="{{ id }}">{% endif %}
           {% endfor %}
           <button class="btn btn-small btn-primary">Apply</button>
         </form>
@@ -45,8 +47,9 @@
       <details class="dropdown dropdown-right">
         <summary class="btn btn-small" aria-label="Edit labels">Edit</summary>
         <form method="post" action="{{ conv.base_url }}/labels" class="dropdown-menu dropdown-wide checklist">
+          <input type="hidden" name="had">
           {% for (l, on) in conv.label_choices %}
-          <label class="check"><input type="checkbox" name="label" value="{{ l.id }}"{% if *on %} checked{% endif %}> <span class="label label-{{ l.color }}">{{ l.name }}</span></label>
+          <label class="check"><input type="checkbox" name="label" value="{{ l.id }}"{% if *on %} checked{% endif %}> <span class="label label-{{ l.color }}">{{ l.name }}</span></label>{% if *on %}<input type="hidden" name="had" value="{{ l.id }}">{% endif %}
           {% endfor %}
           {% if conv.label_choices.is_empty() %}<p class="muted small">No labels yet.</p>{% endif %}
           <button class="btn btn-small btn-primary">Apply</button>
@@ -64,9 +67,9 @@
       <details class="dropdown dropdown-right">
         <summary class="btn btn-small" aria-label="Set milestone">Edit</summary>
         <form method="post" action="{{ conv.base_url }}/milestone" class="dropdown-menu dropdown-wide checklist">
-          <label class="check"><input type="radio" name="milestone" value=""{% if conv.milestone.is_none() %} checked{% endif %}> <span class="muted">None</span></label>
+          <label class="check"><input type="radio" name="milestone" value=""{% if conv.milestone.is_none() %} checked{% endif %}> <span class="muted">None</span></label>{% if conv.milestone.is_none() %}<input type="hidden" name="had">{% endif %}
           {% for (id, title, on) in conv.milestone_choices %}
-          <label class="check"><input type="radio" name="milestone" value="{{ id }}"{% if *on %} checked{% endif %}> {{ title }}</label>
+          <label class="check"><input type="radio" name="milestone" value="{{ id }}"{% if *on %} checked{% endif %}> {{ title }}</label>{% if *on %}<input type="hidden" name="had" value="{{ id }}">{% endif %}
           {% endfor %}
           <button class="btn btn-small btn-primary">Apply</button>
         </form>

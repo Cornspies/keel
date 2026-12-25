@@ -4,7 +4,7 @@
 {% include "pulls/header.html" %}
 <div class="issue-layout">
 <div class="issue-main-col">
-{% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+{% if let Some(e) = error %}<p class="flash flash-error" data-saved>{{ e }}</p>{% endif %}
 {% include "issues/timeline.html" %}
 
 {% if let Some(m) = merge %}

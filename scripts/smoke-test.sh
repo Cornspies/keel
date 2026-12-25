@@ -155,6 +155,11 @@ post() { # post <jar> <path> <data...>
     shift 2
     curl -s -b "$jar" -c "$jar" -o /dev/null -w '%{http_code}' -H "$O" "${@/#/--data-urlencode=}" "$B$path"
 }
+posted() { # posted <jar> <path> <data...>: the page that answers
+    local jar=$1 path=$2
+    shift 2
+    curl -s -b "$jar" -H "$O" "${@/#/--data-urlencode=}" "$B$path"
+}
 
 echo "== accounts"
 CODE=$(grep -o 'setup code [A-Z0-9-]*' "$T/server.log" | cut -d' ' -f3)
@@ -479,12 +484,15 @@ check "diff lines offer comments" contains "$FILES" 'class="add-comment"'
 check "comment on a line" is "$(post "$T/ada" /ada/engine/pull/$FPR/comments path=bob.txt side=new line=1 "head=$HEAD" body="Why bob?")" 303
 check "comment shows in the diff" contains "$(curl -s "$B/ada/engine/pull/$FPR/files")" "Why bob?"
 check "and in the conversation, with context" contains "$(curl -s "$B/ada/engine/pull/$FPR")" "from bob"
-check "comments on a stale diff are refused" is "$(post "$T/ada" /ada/engine/pull/$FPR/comments path=bob.txt side=new line=1 head=0000000000000000000000000000000000000000 body=x)" 400
-check "comments outside the diff are refused" is "$(post "$T/ada" /ada/engine/pull/$FPR/comments path=README.md side=new line=1 "head=$HEAD" body=x)" 400
+STALE=$(posted "$T/ada" /ada/engine/pull/$FPR/comments path=bob.txt side=new line=1 head=0000000000000000000000000000000000000000 "body=Older than that")
+check "comments on a stale diff are refused" contains "$STALE" "New commits were pushed while you were writing"
+check "with the comment on its line again" contains "$STALE" "^Older than that</textarea>"
+check "comments outside the diff are refused" contains "$(posted "$T/ada" /ada/engine/pull/$FPR/comments path=README.md side=new line=1 "head=$HEAD" "body=Off the diff")" "^Off the diff</textarea>"
 THREAD=$(curl -s "$B/ada/engine/pull/$FPR" | grep -o 'id="thread-[0-9]*"' | head -1 | grep -o '[0-9]*')
 check "reply in the thread" is "$(post "$T/bob" /ada/engine/pull/$FPR/comments/$THREAD/reply body="Because." back=files)" 303
 check "reply shows in the diff" contains "$(curl -s "$B/ada/engine/pull/$FPR/files")" "Because."
-check "authors can't approve their own pull request" is "$(post "$T/bob" /ada/engine/pull/$FPR/review verdict=approve)" 400
+check "authors can't approve their own pull request" contains "$(posted "$T/bob" /ada/engine/pull/$FPR/review verdict=approve "body=Looks great")" "^Looks great</textarea>"
+check "nor is that saved" bash -c "! curl -s '$B/ada/engine/pull/$FPR' | grep -q 'Looks great'"
 check "request changes" is "$(post "$T/ada" /ada/engine/pull/$FPR/review verdict=request_changes body="Needs a test")" 303
 check "review is in the conversation" contains "$(curl -s "$B/ada/engine/pull/$FPR")" "requested changes"
 review_is() { # <outdated|current>: what ada's review is shown as
@@ -960,6 +968,46 @@ check "what they wrote is shown to them" contains "$LOST" "Many &#60;thoughts&#6
 check "with the page to go on from" contains "$LOST" 'href="/login?next=/ada/engine/issues/1"'
 check "as nothing was saved" contains "$LOST" '</html>403$'
 check "addresses that take only forms say so" contains "$(curl -s -w '%{http_code}' "$B/logout")" "Not a page"
+
+echo "== texts that several people change"
+check "a repository to talk in" is "$(post "$T/ada" /new name=talk)$(post "$T/ada" /ada/talk/collaborators username=bob role=write confirm_password=password-ada)" 303303
+check "with a webhook" is "$(post "$T/ada" /ada/talk/settings/hooks "url=http://127.0.0.1:$HOOK_PORT/talk" which=all active=on)" 303
+told() { # told <event> <action>: what that webhook got last
+    sqlite3 "$T/data/keel.db" "SELECT d.payload FROM webhook_deliveries d JOIN webhooks h ON h.id = d.hook_id
+        WHERE h.url LIKE '%/talk' AND d.event = '$1' AND d.action = '$2' ORDER BY d.id DESC LIMIT 1"
+}
+was() { grep -o 'name="was" value="[^"]*"' <<<"$1" | head -1 | cut -d'"' -f4; } # was <page>: what stands for the text that its form began with
+TALK=/ada/talk/issues/1
+check "eve opens an issue" is "$(post "$T/eve2" /ada/talk/issues title="It lags" body="Since *Monday*")" 303
+EVES=$(was "$(curl -s -b "$T/eve2" "$B$TALK/edit")")
+check "bob changes what she wrote" is "$(post "$T/bob" $TALK/edit title="It hangs" body="Since *Tuesday*" "was=$EVES")" 303
+PAGE=$(curl -s -b "$T/eve2" "$B$TALK")
+check "the issue says that he did" contains "$PAGE" 'edited by <a href="/bob">bob</a>'
+check "and what the title was" contains "$PAGE" 'changed the title from <strong>It lags</strong> to <strong>It hangs</strong>'
+check "she's told" contains "$(curl -s -b "$T/eve2" "$B/notifications?all=1")" "changed the title and your description"
+check "webhooks get what it said before" is "$(told issues edited | field '["changes"]["body"]["from"]')" "Since *Monday*"
+check "the API says who it was, too" is "$(curl -s "$API/repos/ada/talk/issues/1" | field '["edited_by"]["login"]')" bob
+PAGE=$(posted "$T/eve2" $TALK/edit title="It lags" body="Since *Sunday*" "was=$EVES")
+check "she can't replace his change unseen" contains "$PAGE" "This was changed while you were writing"
+check "but gets what she wrote" contains "$PAGE" '^Since \*Sunday\*</textarea>'
+check "and what it says now" contains "$PAGE" '^Since \*Tuesday\*</textarea>'
+check "saving again does it" is "$(post "$T/eve2" $TALK/edit title="It lags" body="Since *Sunday*" "was=$(was "$PAGE")")" 303
+COMMENT=$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/eve2" -H "$O" -d "body=Here too" "$B$TALK/comments" | grep -o '[0-9]*$')
+check "deleting asks first" contains "$(curl -s -b "$T/bob" "$B$TALK")" "comments/$COMMENT/delete\" class=\"dropdown-menu ask\">"
+check "bob deletes her comment" is "$(post "$T/bob" "$TALK/comments/$COMMENT/delete" x=1)" 303
+check "which can be seen" contains "$(curl -s "$B$TALK")" 'deleted a comment by <a'
+check "webhooks get what it was" is "$(told issue_comment deleted | field '["comment"]["body"]')" "Here too"
+LABELS=($(sqlite3 "$T/data/keel.db" "SELECT l.id FROM labels l JOIN repositories r ON r.id = l.repo_id WHERE r.name = 'talk' ORDER BY l.id LIMIT 2"))
+check "two people add a label at once" is "$(post "$T/ada" $TALK/labels had= "label=${LABELS[0]}")$(post "$T/bob" $TALK/labels had= "label=${LABELS[1]}")" 303303
+check "the issue has both" is "$(curl -s "$API/repos/ada/talk/issues/1" | field '["labels"].__len__()')" 2
+python3 -c 'print("x" * 70000 + "<end>")' >"$T/long-comment.txt"
+PAGE=$(posted "$T/bob" $TALK/comments "body@$T/long-comment.txt" action=close)
+check "a comment that's too long is asked about" contains "$PAGE" "That comment is too long"
+check "with the comment" contains "$PAGE" "x&#60;end&#62;"
+check "and doesn't close the issue" is "$(curl -s "$API/repos/ada/talk/issues/1" | field '["state"]')" open
+check "error pages give back what was written, too" contains "$(posted "$T/eve2" /ada/talk/labels name=slow "description=Takes too long")" "^Takes too long</textarea>"
+check "a refused label keeps its fields" contains "$(posted "$T/ada" /ada/talk/labels name=bug color=teal "description=Takes too long")" 'value="Takes too long"'
+check "and a refused webhook, but its secret" is "$(posted "$T/ada" /ada/talk/settings/hooks url=ftp://example.com secret=s3cret-hook which=all | grep -c 's3cret-hook\|value="ftp://example.com"')" 1
 
 echo "== commit statuses"
 MAIN=$(git ls-remote "$B/ada/engine.git" refs/heads/main | cut -f1)

@@ -39,6 +39,8 @@ pub enum Activity {
     Issue { issue_id: i64, actor: Option<i64>, action: IssueAction },
     /// A comment, inline comment or review was added.
     Comment { issue_id: i64, comment_id: i64 },
+    /// A comment, as it was until then, was changed or deleted.
+    CommentChanged { comment: Box<Comment>, actor: i64, change: CommentChange },
     /// Somebody's review was dismissed.
     ReviewDismissed { issue_id: i64, comment_id: i64, actor: i64 },
     /// A commit status was set.
@@ -52,7 +54,9 @@ pub enum IssueAction {
     Closed,
     Reopened,
     Merged,
-    Edited,
+    /// With the title and the description there were before, if they
+    /// changed.
+    Edited { title: Option<String>, body: Option<String> },
     Labeled(Label),
     Unlabeled(Label),
     Assigned(User),
@@ -67,6 +71,19 @@ pub enum IssueAction {
     ConvertedToDraft,
     AutoMergeEnabled,
     AutoMergeDisabled(Stopped),
+}
+
+#[derive(Clone, Debug)]
+pub enum CommentChange {
+    /// With the text it had before.
+    Edited { from: String },
+    Deleted,
+}
+
+/// What tells somebody that others changed what they wrote: how it reads
+/// now, and what it was.
+fn now_and_before(now: &str, before: &str) -> String {
+    format!("{now}\n\nBefore that, it was:\n\n{before}")
 }
 
 /// A Unix time as an RFC 3339 string.
@@ -91,6 +108,7 @@ impl Core {
             Activity::Push { repo_id, pusher, changes } => self.record_push(repo_id, pusher, changes).await,
             Activity::Issue { issue_id, actor, action } => self.record_issue(issue_id, actor, action).await,
             Activity::Comment { issue_id, comment_id } => self.record_comment(issue_id, comment_id).await,
+            Activity::CommentChanged { comment, actor, change } => self.record_comment_change(*comment, actor, change).await,
             Activity::ReviewDismissed { issue_id, comment_id, actor } => {
                 self.record_dismissal(issue_id, comment_id, actor).await
             }
@@ -113,8 +131,21 @@ impl Core {
 
     async fn record_issue(&self, issue_id: i64, actor: Option<i64>, action: IssueAction) -> Result<()> {
         let Some((issue, repo)) = self.issue_by_id(issue_id).await? else { return Ok(()) };
+        let before;
         let notification = match &action {
             IssueAction::Opened => Some(("opened", issue.body.as_str(), None)),
+            // It's under the name of whoever wrote it, so they need to know.
+            IssueAction::Edited { title, body } => {
+                let title_before = title.as_ref().map(|old| format!("The title was: {old}"));
+                let texts = body.as_ref().map(|old| now_and_before(&issue.body, old));
+                before = title_before.into_iter().chain(texts).collect::<Vec<_>>().join("\n\n");
+                let activity = match (title, body) {
+                    (_, None) => "changed the title",
+                    (None, _) => "changed your description",
+                    _ => "changed the title and your description",
+                };
+                issue.author_id.filter(|_| actor.is_some()).map(|author| (activity, before.as_str(), Some((author, "author"))))
+            }
             IssueAction::Closed => Some(("closed", "", None)),
             IssueAction::Reopened => Some(("reopened", "", None)),
             IssueAction::Merged => Some(("merged", "", None)),
@@ -154,7 +185,15 @@ impl Core {
             IssueAction::Opened => ("opened", None),
             IssueAction::Closed | IssueAction::Merged => ("closed", None),
             IssueAction::Reopened => ("reopened", None),
-            IssueAction::Edited => ("edited", None),
+            IssueAction::Edited { title, body } => {
+                let mut changes = json!({});
+                for (key, old) in [("title", title), ("body", body)] {
+                    if let Some(old) = old {
+                        changes[key] = json!({ "from": old });
+                    }
+                }
+                ("edited", Some(("changes", changes)))
+            }
             IssueAction::Labeled(l) => ("labeled", Some(("label", label_json(l)))),
             IssueAction::Unlabeled(l) => ("unlabeled", Some(("label", label_json(l)))),
             IssueAction::Assigned(u) => ("assigned", Some(("assignee", self.user_json(u)))),
@@ -204,6 +243,52 @@ impl Core {
             self.add_event(repo.id, comment.author_id, "comment", target, data).await?;
         }
 
+        let action = if matches!(comment.kind.as_str(), "approved" | "changes_requested") { "submitted" } else { "created" };
+        self.send_comment(&repo, &issue, &comment, comment.author_id, action, None).await
+    }
+
+    async fn record_comment_change(&self, mut comment: Comment, actor: i64, change: CommentChange) -> Result<()> {
+        let Some((issue, repo)) = self.issue_by_id(comment.issue_id).await? else { return Ok(()) };
+        let (activity, text) = match &change {
+            CommentChange::Edited { from } => {
+                let Some(now) = self.comment(issue.id, comment.id).await? else { return Ok(()) };
+                comment = now;
+                ("changed your comment", now_and_before(&comment.body, from))
+            }
+            CommentChange::Deleted => ("deleted your comment", comment.body.clone()),
+        };
+        // It's under their name, so they need to know.
+        if let Some(author) = comment.author_id {
+            self.notify(&issue, Some(actor), activity, &text, Some((author, "participating"))).await?;
+        }
+        match change {
+            CommentChange::Edited { from } => {
+                let changes = json!({ "body": { "from": from } });
+                self.send_comment(&repo, &issue, &comment, Some(actor), "edited", Some(changes)).await
+            }
+            CommentChange::Deleted => self.send_comment(&repo, &issue, &comment, Some(actor), "deleted", None).await,
+        }
+    }
+
+    async fn record_dismissal(&self, issue_id: i64, comment_id: i64, actor: i64) -> Result<()> {
+        let Some((issue, repo)) = self.issue_by_id(issue_id).await? else { return Ok(()) };
+        let Some(review) = self.comment(issue_id, comment_id).await? else { return Ok(()) };
+        if let Some(reviewer) = review.author_id {
+            self.notify(&issue, Some(actor), "dismissed your review", "", Some((reviewer, "participating"))).await?;
+        }
+        self.send_comment(&repo, &issue, &review, Some(actor), "dismissed", None).await
+    }
+
+    /// Tells webhooks what `actor` did to a comment or review.
+    async fn send_comment(
+        &self,
+        repo: &Repo,
+        issue: &Issue,
+        comment: &Comment,
+        actor: Option<i64>,
+        action: &str,
+        changes: Option<Value>,
+    ) -> Result<()> {
         let event = match comment.kind.as_str() {
             "inline" => "pull_request_review_comment",
             "approved" | "changes_requested" => "pull_request_review",
@@ -213,53 +298,29 @@ impl Core {
         if hooks.is_empty() {
             return Ok(());
         }
-        let sender = self.sender_json(comment.author_id).await?;
-        let mut comment_json = self.comment_json(&repo, &issue, &comment);
+        let mut json = self.comment_json(repo, issue, comment);
         // Everybody can comment on public repositories, and review.
-        comment_json["author_association"] = json!(self.association(&repo, comment.author_id).await?);
-        let (action, mut payload) = match comment.kind.as_str() {
-            "inline" => (
-                "created",
-                json!({ "action": "created", "comment": comment_json, "pull_request": self.pull_json(&repo, &issue, None).await? }),
-            ),
-            "approved" | "changes_requested" => (
-                "submitted",
-                json!({
-                    "action": "submitted",
-                    "review": review_json(&comment, &comment.kind, &comment_json),
-                    "pull_request": self.pull_json(&repo, &issue, None).await?,
-                }),
-            ),
-            _ => (
-                "created",
-                json!({ "action": "created", "comment": comment_json, "issue": self.issue_json(&repo, &issue).await? }),
-            ),
-        };
-        payload["repository"] = self.repo_json(&repo);
-        payload["sender"] = sender;
-        self.enqueue_for(&hooks, event, action, &payload).await
-    }
-
-    async fn record_dismissal(&self, issue_id: i64, comment_id: i64, actor: i64) -> Result<()> {
-        let Some((issue, repo)) = self.issue_by_id(issue_id).await? else { return Ok(()) };
-        let Some(review) = self.comment(issue_id, comment_id).await? else { return Ok(()) };
-        if let Some(reviewer) = review.author_id {
-            self.notify(&issue, Some(actor), "dismissed your review", "", Some((reviewer, "participating"))).await?;
-        }
-        let hooks = self.hooks_wanting(repo.id, "pull_request_review").await?;
-        if hooks.is_empty() {
-            return Ok(());
-        }
-        let mut comment = self.comment_json(&repo, &issue, &review);
-        comment["author_association"] = json!(self.association(&repo, review.author_id).await?);
-        let payload = json!({
-            "action": "dismissed",
-            "review": review_json(&review, "dismissed", &comment),
-            "pull_request": self.pull_json(&repo, &issue, None).await?,
-            "repository": self.repo_json(&repo),
-            "sender": self.sender_json(Some(actor)).await?,
+        json["author_association"] = json!(self.association(repo, comment.author_id).await?);
+        let mut payload = json!({
+            "action": action,
+            "repository": self.repo_json(repo),
+            "sender": self.sender_json(actor).await?,
         });
-        self.enqueue_for(&hooks, "pull_request_review", "dismissed", &payload).await
+        if event == "pull_request_review" {
+            let state = if action == "dismissed" { action } else { &comment.kind };
+            payload["review"] = review_json(comment, state, &json);
+        } else {
+            payload["comment"] = json;
+        }
+        if event == "issue_comment" {
+            payload["issue"] = self.issue_json(repo, issue).await?;
+        } else {
+            payload["pull_request"] = self.pull_json(repo, issue, None).await?;
+        }
+        if let Some(changes) = changes {
+            payload["changes"] = changes;
+        }
+        self.enqueue_for(&hooks, event, action, &payload).await
     }
 
     /// What somebody has to do with `repo`, in the words that GitHub has for
@@ -596,6 +657,7 @@ impl Core {
                 "created_at": time(issue.created_at),
                 "updated_at": time(issue.updated_at),
                 "closed_at": issue.closed_at.map_or(Value::Null, time),
+                "edited_by": issue.edited_by.map(|_| self.login_json(issue.editor.as_deref())),
                 "reactions": reactions.remove(&issue.id),
             });
             if issue.is_pull {
@@ -683,6 +745,7 @@ impl Core {
             "html_url": url,
             "created_at": time(c.created_at),
             "updated_at": time(c.updated_at),
+            "edited_by": c.edited_by.map(|_| self.login_json(c.editor.as_deref())),
         });
         if c.kind == "inline" {
             v["path"] = json!(c.path);

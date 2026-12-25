@@ -8,14 +8,17 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
 use crate::activity::time;
-use crate::issues::insert_comment;
-use crate::{Core, Error, Issue, Repo, Result, User, invalid, now};
+use crate::issues::{digest, insert_comment, unchanged};
+use crate::{Core, Error, Issue, Repo, Result, User, invalid, now, one_line};
 
 /// Boards a repository or an organization can have, open and closed.
 const MAX_PROJECTS: i64 = 500;
 const MAX_COLUMNS: i64 = 20;
 const MAX_CARDS: i64 = 2500;
 const MAX_NOTE: usize = 2000;
+/// Of the cards that go with a deleted column, webhooks are told about so
+/// many.
+const CARD_DELIVERIES: usize = 100;
 
 /// Columns a new board can start with: name, and whether it's the done
 /// column.
@@ -60,6 +63,12 @@ pub struct Project {
 }
 
 impl Project {
+    /// What somebody who changes its title or description has seen of them,
+    /// for [`unchanged`](crate::unchanged).
+    pub fn digest(&self) -> String {
+        digest(&[&self.title, &self.description])
+    }
+
     pub fn is_open(&self) -> bool {
         self.closed_at.is_none()
     }
@@ -119,6 +128,14 @@ pub struct ProjectCard {
     pub issue_repo: Option<String>,
 }
 
+impl ProjectCard {
+    /// What somebody who changes its note has seen of it, for
+    /// [`unchanged`](crate::unchanged).
+    pub fn digest(&self) -> String {
+        digest(&[self.note.as_deref().unwrap_or_default()])
+    }
+}
+
 /// Where an issue is on a board, for its sidebar.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct IssueCard {
@@ -164,8 +181,31 @@ enum CardChange {
     Deleted,
 }
 
+/// SQL for the issues on the cards of column `?1`, except for those in
+/// archived repositories, which keep their timelines.
+macro_rules! on_cards {
+    () => {
+        "FROM project_cards c JOIN issues i ON i.id = c.issue_id JOIN repositories r ON r.id = i.repo_id
+         WHERE c.column_id = ?1 AND r.archived_at IS NULL"
+    };
+}
+
+/// What the timeline of the issue on a card keeps about a change: the board
+/// (that of the organization `org`, if it's one's) and the column, and the
+/// one that it was moved from.
+fn card_entry(project: &Project, org: Option<&User>, column: &str, from: Option<&str>) -> String {
+    json!({
+        "project": project.title,
+        "number": project.number,
+        "org": org.map(|o| &o.username),
+        "column": column,
+        "from": from,
+    })
+    .to_string()
+}
+
 fn validate_project(title: &str, description: &str) -> Result<()> {
-    if title.trim().is_empty() {
+    if title.is_empty() {
         return invalid("A project needs a name.");
     }
     if title.chars().count() > 100 {
@@ -178,7 +218,7 @@ fn validate_project(title: &str, description: &str) -> Result<()> {
 }
 
 fn validate_column(name: &str) -> Result<()> {
-    match name.trim().chars().count() {
+    match name.chars().count() {
         0 => invalid("A column needs a name."),
         51.. => invalid("Column names can be at most 50 characters."),
         _ => Ok(()),
@@ -300,7 +340,8 @@ impl Core {
 
     /// Creates a project, with the [`KANBAN`] columns if `kanban`.
     pub async fn create_project(&self, owner: ProjectOwner, user: &User, title: &str, description: &str, kanban: bool) -> Result<Project> {
-        validate_project(title, description)?;
+        let title = one_line(title);
+        validate_project(&title, description)?;
         let (repo, org) = owner.ids();
         let (open, closed) = self.project_counts(owner).await?;
         if open + closed >= MAX_PROJECTS {
@@ -320,7 +361,7 @@ impl Core {
         )
         .bind(repo)
         .bind(org)
-        .bind(title.trim())
+        .bind(&title)
         .bind(description.trim_end())
         .bind(user.id)
         .bind(now)
@@ -345,15 +386,16 @@ impl Core {
 
     pub async fn edit_project(&self, project: &Project, title: &str, description: &str, user: &User) -> Result<()> {
         self.ensure_board_writable(project).await?;
-        validate_project(title, description)?;
+        let title = one_line(title);
+        validate_project(&title, description)?;
         sqlx::query("UPDATE projects SET title = ?2, description = ?3, updated_at = ?4 WHERE id = ?1")
             .bind(project.id)
-            .bind(title.trim())
+            .bind(&title)
             .bind(description.trim_end())
             .bind(now())
             .execute(&self.db)
             .await?;
-        let edited = Project { title: title.trim().to_owned(), description: description.trim_end().to_owned(), ..project.clone() };
+        let edited = Project { title, description: description.trim_end().to_owned(), ..project.clone() };
         self.changed(&edited, Change::Project("edited"), Some(user.id)).await;
         Ok(())
     }
@@ -415,7 +457,8 @@ impl Core {
 
     pub async fn add_project_column(&self, project: &Project, name: &str, user: &User) -> Result<i64> {
         self.ensure_board_writable(project).await?;
-        validate_column(name)?;
+        let name = one_line(name);
+        validate_column(&name)?;
         let mut tx = self.write_tx().await?;
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM project_columns WHERE project_id = ?1")
             .bind(project.id)
@@ -427,7 +470,7 @@ impl Core {
         let (id,): (i64,) =
             sqlx::query_as("INSERT INTO project_columns (project_id, name, position) VALUES (?1, ?2, ?3) RETURNING id")
                 .bind(project.id)
-                .bind(name.trim())
+                .bind(&name)
                 .bind(count)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -442,7 +485,8 @@ impl Core {
     /// has at most one.
     pub async fn edit_project_column(&self, project: &Project, column_id: i64, name: &str, done: bool, user: &User) -> Result<()> {
         self.ensure_board_writable(project).await?;
-        validate_column(name)?;
+        let name = one_line(name);
+        validate_column(&name)?;
         self.column_of(project, column_id).await?;
         let mut tx = self.write_tx().await?;
         if done {
@@ -450,7 +494,7 @@ impl Core {
         }
         sqlx::query("UPDATE project_columns SET name = ?2, is_done = ?3 WHERE id = ?1")
             .bind(column_id)
-            .bind(name.trim())
+            .bind(&name)
             .bind(done)
             .execute(&mut *tx)
             .await?;
@@ -488,7 +532,26 @@ impl Core {
         self.ensure_board_writable(project).await?;
         let column = self.column_of(project, column_id).await?;
         let cards = self.card_rows(project.id, Some(column.id), None).await?;
+        let (_, org) = self.board_owner(project).await?;
         let mut tx = self.write_tx().await?;
+        // What `record_card` does for one, for all of them at once: there
+        // can be thousands.
+        sqlx::query(concat!(
+            "INSERT INTO comments (issue_id, author_id, kind, body, created_at, updated_at) SELECT i.id, ?2, 'removed_from_project', ?3, ?4, ?4 ",
+            on_cards!(),
+            " ORDER BY c.position, c.id"
+        ))
+        .bind(column.id)
+        .bind(user.id)
+        .bind(card_entry(project, org.as_ref(), &column.name, None))
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(concat!("UPDATE issues SET updated_at = ?2 WHERE id IN (SELECT i.id ", on_cards!(), ")"))
+            .bind(column.id)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM project_columns WHERE id = ?1").bind(column.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE project_columns SET position = position - 1 WHERE project_id = ?1 AND position > ?2")
             .bind(project.id)
@@ -497,8 +560,11 @@ impl Core {
             .await?;
         touch(&mut tx, project.id).await?;
         tx.commit().await?;
-        for card in &cards {
-            self.changed(project, Change::Card(card, CardChange::Deleted), Some(user.id)).await;
+        if cards.len() > CARD_DELIVERIES {
+            tracing::warn!("{} cards were deleted with a column; webhooks are told about {CARD_DELIVERIES} of them", cards.len());
+        }
+        for card in cards.iter().take(CARD_DELIVERIES) {
+            self.tell_hooks(project, Change::Card(card, CardChange::Deleted), Some(user.id)).await;
         }
         self.changed(project, Change::Column("deleted", &column), Some(user.id)).await;
         Ok(())
@@ -557,7 +623,7 @@ impl Core {
         if note.is_empty() {
             return invalid("Write a note, or #number for an issue or pull request.");
         }
-        if note.len() > MAX_NOTE {
+        if note.chars().count() > MAX_NOTE {
             return invalid(format!("Notes can be at most {MAX_NOTE} characters."));
         }
         self.insert_card(project, column_id, None, Some(note), user).await
@@ -614,14 +680,17 @@ impl Core {
         Ok(())
     }
 
-    pub async fn edit_note_card(&self, project: &Project, card_id: i64, note: &str, user: &User) -> Result<()> {
+    /// Changes a note; `seen` is its [digest](ProjectCard::digest) when they
+    /// began to.
+    pub async fn edit_note_card(&self, project: &Project, card_id: i64, note: &str, user: &User, seen: Option<&str>) -> Result<()> {
         self.ensure_board_writable(project).await?;
         let before = self.card_row(project, card_id).await?;
         let note = note.trim();
-        if note.is_empty() || note.len() > MAX_NOTE {
+        if !(1..=MAX_NOTE).contains(&note.chars().count()) {
             return invalid(format!("Notes need 1 to {MAX_NOTE} characters."));
         }
         let Some(old) = before.note else { return Ok(()) };
+        unchanged(seen, &digest(&[&old]))?;
         sqlx::query("UPDATE project_cards SET note = ?2 WHERE id = ?1 AND note IS NOT NULL")
             .bind(card_id)
             .bind(note)
@@ -713,44 +782,51 @@ impl Core {
     /// (added, moved to another column, removed), and as a webhook. Errors
     /// are logged: the change itself already happened.
     async fn changed(&self, project: &Project, change: Change<'_>, actor: Option<i64>) {
-        if let Err(e) = self.try_changed(project, change, actor).await {
+        if let Change::Card(card, how) = &change
+            && let Err(e) = self.record_card(project, card, how, actor).await
+        {
             tracing::warn!("recording a board change failed: {e}");
+        }
+        self.tell_hooks(project, change, actor).await;
+    }
+
+    /// Who a board belongs to: a repository, or an organization.
+    async fn board_owner(&self, project: &Project) -> Result<(Option<Repo>, Option<User>)> {
+        Ok(match project.owner() {
+            ProjectOwner::Repo(id) => (Some(self.repo_by_id(id).await?.ok_or(Error::NotFound)?), None),
+            ProjectOwner::Org(id) => (None, Some(self.user_by_id(id).await?.ok_or(Error::NotFound)?)),
+        })
+    }
+
+    /// The part of [`changed`](Self::changed) for the timeline.
+    async fn record_card(&self, project: &Project, card: &CardRow, how: &CardChange, actor: Option<i64>) -> Result<()> {
+        let Some(issue_id) = card.issue_id else { return Ok(()) };
+        let (kind, from) = match how {
+            CardChange::Created => ("added_to_project", None),
+            CardChange::Moved(from) if from.id != card.column_id => ("moved_columns_in_project", Some(from.name.as_str())),
+            CardChange::Deleted => ("removed_from_project", None),
+            _ => return Ok(()),
+        };
+        let (_, org) = self.board_owner(project).await?;
+        let mut tx = self.write_tx().await?;
+        match insert_comment(&mut tx, issue_id, actor, kind, &card_entry(project, org.as_ref(), &card.column_name, from)).await {
+            Ok(_) => tx.commit().await?,
+            // An archived repository's issue keeps its timeline.
+            Err(Error::Invalid(_)) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// And the one for webhooks.
+    async fn tell_hooks(&self, project: &Project, change: Change<'_>, actor: Option<i64>) {
+        if let Err(e) = self.try_tell_hooks(project, change, actor).await {
+            tracing::warn!("telling webhooks about a board change failed: {e}");
         }
     }
 
-    async fn try_changed(&self, project: &Project, change: Change<'_>, actor: Option<i64>) -> Result<()> {
-        // Who the board belongs to: a repository, or an organization.
-        let (repo, org) = match project.owner() {
-            ProjectOwner::Repo(id) => (Some(self.repo_by_id(id).await?.ok_or(Error::NotFound)?), None),
-            ProjectOwner::Org(id) => (None, Some(self.user_by_id(id).await?.ok_or(Error::NotFound)?)),
-        };
-        if let Change::Card(card, how) = &change
-            && let Some(issue_id) = card.issue_id
-        {
-            let event = match how {
-                CardChange::Created => Some(("added_to_project", None)),
-                CardChange::Moved(from) if from.id != card.column_id => Some(("moved_columns_in_project", Some(&from.name))),
-                CardChange::Deleted => Some(("removed_from_project", None)),
-                _ => None,
-            };
-            if let Some((kind, from)) = event {
-                let body = json!({
-                    "project": project.title,
-                    "number": project.number,
-                    "org": org.as_ref().map(|o| &o.username),
-                    "column": card.column_name,
-                    "from": from,
-                });
-                let mut tx = self.write_tx().await?;
-                match insert_comment(&mut tx, issue_id, actor, kind, &body.to_string()).await {
-                    Ok(_) => tx.commit().await?,
-                    // An archived repository's issue keeps its timeline.
-                    Err(Error::Invalid(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
+    async fn try_tell_hooks(&self, project: &Project, change: Change<'_>, actor: Option<i64>) -> Result<()> {
+        let (repo, org) = self.board_owner(project).await?;
         let project_url = match (&repo, &org) {
             (Some(r), _) => format!("{}/{}/{}/projects/{}", self.config.base_url, r.owner, r.name, project.number),
             (_, Some(o)) => format!("{}/org/{}/projects/{}", self.config.base_url, o.username, project.number),
@@ -974,6 +1050,48 @@ mod tests {
             .map(|d| d.action)
             .collect();
         assert_eq!(archiving, ["unarchived", "archived"]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_full_column() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        let (tool, old) = (core.create_repo(&org, "tool", "", false).await.unwrap(), core.create_repo(&org, "old", "", false).await.unwrap());
+        let p = core.create_project(ProjectOwner::Org(org.id), &ada, "Launch", "", true).await.unwrap();
+        let cols = core.project_columns(p.id).await.unwrap();
+        core.add_note_card(&p, cols[0].id, "Write docs", &ada).await.unwrap();
+        let mut issues = Vec::new();
+        for n in 0..CARD_DELIVERIES + 5 {
+            let repo = if n % 20 == 0 { &old } else { &tool };
+            let issue = core.create_issue(repo.id, &ada, &format!("No. {n}"), "").await.unwrap();
+            core.add_issue_card(&p, cols[0].id, &issue, &ada).await.unwrap();
+            issues.push(issue);
+        }
+        let other = core.create_issue(tool.id, &ada, "In the next column", "").await.unwrap();
+        core.add_issue_card(&p, cols[1].id, &other, &ada).await.unwrap();
+        core.set_archived(old.id, true, None).await.unwrap();
+        let hook = core
+            .create_webhook(HookOwner::Org(org.id), "https://ci.example.com/acme", "", &["project_card".into(), "project_column".into()], true)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE issues SET updated_at = 5").execute(&core.db).await.unwrap();
+
+        core.delete_project_column(&p, cols[0].id, &ada).await.unwrap();
+        for issue in &issues {
+            let last = core.comments(issue.id).await.unwrap().pop().unwrap();
+            let changed = issue.repo_id == tool.id;
+            assert_eq!(last.kind, if changed { "removed_from_project" } else { "added_to_project" });
+            let entry: Value = serde_json::from_str(&last.body).unwrap();
+            assert_eq!(entry, json!({ "project": "Launch", "number": 1, "org": "acme", "column": "To do", "from": null }));
+            assert_eq!(core.issue(issue.repo_id, issue.number).await.unwrap().unwrap().updated_at > 5, changed);
+        }
+        assert_eq!(core.comments(other.id).await.unwrap().len(), 1);
+        assert_eq!(core.project_cards(p.id).await.unwrap().len(), 1);
+        let sent = core.deliveries(hook.id, 1000).await.unwrap();
+        let count = |event: &str| sent.iter().filter(|d| d.event == event && d.action == "deleted").count();
+        assert_eq!((count("project_card"), count("project_column")), (CARD_DELIVERIES, 1));
+        assert_eq!(sent[0].event, "project_column", "the column after its cards");
     }
 
     #[tokio::test]

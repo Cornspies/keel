@@ -1721,19 +1721,16 @@ async fn update_issue(
             return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown state “{other}”: use open or closed")));
         }
     };
-    let text = (body.title.is_some() || body.body.is_some())
-        .then(|| (body.title.as_deref().unwrap_or(&i.title), body.body.as_deref().unwrap_or(&i.body)));
-    if let Some((title, body)) = text {
-        keel_core::validate_issue(title, body)?;
-    }
+    let (title, text) = (body.title.as_deref(), body.body.as_deref());
+    keel_core::validate_issue(title, text)?;
     let triage = body.triage.look_up(&state, &r, access).await?;
     // Only this can still be refused: not everybody can reopen a pull
     // request.
     if let Some(open) = open {
         state.core.set_issue_open(&i, user, open).await?;
     }
-    if let Some((title, body)) = text {
-        state.core.edit_issue(&i, user, title, body).await?;
+    if title.is_some() || text.is_some() {
+        state.core.edit_issue(&i, user, title, text, None).await?;
     }
     triage.apply(&state, &r, &i, user).await?;
     let i = find_issue(&state, &r, number).await?;

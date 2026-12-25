@@ -13,6 +13,7 @@ use crate::render::{date, relative_time};
 use crate::repo::{RepoView, load};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::{Listed, Renderer};
+use crate::unsaved::{Editing, Written};
 use crate::{AppError, AppState, Page};
 
 const PER_PAGE: i64 = 25;
@@ -140,7 +141,7 @@ struct FormPage {
     title: String,
     description: String,
     due_on: String,
-    error: Option<String>,
+    edit: Editing,
 }
 
 async fn writer_repo(state: &AppState, user: &User, owner: &str, name: &str) -> AppResult<Repo> {
@@ -151,22 +152,32 @@ async fn writer_repo(state: &AppState, user: &User, owner: &str, name: &str) -> 
     Ok(repo)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The form for a new milestone, or for changing one. If that was refused:
+/// what was `typed`, and why.
 async fn form_page(
     state: &AppState,
     user: User,
     repo: &Repo,
-    id: Option<i64>,
-    title: String,
-    description: String,
-    due_on: String,
-    error: Option<String>,
+    milestone: Option<&Milestone>,
+    typed: Option<(MilestoneForm, keel_core::Error)>,
 ) -> AppResult {
     let base = format!("/{}/{}/milestones", repo.owner, repo.name);
-    let (heading, action) = match id {
-        Some(id) => ("Edit milestone".to_owned(), format!("{base}/{id}/edit")),
+    let (heading, action) = match milestone {
+        Some(m) => ("Edit milestone".to_owned(), format!("{base}/{}/edit", m.id)),
         None => ("New milestone".to_owned(), base),
     };
+    let now = milestone.map(|m| MilestoneForm {
+        title: m.title.clone(),
+        description: m.description.clone(),
+        due_on: m.due_on.map(date).unwrap_or_default(),
+        was: m.digest(),
+    });
+    let now = now.unwrap_or_default();
+    let (typed, refused) = typed.map(|(f, e)| ((f.title, f.description, f.due_on), (f.was, e))).unzip();
+    let edit = Editing::new(now.was.clone(), refused, || {
+        vec![Written::new("Title", &now.title), Written::new("Due date", &now.due_on), Written::new("Description", &now.description)]
+    })?;
+    let (title, description, due_on) = typed.unwrap_or((now.title, now.description, now.due_on));
     html(FormPage {
         repo: RepoView::new(state, repo, state.core.access(repo, Some(&user)).await?, Some(&user), "milestones", "").await?,
         page: Page::new(state, Some(user), format!("{heading} · {}/{}", repo.owner, repo.name)),
@@ -175,7 +186,7 @@ async fn form_page(
         title,
         description,
         due_on,
-        error,
+        edit,
     })
 }
 
@@ -185,7 +196,7 @@ pub async fn new_form(
     Path((owner, name)): Path<(String, String)>,
 ) -> AppResult {
     let repo = writer_repo(&state, &user, &owner, &name).await?;
-    form_page(&state, user, &repo, None, String::new(), String::new(), String::new(), None).await
+    form_page(&state, user, &repo, None, None).await
 }
 
 pub async fn edit_form(
@@ -195,34 +206,36 @@ pub async fn edit_form(
 ) -> AppResult {
     let repo = writer_repo(&state, &user, &owner, &name).await?;
     let m = state.core.milestone(repo.id, id).await?.ok_or(AppError::NotFound)?;
-    let due = m.due_on.map(date).unwrap_or_default();
-    form_page(&state, user, &repo, Some(id), m.title, m.description, due, None).await
+    form_page(&state, user, &repo, Some(&m), None).await
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct MilestoneForm {
     title: String,
     #[serde(default)]
     description: String,
     #[serde(default)]
     due_on: String,
+    /// See [`Editing::was`].
+    #[serde(default)]
+    was: String,
 }
 
 async fn save(state: AppState, user: User, owner: String, name: String, id: Option<i64>, f: MilestoneForm) -> AppResult {
     let repo = writer_repo(&state, &user, &owner, &name).await?;
-    if let Some(id) = id {
-        state.core.milestone(repo.id, id).await?.ok_or(AppError::NotFound)?;
-    }
-    let result = match parse_due_date(&f.due_on) {
-        Ok(due) => state.core.save_milestone(repo.id, id, &f.title, &f.description, due).await,
-        Err(e) => Err(e),
+    let before = match id {
+        Some(id) => Some(state.core.milestone(repo.id, id).await?.ok_or(AppError::NotFound)?),
+        None => None,
     };
-    match result {
-        Ok(_) => Ok(Redirect::to(&format!("/{}/{}/milestones", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            form_page(&state, user, &repo, id, f.title, f.description, f.due_on, Some(msg)).await
+    let result = async {
+        if let Some(m) = &before {
+            keel_core::unchanged(Some(&f.was), &m.digest())?;
         }
-        Err(e) => Err(e.into()),
+        state.core.save_milestone(repo.id, id, &f.title, &f.description, parse_due_date(&f.due_on)?).await
+    };
+    match result.await {
+        Ok(_) => Ok(Redirect::to(&format!("/{}/{}/milestones", repo.owner, repo.name)).into_response()),
+        Err(e) => form_page(&state, user, &repo, before.as_ref(), Some((f, e))).await,
     }
 }
 
@@ -282,6 +295,8 @@ pub struct IssueMilestoneForm {
     /// A milestone id, or empty for none.
     #[serde(default)]
     milestone: String,
+    /// The same, as it was when they got the form.
+    had: Option<String>,
 }
 
 pub async fn set_issue_milestone(
@@ -292,10 +307,9 @@ pub async fn set_issue_milestone(
 ) -> AppResult {
     let repo = writer_repo(&state, &user, &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
-    let id = f.milestone.trim().parse().ok();
-    match state.core.set_issue_milestone(&issue, &user, id).await {
-        Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
+    // If they didn't change it, somebody else may have.
+    if f.had.as_ref() != Some(&f.milestone) {
+        state.core.set_issue_milestone(&issue, &user, f.milestone.trim().parse().ok()).await?;
     }
+    Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
 }

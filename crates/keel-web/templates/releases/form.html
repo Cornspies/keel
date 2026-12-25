@@ -3,7 +3,7 @@
 {% include "repo/header.html" %}
 <div class="narrow-left wide">
   <p class="muted small"><a href="/{{ repo.owner }}/{{ repo.name }}/releases">Releases</a> / {% if release.is_some() %}Edit{% else %}New{% endif %}</p>
-  {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if let Some(e) = edit.error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   {% match release %}
   {% when None %}
   <h2>New release</h2>
@@ -18,7 +18,8 @@
       </label>
     </div>
     <label>Title <span class="hint">(optional; the tag otherwise)</span> <input name="title" value="{{ title }}" maxlength="200"></label>
-    <label>Notes <span class="hint">Markdown is supported.</span> <textarea name="notes" rows="10">{{ notes }}</textarea></label>
+    <label>Notes <span class="hint">Markdown is supported.</span> <textarea name="notes" rows="10">
+{{ notes }}</textarea></label>
     <label class="check"><input type="checkbox" name="prerelease"{% if prerelease %} checked{% endif %}> Pre-release <span class="hint">Excluded from "Latest release".</span></label>
     <div class="row-actions">
       <button class="btn" name="action" value="draft">Save draft</button>
@@ -29,14 +30,17 @@
   {% when Some(r) %}
   <h2>Edit {{ r.name }} <span class="branch">{{ r.tag }}</span>{% if is_draft %} <span class="badge badge-danger">Draft</span>{% endif %}</h2>
   <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/edit" class="form">
+    <input type="hidden" name="was" value="{{ edit.was }}">
     <label>Title <input name="title" value="{{ title }}" maxlength="200"></label>
-    <label>Notes <span class="hint">Markdown is supported.</span> <textarea name="notes" rows="10">{{ notes }}</textarea></label>
+    <label>Notes <span class="hint">Markdown is supported.</span> <textarea name="notes" rows="10">
+{{ notes }}</textarea></label>
     <label class="check"><input type="checkbox" name="prerelease"{% if prerelease %} checked{% endif %}> Pre-release</label>
     <div class="row-actions">
       <button class="btn{% if !is_draft %} btn-primary{% endif %}" name="action" value="save">Save</button>
       {% if is_draft %}<button class="btn btn-primary" name="action" value="publish">Publish release</button>{% endif %}
     </div>
   </form>
+  {% include "now.html" %}
 
   <h3>Files</h3>
   {% if !r.assets.is_empty() %}
@@ -44,7 +48,9 @@
     {% for a in r.assets %}
     <li class="card-row">
       <div><a class="mono" href="{{ a.url }}">{{ crate::render::file_name(a.name) }}</a> <span class="muted small">{{ a.size }} · {{ a.downloads }} download{% if a.downloads != 1 %}s{% endif %}</span></div>
-      <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/assets/{{ a.id }}/delete"><button class="btn btn-small btn-danger">Delete</button></form>
+      <details class="dropdown dropdown-right"><summary class="btn btn-small btn-danger">Delete</summary>
+        <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/assets/{{ a.id }}/delete" class="dropdown-menu ask"><p>Delete this file for good?</p><button class="btn btn-small btn-danger">Delete file</button></form>
+      </details>
     </li>
     {% endfor %}
   </ul>
@@ -56,10 +62,10 @@
   <p class="hint">Up to {{ max_size }} per file.</p>
 
   <h3 class="danger-title">Delete</h3>
-  <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/delete" class="form">
-    <p class="hint">Deletes the release and its files. The tag stays.</p>
-    <button class="btn btn-danger">Delete this release</button>
-  </form>
+  <p class="hint">Deletes the release and its files. The tag stays.</p>
+  <details class="dropdown"><summary class="btn btn-danger">Delete this release</summary>
+    <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/delete" class="dropdown-menu ask"><p>Delete it and its files for good?</p><button class="btn btn-small btn-danger">Delete release</button></form>
+  </details>
   {% endmatch %}
 </div>
 {% endblock %}

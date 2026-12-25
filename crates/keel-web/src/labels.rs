@@ -4,9 +4,9 @@
 use askama::Template;
 use axum::extract::{Path, RawForm, State};
 use axum::response::{IntoResponse, Redirect};
-use keel_core::{Access, LABEL_COLORS, Label, Repo};
+use keel_core::{Access, Chosen, LABEL_COLORS, Label, Repo};
 
-use crate::error::{AppResult, html};
+use crate::error::{AppResult, html, why};
 use crate::issues::{issue_url, load_issue};
 use crate::repo::{RepoView, encode_path, load};
 use crate::session::{SignedIn, Viewer};
@@ -60,6 +60,25 @@ fn form_ids(body: &[u8], key: &str) -> Vec<i64> {
     form_values(body, key).iter().filter_map(|v| v.parse().ok()).collect()
 }
 
+/// What was ticked in a form of the sidebar, and what was when they got it
+/// (`had`: those, or one that's empty), so that what others changed in the
+/// meantime stays.
+struct Ticked {
+    ids: Vec<i64>,
+    had: Option<Vec<i64>>,
+}
+
+impl Ticked {
+    fn new(body: &[u8], key: &str) -> Self {
+        let had = !form_values(body, "had").is_empty();
+        Self { ids: form_ids(body, key), had: had.then(|| form_ids(body, "had")) }
+    }
+
+    fn chosen(&self) -> Chosen<'_> {
+        Chosen { ids: &self.ids, before: self.had.as_deref() }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Labels page
 // ---------------------------------------------------------------------------
@@ -69,14 +88,36 @@ fn form_ids(body: &[u8], key: &str) -> Vec<i64> {
 struct LabelsPage {
     page: Page,
     repo: RepoView,
-    labels: Vec<(LabelView, i64)>,
+    labels: Vec<LabelRow>,
     colors: &'static [&'static str],
     can_edit: bool,
-    error: Option<String>,
-    /// The new-label form's values after an error.
+    /// The form for a new one.
+    new: LabelForm,
+}
+
+struct LabelRow {
+    label: LabelView,
+    /// How many open issues and pull requests have it.
+    open: i64,
+    form: LabelForm,
+}
+
+/// What the form for a label says, and why that couldn't be saved.
+struct LabelForm {
     name: String,
     color: String,
     description: String,
+    error: Option<String>,
+}
+
+impl LabelForm {
+    fn new(name: &str, color: &str, description: &str) -> Self {
+        Self { name: name.into(), color: color.into(), description: description.into(), error: None }
+    }
+
+    fn parse(body: &[u8]) -> Self {
+        Self::new(&field(body, "name"), &field(body, "color"), &field(body, "description"))
+    }
 }
 
 pub async fn index(
@@ -85,32 +126,43 @@ pub async fn index(
     Path((owner, name)): Path<(String, String)>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
-    labels_page(&state, viewer, &repo, access, None, ("", "blue", "")).await
+    labels_page(&state, viewer, &repo, access, None).await
 }
 
+/// The page; if the form for a new label or for one with this id was
+/// `refused`, with what it said.
 async fn labels_page(
     state: &AppState,
     viewer: Option<keel_core::User>,
     repo: &Repo,
     access: Access,
-    error: Option<String>,
-    (name, color, description): (&str, &str, &str),
+    refused: Option<(Option<i64>, LabelForm)>,
 ) -> AppResult {
     let labels = state.core.labels(repo.id).await?;
     let counts = state.core.label_counts(repo.id).await?;
+    let (mut new, mut changed) = (LabelForm::new("", "blue", ""), None);
+    match refused {
+        Some((None, form)) => new = form,
+        Some((Some(id), form)) => changed = Some((id, form)),
+        None => {}
+    }
     html(LabelsPage {
         repo: RepoView::new(state, repo, access, viewer.as_ref(), "labels", "").await?,
         page: Page::new(state, viewer, format!("Labels · {}/{}", repo.owner, repo.name)),
         labels: labels
             .iter()
-            .map(|l| (LabelView::new(repo, l, false), counts.get(&l.id).copied().unwrap_or(0)))
+            .map(|l| LabelRow {
+                label: LabelView::new(repo, l, false),
+                open: counts.get(&l.id).copied().unwrap_or(0),
+                form: match changed.take_if(|(id, _)| *id == l.id) {
+                    Some((_, form)) => form,
+                    None => LabelForm::new(&l.name, &l.color, &l.description),
+                },
+            })
             .collect(),
         colors: LABEL_COLORS,
         can_edit: access >= Access::Write,
-        error,
-        name: name.to_owned(),
-        color: color.to_owned(),
-        description: description.to_owned(),
+        new,
     })
 }
 
@@ -127,6 +179,17 @@ fn field(body: &[u8], key: &str) -> String {
     form_values(body, key).into_iter().next().unwrap_or_default()
 }
 
+async fn save(state: &AppState, user: keel_core::User, repo: &Repo, access: Access, id: Option<i64>, body: &[u8]) -> AppResult {
+    let f = LabelForm::parse(body);
+    match state.core.save_label(repo.id, id, &f.name, &f.color, &f.description).await {
+        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/labels", repo.owner, repo.name)).into_response()),
+        Err(e) => {
+            let refused = LabelForm { error: Some(why(e)?), ..f };
+            labels_page(state, Some(user), repo, access, Some((id, refused))).await
+        }
+    }
+}
+
 pub async fn create(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
@@ -134,14 +197,7 @@ pub async fn create(
     RawForm(body): RawForm,
 ) -> AppResult {
     let (repo, access) = triage(&state, &user, &owner, &name).await?;
-    let (n, c, d) = (field(&body, "name"), field(&body, "color"), field(&body, "description"));
-    match state.core.save_label(repo.id, None, &n, &c, &d).await {
-        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/labels", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            labels_page(&state, Some(user), &repo, access, Some(msg), (&n, &c, &d)).await
-        }
-        Err(e) => Err(e.into()),
-    }
+    save(&state, user, &repo, access, None, &body).await
 }
 
 pub async fn update(
@@ -151,14 +207,7 @@ pub async fn update(
     RawForm(body): RawForm,
 ) -> AppResult {
     let (repo, access) = triage(&state, &user, &owner, &name).await?;
-    let (n, c, d) = (field(&body, "name"), field(&body, "color"), field(&body, "description"));
-    match state.core.save_label(repo.id, Some(id), &n, &c, &d).await {
-        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/labels", repo.owner, repo.name)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => {
-            labels_page(&state, Some(user), &repo, access, Some(msg), ("", "blue", "")).await
-        }
-        Err(e) => Err(e.into()),
-    }
+    save(&state, user, &repo, access, Some(id), &body).await
 }
 
 pub async fn delete(
@@ -183,7 +232,7 @@ pub async fn set_issue_labels(
 ) -> AppResult {
     let (repo, _) = triage(&state, &user, &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
-    state.core.set_issue_labels(&issue, &user, &form_ids(&body, "label")).await?;
+    state.core.set_issue_labels(&issue, &user, Ticked::new(&body, "label").chosen()).await?;
     Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
 }
 
@@ -195,11 +244,8 @@ pub async fn set_assignees(
 ) -> AppResult {
     let (repo, _) = triage(&state, &user, &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
-    match state.core.set_assignees(&repo, &issue, &user, &form_ids(&body, "user")).await {
-        Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
-    }
+    state.core.set_assignees(&repo, &issue, &user, Ticked::new(&body, "user").chosen()).await?;
+    Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
 }
 
 /// Asks people to review a pull request (writers and its author may).
@@ -214,9 +260,6 @@ pub async fn set_reviewers(
     if access < Access::Write && !issue.is_author(&user) {
         return Err(AppError::Forbidden);
     }
-    match state.core.set_review_requests(&repo, &issue, &user, &form_ids(&body, "user")).await {
-        Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => Err(AppError::BadRequest(msg)),
-        Err(e) => Err(e.into()),
-    }
+    state.core.set_review_requests(&repo, &issue, &user, Ticked::new(&body, "user").chosen()).await?;
+    Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
 }

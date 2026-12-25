@@ -249,12 +249,18 @@ struct NewRepoPage {
     description: String,
     is_private: bool,
     mirror_url: String,
+    mirror_username: String,
+    mirror_interval: i64,
     intervals: &'static [(i64, &'static str)],
     /// Templates to start from, as `owner/name`, and the one chosen.
     templates: Vec<String>,
     template: String,
     all_branches: bool,
 }
+
+/// How often a new mirror syncs, unless another interval is chosen: every
+/// eight hours.
+const MIRROR_INTERVAL: i64 = 8 * 3600;
 
 /// Templates `user` can start from, as `owner/name`.
 async fn template_names(state: &AppState, user: &User) -> AppResult<Vec<String>> {
@@ -298,6 +304,8 @@ pub async fn new_repo_form(
         description: String::new(),
         is_private: false,
         mirror_url: String::new(),
+        mirror_username: String::new(),
+        mirror_interval: MIRROR_INTERVAL,
         intervals: keel_core::MIRROR_INTERVALS,
         templates,
         template,
@@ -360,7 +368,7 @@ pub async fn new_repo(
         } else if f.mirror_url.trim().is_empty() {
             core.create_repo(&owner, &f.name, &f.description, is_private).await?
         } else {
-            let interval = f.mirror_interval.unwrap_or(8 * 3600);
+            let interval = f.mirror_interval.unwrap_or(MIRROR_INTERVAL);
             let (url, username, password) = (&f.mirror_url, &f.mirror_username, &f.mirror_password);
             core.create_mirror(&owner, &f.name, &f.description, is_private, url, username, password, interval).await?
         };
@@ -381,6 +389,8 @@ pub async fn new_repo(
             description: f.description,
             is_private,
             mirror_url: f.mirror_url,
+            mirror_username: f.mirror_username,
+            mirror_interval: f.mirror_interval.unwrap_or(MIRROR_INTERVAL),
             intervals: keel_core::MIRROR_INTERVALS,
             template: f.template,
             all_branches: f.all_branches.is_some(),

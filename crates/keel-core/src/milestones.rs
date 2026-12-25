@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::activity::{Activity, IssueAction};
-use crate::issues::{insert_comment, shown_text};
-use crate::{Core, Issue, Result, User, invalid, now};
+use crate::issues::{digest, insert_comment, shown_text};
+use crate::{Core, Issue, Result, User, invalid, now, one_line};
 
 /// Milestones a repository can have.
 pub(crate) const MAX_MILESTONES: i64 = 1_000;
@@ -28,6 +28,12 @@ pub struct Milestone {
 }
 
 impl Milestone {
+    /// What somebody who changes it has seen of it, for
+    /// [`unchanged`](crate::unchanged).
+    pub fn digest(&self) -> String {
+        digest(&[&self.title, &self.description, &self.due_on.unwrap_or_default().to_string()])
+    }
+
     pub fn is_open(&self) -> bool {
         self.state == "open"
     }
@@ -70,7 +76,7 @@ pub fn parse_due_date(s: &str) -> Result<Option<i64>> {
 }
 
 fn validate(title: &str, description: &str) -> Result<()> {
-    if title.trim().is_empty() || title.trim().chars().count() > 100 {
+    if title.is_empty() || title.chars().count() > 100 {
         return invalid("Milestone titles are 1–100 characters.");
     }
     if description.len() > 10_000 {
@@ -145,7 +151,8 @@ impl Core {
         description: &str,
         due_on: Option<i64>,
     ) -> Result<i64> {
-        validate(title, description)?;
+        let title = one_line(title);
+        validate(&title, description)?;
         if id.is_none() {
             let (open, closed) = self.milestone_counts(repo_id).await?;
             if open + closed >= MAX_MILESTONES {
@@ -158,7 +165,7 @@ impl Core {
                  VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
             )
             .bind(repo_id)
-            .bind(title.trim())
+            .bind(&title)
             .bind(description.trim_end())
             .bind(due_on)
             .bind(now())
@@ -170,7 +177,7 @@ impl Core {
             )
             .bind(repo_id)
             .bind(id)
-            .bind(title.trim())
+            .bind(&title)
             .bind(description.trim_end())
             .bind(due_on)
             .execute(&self.db)
@@ -179,7 +186,7 @@ impl Core {
         };
         match result {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                invalid(format!("A milestone named “{}” already exists.", title.trim()))
+                invalid(format!("A milestone named “{title}” already exists."))
             }
             r => r.map_err(Into::into),
         }
@@ -238,18 +245,29 @@ impl Core {
     /// Puts an issue in milestone `id` of its repository, or none, and
     /// records the change.
     pub async fn set_issue_milestone(&self, issue: &Issue, actor: &User, id: Option<i64>) -> Result<()> {
-        let current = self.issue_milestone(issue).await?;
-        let target = match id {
-            Some(id) => match self.milestone(issue.repo_id, id).await? {
-                Some(m) => Some(m),
-                None => return invalid("That milestone doesn't exist."),
-            },
+        let mut tx = self.write_tx().await?;
+        let current: Option<Milestone> =
+            sqlx::query_as(concat!(milestone_select!(), "WHERE m.id = (SELECT milestone_id FROM issues WHERE id = ?1)"))
+                .bind(issue.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let target: Option<Milestone> = match id {
+            Some(id) => {
+                let found = sqlx::query_as(concat!(milestone_select!(), "WHERE m.repo_id = ?1 AND m.id = ?2"))
+                    .bind(issue.repo_id)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                match found {
+                    Some(m) => Some(m),
+                    None => return invalid("That milestone doesn't exist."),
+                }
+            }
             None => None,
         };
         if current.as_ref().map(|m| m.id) == target.as_ref().map(|m| m.id) {
             return Ok(());
         }
-        let mut tx = self.write_tx().await?;
         sqlx::query("UPDATE issues SET milestone_id = ?2 WHERE id = ?1")
             .bind(issue.id)
             .bind(target.as_ref().map(|m| m.id))

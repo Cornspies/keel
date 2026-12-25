@@ -8,8 +8,8 @@ use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange, Squashed};
 
 use crate::activity::{Activity, IssueAction};
 use crate::auto_merge::{Stopped, stop_waiting};
-use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, one_line, touch};
-use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now};
+use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, touch};
+use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now, one_line};
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct PullRequest {
@@ -233,7 +233,7 @@ impl Core {
         head_ref: &str,
         draft: bool,
     ) -> Result<Issue> {
-        crate::issues::validate_issue(title, body)?;
+        crate::issues::validate_issue(Some(title), Some(body))?;
         if !related(repo, head_repo) || self.access(head_repo, Some(author)).await? == Access::None {
             return Err(Error::NotFound);
         }

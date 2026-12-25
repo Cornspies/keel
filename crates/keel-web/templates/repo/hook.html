@@ -6,16 +6,18 @@
   <h2 class="mono hook-title">{{ hook.url }}</h2>
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="{{ url }}" class="form">
-    <label>Payload URL <input name="url" value="{{ hook.url }}" required></label>
-    <label>Secret <span class="hint">{% if hook.secret.is_empty() %}None set.{% else %}Set; leave empty to keep it.{% endif %}</span> <input name="secret" autocomplete="off" placeholder="{% if !hook.secret.is_empty() %}••••••••{% endif %}"></label>
-    {% if !hook.secret.is_empty() %}<label class="check"><input type="checkbox" name="clear_secret"> Remove the secret</label>{% endif %}
+    <label>Payload URL <input name="url" value="{{ form.url }}" required></label>
+    <label>Secret <span class="hint">{% if hook.secret.is_empty() %}None set.{% else %}Set; leave empty to keep it.{% endif %}{% if !form.secret.is_empty() %} <strong>Enter the new one again.</strong>{% endif %}</span> <input name="secret" autocomplete="off" placeholder="{% if !hook.secret.is_empty() %}••••••••{% endif %}"></label>
+    {% if !hook.secret.is_empty() %}<label class="check"><input type="checkbox" name="clear_secret"{% if form.clear_secret %} checked{% endif %}> Remove the secret</label>{% endif %}
     {% include "repo/hook_events.html" %}
-    <label class="check"><input type="checkbox" name="active"{% if hook.active %} checked{% endif %}> Active</label>
+    <label class="check"><input type="checkbox" name="active"{% if form.active %} checked{% endif %}> Active</label>
     <div class="row-actions"><button class="btn btn-primary">Save</button></div>
   </form>
   <div class="row-actions">
     <form method="post" action="{{ url }}/test"><button class="btn">Send a test ping</button></form>
-    <form method="post" action="{{ url }}/delete"><button class="btn btn-danger">Delete webhook</button></form>
+    <details class="dropdown"><summary class="btn btn-danger">Delete webhook</summary>
+      <form method="post" action="{{ url }}/delete" class="dropdown-menu ask"><p>Delete it, its secret and its deliveries for good?</p><button class="btn btn-small btn-danger">Delete webhook</button></form>
+    </details>
   </div>
 
   <h2 id="deliveries">Recent deliveries</h2>

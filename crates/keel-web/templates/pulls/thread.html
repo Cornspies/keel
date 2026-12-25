@@ -13,10 +13,10 @@
   {% for c in t.comments %}
   <div class="thread-comment" id="comment-{{ c.id }}">
     <div class="comment-head">
-      <span><img class="avatar" src="{{ c.author.avatar }}" width="20" height="20" alt=""><strong><a href="{{ c.author.url }}"{% if c.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %}>{{ c.author.name }}</a></strong> <a class="muted" href="#comment-{{ c.id }}"><time title="{{ c.when_full }}">{{ c.when }}</time></a>{% if c.edited %} <span class="muted">· edited</span>{% endif %}</span>
+      <span><img class="avatar" src="{{ c.author.avatar }}" width="20" height="20" alt=""><strong><a href="{{ c.author.url }}"{% if c.author.elsewhere %} rel="nofollow noopener noreferrer"{% endif %}>{{ c.author.name }}</a></strong> <a class="muted" href="#comment-{{ c.id }}"><time title="{{ c.when_full }}">{{ c.when }}</time></a><span class="muted">{% let edited = c.edited %}{% include "issues/edited.html" %}</span></span>
       <span class="spacer"></span>
       {% if let Some(u) = c.edit_url %}<a class="btn btn-small" href="{{ u }}">Edit</a>{% endif %}
-      {% if let Some(d) = c.delete_url %}<form method="post" action="{{ d }}" class="inline"><button class="btn btn-small btn-danger">Delete</button></form>{% endif %}
+      {% if let Some(d) = c.delete_url %}<details class="dropdown dropdown-right"><summary class="btn btn-small btn-danger">Delete</summary><form method="post" action="{{ d }}" class="dropdown-menu ask"><p>Delete this comment for good?</p><button class="btn btn-small btn-danger">Delete comment</button></form></details>{% endif %}
     </div>
     {% if let Some(html) = c.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
     {% else if c.body.is_left_out() %}<p class="comment-body muted" data-left-out>This comment isn’t shown: the page is long enough already. <a href="?at={{ c.id }}#comment-{{ c.id }}">Show it</a></p>{% endif %}

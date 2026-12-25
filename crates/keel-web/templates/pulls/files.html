@@ -2,6 +2,11 @@
 {% block content %}
 {% include "repo/header.html" %}
 {% include "pulls/header.html" %}
+{% if let Some((what, n)) = lost %}
+<p class="flash flash-error">{{ n.why }}</p>
+<div class="form"><label>{{ what }} <textarea rows="6" readonly>
+{{ n.text }}</textarea></label></div>
+{% endif %}
 {% if outdated > 0 %}<p class="flash">{{ outdated }} outdated {% if outdated == 1 %}comment{% else %}comments{% endif %} shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% if more > 0 %}<p class="flash" data-gap>{{ more }} more {% if more == 1 %}comment isn’t{% else %}comments aren’t{% endif %} on this page, but in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% include "repo/diff.html" %}
@@ -20,14 +25,16 @@
   <input type="hidden" name="head" value="{{ head_sha }}">
   <div class="box-head">Finish your review</div>
   <div class="review-body">
+    {% if let Some(n) = review %}<p class="flash flash-error">{{ n.why }}</p>{% endif %}
     <label class="sr-only" for="review-body">Review comment</label>
-    <textarea id="review-body" name="body" rows="4" placeholder="Summary comment (optional for approvals)."></textarea>
+    <textarea id="review-body" name="body" rows="4" placeholder="Summary comment (optional for approvals)."{% if review.is_some() %} autofocus{% endif %}>
+{% if let Some(n) = review %}{{ n.text }}{% endif %}</textarea>
     <fieldset class="review-verdicts">
       <legend class="sr-only">Verdict</legend>
-      <label class="check"><input type="radio" name="verdict" value="comment" checked> Comment <span class="hint">General feedback.</span></label>
+      <label class="check"><input type="radio" name="verdict" value="comment"{% if !can_review || verdict != "approve" && verdict != "request_changes" %} checked{% endif %}> Comment <span class="hint">General feedback.</span></label>
       {% if can_review %}
-      <label class="check"><input type="radio" name="verdict" value="approve"> Approve <span class="hint">Ready to merge.</span></label>
-      <label class="check"><input type="radio" name="verdict" value="request_changes"> Request changes <span class="hint">Must address before merging.</span></label>
+      <label class="check"><input type="radio" name="verdict" value="approve"{% if verdict == "approve" %} checked{% endif %}> Approve <span class="hint">Ready to merge.</span></label>
+      <label class="check"><input type="radio" name="verdict" value="request_changes"{% if verdict == "request_changes" %} checked{% endif %}> Request changes <span class="hint">Must address before merging.</span></label>
       {% endif %}
     </fieldset>
     <button class="btn btn-primary">Submit review</button>

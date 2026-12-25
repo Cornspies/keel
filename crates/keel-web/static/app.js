@@ -215,39 +215,43 @@ if (files) {
 // Inline review comments: open the comment form below a diff line in place
 // instead of reloading the page (the link works without JavaScript too).
 const inlineTemplate = document.getElementById("inline-form-template");
+function lineForm(side, line, path) {
+  const form = inlineTemplate.content.firstElementChild.cloneNode(true);
+  form.dataset.for = `${side}:${line}:${path}`;
+  for (const [name, value] of Object.entries({ side, line, path })) form.elements[name].value = value;
+  return form;
+}
+function openLineForm(add) {
+  const form = lineForm(add.dataset.side, add.dataset.line, add.closest("table").dataset.path);
+  let row = add.closest("tr");
+  // Below the line's existing threads, unless a form is already open.
+  while (row.nextElementSibling?.classList.contains("thread-row")) {
+    row = row.nextElementSibling;
+    const open = row.querySelector(".inline-form");
+    if (open?.dataset.for === form.dataset.for) return open;
+  }
+  if (add.dataset.side === "new" && !("cut" in add.dataset)) {
+    // The line's text, without the "+" button.
+    const code = add.closest("td").cloneNode(true);
+    code.querySelector(".add-comment").remove();
+    form.querySelector("[data-suggest]").dataset.text = code.textContent;
+  }
+  revealSuggest(form);
+  const cell = Object.assign(document.createElement("td"), { colSpan: 3 });
+  const tr = Object.assign(document.createElement("tr"), { className: "thread-row" });
+  cell.append(form);
+  tr.append(cell);
+  row.after(tr);
+  return form;
+}
 document.addEventListener("click", (event) => {
   const add = event.target.closest(".add-comment");
   if (add && inlineTemplate) {
     event.preventDefault();
-    const at = { ...add.dataset, path: add.closest("table").dataset.path };
-    const key = `${at.side}:${at.line}:${at.path}`;
-    let row = add.closest("tr");
-    // Below the line's existing threads, unless a form is already open.
-    while (row.nextElementSibling?.classList.contains("thread-row")) {
-      row = row.nextElementSibling;
-      const open = row.querySelector(".inline-form");
-      if (open?.dataset.for === key) return open.elements.body.focus();
-    }
-    const form = inlineTemplate.content.firstElementChild.cloneNode(true);
-    form.dataset.for = key;
-    for (const key of ["path", "side", "line"]) form.elements[key].value = at[key];
-    if (add.dataset.side === "new" && !("cut" in add.dataset)) {
-      // The line's text, without the "+" button.
-      const code = add.closest("td").cloneNode(true);
-      code.querySelector(".add-comment").remove();
-      form.querySelector("[data-suggest]").dataset.text = code.textContent;
-    }
-    revealSuggest(form);
-    const cell = Object.assign(document.createElement("td"), { colSpan: 3 });
-    const tr = Object.assign(document.createElement("tr"), { className: "thread-row" });
-    cell.append(form);
-    tr.append(cell);
-    row.after(tr);
-    form.elements.body.focus();
-    return;
+    return openLineForm(add).elements.body.focus();
   }
-  const cancel = event.target.closest(".inline-form [data-cancel]");
-  if (cancel) return cancel.closest("tr").remove();
+  const cancel = event.target.closest(".inline-form button[data-cancel]");
+  if (cancel) return (cancel.closest("tr") ?? cancel.closest("form")).remove();
   // "Suggest a change": start a suggestion block with the line's text.
   const suggest = event.target.closest("[data-suggest]");
   if (suggest) {
@@ -266,6 +270,155 @@ function revealSuggest(root) {
   for (const b of root.querySelectorAll("[data-suggest]")) b.hidden = b.dataset.text === undefined;
 }
 revealSuggest(document);
+
+// What somebody writes in a form outlives the page: they may send another
+// form there first (to set a label, say), or look something up. The tab keeps
+// it, and it's back when the form is shown again, until it was accepted or
+// they cancel. The server sees none of this.
+const tab = {
+  get(key) {
+    try {
+      return JSON.parse(sessionStorage.getItem(key));
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      sessionStorage.setItem(key, JSON.stringify(value));
+    } catch {} // There's no room, or it isn't allowed.
+  },
+  drop(key) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
+  },
+  drafts() {
+    try {
+      return Object.keys(sessionStorage).filter((key) => key.startsWith("draft "));
+    } catch {
+      return [];
+    }
+  },
+};
+// Some addresses take several forms, which `data-for` tells apart.
+const draftKey = (form) => `draft ${form.getAttribute("action")} ${form.dataset.for ?? ""}`;
+const isBox = (field) => field.type === "checkbox" || field.type === "radio";
+const nameOf = (field) => (isBox(field) ? `${field.name}=${field.value}` : field.name);
+// Never passwords. Hidden fields say what a text was when they began, for
+// example, which goes with what they wrote.
+const fieldsOf = (form) => [...form.elements].filter((f) => f.name && f.matches("textarea, select, input:not([type=password], [type=file])"));
+const contentOf = (form) => Object.fromEntries(fieldsOf(form).map((f) => [nameOf(f), isBox(f) ? f.checked : f.value]));
+function fill(form, content) {
+  for (const field of fieldsOf(form)) {
+    const value = content[nameOf(field)];
+    if (value === undefined) continue;
+    if (field.type === "checkbox") field.checked = value;
+    else if (field.type === "radio") field.checked ||= value && !field.disabled;
+    else if (!field.options || [...field.options].some((o) => o.value === value)) field.value = value;
+  }
+}
+const textsOf = (form) => fieldsOf(form).filter((f) => !isBox(f) && !f.options && f.type !== "hidden");
+const typedIn = (form) => textsOf(form).some((f) => f.value !== f.defaultValue);
+// Those with room for a text, and on a board also those for its columns.
+function textForms() {
+  const fields = viewer ? document.querySelectorAll('form[method="post"] textarea, .board form input[name]:not([type])') : [];
+  return [...new Set([...fields].map((f) => f.form))];
+}
+const cameBack = new Set(); // Refused, with what was typed.
+const givenUp = new Set();
+function keepDrafts() {
+  const accepted = JSON.stringify(tab.get("accepted"));
+  const before = new Set(tab.drafts());
+  for (const form of textForms()) {
+    const key = draftKey(form);
+    const content = (typedIn(form) || cameBack.has(form)) && !givenUp.has(form) && contentOf(form);
+    // (After going back, a form still says what was sent with it.)
+    if (content && JSON.stringify([key, content]) !== accepted) tab.set(key, content);
+    else if (before.has(key)) tab.drop(key);
+  }
+}
+addEventListener("pagehide", keepDrafts);
+document.addEventListener("visibilitychange", () => document.hidden && keepDrafts());
+addEventListener("pageshow", (event) => event.persisted && givenUp.clear());
+document.addEventListener("click", (event) => {
+  const form = event.target.closest("[data-cancel]")?.closest("form");
+  if (!form) return;
+  givenUp.add(form);
+  tab.drop(draftKey(form));
+});
+document.addEventListener("submit", (event) => {
+  if (!event.defaultPrevented && event.target.getAttribute("method") === "post") tab.set("sent", draftKey(event.target));
+});
+
+function restoreDraft(form, say = true) {
+  const draft = tab.get(draftKey(form));
+  if (!draft || typedIn(form) || cameBack.has(form)) return;
+  const before = contentOf(form);
+  fill(form, draft);
+  if (!typedIn(form)) return fill(form, before); // It says that already.
+  const around = form.closest("details:not(.dropdown)");
+  if (around) around.open = true;
+  if (!say) return;
+  const note = Object.assign(document.createElement("p"), { className: "restored", textContent: "Restored what you typed before. " });
+  const discard = Object.assign(document.createElement("button"), { type: "button", className: "linkish", textContent: "Discard" });
+  discard.addEventListener("click", () => {
+    fill(form, before);
+    note.remove();
+  });
+  note.append(discard);
+  const field = form.querySelector("textarea") ?? form.elements[0];
+  (field.closest("label") ?? field).before(note);
+}
+
+function restoreDrafts() {
+  const last = tab.get("sent");
+  tab.drop("sent");
+  // Nobody finds what others wrote.
+  if (last === "draft /logout " || (viewer && tab.get("viewer") !== viewer)) {
+    for (const key of [...tab.drafts(), "accepted"]) tab.drop(key);
+  }
+  if (!viewer) return;
+  tab.set("viewer", viewer);
+  const draft = last && tab.get(last);
+  if (draft) {
+    // What's accepted leads on to another page. (A comment is saved too if
+    // the issue couldn't be closed then: `data-saved`.)
+    if (performance.getEntriesByType("navigation")[0]?.redirectCount > 0 || document.querySelector("[data-saved]")) {
+      tab.set("accepted", [last, draft]);
+      tab.drop(last);
+    } else {
+      // Most forms come back with it if it's refused, a comment on a line
+      // maybe at another line. Otherwise it's kept for later.
+      const same = (texts) => texts.some((t) => t.value) && texts.every((t) => t.value === draft[t.name]);
+      const again = textForms().filter((f) => same(textsOf(f)));
+      if (again.length) {
+        cameBack.add(again.find((f) => draftKey(f) === last) ?? again[0]);
+        tab.drop(last);
+      }
+    }
+  }
+  if (inlineTemplate) {
+    const start = draftKey(inlineTemplate.content.firstElementChild);
+    for (const key of tab.drafts()) {
+      const at = key.startsWith(start) && /^(old|new):(\d+):(.+)$/s.exec(key.slice(start.length));
+      if (!at) continue;
+      const [, side, line, path] = at;
+      const table = [...document.querySelectorAll("table[data-path]")].find((t) => t.dataset.path === path);
+      const add = table?.querySelector(`.add-comment[data-side="${side}"][data-line="${line}"]`);
+      if (add) {
+        openLineForm(add);
+      } else if (tab.get(key)?.head !== inlineTemplate.content.querySelector("[name=head]").value) {
+        // The line may have moved with new commits. The server finds it.
+        const form = lineForm(side, line, path);
+        form.prepend(Object.assign(document.createElement("p"), { className: "small", textContent: `Your comment on ${path}, line ${line}:` }));
+        inlineTemplate.before(form);
+      }
+    }
+  }
+  for (const form of textForms()) restoreDraft(form);
+}
+restoreDrafts();
 
 // Forms that update as soon as a choice changes (the compare page).
 for (const form of document.querySelectorAll("form[data-autosubmit]")) {
@@ -345,46 +498,79 @@ document.addEventListener("submit", (event) => {
 // does the same without scripts.
 const board = document.querySelector(".board[data-board]");
 if (board) {
-  let dragged = null;
+  const url = board.dataset.board;
+  let dragged = null; // The card, where it was, and whether it was dropped.
+  let moves = Promise.resolve(); // They're sent one after the other.
+  let waiting = 0;
+  let outdated = false;
+  const ok = (answer) => (answer.ok ? answer : Promise.reject(answer.status));
+  const failed = () => location.assign(url);
+  // Counts and menus as the server sees them now. That waits for a card
+  // that's being dragged, for other moves, and while somebody is typing.
+  const refresh = async () => {
+    outdated = true;
+    const html = await fetch(url).then(ok).then((r) => r.text());
+    const typing = board.contains(document.activeElement) && document.activeElement.matches("textarea, input");
+    if (dragged || waiting || typing) return;
+    outdated = false;
+    const fresh = new DOMParser().parseFromString(html, "text/html").querySelector(".board[data-board]");
+    if (!fresh) return;
+    keepDrafts();
+    board.replaceChildren(...fresh.childNodes);
+    for (const form of textForms()) restoreDraft(form, false);
+  };
+  const move = (card, column, position) => {
+    for (const c of board.querySelectorAll("[data-column]")) c.querySelector(".count").textContent = c.querySelectorAll(".board-card").length;
+    waiting += 1;
+    const body = new URLSearchParams({ column, position, js: "1" });
+    moves = moves
+      .then(() => fetch(`${url}/cards/${card}/move`, { method: "POST", body }))
+      .finally(() => (waiting -= 1))
+      .then(ok)
+      .then(() => waiting || refresh())
+      .catch(failed);
+  };
   board.addEventListener("dragstart", (event) => {
-    dragged = event.target.closest?.(".board-card[draggable]") ?? null;
-    if (!dragged) return;
+    const card = event.target.closest?.(".board-card[draggable]");
+    if (!card) return;
+    dragged = { card, list: card.parentElement, next: card.nextElementSibling, dropped: false };
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", dragged.dataset.card);
-    dragged.classList.add("dragging");
+    event.dataTransfer.setData("text/plain", card.dataset.card);
+    card.classList.add("dragging");
   });
   board.addEventListener("dragover", (event) => {
-    const list = dragged && event.target.closest(".board-cards");
-    if (!list) return;
+    if (!dragged) return;
     event.preventDefault();
+    // Between the columns it stays where it is.
+    const list = event.target.closest("[data-column]")?.querySelector(".board-cards");
+    if (!list) return;
     const before = [...list.children].find((c) => {
       const box = c.getBoundingClientRect();
-      return c !== dragged && event.clientY < box.top + box.height / 2;
+      return c !== dragged.card && event.clientY < box.top + box.height / 2;
     });
-    if (before) list.insertBefore(dragged, before);
-    else list.append(dragged);
+    if (before) list.insertBefore(dragged.card, before);
+    else list.append(dragged.card);
   });
   board.addEventListener("drop", (event) => {
-    if (dragged) event.preventDefault();
+    if (!dragged) return;
+    event.preventDefault();
+    dragged.dropped = true;
   });
   board.addEventListener("dragend", () => {
-    const card = dragged;
+    if (!dragged) return;
+    const { card, list, next, dropped } = dragged;
     dragged = null;
-    if (!card) return;
     card.classList.remove("dragging");
-    const column = card.closest("[data-column]").dataset.column;
-    const position = [...card.parentElement.children].indexOf(card);
-    const url = `${board.dataset.board}/cards/${card.dataset.card}/move`;
-    fetch(url, { method: "POST", body: new URLSearchParams({ column, position, js: "1" }) })
-      .then((r) => (r.ok ? fetch(location.href) : Promise.reject()))
-      .then((r) => (r.ok ? r.text() : Promise.reject()))
-      .then((html) => {
-        // Counts and menus as the server sees them now.
-        const fresh = new DOMParser().parseFromString(html, "text/html").querySelector(".board[data-board]");
-        if (fresh) board.replaceChildren(...fresh.childNodes);
-      })
-      .catch(() => location.reload());
+    // Given up, with Escape or outside the board.
+    if (!dropped) list.insertBefore(card, next);
+    if (card.parentElement !== list || card.nextElementSibling !== next) {
+      const position = [...card.parentElement.children].indexOf(card);
+      move(card.dataset.card, card.closest("[data-column]").dataset.column, position);
+    } else if (outdated) {
+      refresh().catch(failed);
+    }
   });
+  board.addEventListener("focusout", () => outdated && !waiting && refresh().catch(failed));
 }
 
 // Menus open where they can be seen: lifted out of a box that would cut them
@@ -402,34 +588,46 @@ function clippedBy(details, menu) {
   return false;
 }
 
-document.addEventListener("toggle", (event) => {
-  const details = event.target;
+const lifted = new WeakMap(); // Where such a menu is, seen from its button.
+const buttonOf = (menu) => menu.parentElement.querySelector(":scope > summary").getBoundingClientRect();
+function follow(menu) {
+  const button = buttonOf(menu);
+  const { top, left } = lifted.get(menu);
+  menu.style.top = `${button.top + top}px`;
+  menu.style.left = `${button.left + left}px`;
+}
+function placeMenu(details) {
   const menu = details instanceof HTMLDetailsElement && details.matches(".dropdown") && details.querySelector(":scope > .dropdown-menu");
   if (!menu) return;
   menu.classList.remove("menu-lifted");
   for (const p of ["top", "left", "translate"]) menu.style.removeProperty(p);
   if (!details.open) return;
   if (clippedBy(details, menu)) {
-    const button = details.querySelector(":scope > summary").getBoundingClientRect();
-    let { top, left, height } = menu.getBoundingClientRect();
-    if (top + height > innerHeight - 8 && button.top - height - 4 > 8) top = button.top - height - 4;
     menu.classList.add("menu-lifted");
-    menu.style.top = `${top}px`;
-    menu.style.left = `${left}px`;
+    const button = buttonOf(menu);
+    const { width, height } = menu.getBoundingClientRect();
+    // Below its button if there's room, else above it, else over it.
+    let top = button.height + 4;
+    if (button.top + top + height > innerHeight - 8) {
+      top = button.top - height - 4 > 8 ? -height - 4 : Math.max(8, innerHeight - height - 8) - button.top;
+    }
+    lifted.set(menu, { top, left: details.matches(".dropdown-right") ? button.width - width : 0 });
+    follow(menu);
   }
   const { left, right } = menu.getBoundingClientRect();
   const width = document.documentElement.clientWidth;
   const shift = left < 8 ? 8 - left : right > width - 8 ? width - 8 - right : 0;
   if (shift) menu.style.translate = `${shift}px`;
-}, true);
-
-// A lifted menu would stay put while what's under it scrolls: close it
-// (scrolling the menu's own list is fine).
-addEventListener("scroll", (event) => {
-  for (const menu of document.querySelectorAll(".menu-lifted")) {
-    if (!(event.target instanceof Node && menu.contains(event.target))) menu.parentElement.open = false;
-  }
-}, { capture: true, passive: true });
+}
+document.addEventListener("toggle", (event) => placeMenu(event.target), true);
+// The page comes with a menu open if what it's for was refused.
+for (const details of document.querySelectorAll(".dropdown[open]")) {
+  placeMenu(details);
+  details.scrollIntoView({ block: "center" });
+  placeMenu(details);
+}
+// Lifted menus don't scroll along by themselves.
+addEventListener("scroll", () => document.querySelectorAll(".menu-lifted").forEach(follow), { capture: true, passive: true });
 
 // A second click on a button whose form is on its way doesn't send it again
 // (the browser would drop the first request, and show the answer to the

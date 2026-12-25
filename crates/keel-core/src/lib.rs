@@ -87,7 +87,7 @@ const MEASURE_TABLES: &str = "PRAGMA optimize = 0x10012";
 
 pub use auto_merge::{Stopped, parse_style, style_name};
 pub use backup::{BackupReport, backup};
-pub use activity::{Activity, IssueAction, label_json, time as json_time};
+pub use activity::{Activity, CommentChange, IssueAction, label_json, time as json_time};
 pub use admin::{AdminUser, SiteSettings, SiteStats};
 pub use cache::{EntryCommits, SearchState};
 pub use deploy_keys::{DeployKey, MAX_DEPLOY_KEYS};
@@ -97,8 +97,8 @@ pub use data_dir::lock_data_dir;
 pub(crate) use data_dir::{keep_unknown, newer_than_database};
 pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
-pub use issues::{Comment, Issue, IssueCounts, IssueFilter, validate_issue};
-pub use labels::{LABEL_COLORS, Label};
+pub use issues::{Comment, Edited, Issue, IssueCounts, IssueFilter, unchanged, validate_issue};
+pub use labels::{Chosen, LABEL_COLORS, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS};
 pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
 pub use metrics::Metrics;
 pub use mail::Mail;
@@ -178,6 +178,13 @@ impl From<keel_git::Error> for Error {
 pub fn sentence(why: &str) -> String {
     let mut chars = why.chars();
     chars.next().map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), chars.as_str()))
+}
+
+/// `text` on one line: line breaks and other control characters, which names
+/// and titles can't have, become spaces, and those at its ends go away.
+pub(crate) fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.replace(breaks, " ").trim().to_owned()
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

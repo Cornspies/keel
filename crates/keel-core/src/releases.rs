@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use keel_git::RefChange;
 
 use crate::activity::Activity;
-use crate::issues::shown_text;
-use crate::{Core, Error, Repo, Reservation, Result, User, file_bytes, invalid, now};
+use crate::issues::{digest, shown_text};
+use crate::{Core, Error, Repo, Reservation, Result, User, file_bytes, invalid, now, one_line};
 
 const MAX_ASSETS: i64 = 100;
 
@@ -34,6 +34,12 @@ impl Release {
     /// The title, or the tag without one.
     pub fn name(&self) -> &str {
         if self.title.is_empty() { &self.tag } else { &self.title }
+    }
+
+    /// What somebody who changes it has seen of it, for
+    /// [`unchanged`](crate::unchanged).
+    pub fn digest(&self) -> String {
+        digest(&[&self.title, &self.notes, if self.prerelease { "pre-release" } else { "" }])
     }
 }
 
@@ -176,7 +182,7 @@ impl Core {
         .bind(repo.id)
         .bind(tag)
         .bind(if exists { "" } else { target })
-        .bind(title.trim())
+        .bind(one_line(title))
         .bind(notes.trim_end())
         .bind(prerelease)
         .bind(author.id)
@@ -197,7 +203,7 @@ impl Core {
     }
 
     fn validate_release(title: &str, notes: &str) -> Result<()> {
-        if title.trim().chars().count() > 200 {
+        if one_line(title).chars().count() > 200 {
             return invalid("Titles are at most 200 characters.");
         }
         if notes.len() > 100_000 {
@@ -242,7 +248,7 @@ impl Core {
         Self::validate_release(title, notes)?;
         sqlx::query("UPDATE releases SET title = ?2, notes = ?3, prerelease = ?4 WHERE id = ?1")
             .bind(release.id)
-            .bind(title.trim())
+            .bind(one_line(title))
             .bind(notes.trim_end())
             .bind(prerelease)
             .execute(&self.db)

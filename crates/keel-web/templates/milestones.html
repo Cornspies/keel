@@ -33,7 +33,9 @@
       <div class="row-actions">
         <a class="btn btn-small" href="/{{ repo.owner }}/{{ repo.name }}/milestones/{{ m.id }}/edit">Edit</a>
         <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/milestones/{{ m.id }}/state" class="inline"><input type="hidden" name="to" value="{% if m.is_open %}closed{% else %}open{% endif %}"><button class="btn btn-small">{% if m.is_open %}Close{% else %}Reopen{% endif %}</button></form>
-        <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/milestones/{{ m.id }}/delete" class="inline"><button class="btn btn-small btn-danger" title="Its issues and pull requests are kept">Delete</button></form>
+        <details class="dropdown dropdown-right"><summary class="btn btn-small btn-danger">Delete</summary>
+          <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/milestones/{{ m.id }}/delete" class="dropdown-menu ask"><p>Delete this milestone? Its issues and pull requests are kept.</p><button class="btn btn-small btn-danger">Delete milestone</button></form>
+        </details>
       </div>
       {% endif %}
     </div>

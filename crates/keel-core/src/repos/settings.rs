@@ -4,7 +4,7 @@
 use keel_git::Refs;
 use serde_json::json;
 
-use crate::{Core, Error, OrgRole, Repo, Result, User, invalid, now, validate_repo_name};
+use crate::{Core, Error, OrgRole, Repo, Result, User, invalid, now, one_line, validate_repo_name};
 
 const MAX_DESCRIPTION: usize = 500;
 
@@ -50,7 +50,7 @@ impl Core {
             .await?
             .ok_or(Error::NotFound)?;
         // (There are longer ones from when there was no limit.)
-        if let Some(description) = change.description.map(str::trim)
+        if let Some(description) = change.description.map(one_line)
             && description != before.description
         {
             if description.chars().count() > MAX_DESCRIPTION {

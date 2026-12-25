@@ -34,16 +34,15 @@
 <h2>New token</h2>
 {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
 <form method="post" action="/settings/tokens" class="form">
-  <label>Name <input name="name" placeholder="e.g. work laptop" maxlength="100" required></label>
-  <label class="check"><input type="checkbox" name="write"> Allow pushing <span class="hint">Read-only clone and fetch otherwise.</span></label>
-  <label class="check"><input type="checkbox" name="keys"> Manage SSH and GPG keys <span class="hint">Allows key management via API (requires push access). Added keys remain active after token revocation.</span></label>
-  {% if is_admin %}<label class="check"><input type="checkbox" name="admin"> Site administration <span class="hint">Without this, acts as a non-admin token. Use everyday tokens for CI.</span></label>{% endif %}
+  <label>Name <input name="name" value="{{ form.name }}" placeholder="e.g. work laptop" maxlength="100" required></label>
+  <label class="check"><input type="checkbox" name="write"{% if form.write.is_some() %} checked{% endif %}> Allow pushing <span class="hint">Read-only clone and fetch otherwise.</span></label>
+  <label class="check"><input type="checkbox" name="keys"{% if form.keys.is_some() %} checked{% endif %}> Manage SSH and GPG keys <span class="hint">Allows key management via API (requires push access). Added keys remain active after token revocation.</span></label>
+  {% if is_admin %}<label class="check"><input type="checkbox" name="admin"{% if form.admin.is_some() %} checked{% endif %}> Site administration <span class="hint">Without this, acts as a non-admin token. Use everyday tokens for CI.</span></label>{% endif %}
   <label>Expires
     <select name="expires">
-      <option value="30">in 30 days</option>
-      <option value="90" selected>in 90 days</option>
-      <option value="365">in a year</option>
-      <option value="">never</option>
+      {% for (days, label) in [("30", "in 30 days"), ("90", "in 90 days"), ("365", "in a year"), ("", "never")] %}
+      <option value="{{ days }}"{% if form.expires == *days %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
     </select>
   </label>
   {% include "settings/confirm.html" %}

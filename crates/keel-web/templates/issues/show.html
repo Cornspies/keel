@@ -4,7 +4,7 @@
 {% include "issues/conversation_head.html" %}
 <div class="issue-layout">
 <div class="issue-main-col">
-{% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+{% if let Some(e) = error %}<p class="flash flash-error" data-saved>{{ e }}</p>{% endif %}
 {% include "issues/timeline.html" %}
 {% include "issues/comment_form.html" %}
 </div>

@@ -413,9 +413,13 @@ struct TokensPage {
     username: String,
     clone_example: String,
     is_admin: bool,
+    form: TokenForm,
 }
 
-async fn tokens_page(state: &AppState, user: User, error: Option<String>, created: Option<String>) -> AppResult {
+/// The page with a token that was just `created`, or with what's wrong with
+/// the form.
+async fn tokens_page(state: &AppState, user: User, created: Option<String>, refused: Option<(String, TokenForm)>) -> AppResult {
+    let (error, form) = refused.map_or_else(|| (None, TokenForm::default()), |(why, form)| (Some(why), form));
     let tokens = state.core.tokens(user.id).await?.into_iter().map(TokenView::from).collect();
     html(TokensPage {
         username: user.username.clone(),
@@ -426,6 +430,7 @@ async fn tokens_page(state: &AppState, user: User, error: Option<String>, create
         tokens,
         error,
         created,
+        form,
     })
 }
 
@@ -434,6 +439,7 @@ pub async fn tokens(State(state): State<AppState>, SignedIn(user): SignedIn) -> 
 }
 
 #[derive(Deserialize)]
+#[serde(default)]
 pub struct TokenForm {
     name: String,
     write: Option<String>,
@@ -442,12 +448,16 @@ pub struct TokenForm {
     /// The token may add and remove SSH and GPG keys.
     keys: Option<String>,
     /// Days until expiry; empty for never.
-    #[serde(default)]
     expires: String,
-    #[serde(default)]
     password: String,
-    #[serde(default)]
     code: String,
+}
+
+impl Default for TokenForm {
+    fn default() -> Self {
+        let empty = String::new;
+        Self { name: empty(), write: None, admin: None, keys: None, expires: "90".into(), password: empty(), code: empty() }
+    }
 }
 
 fn parse_token_expires(raw: &str) -> keel_core::Result<Option<i64>> {
@@ -476,8 +486,8 @@ pub async fn create_token(
     match confirmed(&state, &user, &headers, &f.password, &f.code, create).await {
         // Rendered directly rather than redirecting: the secret must not
         // end up in a URL or be retrievable again.
-        Ok((_, secret)) => tokens_page(&state, user, None, Some(secret)).await,
-        Err(keel_core::Error::Invalid(msg)) => tokens_page(&state, user, Some(msg), None).await,
+        Ok((_, secret)) => tokens_page(&state, user, Some(secret), None).await,
+        Err(keel_core::Error::Invalid(msg)) => tokens_page(&state, user, None, Some((msg, f))).await,
         Err(e) => Err(e.into()),
     }
 }

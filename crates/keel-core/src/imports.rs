@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mirrors::{FETCH_LIMIT, MirrorRemote, Turn, account, account_of_repo, fits, json_ids, parse_mirror_url};
 use crate::secrets::Purpose;
-use crate::{Core, Release, Repo, Result, User, invalid, now};
+use crate::{Core, Release, Repo, Result, User, invalid, now, one_line};
 
 /// Where a repository is imported from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,14 +231,19 @@ fn commit_id(id: &str) -> Option<String> {
     keel_git::Oid::from_str(id).ok().filter(|_| id.len() == 40).map(|id| id.to_string())
 }
 
+/// The first `max` characters of a name, as [`one_line`].
+fn first_line(max: usize, name: &str) -> String {
+    one_line(&first(max, name.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())))
+}
+
 /// A label's name as it's stored, which is how issues name it.
 fn label_name(name: &str) -> String {
-    first(50, name.trim())
+    first_line(50, name)
 }
 
 /// A milestone's title as it's stored, which is how issues name it.
 fn milestone_title(title: &str) -> String {
-    first(100, title.trim())
+    first_line(100, title)
 }
 
 /// The nearest of keel's label colors to an `rrggbb` color.
@@ -464,7 +469,7 @@ impl Core {
             .bind(repo_id)
             .bind(&name)
             .bind(label_color(&l.color))
-            .bind(first(200, &l.description))
+            .bind(first_line(200, &l.description))
             .bind(now())
             .bind(crate::labels::MAX_LABELS)
             .execute(&self.db)
@@ -524,7 +529,7 @@ impl Core {
         .bind(repo_id)
         .bind(i.number)
         .bind(first(500, &i.author))
-        .bind(first(256, &i.title))
+        .bind(first_line(256, &i.title))
         .bind(cut(&i.body, MAX_TEXT))
         .bind(i.pull.is_some())
         .bind(state)
@@ -618,7 +623,7 @@ impl Core {
         )
         .bind(repo_id)
         .bind(&r.tag)
-        .bind(first(200, &r.title))
+        .bind(first_line(200, &r.title))
         .bind(cut(&r.notes, MAX_TEXT))
         .bind(r.draft)
         .bind(r.prerelease)
@@ -765,6 +770,7 @@ mod tests {
     async fn long_texts_are_cut() {
         assert_eq!(cut("short", 10), "short");
         assert_eq!(cut("äöü", 3), "ä\n\n*(The rest was too long to import.)*");
+        assert_eq!([first_line(5, "\0\n a\nbcdef"), first_line(2, "ab\ncd"), first_line(3, "ä b c")], ["a bcd", "ab", "ä b"]);
         let (core, _dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();

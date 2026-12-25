@@ -1,7 +1,9 @@
 {% if conv.can_comment %}
 <form method="post" action="{{ conv.base_url }}/comments" class="form comment-form">
+  {% if let Some(n) = conv.not_saved %}<p class="flash flash-error">{{ n.why }}</p>{% endif %}
   <label class="sr-only" for="comment-body">Comment</label>
-  <textarea id="comment-body" name="body" rows="6" placeholder="Leave a comment. Markdown is supported."></textarea>
+  <textarea id="comment-body" name="body" rows="6" placeholder="Leave a comment. Markdown is supported."{% if conv.not_saved.is_some() %} autofocus{% endif %}>
+{% if let Some(n) = conv.not_saved %}{{ n.text }}{% endif %}</textarea>
   <div class="row-actions">
     {% if conv.state == "open" && conv.can_close %}<button class="btn" name="action" value="close">Close {% if conv.is_pull %}pull request{% else %}issue{% endif %}</button>
     {% else if conv.state == "closed" && conv.can_reopen %}<button class="btn" name="action" value="reopen">Reopen</button>{% endif %}
@@ -9,6 +11,8 @@
   </div>
 </form>
 {% else if conv.archived %}
+{% if let Some(n) = conv.not_saved %}<div class="form"><label>This comment wasn’t saved <textarea rows="6" readonly autofocus>
+{{ n.text }}</textarea></label></div>{% endif %}
 <p class="muted">Archived repository; closed to new comments.</p>
 {% else %}
 <p class="muted"><a href="/login">Sign in</a> to join the conversation.</p>

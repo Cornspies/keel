@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::activity::Activity;
-use crate::{Core, Repo, Result, User, invalid, now};
+use crate::{Core, Repo, Result, User, invalid, now, one_line};
 
 pub const STATUS_STATES: &[&str] = &["pending", "success", "failure", "error"];
 /// Contexts a commit can have.
@@ -86,7 +86,7 @@ impl Core {
             return invalid("target_url must be an http(s) URL.");
         }
         // Like GitHub, long descriptions are shortened rather than refused.
-        let description: String = description.trim().chars().take(MAX_DESCRIPTION).collect();
+        let description: String = one_line(description).chars().take(MAX_DESCRIPTION).collect();
         if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return invalid("Statuses are set on full commit ids.");
         }

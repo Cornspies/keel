@@ -23,7 +23,7 @@
   <div class="box pr-form">
     <div class="box-head">Open a pull request</div>
     {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
-    <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/pulls" class="form">
+    <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/pulls" class="form" data-for="{{ base }}...{{ head_label }}">
       <input type="hidden" name="base" value="{{ base }}">
       <input type="hidden" name="head" value="{{ head_label }}">
       <label>Title <input name="title" value="{{ title }}" maxlength="256" required></label>
