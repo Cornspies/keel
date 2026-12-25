@@ -525,6 +525,27 @@ pub(crate) struct SubmoduleView {
     pub url: Option<String>,
 }
 
+/// The addresses of the submodules in `commit` by their paths.
+fn submodules_of(state: &AppState, g: &GitRepo, commit: Oid) -> AppResult<Arc<HashMap<String, String>>> {
+    let Some(file) = g.submodules_file(commit)? else { return Ok(Arc::default()) };
+    if let Some(known) = state.submodules.get(&file) {
+        return Ok(known);
+    }
+    match g.submodule_addresses(file) {
+        Ok(found) => {
+            let found = Arc::new(found);
+            state.submodules.insert(file, found.clone());
+            Ok(found)
+        }
+        // The rest of the page is still worth showing.
+        Err(keel_git::Error::Other(why)) => {
+            tracing::warn!("reading where the submodules of commit {commit} are: {why}");
+            Ok(Arc::default())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The page of the submodule's `commit`, if `address` is a repository's
 /// here, or the address itself, if browsers can open it.
 fn submodule_url(config: &keel_core::Config, repo: &Repo, address: &str, commit: Oid) -> Option<String> {
@@ -630,7 +651,7 @@ enum TreeData {
         total: usize,
         latest: Option<CommitSummary>,
         /// The addresses of the submodules here, by their paths.
-        submodules: HashMap<String, String>,
+        submodules: Arc<HashMap<String, String>>,
         /// Its name, its path (which is another one, if it's a link) and
         /// its text.
         readme: Option<(String, String, String)>,
@@ -704,8 +725,8 @@ async fn render_tree(
         let latest = latest_commit(&st, g, resolved.commit, &resolved.path)?;
 
         let submodules = match entries.iter().any(|e| e.kind == EntryKind::Submodule) {
-            true => g.submodule_addresses(resolved.commit)?,
-            false => HashMap::new(),
+            true => submodules_of(&st, g, resolved.commit)?,
+            false => Arc::default(),
         };
 
         // They can be on another page. (Links have the path of what they
@@ -1105,7 +1126,9 @@ pub async fn blob(
 /// Only a few files are highlighted at a time: one that waits too long for
 /// its turn is shown without colours.
 pub(crate) async fn highlighted(state: &AppState, blob_id: Oid, data: Vec<u8>, filename: String, max: usize) -> AppResult<Arc<Vec<String>>> {
-    let key = (blob_id, format!("{max}:{filename}"));
+    // Pages differ in how many lines they show, but hardly any file has more.
+    let cut = (count_lines(&data) > max).then_some(max);
+    let key = (blob_id, filename, cut);
     if let Some(hit) = state.highlighted.get(&key) {
         return Ok(hit);
     }
@@ -1121,7 +1144,7 @@ pub(crate) async fn highlighted(state: &AppState, blob_id: Oid, data: Vec<u8>, f
         if let Some(hit) = st.highlighted.get(&key) {
             return hit;
         }
-        let lines = Arc::new(render::highlight_lines(&filename, text));
+        let lines = Arc::new(render::highlight_lines(&key.1, text));
         st.highlighted.insert(key, lines.clone());
         lines
     })
@@ -2099,6 +2122,27 @@ mod tests {
         }
     }
 
+    /// The page of a file and the one with who wrote its lines show the
+    /// same, so it's highlighted once, unless one of them shows fewer lines.
+    #[tokio::test]
+    async fn highlighted_once() {
+        let long = "x\n".repeat(20_001);
+        let (state, _repo, _dir) = scratch_state("highlighted-once", &[("a.c", "int a;\n"), ("long.c", &long)]).await;
+        // How many lines a page has, and how many files are kept then.
+        let seen = async |page: AppResult| {
+            let lines = text(page).await.matches(r#"<td class="lc">"#).count();
+            state.highlighted.run_pending_tasks();
+            (lines, state.highlighted.entry_count())
+        };
+        for (file, itself, blamed) in [("a.c", (1, 1), (1, 1)), ("long.c", (20_001, 2), (20_000, 3))] {
+            let at = || Path(("ada".into(), "x".into(), format!("main/{file}")));
+            let page = blob(State(state.clone()), Viewer(None), at(), Query(BlobQuery { plain: None })).await;
+            assert_eq!(seen(page).await, itself, "{file}");
+            let page = crate::blame::blame(State(state.clone()), Viewer(None), at()).await;
+            assert_eq!(seen(page).await, blamed, "{file}");
+        }
+    }
+
     /// What's typed into a form stays there when it's refused.
     #[tokio::test]
     async fn refused_settings() {
@@ -2254,6 +2298,11 @@ mod tests {
             r#"title="A submodule: https://example.com/far"><a href="https://example.com/far" rel="nofollow noopener noreferrer">far</a>"#,
             r#"title="A submodule">unknown <span"#,
         ]);
+        // git isn't asked again where they are.
+        let (kept, modules) = (&site.state.submodules, modules.parse().unwrap());
+        assert_eq!(kept.get(&modules).unwrap().len(), 2);
+        kept.insert(modules, Arc::new(HashMap::from([("far".to_owned(), "https://example.com/kept".to_owned())])));
+        browser.get("/ada/x").await.has(&[r#"<a href="https://example.com/kept""#, r#"title="A submodule">lib <span"#]);
         browser.get("/ada/x/blob/main/README.md").await.has(&[r#"Symbolic link to <a class="mono" href="/ada/x/blob/main/docs/intro.md">docs/intro.md</a>."#]);
         let page = browser.get("/ada/x/blob/main/out").await;
         page.has(&[r#"Symbolic link to <span class="mono">/etc/&#60;passwd&#62;</span>, which isn’t in this repository."#, r#"<span class="tree-file">lib</span>"#]);

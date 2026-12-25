@@ -12,6 +12,9 @@ use crate::{Error, GitRepo, Result};
 /// projects.
 pub const MAX_FILES: usize = WHOLE_COMMIT.entries;
 
+/// A `.gitmodules` larger than this isn't read.
+const MAX_SUBMODULES_FILE: usize = 1 << 20;
+
 /// A file or link in a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRef {
@@ -91,19 +94,27 @@ impl GitRepo {
         Ok(compared.complete.then_some(out))
     }
 
-    /// The addresses of the submodules in `commit` by their paths, from its
-    /// `.gitmodules`: as somebody wrote them there.
-    pub fn submodule_addresses(&self, commit: Oid) -> Result<HashMap<String, String>> {
-        const MAX_SIZE: usize = 1 << 20;
+    /// The `.gitmodules` of `commit`, which says where its submodules are,
+    /// unless it's too large for that.
+    pub fn submodules_file(&self, commit: Oid) -> Result<Option<Oid>> {
+        let file = self.blob_info(commit, ".gitmodules")?;
+        Ok(file.filter(|file| file.size <= MAX_SUBMODULES_FILE && !file.is_link).map(|file| file.id))
+    }
+
+    /// The addresses of submodules by their paths, from the file `modules`
+    /// (see [`submodules_file`](Self::submodules_file)): as somebody wrote
+    /// them there.
+    pub fn submodule_addresses(&self, modules: Oid) -> Result<HashMap<String, String>> {
         const TIMEOUT: Duration = Duration::from_secs(10);
-        let file = self.blob_info(commit, ".gitmodules")?.filter(|file| file.size <= MAX_SIZE && !file.is_link);
-        let Some(file) = file else { return Ok(HashMap::new()) };
         let mut cmd = self.command();
-        cmd.args(["config", "--no-includes", "-z", &format!("--blob={}", file.id)]);
+        cmd.args(["config", "--no-includes", "-z", &format!("--blob={modules}")]);
         cmd.args(["--get-regexp", r"^submodule\..*\.(path|url)$"]);
-        let out = crate::run_bounded(&mut cmd, TIMEOUT, 4 * MAX_SIZE, 64 * 1024)?;
+        let out = crate::run_bounded(&mut cmd, TIMEOUT, 4 * MAX_SUBMODULES_FILE, 64 * 1024)?;
+        // 1 if there are none, or it's damaged.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(Error::Other(format!("git config: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
         let mut found: HashMap<&str, (Option<&str>, Option<&str>)> = HashMap::new();
-        // (Nothing is found where it's damaged.)
         let settings = std::str::from_utf8(&out.stdout).unwrap_or_default();
         for (key, value) in settings.split('\0').filter_map(|setting| setting.split_once('\n')) {
             if let Some(name) = key.strip_suffix(".path") {
@@ -150,11 +161,16 @@ mod tests {
         s.write(".gitmodules", "[submodule \"x\"\n");
         let damaged = s.commit("damaged");
         let repo = s.open();
-        assert!(repo.submodule_addresses(none).unwrap().is_empty() && repo.submodule_addresses(damaged).unwrap().is_empty());
-        let mut found: Vec<_> = repo.submodule_addresses(some).unwrap().into_iter().collect();
+        let file = |commit| repo.submodules_file(commit).unwrap();
+        assert_eq!(file(none), None);
+        assert!(repo.submodule_addresses(file(damaged).unwrap()).unwrap().is_empty());
+        let mut found: Vec<_> = repo.submodule_addresses(file(some).unwrap()).unwrap().into_iter().collect();
         found.sort();
         let is = |path: &str, address: &str| (path.to_owned(), address.to_owned());
         assert_eq!(found, [is("libs/b \"c\"", "../b"), is("libs/x", "https://example.com/x.git")]);
+        // That git fails doesn't mean that there are none.
+        std::fs::write(repo.repo.path().join("config"), "[").unwrap();
+        assert!(repo.submodule_addresses(file(some).unwrap()).is_err());
     }
 
     #[test]

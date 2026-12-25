@@ -133,7 +133,9 @@ pub struct Inner {
     /// Git objects are immutable, so caches keyed by object ids never need
     /// invalidation; they only need a size bound.
     last_commits: Cache<(Oid, String), lastcommit::Found>,
-    highlighted: Cache<(Oid, String), Arc<Vec<String>>>,
+    /// Files as highlighted HTML, by blob, file name and, if that's not all
+    /// of it, how many lines.
+    highlighted: Cache<(Oid, String, Option<usize>), Arc<Vec<String>>>,
     /// Limits how many files are highlighted at once.
     highlight_slots: Arc<tokio::sync::Semaphore>,
     /// Texts people write, as HTML: comments, READMEs, wiki pages.
@@ -156,6 +158,8 @@ pub struct Inner {
     history_turns: turns::Turns,
     /// Languages per commit, for repositories' front pages.
     languages: Cache<Oid, Arc<Vec<repo_side::Language>>>,
+    /// The addresses of submodules by their paths, by the file they're from.
+    submodules: Cache<Oid, Arc<HashMap<String, String>>>,
     /// The newest commit that changed a path, per (commit, path).
     latest_commits: Cache<(Oid, String), Arc<CommitSummary>>,
     /// What pull requests, comparisons and commits change.
@@ -249,6 +253,13 @@ impl AppState {
                 repo::HISTORY_WAIT,
             )),
             languages: Cache::new(10_000),
+            submodules: Cache::builder()
+                .max_capacity(mib(4))
+                .weigher(|_, v: &Arc<HashMap<String, String>>| {
+                    let bytes: usize = v.iter().map(|(path, address)| path.len() + address.len() + 64).sum();
+                    (bytes + 64).min(u32::MAX as usize) as u32
+                })
+                .build(),
             latest_commits: Cache::builder()
                 .max_capacity(mib(8))
                 .weigher(|k: &(Oid, String), v: &Arc<CommitSummary>| (k.1.len() + lastcommit::kept_bytes(v) + 32).min(u32::MAX as usize) as u32)
