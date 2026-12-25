@@ -1895,6 +1895,8 @@ check "pages are compressed" contains "$(curl -s -o /dev/null -D - -H 'Accept-En
 check "archives aren't, again" plain "$(curl -s -o /dev/null -D - -H 'Accept-Encoding: br, gzip' "$B/ada/bulk/archive/main.tar.gz")"
 check "they still unpack" contains "$(curl -s -H 'Accept-Encoding: br, gzip' "$B/ada/bulk/archive/main.tar.gz" | tar -tz)" "bulk-main/many/120.txt"
 check "the switcher lists every tag" contains "$(curl -s "$B/ada/bulk")" 'href="/ada/bulk/tree/v0.40"'
+check "one without a release leads to its code" is "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$B/ada/bulk/releases/tag/v0.40")" "303 $B/ada/bulk/tree/v0.40"
+check "unless there's no such tag" is "$(status "$B/ada/bulk/releases/tag/v0.41")" 404
 check "a tag of a file doesn't lose the push" feed_has 'created tag <a href="/ada/bulk/releases/tag/keyfile">keyfile</a>'
 check "nor its branch" feed_has 'created branch <a href="/ada/bulk/tree/main">main</a>'
 check "one entry says how many there were" feed_has 'pushed 42 branches and tags to <a href="/ada/bulk">ada/bulk</a>'

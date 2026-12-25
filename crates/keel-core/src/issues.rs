@@ -666,10 +666,7 @@ impl Core {
         if open && issue.is_pull
             && let Some(pull) = self.pull(issue.id).await?
         {
-            match pull.head_repo_id {
-                Some(head_repo) => self.sync_branch_soon(head_repo, pull.head_ref),
-                None => self.sync_branch_soon(issue.repo_id, pull.base_ref),
-            }
+            self.sync_pull_soon(issue, &pull.base_ref, pull.head_repo_id.unwrap_or(issue.repo_id));
         }
         self.move_cards_of(issue.id, open, Some(actor.id)).await
     }

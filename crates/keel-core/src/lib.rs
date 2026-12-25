@@ -240,6 +240,12 @@ pub struct Core {
     unmergeable: moka::sync::Cache<(keel_git::Oid, keel_git::Oid), ()>,
     /// See [`pulls::PullSync`].
     pull_sync: Arc<per_id::PerId<pulls::PullSync>>,
+    /// Where branches of repositories were when all open pull requests into
+    /// them were up to date. After a push, only those are gone through that
+    /// it changes.
+    pull_bases: moka::sync::Cache<(i64, String), keel_git::Oid>,
+    /// Held for an account by whoever goes through many pull requests.
+    many_pulls: Arc<per_id::PerId<tokio::sync::Mutex<()>>>,
     /// See [`fork_commits`].
     fork_copies: Arc<fork_commits::ForkCopies>,
     contributions: Arc<profiles::Contributions>,
@@ -485,6 +491,11 @@ impl Core {
                 .time_to_live(Duration::from_secs(600))
                 .build(),
             pull_sync: Arc::default(),
+            pull_bases: moka::sync::Cache::builder()
+                .weigher(|(_, branch): &(i64, String), _| 100 + branch.len() as u32)
+                .max_capacity(4 * 1024 * 1024)
+                .build(),
+            many_pulls: Arc::default(),
             fork_copies: Arc::default(),
             contributions: Arc::default(),
             counts: Arc::default(),

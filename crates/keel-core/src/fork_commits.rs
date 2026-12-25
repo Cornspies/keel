@@ -438,13 +438,23 @@ mod tests {
         let near = |a: i64, b: i64| (a - b).abs() < 40 << 10;
         let (bobs, eves) = (used(&bob).await, used(&eve).await);
         assert!(near(eves, bobs + (1500 << 10)), "{bobs} {eves}");
+        // While they're packed in the background, they take twice the space.
+        let settles_at = async |eves: i64, bobs: i64| {
+            for _ in 0..200 {
+                core.measure_repo(repo.id).await.unwrap();
+                if near(used(&eve).await, eves) && near(used(&bob).await, bobs) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{} and {} instead of {eves} and {bobs}", used(&eve).await, used(&bob).await);
+        };
 
         let issue = core.create_pull(&repo, &eve, "Big", "", "main", &fork, "big", false).await.unwrap();
         assert!(has(&core, &repo, big).await);
         let copied = counted(&core, &issue).await.unwrap();
         assert!(near(copied, 300 << 10), "{copied}");
-        core.measure_repo(repo.id).await.unwrap();
-        assert!(near(used(&eve).await, eves + copied) && near(used(&bob).await, bobs));
+        settles_at(eves + copied, bobs).await;
 
         // What Eve has no room for isn't copied: not for another one,
         let e = core.create_pull(&repo, &eve, "Huge", "", "main", &fork, "huge", false).await.unwrap_err();
@@ -474,8 +484,7 @@ mod tests {
         core.count_again();
         core.merge_pull(&repo, &issue, &bob, keel_git::MergeStyle::Merge, false, None).await.unwrap();
         assert_eq!(counted(&core, &issue).await, None);
-        core.measure_repo(repo.id).await.unwrap();
-        assert!(near(used(&eve).await, eves) && near(used(&bob).await, bobs + copied));
+        settles_at(eves, bobs + copied).await;
     }
 
     #[tokio::test]

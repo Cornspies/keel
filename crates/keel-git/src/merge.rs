@@ -148,6 +148,10 @@ const MAX_MERGE_STDERR: usize = 256 * 1024;
 /// How git ends if it doesn't know an option, e.g. as it's too old for that.
 const UNKNOWN_OPTION: i32 = 129;
 
+/// So few commits aren't worth asking git which of them it is (see
+/// [`GitRepo::touched`]).
+const FEW: usize = 3;
+
 fn left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now())
 }
@@ -220,6 +224,46 @@ impl GitRepo {
             Some(0) => String::from_utf8_lossy(&out.stdout).lines().map(|l| Ok(Oid::from_str(l.trim())?)).collect(),
             Some(1) => Ok(Vec::new()),
             _ => Err(Error::Other(format!("git merge-base: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+        }
+    }
+
+    /// Which of `heads` have commits that a branch got or lost when it moved
+    /// `from` one commit `to` another. With all others it has the same
+    /// [`merge_bases`](Self::merge_bases) as before, and as many of their
+    /// commits. (Some of these can be among those named, if finding that out
+    /// takes longer than it takes to look at each.)
+    pub fn touched(&self, from: Oid, to: Oid, heads: &[Oid]) -> Result<HashSet<Oid>> {
+        // git would leave it out, and count nothing.
+        if let Some(gone) = [from, to].into_iter().find(|id| !self.has_commit(*id)) {
+            return Err(Error::Other(format!("commit {gone} is gone")));
+        }
+        let moved = self.count_moved(from, to, &[])?;
+        let (mut touched, mut parts, mut asked) = (HashSet::new(), vec![heads], 0);
+        while let Some(part) = parts.pop() {
+            if part.len() <= FEW || asked > 32 + heads.len() / 8 {
+                touched.extend(part);
+                continue;
+            }
+            asked += 1;
+            if self.count_moved(from, to, part)? != moved {
+                let (one, other) = part.split_at(part.len() / 2);
+                parts.extend([one, other]);
+            }
+        }
+        Ok(touched)
+    }
+
+    /// How many commits only one of `a` and `b` has, without those that one
+    /// of `others` has too.
+    fn count_moved(&self, a: Oid, b: Oid, others: &[Oid]) -> Result<u64> {
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "--count", "--ignore-missing", "--stdin"]).arg(format!("{a}...{b}"));
+        let others: String = others.iter().map(|id| format!("^{id}\n")).collect();
+        let out = crate::run_watched(&mut cmd, others.into_bytes(), GIT_MERGE_TIMEOUT, 100, MAX_MERGE_STDERR, || Ok(()))?;
+        let count = String::from_utf8_lossy(&out.stdout).trim().parse();
+        match (out.status.success(), count) {
+            (true, Ok(count)) => Ok(count),
+            _ => Err(Error::Other(format!("git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim()))),
         }
     }
 
@@ -777,6 +821,58 @@ mod tests {
             assert_eq!(repo.merge("main", squashed, feature, style, "Feature (#1)", &who).unwrap(), squashed, "{style:?}");
         }
         assert_eq!(repo.branch_tip("main"), Some(squashed));
+    }
+
+    /// What git says about many commits at once is right for each of them.
+    #[test]
+    fn touched_by_a_push() {
+        let s = Scratch::new();
+        let first = s.commit("first");
+        let (tree, repo) = (s.git(&["write-tree"]), s.open());
+        let mut x = 7u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        // Commits, each with all that are in its history.
+        let mut all = vec![(first, HashSet::from([first]))];
+        for n in 0..70 {
+            let mut parents = Vec::new();
+            for _ in 0..1 + usize::from(below(3) == 0) {
+                // Mostly one of the newest.
+                let back = if below(5) == 0 { all.len() } else { all.len().min(6) };
+                parents.push(all[all.len() - 1 - below(back)].clone());
+            }
+            let ids: Vec<String> = parents.iter().map(|(id, _)| id.to_string()).collect();
+            let args = ["commit-tree", &tree, "-m", &n.to_string()].map(str::to_owned).into_iter();
+            let args: Vec<String> = args.chain(ids.into_iter().flat_map(|id| ["-p".to_owned(), id])).collect();
+            let id = Oid::from_str(&s.git(&args.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
+            let mut history: HashSet<Oid> = parents.into_iter().flat_map(|(_, history)| history).collect();
+            history.insert(id);
+            all.push((id, history));
+        }
+        let gone = Oid::from_str(&"7".repeat(40)).unwrap();
+        let heads: Vec<Oid> = all.iter().map(|(id, _)| *id).chain([gone]).collect();
+        let mut skipped = 0;
+        for round in 0..12 {
+            let (from, to) = (&all[below(all.len())], &all[below(all.len())]);
+            let moved: HashSet<Oid> = from.1.symmetric_difference(&to.1).copied().collect();
+            let touched = repo.touched(from.0, to.0, &heads).unwrap();
+            let are: HashSet<Oid> = all.iter().filter(|(_, history)| !history.is_disjoint(&moved)).map(|(id, _)| *id).collect();
+            assert!(touched.is_superset(&are), "{from:?} {to:?}");
+            assert!(touched.len() <= 3 * are.len(), "{} for {}", touched.len(), are.len());
+            for id in heads.iter().filter(|id| **id != gone && !touched.contains(id)).skip(round % 4).step_by(4) {
+                assert_eq!(repo.merge_bases(from.0, *id).unwrap(), repo.merge_bases(to.0, *id).unwrap());
+                skipped += 1;
+            }
+        }
+        assert!(skipped > 20, "{skipped}");
+        assert!(repo.touched(first, first, &heads).unwrap().is_empty());
+        // Not worth asking git; and what's missing isn't nothing.
+        assert_eq!(repo.touched(first, first, &heads[..2]).unwrap().len(), 2);
+        assert!(repo.touched(first, gone, &heads).is_err() && repo.touched(gone, first, &heads).is_err());
     }
 
     #[test]

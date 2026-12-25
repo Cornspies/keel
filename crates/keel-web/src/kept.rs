@@ -306,16 +306,16 @@ mod tests {
             })
         };
         let busy = |found: AppResult<Option<usize>>| matches!(found, Err(AppError::Busy(_)));
-        // One takes long. The next of the same account waits for it, and so
-        // does who wants the same. Others don't.
-        let others = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let begun = Instant::now();
-            assert_eq!(get(2, 3, 0).await.unwrap(), Some(3));
-            assert!(begun.elapsed() < Duration::from_millis(200));
+        // One takes longer than others wait. The next of the same account
+        // waits for it, and so does who wants the same. Others don't.
+        let meanwhile = async {
+            while turns.running() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::join!(get(1, 2, 0), get(3, 1, 0), get(2, 3, 0))
         };
-        let (first, second, same, ()) = tokio::join!(get(1, 1, 600), get(1, 2, 0), get(3, 1, 0), others);
-        assert_eq!(first.unwrap(), Some(1));
+        let (first, (second, same, other)) = tokio::join!(get(1, 1, 600), meanwhile);
+        assert_eq!((first.unwrap(), other.unwrap()), (Some(1), Some(3)));
         assert!(busy(second) && busy(same));
         // Being turned away isn't kept.
         assert_eq!((get(1, 2, 0).await.unwrap(), get(3, 1, 0).await.unwrap()), (Some(2), Some(1)));

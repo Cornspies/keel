@@ -151,12 +151,13 @@ pub async fn show(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let can_edit = access >= Access::Write;
-    let release = state
-        .core
-        .release_by_tag(repo.id, &tag)
-        .await?
-        .filter(|r| can_edit || !r.draft)
-        .ok_or(AppError::NotFound)?;
+    let release = state.core.release_by_tag(repo.id, &tag).await?.filter(|r| can_edit || !r.draft);
+    let Some(release) = release else {
+        // Most tags have none, and feeds link here for all of them.
+        let code = format!("{}/tree/{}", base(&repo), encode_path(&tag));
+        let exists = with_git(&state, &repo, move |g| Ok(!g.refs_called(&[tag], true).is_empty())).await?;
+        return if exists { Ok(Redirect::to(&code).into_response()) } else { Err(AppError::NotFound) };
+    };
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
     let notes = Renderer::new(&state, &repo).await?.list(&state, vec![(0, release.notes.clone())]).await?;
     let v = view(&state, &repo, &release, latest, notes.into_iter().next().unwrap_or_default()).await?;

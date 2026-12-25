@@ -655,7 +655,7 @@ impl Core {
     }
 
     /// Which [account] something is done for in the repository.
-    async fn account_of(&self, repo_id: i64) -> Result<i64> {
+    pub(crate) async fn account_of(&self, repo_id: i64) -> Result<i64> {
         let sql = concat!("SELECT ", account!(), " FROM repositories r JOIN users u ON u.id = r.owner_id WHERE r.id = ?1");
         let account: Option<(i64,)> = sqlx::query_as(sql).bind(repo_id).fetch_optional(&self.db).await?;
         account.map(|(id,)| id).ok_or(Error::NotFound)
