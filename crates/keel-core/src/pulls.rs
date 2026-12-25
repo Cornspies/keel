@@ -7,7 +7,7 @@ use std::time::Duration;
 use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange, Squashed};
 
 use crate::activity::{Activity, IssueAction};
-use crate::auto_merge::{Stopped, stop_waiting};
+use crate::auto_merge::{Stopped, still_waits, stop_waiting};
 use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, touch};
 use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now, one_line};
 
@@ -850,7 +850,8 @@ impl Core {
         if let Some(kind) = kind {
             insert_push(&mut tx, issue.id, pusher, kind, &new).await?;
         }
-        let stopped = match unexpected {
+        // Not if somebody turned it on for these meanwhile.
+        let stopped = match unexpected && still_waits(&mut tx, pull).await? {
             true => stop_waiting(&mut tx, issue.id, None, Stopped::NEW_COMMITS).await?,
             false => None,
         };
@@ -2857,7 +2858,12 @@ pub(crate) mod tests {
         .await
         .unwrap();
         core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, Some(&head1)).await.unwrap();
-        assert_eq!(core.pull(issue.id).await.unwrap().unwrap().auto_merge_head.as_deref(), Some(head1.as_str()));
+        let pull = core.pull(issue.id).await.unwrap().unwrap();
+        assert_eq!(pull.auto_merge_head.as_deref(), Some(head1.as_str()));
+        // Not by whoever saw that it was on for other commits before.
+        let before = PullRequest { auto_merge_head: Some("1".repeat(40)), ..pull };
+        core.record_head(&issue, &before, None, Oid::from_str(&head1).unwrap(), None, None).await.unwrap();
+        assert!(core.pull(issue.id).await.unwrap().unwrap().auto_merge_by.is_some());
 
         // Pushing a new commit disarms auto-merge on sync.
         std::fs::write(work.path().join("b"), "2").unwrap();

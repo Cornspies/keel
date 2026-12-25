@@ -7,7 +7,7 @@ use keel_git::MergeStyle;
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
-use crate::pulls::{Merging, ensure_open};
+use crate::pulls::{Merging, PullRequest, ensure_open};
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
 /// Merging the pull requests of a repository automatically.
@@ -162,12 +162,18 @@ impl Core {
         if !issue.is_author(user) && by != &user.username && self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only the author and people with write access can do that.");
         }
-        self.stop_auto_merge(issue, Some(user.id), "").await
+        self.stop_auto_merge(issue, Some(user.id), "", None).await
     }
 
-    /// Turns it off as `actor`, or as keel because of `why`.
-    async fn stop_auto_merge(&self, issue: &Issue, actor: Option<i64>, why: &str) -> Result<()> {
+    /// Turns it off as `actor`, or as keel because of `why`; with `seen`,
+    /// only if it's still on as it was then ([`still_waits`]).
+    async fn stop_auto_merge(&self, issue: &Issue, actor: Option<i64>, why: &str, seen: Option<&PullRequest>) -> Result<()> {
         let mut tx = self.write_tx().await?;
+        if let Some(seen) = seen
+            && !still_waits(&mut tx, seen).await?
+        {
+            return Ok(());
+        }
         if let Some(stopped) = stop_waiting(&mut tx, issue.id, actor, why).await? {
             tx.commit().await?;
             let action = IssueAction::AutoMergeDisabled(stopped);
@@ -264,16 +270,22 @@ impl Core {
         let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
         let Some(issue) = self.issue(repo_id, number).await? else { return Ok(()) };
         let Some(user) = self.user_by_id(by).await? else { return Ok(()) };
-        if user.disabled || self.access(&repo, Some(&user)).await? < Access::Write {
-            return self.stop_auto_merge(&issue, None, &format!("{} can’t merge here any more.", user.username)).await;
-        }
         let Some(pull) = self.pull(issue.id).await? else { return Ok(()) };
+        // It was turned off meanwhile, or on by somebody else. If that
+        // happens from here on, what this finds out isn't about it.
+        if pull.auto_merge_by.as_ref() != Some(&user.username) {
+            return Ok(());
+        }
+        let stop = async |why: &str| self.stop_auto_merge(&issue, None, why, Some(&pull)).await;
+        if user.disabled || self.access(&repo, Some(&user)).await? < Access::Write {
+            return stop(&format!("{} can’t merge here any more.", user.username)).await;
+        }
         let tips = self.pull_tips(&issue, &pull).await?;
         // With newer commits than were copied, it's stopped once those are.
         let (Some(base), Some(head), None) = (tips.base, tips.head, &tips.behind) else { return Ok(()) };
         let head_str = head.to_string();
         if pull.auto_merge_head.as_ref() != Some(&head_str) {
-            return self.stop_auto_merge(&issue, None, Stopped::NEW_COMMITS).await;
+            return stop(Stopped::NEW_COMMITS).await;
         }
         if self.unmergeable.contains_key(&(base, head))
             || self.merge_check(&repo, &issue, &pull, Some(&head_str)).await?.blocked().is_some()
@@ -290,7 +302,7 @@ impl Core {
                 // Otherwise that wouldn't help.
                 let open = self.issue(repo_id, number).await?.is_some_and(|i| i.is_open());
                 if open && self.merge_check(&repo, &issue, &pull, Some(&head_str)).await?.blocked().is_none() {
-                    return self.stop_auto_merge(&issue, None, &why).await;
+                    return stop(&why).await;
                 }
             }
             // Conflicts, or the branches moved meanwhile: a push tries
@@ -321,6 +333,23 @@ pub(crate) async fn clear_auto_merge(conn: &mut sqlx::SqliteConnection, issue_id
             .await?;
     }
     Ok(on.map(|(by,)| by))
+}
+
+/// Whether auto-merge is still on as it was in `pull`: turned on by the same
+/// person for the same commits, to merge the same way. Somebody may have
+/// turned it off and on again since.
+pub(crate) async fn still_waits(conn: &mut sqlx::SqliteConnection, pull: &PullRequest) -> Result<bool> {
+    let (same,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM pull_requests p JOIN users u ON u.id = p.auto_merge_by
+         WHERE p.issue_id = ?1 AND u.username = ?2 AND p.auto_merge_style = ?3 AND p.auto_merge_head IS ?4)",
+    )
+    .bind(pull.issue_id)
+    .bind(&pull.auto_merge_by)
+    .bind(&pull.auto_merge_style)
+    .bind(&pull.auto_merge_head)
+    .fetch_one(conn)
+    .await?;
+    Ok(same)
 }
 
 /// Turns auto-merge off as `actor`, or as keel because of `why`, and says so
@@ -459,6 +488,32 @@ mod tests {
         core.finish().await;
         let state = core.issue(issue.repo_id, issue.number).await.unwrap().unwrap().state;
         (state, core.pull(issue.id).await.unwrap().unwrap().auto_merge_by)
+    }
+
+    /// What was found out about it doesn't turn it off if somebody turned it
+    /// off and on again since.
+    #[tokio::test]
+    async fn on_again_meanwhile() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        core.save_branch_rule(repo.id, &rule(0, "ci")).await.unwrap();
+        let issue = open(&core, &work, &repo, &ada, "b").await;
+        let seen = async || core.pull(issue.id).await.unwrap().unwrap();
+        let off = seen().await;
+        core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap();
+        let merging = seen().await;
+        core.disable_auto_merge(&repo, &issue, &ada).await.unwrap();
+        core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Squash, false, None).await.unwrap();
+        let squashing = seen().await;
+        for before in [off, merging] {
+            core.stop_auto_merge(&issue, None, "It can't.", Some(&before)).await.unwrap();
+            assert_eq!(state(&core, &issue).await.1.as_deref(), Some("ada"), "{before:?}");
+        }
+        core.stop_auto_merge(&issue, None, "It can't.", Some(&squashing)).await.unwrap();
+        assert_eq!(state(&core, &issue).await.1, None);
     }
 
     #[tokio::test]
