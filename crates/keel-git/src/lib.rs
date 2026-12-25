@@ -273,6 +273,9 @@ pub(crate) fn run_watched(
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<BoundedOutput> {
     use std::process::Stdio;
+    if timeout.is_zero() {
+        return Err(Error::TimedOut);
+    }
     cmd.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

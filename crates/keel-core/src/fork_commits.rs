@@ -427,18 +427,27 @@ mod tests {
         let huge = work.commit("huge.bin", noise(2, 1200 << 10));
         work.push(&core, &fork, "big");
         work.push(&core, &fork, "huge");
-        // As it's done in the background after pushes, which can still be
-        // under way for the fork. Refs, folders and indexes take some space.
-        for r in [&repo, &fork] {
-            core.repack(r.id, core.repo_path(r)).await;
-            core.measure_repo(r.id).await.unwrap();
-        }
-        core.count_again();
         let used = async |who: &User| core.storage_used(who.id).await.unwrap() as i64;
+        // Refs, folders and indexes take some space.
         let near = |a: i64, b: i64| (a - b).abs() < 40 << 10;
-        let (bobs, eves) = (used(&bob).await, used(&eve).await);
-        assert!(near(eves, bobs + (1500 << 10)), "{bobs} {eves}");
-        // While they're packed in the background, they take twice the space.
+        // While they're packed in the background, which can still be under
+        // way for the fork, they take up to twice the space.
+        let started = std::time::Instant::now();
+        let (bobs, eves) = loop {
+            for r in [&repo, &fork] {
+                core.repack(r.id, core.repo_path(r)).await;
+                core.measure_repo(r.id).await.unwrap();
+            }
+            core.count_again();
+            let (bobs, eves) = (used(&bob).await, used(&eve).await);
+            if near(eves, bobs + (1500 << 10)) {
+                break (bobs, eves);
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{bobs} {eves}");
+            // If that was done before the pushes, theirs isn't packed yet.
+            work.git(&["-C", core.repo_path(&fork).to_str().unwrap(), "repack", "-q", "-a", "-d"]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let settles_at = async |eves: i64, bobs: i64| {
             for _ in 0..200 {
                 core.measure_repo(repo.id).await.unwrap();

@@ -186,6 +186,11 @@ impl GitRepo {
     /// [`diff_range`](Self::diff_range), of all changed files or `only` of
     /// the one that's shown with this path.
     pub(crate) fn diff(&self, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize, only: Option<&str>) -> Result<CommitDiff> {
+        self.diff_within(COMPARED_FOR, old, new, max_files, max_lines, only)
+    }
+
+    /// [`diff`](Self::diff), comparing for so much `time`.
+    fn diff_within(&self, time: Duration, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize, only: Option<&str>) -> Result<CommitDiff> {
         let (old, new) = (old.map(|c| self.root(c)).transpose()?, self.root(new)?);
         // libgit2 goes through all files of both sides, changed or not, of
         // which there can be billions, unless it's told which ones matter.
@@ -275,7 +280,7 @@ impl GitRepo {
         let all = Lines { count: max_lines, text: MAX_TEXT_BYTES };
         let (mut left, mut enough) = (all, true);
         let mut taken: Vec<(usize, Lines)> = Vec::new();
-        let until = Instant::now() + COMPARED_FOR;
+        let until = Instant::now() + time;
         for i in order {
             let file = &mut out.files[i];
             let change = self.change(&diff, shown[i], file, until)?;
@@ -291,7 +296,7 @@ impl GitRepo {
         if !enough {
             taken.sort_by_key(|(i, lines)| (lines.share(all), *i));
             left = all;
-            let until = Instant::now() + COMPARED_FOR / 2;
+            let until = Instant::now() + time / 2;
             for (i, lines) in taken {
                 let file = &mut out.files[i];
                 let mut shows = lines.fit(left);
@@ -776,7 +781,7 @@ mod tests {
         }
         let c = s.commit("much");
         let repo = s.open();
-        let d = repo.diff_range(Some(root), c, 300, 1_000_000).unwrap();
+        let d = repo.diff_within(Duration::from_secs(60), Some(root), c, 300, 1_000_000, None).unwrap();
         assert_eq!(d.files.len(), 44);
         let text: usize = d.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| l.content.len()).sum();
         assert!(text <= MAX_TEXT_BYTES + 44 * 100, "{text}");

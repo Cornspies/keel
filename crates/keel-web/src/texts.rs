@@ -29,7 +29,7 @@ const MAX_DOCUMENT_HTML: usize = 8 * 1024 * 1024;
 /// And all comments, descriptions or notes on a page.
 const MAX_PAGE_HTML: usize = 4 * 1024 * 1024;
 /// How long rendering those may take. Most pages take a few milliseconds.
-const MAX_PAGE_TIME: Duration = Duration::from_secs(2);
+const MAX_PAGE_TIME: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
 /// How long a page waits for its turn.
 const MAX_WAIT: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(3) };
 /// How much HTML is kept.

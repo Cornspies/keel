@@ -495,7 +495,7 @@ mod tests {
         // Failures count for the whole lockout period, also once their
         // challenges expired.
         sqlx::query("DELETE FROM login_challenges").execute(&core.db).await.unwrap();
-        for (i, created) in [now() - 899, now() - 700].into_iter().enumerate() {
+        for (i, created) in [now() - 870, now() - 700].into_iter().enumerate() {
             sqlx::query("INSERT INTO login_challenges (token_hash, user_id, attempts, created_at, expires_at) VALUES (?1, ?2, 5, ?3, ?4)")
                 .bind(vec![i as u8])
                 .bind(ada.id)

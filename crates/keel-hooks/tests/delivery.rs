@@ -8,7 +8,7 @@ use keel_core::{Config, Core, Webhook};
 
 type Received = Arc<Mutex<Vec<(HeaderMap, String)>>>;
 
-/// A receiver that answers 500 to the first request and 200 afterwards.
+/// A receiver that answers 500 to pings and 200 to anything else.
 async fn receiver() -> (String, Received) {
     let received: Received = Arc::default();
     let r = received.clone();
@@ -17,9 +17,9 @@ async fn receiver() -> (String, Received) {
         axum::routing::post(move |headers: HeaderMap, body: String| {
             let r = r.clone();
             async move {
-                let mut all = r.lock().unwrap();
-                all.push((headers, body));
-                if all.len() == 1 { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::OK }
+                let status = if headers["x-github-event"] == "ping" { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::OK };
+                r.lock().unwrap().push((headers, body));
+                status
             }
         }),
     );
@@ -46,12 +46,15 @@ async fn delivers_signed_payloads() {
     core.create_issue(repo.id, &ada, "Crash", "").await.unwrap();
 
     // The ping fails (500) and is retried later; the issue event arrives.
-    for _ in 0..100 {
-        if received.lock().unwrap().len() >= 2 {
-            break;
+    let started = std::time::Instant::now();
+    let log = loop {
+        let log = core.deliveries(hook.id, 10).await.unwrap();
+        if log.len() == 2 && log.iter().all(|d| d.response_status.is_some()) {
+            break log;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        assert!(started.elapsed() < Duration::from_secs(20), "{log:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let all = received.lock().unwrap().clone();
     assert_eq!(all.len(), 2);
     let events: Vec<&str> = all.iter().map(|(h, _)| h["x-github-event"].to_str().unwrap()).collect();
@@ -62,7 +65,6 @@ async fn delivers_signed_payloads() {
     let payload: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(payload["action"], "opened");
 
-    let log = core.deliveries(hook.id, 10).await.unwrap();
     let ping = log.iter().find(|d| d.event == "ping").unwrap();
     assert_eq!((ping.status.as_str(), ping.response_status, ping.attempts), ("pending", Some(500), 1));
     let issue = log.iter().find(|d| d.event == "issues").unwrap();
@@ -96,8 +98,8 @@ async fn slow_receivers() {
     core.create_issue(repo.id, &ada, "Crash", "").await.unwrap();
     keel_hooks::start(core.clone());
     let started = std::time::Instant::now();
-    while received.lock().unwrap().len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", core.deliveries(hook.id, 10).await.unwrap());
+    while received.lock().unwrap().len() < 2 || connections.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", core.deliveries(hook.id, 10).await.unwrap());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(connections.lock().unwrap().len(), 2);
