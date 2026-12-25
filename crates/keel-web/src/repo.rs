@@ -14,7 +14,7 @@ use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeE
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
-use crate::changes::DiffView;
+use crate::changes::{self, DiffView};
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::lastcommit;
@@ -1352,6 +1352,7 @@ pub async fn commit(
     State(state): State<AppState>,
     Viewer(viewer): Viewer,
     Path((owner, name, sha)): Path<(String, String, String)>,
+    Query(q): Query<crate::pulls::FileQuery>,
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
@@ -1360,8 +1361,9 @@ pub async fn commit(
         Ok((g.commit_detail(id)?, g.default_branch()?.unwrap_or_default()))
     })
     .await?;
-    let first_parent = detail.parents.first();
-    let diff = crate::changes::diff(&state, &repo, &repo, first_parent.map_or(&[], std::slice::from_ref), detail.commit.id).await?;
+    let (since, id) = (detail.parents.first().map_or(&[][..], std::slice::from_ref), detail.commit.id);
+    let diff = changes::asked_for(&state, &repo, &repo, since, id, q.file.as_deref()).await?;
+    let here = format!("{base}/commit/{id}");
     let checks = state
         .core
         .statuses(repo.id, &detail.commit.id.to_string())
@@ -1387,7 +1389,7 @@ pub async fn commit(
             .iter()
             .map(|p: &Oid| (p.to_string()[..10].to_owned(), format!("{base}/commit/{p}")))
             .collect(),
-        diff: diff.as_deref().map(|d| DiffView::new(&base, &detail.commit.id.to_string(), d)),
+        diff: diff.as_ref().map(|(whole, one)| DiffView::new(&base, &id.to_string(), &here, whole, one.as_deref())),
     })
 }
 

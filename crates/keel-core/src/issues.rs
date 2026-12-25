@@ -57,9 +57,10 @@ pub struct Comment {
     /// `reopened`, `merged`, `pushed` or `force_pushed` (new commits in a
     /// pull request, up to `commit_id`), `labeled`, `unlabeled`, `assigned`,
     /// `unassigned`, `review_requested`, `review_request_removed`,
-    /// `milestoned`, `demilestoned` (the body is the label, user or
-    /// milestone name), `ready_for_review`, `converted_to_draft`,
-    /// `auto_merge_enabled`, `auto_merge_disabled`.
+    /// `review_dismissed`, `milestoned`, `demilestoned` (the body is the
+    /// label, user or milestone name), `ready_for_review`,
+    /// `converted_to_draft`, `auto_merge_enabled`, `auto_merge_disabled`
+    /// (the body is why, if keel did it).
     pub kind: String,
     pub body: String,
     pub created_at: i64,
@@ -75,6 +76,8 @@ pub struct Comment {
     pub hunk: Option<String>,
     /// The inline comment this one replies to.
     pub reply_to: Option<i64>,
+    /// Of a review: since when it doesn't count any more.
+    pub dismissed_at: Option<i64>,
     /// Imported: the author's profile where it came from.
     #[sqlx(default)]
     pub original_author: Option<String>,
@@ -161,12 +164,19 @@ macro_rules! comment_select {
             $($body,)+
             ", c.created_at, c.updated_at, c.path, c.side, c.line, c.commit_id, c.blob_id, ",
             $hunk,
-            " AS hunk, c.reply_to, c.original_author
+            " AS hunk, c.reply_to, c.dismissed_at, c.original_author
              FROM comments c LEFT JOIN users u ON u.id = c.author_id "
         )
     };
 }
 pub(crate) use comment_select;
+
+/// `text` on one line: line breaks and other control characters, which names
+/// and titles can't have, become spaces.
+pub(crate) fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.trim().replace(breaks, " ")
+}
 
 /// Whether an issue or pull request can have this title and text.
 pub fn validate_issue(title: &str, body: &str) -> Result<()> {
@@ -480,7 +490,9 @@ impl Core {
         if done.rows_affected() == 0 {
             return Ok(());
         }
-        if !open && issue.is_pull {
+        // Also when it's opened again, in case it was turned on at the same
+        // moment as it was closed.
+        if issue.is_pull {
             crate::auto_merge::clear_auto_merge(&mut tx, issue.id).await?;
         }
         insert_comment(&mut tx, issue.id, Some(actor.id), if open { "reopened" } else { "closed" }, "").await?;

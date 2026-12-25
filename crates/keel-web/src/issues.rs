@@ -8,13 +8,13 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect};
-use keel_core::{Access, Gap, Issue, IssueFilter, Label, ReactionGroup, Repo, User};
+use keel_core::{Access, Gap, Issue, IssueFilter, Label, ReactionGroup, Repo, ReviewState, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::labels::LabelView;
 use crate::milestones::milestone_url;
-use crate::pulls::{Shown, ThreadView, Threads, thread_texts};
+use crate::pulls::{Shown, ThreadView, Threads, tab_of, thread_texts};
 use crate::render::{datetime, relative_time};
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, Viewer};
@@ -104,7 +104,8 @@ pub(crate) fn issue_url(repo: &Repo, issue: &Issue) -> String {
 /// The address of a comment, on the page of the issue or on its `tab`. If
 /// there are many, only the one that's asked for is shown for sure.
 pub(crate) fn comment_url(repo: &Repo, issue: &Issue, tab: &str, id: i64) -> String {
-    let at = if issue.comment_count >= 50 { format!("?at={id}") } else { String::new() };
+    let and = if tab.contains('?') { '&' } else { '?' };
+    let at = if issue.comment_count >= 50 { format!("{and}at={id}") } else { String::new() };
     format!("{}{tab}{at}#comment-{id}", issue_url(repo, issue))
 }
 
@@ -247,6 +248,11 @@ pub(crate) struct TimelineItem {
     pub commit: Option<(String, String)>,
     /// For reviews: there are newer commits since.
     pub outdated: bool,
+    /// For reviews: somebody took the verdict back.
+    pub dismissed: bool,
+    /// For reviews of open pull requests: it's not from somebody whose
+    /// verdict counts.
+    pub outsider: bool,
     /// For events: who it was isn't known, or it was keel itself.
     pub by_nobody: bool,
     pub reactions: ReactionsView,
@@ -259,6 +265,12 @@ pub(crate) struct ReviewerView {
     pub state: &'static str,
     /// There are newer commits since.
     pub outdated: bool,
+    /// They can't push here, so their verdict doesn't count. That's only
+    /// said while the pull request is open: afterwards it doesn't matter,
+    /// and it may have been different then.
+    pub outsider: bool,
+    /// Takes their verdict back, if the viewer may do that.
+    pub dismiss_url: Option<String>,
 }
 
 /// Everything the conversation partial (`issues/conversation.html`) needs.
@@ -393,6 +405,8 @@ pub(crate) async fn conversation(
         from_column: String::new(),
         commit: None,
         outdated: false,
+        dismissed: false,
+        outsider: false,
         by_nobody: false,
         reactions: reactions.view(None),
     }];
@@ -402,6 +416,8 @@ pub(crate) async fn conversation(
         Some(org) => state.core.org_board_access(org, viewer).await?,
         None => Access::None,
     };
+    let reviews = shown.map_or(&[][..], |s| &s.reviews);
+    let outsider = |name: &str| issue.is_open() && reviews.iter().any(|r| r.by == name && !r.counts);
     // Whether there are newer commits than one that was reviewed.
     let outdated = |commit: Option<&String>| {
         let newest = shown.and_then(|s| s.head.as_ref());
@@ -415,7 +431,7 @@ pub(crate) async fn conversation(
         gap = gap.or(e.gap);
         let thread = (e.comment.kind == "inline").then(|| {
             let mut thread = threads.view(&e);
-            thread.outdated = shown.is_some_and(|s| !s.placed.contains_key(&thread.id));
+            thread.outdated = shown.is_some_and(|s| !s.spots.contains_key(&thread.id));
             thread
         });
         let c = e.comment;
@@ -448,6 +464,8 @@ pub(crate) async fn conversation(
                 .filter(|_| review || matches!(c.kind.as_str(), "pushed" | "force_pushed"))
                 .map(|id| (id.chars().take(10).collect(), format!("/{}/{}/commit/{id}", repo.owner, repo.name))),
             outdated: review && outdated(c.commit_id.as_ref()),
+            dismissed: c.dismissed_at.is_some(),
+            outsider: review && c.author.as_deref().is_some_and(outsider),
             by_nobody: c.author.is_none() && c.original_author.is_none(),
             author: person(&c.author, &c.original_author),
             when: relative_time(c.created_at),
@@ -495,18 +513,20 @@ pub(crate) async fn conversation(
     } else {
         (Vec::new(), Vec::new())
     };
-    let states = if issue.is_pull { state.core.review_states(issue.id).await? } else { Vec::new() };
-    let review = |s: &keel_core::ReviewState| ReviewerView {
+    let review = |s: &ReviewState| ReviewerView {
         name: s.by.clone(),
         state: s.verdict.as_str(),
         outdated: outdated(s.commit.as_ref()),
+        outsider: outsider(&s.by),
+        dismiss_url: (issue.is_open() && !repo.is_archived() && (writer || viewer.is_some_and(|v| v.username == s.by)))
+            .then(|| format!("{}/reviews/{}/dismiss", issue_url(repo, issue), s.id)),
     };
     let requested = if issue.is_pull { state.core.review_requests(issue.id).await? } else { Vec::new() };
     let mut reviewers: Vec<ReviewerView> = requested
         .iter()
-        .map(|(_, name)| ReviewerView { name: name.clone(), state: "requested", outdated: false })
+        .map(|(_, name)| ReviewerView { name: name.clone(), state: "requested", outdated: false, outsider: false, dismiss_url: None })
         .collect();
-    reviewers.extend(states.iter().filter(|s| !requested.iter().any(|(_, name)| *name == s.by)).map(review));
+    reviewers.extend(reviews.iter().filter(|s| !requested.iter().any(|(_, name)| *name == s.by)).map(review));
     let can_reopen = match viewer {
         Some(v) if !issue.is_open() && !repo.is_archived() => state.core.may_reopen(issue, v, writer).await?,
         _ => false,
@@ -601,7 +621,7 @@ pub(crate) async fn conversation(
         label_choices,
         assignee_choices,
         subscription,
-        reviews: states.iter().map(review).collect(),
+        reviews: reviews.iter().map(review).collect(),
         reviewers,
         can_request_review,
         reviewer_choices,
@@ -1171,10 +1191,14 @@ pub async fn react(
     let (repo, _) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     state.core.toggle_reaction(&issue, f.comment, &user, &f.content).await?;
-    let tab = if f.back == "files" && issue.is_pull { "/files" } else { "" };
     let url = match f.comment {
-        Some(id) => comment_url(&repo, &issue, tab, id),
-        None => format!("{}{tab}#description", issue_url(&repo, &issue)),
+        Some(id) => {
+            // Only a comment on a line has a path.
+            let comment = state.core.comment(issue.id, id).await?.ok_or(AppError::NotFound)?;
+            let tab = if comment.path.is_some() { tab_of(&f.back, comment.path.as_deref()) } else { String::new() };
+            comment_url(&repo, &issue, &tab, id)
+        }
+        None => format!("{}#description", issue_url(&repo, &issue)),
     };
     Ok(Redirect::to(&url).into_response())
 }

@@ -5,7 +5,7 @@
 {% if commits.is_empty() %}
 <p class="empty">No commits.</p>
 {% else %}
-{% if more %}<p class="muted">The newest {{ commits.len() }} commits:</p>{% endif %}
+{% if more %}{% if let Some(n) = pr.commit_count %}<p class="muted">Showing the newest {{ commits.len() }} of {{ n }} commits.</p>{% endif %}{% endif %}
 <ul class="card-list commit-list">
   {% for c in commits %}
   <li class="card-row">

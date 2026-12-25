@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use keel_git::{GitRepo, Oid};
 
-use crate::reviews::Verdict;
-use crate::{Access, Core, Issue, PullRequest, Repo, Result, Verification, invalid, now, pull_ref};
+use crate::reviews::{ReviewState, Verdict};
+use crate::{Core, Issue, PullRequest, Repo, Result, Verification, invalid, now, pull_ref};
 
 const MAX_RULES: usize = 50;
 
@@ -187,7 +187,8 @@ pub struct MergeCheck {
     pub rule: Option<BranchRule>,
     /// Approvals that count.
     pub approvals: i64,
-    /// People with write access whose latest review requests changes.
+    /// Whose latest review requests changes, of those that count. That's in
+    /// the way only where the rule asks for approvals.
     pub changes_requested: Vec<String>,
     /// The rule's required checks and their state on the head commit
     /// (`None`: not reported yet).
@@ -214,10 +215,10 @@ impl MergeCheck {
         if !failing.is_empty() {
             return Some(format!("Required checks: {}.", failing.join(", ")));
         }
-        if !self.changes_requested.is_empty() {
+        let (need, have) = (self.required(), self.approvals);
+        if need > 0 && !self.changes_requested.is_empty() {
             return Some(format!("{} requested changes.", self.changes_requested.join(", ")));
         }
-        let (need, have) = (self.required(), self.approvals);
         if have < need {
             let s = if need == 1 { "" } else { "s" };
             return Some(format!("{need} approving review{s} from people with write access required ({have} so far)."));
@@ -293,7 +294,12 @@ impl Core {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 invalid(format!("There already is a rule for {pattern}."))
             }
-            r => r.map(|_| ()).map_err(Into::into),
+            Err(e) => Err(e.into()),
+            Ok(_) => {
+                // Something may have waited for just that.
+                self.auto_merge_soon(repo_id);
+                Ok(())
+            }
         }
     }
 
@@ -303,6 +309,7 @@ impl Core {
             .bind(id)
             .execute(&self.db)
             .await?;
+        self.auto_merge_soon(repo_id);
         Ok(())
     }
 
@@ -310,27 +317,20 @@ impl Core {
     /// current head commit (for discarding stale reviews).
     pub async fn merge_check(&self, repo: &Repo, issue: &Issue, pull: &PullRequest, head: Option<&str>) -> Result<MergeCheck> {
         let rule = self.branch_rule(repo.id, &pull.base_ref).await?;
-        self.merge_check_with(repo, issue, head, rule, None).await
+        let reviews = self.review_states(repo, issue).await?;
+        self.merge_check_with(repo, head, rule, &reviews, None).await
     }
 
+    /// [`merge_check`](Self::merge_check) for who knows the rule and the
+    /// [reviews](Self::review_states) already, and maybe the statuses.
     pub async fn merge_check_with(
         &self,
         repo: &Repo,
-        issue: &Issue,
         head: Option<&str>,
         rule: Option<BranchRule>,
+        reviews: &[ReviewState],
         preloaded_statuses: Option<&[crate::CommitStatus]>,
     ) -> Result<MergeCheck> {
-        let reviews: Vec<(i64, String, String, Option<String>, bool)> = sqlx::query_as(
-            "SELECT c.author_id, u.username, c.kind, c.commit_id, c.limited FROM comments c JOIN users u ON u.id = c.author_id
-             WHERE c.id IN (SELECT MAX(id) FROM comments
-                            WHERE issue_id = ?1 AND kind IN ('approved', 'changes_requested')
-                            GROUP BY author_id)
-             ORDER BY c.id",
-        )
-        .bind(issue.id)
-        .fetch_all(&self.db)
-        .await?;
         let dismiss_stale = rule.as_ref().is_some_and(|r| r.dismiss_stale);
         let required: Vec<String> = rule.as_ref().map(|r| r.checks().into_iter().map(str::to_owned).collect()).unwrap_or_default();
         let checks = if required.is_empty() {
@@ -356,19 +356,10 @@ impl Core {
                 .collect()
         };
         let mut check = MergeCheck { rule, approvals: 0, changes_requested: Vec::new(), checks };
-        for (user_id, name, kind, commit, limited) in reviews {
-            if dismiss_stale && commit.as_deref() != head {
-                continue;
-            }
-            let Some(mut user) = self.user_by_id(user_id).await?.filter(|u| !u.disabled) else { continue };
-            user.is_admin &= !limited;
-            if issue.is_author(&user) || self.access(repo, Some(&user)).await? < Access::Write {
-                continue;
-            }
-            match Verdict::parse(&kind) {
-                Some(Verdict::Approved) => check.approvals += 1,
-                Some(Verdict::ChangesRequested) => check.changes_requested.push(name),
-                None => {}
+        for review in reviews.iter().filter(|r| r.counts && !(dismiss_stale && r.commit.as_deref() != head)) {
+            match review.verdict {
+                Verdict::Approved => check.approvals += 1,
+                Verdict::ChangesRequested => check.changes_requested.push(review.by.clone()),
             }
         }
         Ok(check)
@@ -495,6 +486,7 @@ pub(crate) async fn pinned_head(core: &Core, repo_id: i64, number: i64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Access;
 
     fn rule(pattern: &str, require_pull: bool, allow_force_push: bool) -> BranchRule {
         BranchRule {
@@ -669,7 +661,16 @@ mod tests {
         assert_eq!(core.merge_check(&repo, &issue, &pull, Some(&head)).await.unwrap().blocked(), None);
         assert!(core.merge_check(&repo, &issue, &pull, Some(&"d".repeat(40))).await.unwrap().blocked().is_some(), "per commit");
 
+        // Requested changes are in the way only where approvals are
+        // asked for.
+        review(bob.clone(), Verdict::ChangesRequested, "c3").await;
+        let check = core.merge_check(&repo, &issue, &pull, Some(&head)).await.unwrap();
+        assert_eq!((check.changes_requested.len(), check.blocked()), (0, None), "stale");
+        core.save_branch_rule(repo.id, &BranchRule { required_checks: String::new(), dismiss_stale: false, ..with_checks }).await.unwrap();
+        let check = core.merge_check(&repo, &issue, &pull, Some(&head)).await.unwrap();
+        assert_eq!((check.changes_requested.as_slice(), check.blocked()), (&["bob".to_owned()][..], None));
         core.delete_branch_rule(repo.id, r.id).await.unwrap();
         assert!(core.may_update_branch(repo.id, "main", false, true).await.unwrap());
+        assert_eq!(core.merge_check(&repo, &issue, &pull, Some(&head)).await.unwrap().blocked(), None);
     }
 }

@@ -101,6 +101,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", post(review))
+        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews/{id}/dismissals", put(dismiss_review))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/merge", put(merge))
         .route("/api/v1/{*rest}", get(not_found).post(not_found).patch(not_found).put(not_found).delete(not_found))
 }
@@ -2108,15 +2109,33 @@ async fn review(
             ));
         }
     };
+    Ok((StatusCode::CREATED, review_json(&state, &r, &i, id).await?).into_response())
+}
+
+async fn review_json(state: &AppState, r: &Repo, i: &Issue, id: i64) -> ApiResult<Json<Value>> {
     let c = state.core.comment(i.id, id).await?.ok_or_else(not_found_error)?;
     let state_name = match c.kind.as_str() {
+        _ if c.dismissed_at.is_some() => "DISMISSED",
         "approved" => "APPROVED",
         "changes_requested" => "CHANGES_REQUESTED",
         _ => "COMMENTED",
     };
-    let mut v = state.core.comment_json(&r, &i, &c);
+    let mut v = state.core.comment_json(r, i, &c);
     v["state"] = json!(state_name);
-    Ok((StatusCode::CREATED, Json(v)).into_response())
+    Ok(Json(v))
+}
+
+/// Takes a review's verdict back.
+async fn dismiss_review(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((owner, name, number, id)): Path<(String, String, i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let user = caller.writer()?;
+    let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
+    let i = find_pull(&state, &r, number).await?;
+    state.core.dismiss_review(&r, &i, user, id).await?;
+    review_json(&state, &r, &i, id).await
 }
 
 #[derive(Deserialize, Default)]

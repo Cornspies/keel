@@ -17,7 +17,7 @@
       {% endif %}
     </div>
     {% if conv.reviewers.is_empty() %}<p class="muted small">No reviews yet</p>
-    {% else %}<ul class="plain review-states">{% for r in conv.reviewers %}<li class="review-{{ r.state }}"><a href="/{{ r.name }}">{{ r.name }}</a>{% if r.state == "requested" %} <span class="muted small">awaiting review</span>{% else if r.outdated %} <span class="muted small">outdated</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+    {% else %}<ul class="plain review-states">{% for r in conv.reviewers %}<li class="review-{{ r.state }}{% if r.outsider %} review-outsider{% endif %}"><a href="/{{ r.name }}">{{ r.name }}</a>{% if r.state == "requested" %} <span class="muted small">awaiting review</span>{% else if r.outsider %} <span class="muted small" title="Only reviews by people who can push to this repository count">no write access</span>{% else if r.outdated %} <span class="muted small">outdated</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
   </section>
   {% endif %}
   <section>

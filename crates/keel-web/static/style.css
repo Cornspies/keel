@@ -382,6 +382,14 @@ i[data-c]::before {
 
 /* Diffs */
 .diff-summary { margin: 16px 0; }
+.diff-others > summary { cursor: pointer; }
+.diff-others > summary::-webkit-details-marker { display: none; }
+.diff-others > summary::before { content: ""; border: 5px solid transparent; border-left-color: currentColor; margin-right: -5px; }
+.diff-others[open] > summary::before { transform: translate(-2px, 2px) rotate(90deg); }
+.diff-others:not([open]) > summary { border-bottom: 0; }
+.diff-others ul.plain { display: block; padding: 12px 16px; columns: 3 280px; column-gap: 24px; }
+.diff-others li { break-inside: avoid; overflow-wrap: anywhere; font-size: 13px; padding: 2px 0; }
+.diff-others > p { margin: 0; padding: 0 16px 12px; }
 .additions { color: var(--add-text); font-weight: 600; }
 .deletions { color: var(--del-text); font-weight: 600; }
 .diff tr.add { background: var(--add-bg); }
@@ -624,6 +632,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 .review-states li::before { display: inline-block; width: 18px; font-weight: 700; }
 .review-approved::before { content: "✓"; color: #1f883d; }
 .review-changes_requested::before { content: "±"; color: var(--danger); }
+.review-outsider::before { color: var(--text-muted); }
 .review-box { margin-top: 24px; gap: 0; }
 .review-body { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .review-verdicts { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }

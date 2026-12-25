@@ -11,34 +11,26 @@ use crate::read::EntryKind;
 use crate::trees::{Item, Limits, Room, WHOLE_COMMIT};
 use crate::{Error, GitRepo, Identity, Result};
 
-/// Replaces line `line` (1-based) of `text` with `replacement` (which may
-/// be empty, deleting the line), keeping the file's line endings. `None` if
-/// there is no such line.
-pub fn replace_line(text: &str, line: usize, replacement: &str) -> Option<String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let target = *lines.get(line.checked_sub(1)?)?;
-    let ending = if target.ends_with("\r\n") {
-        "\r\n"
-    } else if target.ends_with('\n') {
-        "\n"
-    } else {
-        ""
+/// Replaces line `line` (1-based) of `text` with the lines `new` (none:
+/// deletes it), keeping the file's line endings. `None` if there is no such
+/// line.
+pub fn replace_line(text: &str, line: usize, new: &[impl AsRef<str>]) -> Option<String> {
+    let ending = |line: &str| match line {
+        l if l.ends_with("\r\n") => "\r\n",
+        l if l.ends_with('\n') => "\n",
+        _ => "",
     };
-    let newline = if ending.is_empty() { "\n" } else { ending };
-    let mut out = String::with_capacity(text.len() + replacement.len());
-    for l in &lines[..line - 1] {
-        out.push_str(l);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at = line.checked_sub(1)?;
+    let last = ending(lines.get(at)?);
+    // The last line of a file can have none, but those before it do.
+    let newline = [last, at.checked_sub(1).map_or("", |before| ending(lines[before]))].into_iter().find(|e| !e.is_empty()).unwrap_or("\n");
+    let mut out: String = lines[..at].concat();
+    for (i, l) in new.iter().enumerate() {
+        out.push_str(l.as_ref());
+        out.push_str(if i + 1 == new.len() { last } else { newline });
     }
-    if !replacement.is_empty() {
-        let new: Vec<&str> = replacement.lines().collect();
-        for (i, l) in new.iter().enumerate() {
-            out.push_str(l);
-            out.push_str(if i + 1 == new.len() { ending } else { newline });
-        }
-    }
-    for l in &lines[line..] {
-        out.push_str(l);
-    }
+    out.extend(lines[line..].iter().copied());
     Some(out)
 }
 
@@ -402,13 +394,17 @@ mod tests {
 
     #[test]
     fn replacing_lines() {
-        assert_eq!(replace_line("a\nb\nc\n", 2, "B").as_deref(), Some("a\nB\nc\n"));
-        assert_eq!(replace_line("a\nb\nc\n", 2, "B1\nB2").as_deref(), Some("a\nB1\nB2\nc\n"));
-        assert_eq!(replace_line("a\nb\nc\n", 2, "").as_deref(), Some("a\nc\n"));
-        assert_eq!(replace_line("a\r\nb\r\n", 1, "x\ny").as_deref(), Some("x\r\ny\r\nb\r\n"));
-        assert_eq!(replace_line("a\nb", 2, "x\ny").as_deref(), Some("a\nx\ny"), "no final newline");
-        assert_eq!(replace_line("a\n", 2, "x"), None);
-        assert_eq!(replace_line("a\n", 0, "x"), None);
+        let replaced = |text: &str, line: usize, new: &[&str]| replace_line(text, line, new);
+        assert_eq!(replaced("a\nb\nc\n", 2, &["B"]).as_deref(), Some("a\nB\nc\n"));
+        assert_eq!(replaced("a\nb\nc\n", 2, &["B1", "B2"]).as_deref(), Some("a\nB1\nB2\nc\n"));
+        assert_eq!(replaced("a\nb\nc\n", 2, &[]).as_deref(), Some("a\nc\n"));
+        assert_eq!(replaced("a\nb\nc\n", 2, &[""]).as_deref(), Some("a\n\nc\n"), "a blank line");
+        assert_eq!(replaced("a\nb\nc\n", 2, &["B", ""]).as_deref(), Some("a\nB\n\nc\n"));
+        assert_eq!(replaced("a\r\nb\r\n", 1, &["x", "y"]).as_deref(), Some("x\r\ny\r\nb\r\n"));
+        assert_eq!(replaced("a\nb", 2, &["x", "y"]).as_deref(), Some("a\nx\ny"), "no final newline");
+        assert_eq!(replaced("a\r\nb", 2, &["x", "y"]).as_deref(), Some("a\r\nx\r\ny"));
+        assert_eq!(replaced("a\n", 2, &["x"]), None);
+        assert_eq!(replaced("a\n", 0, &["x"]), None);
     }
 
     #[test]
@@ -553,7 +549,7 @@ mod tests {
         let tip = s.commit("first");
         let repo = s.open();
         let who = Identity::new("Ada", "ada@example.com");
-        let edit = |text: &[u8], _: Oid| Ok(replace_line(std::str::from_utf8(text).unwrap(), 2, "2").unwrap().into_bytes());
+        let edit = |text: &[u8], _: Oid| Ok(replace_line(std::str::from_utf8(text).unwrap(), 2, &["2"]).unwrap().into_bytes());
         let commit = repo.commit_file_edit("main", tip, "src/lib.rs", "Apply", &who, edit).unwrap();
         assert_eq!(repo.branch_tip("main"), Some(commit));
         assert_eq!(repo.blob(commit, "src/lib.rs", usize::MAX).unwrap().unwrap().data, b"one\n2\n");

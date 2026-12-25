@@ -15,6 +15,8 @@ pub(crate) struct EventView {
     /// Pushes: the newest commits, (short id, summary, url).
     pub commits: Vec<(String, String, String)>,
     pub more_commits: i64,
+    /// There are even more than that.
+    pub uncounted: bool,
     /// Comments: the start of what was said.
     pub excerpt: String,
     pub id: i64,
@@ -138,6 +140,7 @@ pub(crate) fn view(e: &Event) -> EventView {
         when: relative_time(e.created_at),
         when_full: datetime(e.created_at),
         more_commits: (count - commits.len() as i64).max(0),
+        uncounted: d["more"] == true,
         commits,
         excerpt: e.excerpt.clone().unwrap_or_default(),
         id: e.id,

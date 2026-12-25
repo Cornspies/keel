@@ -41,6 +41,7 @@
 
   {% if !commits.is_empty() %}
   <h3>{{ commit_count }} {% if commit_count == "1" %}commit{% else %}commits{% endif %}</h3>
+  {% if more %}<p class="muted">Showing the newest {{ commits.len() }} of them.</p>{% endif %}
   <ul class="card-list commit-list">
     {% for cm in commits %}
     <li class="card-row">

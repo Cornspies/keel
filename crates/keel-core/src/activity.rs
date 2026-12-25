@@ -11,14 +11,15 @@ use serde_json::{Value, json};
 
 use keel_git::{GitRepo, Oid, RefChange, Refs};
 
+use crate::auto_merge::Stopped;
 use crate::events::EventTarget;
 use crate::releases::{Release, ReleaseAction};
-use crate::{Access, Comment, CommitStatus, Core, Issue, Label, Milestone, PullRequest, Repo, Result, User, pull_ref};
+use crate::{Access, Comment, CommitStatus, Core, Issue, Label, Milestone, OrgRole, PullRequest, Repo, Result, User, pull_ref};
 
 /// Commits listed in a push payload.
 const PUSH_COMMITS: usize = 20;
-/// How far the commits a ref brought are counted, and how many are counted
-/// for all the refs of one push together.
+/// How far the commits a new ref brought are counted, and how many are
+/// counted for all the refs of one push together.
 const PUSH_COUNT_TO: usize = 10_000;
 const PUSH_COUNT_BUDGET: usize = 10 * PUSH_COUNT_TO;
 /// The activity feed gets an entry for each ref of a push, up to this many.
@@ -28,6 +29,9 @@ const PUSH_EVENTS_OF_MORE: usize = 10;
 /// Webhooks get a delivery for each ref of a push, up to this many.
 const PUSH_DELIVERIES: usize = 100;
 
+/// What people are told when keel itself turned auto-merge off.
+pub(crate) const AUTO_MERGE_STOPPED: &str = "Auto-merge was turned off";
+
 #[derive(Clone, Debug)]
 pub enum Activity {
     /// Branches and tags changed.
@@ -35,6 +39,8 @@ pub enum Activity {
     Issue { issue_id: i64, actor: Option<i64>, action: IssueAction },
     /// A comment, inline comment or review was added.
     Comment { issue_id: i64, comment_id: i64 },
+    /// Somebody's review was dismissed.
+    ReviewDismissed { issue_id: i64, comment_id: i64, actor: i64 },
     /// A commit status was set.
     Status { repo_id: i64, status: CommitStatus, actor: i64 },
     Release { release: Release, actor: i64, action: ReleaseAction },
@@ -60,7 +66,7 @@ pub enum IssueAction {
     ReadyForReview,
     ConvertedToDraft,
     AutoMergeEnabled,
-    AutoMergeDisabled,
+    AutoMergeDisabled(Stopped),
 }
 
 /// A Unix time as an RFC 3339 string.
@@ -85,6 +91,9 @@ impl Core {
             Activity::Push { repo_id, pusher, changes } => self.record_push(repo_id, pusher, changes).await,
             Activity::Issue { issue_id, actor, action } => self.record_issue(issue_id, actor, action).await,
             Activity::Comment { issue_id, comment_id } => self.record_comment(issue_id, comment_id).await,
+            Activity::ReviewDismissed { issue_id, comment_id, actor } => {
+                self.record_dismissal(issue_id, comment_id, actor).await
+            }
             Activity::Status { repo_id, status, actor } => self.record_status(repo_id, status, actor).await,
             Activity::Release { release, actor, action } => self.record_release(release, actor, action).await,
         }
@@ -113,6 +122,11 @@ impl Core {
             IssueAction::Assigned(user) => Some(("assigned you", "", Some((user.id, "assigned")))),
             IssueAction::ReviewRequested(user) => {
                 Some(("requested your review", "", Some((user.id, "review_requested"))))
+            }
+            // Whoever turned it on counts on it.
+            IssueAction::AutoMergeDisabled(stopped) => {
+                let activity = if actor.is_some() { "turned off auto-merge" } else { AUTO_MERGE_STOPPED };
+                Some((activity, stopped.why.as_str(), Some((stopped.by, "auto_merge"))))
             }
             _ => None,
         };
@@ -155,7 +169,7 @@ impl Core {
             IssueAction::ReadyForReview => ("ready_for_review", None),
             IssueAction::ConvertedToDraft => ("converted_to_draft", None),
             IssueAction::AutoMergeEnabled => ("auto_merge_enabled", None),
-            IssueAction::AutoMergeDisabled => ("auto_merge_disabled", None),
+            IssueAction::AutoMergeDisabled(_) => ("auto_merge_disabled", None),
         };
         let mut payload = json!({
             "action": name,
@@ -200,7 +214,9 @@ impl Core {
             return Ok(());
         }
         let sender = self.sender_json(comment.author_id).await?;
-        let comment_json = self.comment_json(&repo, &issue, &comment);
+        let mut comment_json = self.comment_json(&repo, &issue, &comment);
+        // Everybody can comment on public repositories, and review.
+        comment_json["author_association"] = json!(self.association(&repo, comment.author_id).await?);
         let (action, mut payload) = match comment.kind.as_str() {
             "inline" => (
                 "created",
@@ -210,14 +226,7 @@ impl Core {
                 "submitted",
                 json!({
                     "action": "submitted",
-                    "review": {
-                        "id": comment.id,
-                        "state": comment.kind,
-                        "body": comment.body,
-                        "user": comment_json["user"],
-                        "html_url": comment_json["html_url"],
-                        "submitted_at": time(comment.created_at),
-                    },
+                    "review": review_json(&comment, &comment.kind, &comment_json),
                     "pull_request": self.pull_json(&repo, &issue, None).await?,
                 }),
             ),
@@ -229,6 +238,47 @@ impl Core {
         payload["repository"] = self.repo_json(&repo);
         payload["sender"] = sender;
         self.enqueue_for(&hooks, event, action, &payload).await
+    }
+
+    async fn record_dismissal(&self, issue_id: i64, comment_id: i64, actor: i64) -> Result<()> {
+        let Some((issue, repo)) = self.issue_by_id(issue_id).await? else { return Ok(()) };
+        let Some(review) = self.comment(issue_id, comment_id).await? else { return Ok(()) };
+        if let Some(reviewer) = review.author_id {
+            self.notify(&issue, Some(actor), "dismissed your review", "", Some((reviewer, "participating"))).await?;
+        }
+        let hooks = self.hooks_wanting(repo.id, "pull_request_review").await?;
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let mut comment = self.comment_json(&repo, &issue, &review);
+        comment["author_association"] = json!(self.association(&repo, review.author_id).await?);
+        let payload = json!({
+            "action": "dismissed",
+            "review": review_json(&review, "dismissed", &comment),
+            "pull_request": self.pull_json(&repo, &issue, None).await?,
+            "repository": self.repo_json(&repo),
+            "sender": self.sender_json(Some(actor)).await?,
+        });
+        self.enqueue_for(&hooks, "pull_request_review", "dismissed", &payload).await
+    }
+
+    /// What somebody has to do with `repo`, in the words that GitHub has for
+    /// it: programs that act on an approval need to know whose it is.
+    async fn association(&self, repo: &Repo, user_id: Option<i64>) -> Result<&'static str> {
+        let Some(id) = user_id else { return Ok("NONE") };
+        if id == repo.owner_id || self.org_role(repo.owner_id, id).await? == Some(OrgRole::Owner) {
+            return Ok("OWNER");
+        }
+        if self.org_role(repo.owner_id, id).await?.is_some() {
+            return Ok("MEMBER");
+        }
+        let (collaborates,): (bool,) =
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM collaborators WHERE repo_id = ?1 AND user_id = ?2)")
+                .bind(repo.id)
+                .bind(id)
+                .fetch_one(&self.db)
+                .await?;
+        Ok(if collaborates { "COLLABORATOR" } else { "NONE" })
     }
 
     async fn record_status(&self, repo_id: i64, status: CommitStatus, actor: i64) -> Result<()> {
@@ -347,7 +397,7 @@ impl Core {
                     .map(|c| json!({ "sha": c.commit.id.to_string(), "summary": c.commit.summary }))
                     .collect();
                 let target = EventTarget { ref_name: Some(change.name.clone()), ..EventTarget::default() };
-                self.add_event(repo_id, pusher, kind, target, json!({ "count": pushed.total, "commits": shown })).await?;
+                self.add_event(repo_id, pusher, kind, target, json!({ "count": pushed.total, "more": pushed.more, "commits": shown })).await?;
             }
             if entries < count {
                 self.add_event(repo_id, pusher, "refs", EventTarget::default(), json!({ "refs": count })).await?;
@@ -622,11 +672,10 @@ impl Core {
     }
 
     pub fn comment_json(&self, repo: &Repo, issue: &Issue, c: &Comment) -> Value {
-        let url = if c.kind == "inline" {
-            format!("{}/files#comment-{}", self.issue_url(repo, issue), c.id)
-        } else {
-            format!("{}#comment-{}", self.issue_url(repo, issue), c.id)
-        };
+        // The conversation has all comments, unlike the tab with the
+        // changes, and if there are many, the one that's asked for.
+        let at = if issue.comment_count >= 50 { format!("?at={}", c.id) } else { String::new() };
+        let url = format!("{}{at}#comment-{}", self.issue_url(repo, issue), c.id);
         let mut v = json!({
             "id": c.id,
             "body": c.body,
@@ -645,6 +694,20 @@ impl Core {
         }
         v
     }
+}
+
+/// A review for webhooks, from what `comment_json` says about it.
+fn review_json(review: &Comment, state: &str, comment: &Value) -> Value {
+    json!({
+        "id": review.id,
+        "state": state,
+        "body": review.body,
+        "user": comment["user"],
+        "author_association": comment["author_association"],
+        "commit_id": review.commit_id,
+        "html_url": comment["html_url"],
+        "submitted_at": time(review.created_at),
+    })
 }
 
 pub fn label_json(l: &Label) -> Value {

@@ -12,7 +12,7 @@
   {% if !conv.reviews.is_empty() %}
   <ul class="review-states">
     {% for r in conv.reviews %}
-    <li class="review-{{ r.state }}"><strong>{{ r.name }}</strong> {% if r.state == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if r.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}</li>
+    <li class="review-{{ r.state }}{% if r.outsider %} review-outsider{% endif %}"><strong>{{ r.name }}</strong> {% if r.state == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if r.outsider %} <span class="muted small" title="Only reviews by people who can push to this repository count">no write access</span>{% endif %}{% if r.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}{% if let Some(u) = r.dismiss_url %} <form method="post" action="{{ u }}" class="inline"><button class="btn btn-small" title="Take this verdict back. What was written stays." aria-label="Dismiss {{ r.name }}’s review">Dismiss</button></form>{% endif %}</li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -23,6 +23,7 @@
     {% else if c.required > 0 %}<strong>{{ c.approvals }} approving review{% if c.approvals != 1 %}s{% endif %}.</strong> <span class="muted">{{ c.required }} required.</span>
     {% else %}<strong>No reviews required.</strong>
     {% endif %}
+    {% if c.signed %}<span class="muted">Only verified commits are accepted. If some of these aren’t, squash and merge: that makes one new commit, signed by keel.</span>{% endif %}
     <span class="muted small">{{ pr.base_ref }} is protected by the rule <span class="branch">{{ c.pattern }}</span>.</span>
   </div>
   {% endif %}
@@ -59,6 +60,8 @@
     {% if !c.files.is_empty() %}<ul class="conflicts">{% for f in c.files %}<li class="mono">{{ f }}</li>{% endfor %}{% if c.more > 0 %}<li>and {{ c.more }} more</li>{% endif %}</ul>{% endif %}
   {% when MergeStatus::AlreadyMerged %}
     <div class="merge-status">{{ pr.base_ref }} already contains these commits; this pull request will be marked as merged.</div>
+  {% when MergeStatus::NothingToMerge %}
+    <div class="merge-status"><strong>There’s nothing to merge.</strong> <span class="muted">{{ pr.base_ref }} already contains all commits of {{ pr.head_label }}.</span></div>
   {% when MergeStatus::BranchMissing %}
     <div class="merge-status merge-conflict">The <span class="branch">{{ pr.head_label }}</span> or <span class="branch">{{ pr.base_ref }}</span> branch no longer exists.</div>
   {% when MergeStatus::Unrelated %}

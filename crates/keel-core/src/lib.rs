@@ -85,7 +85,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 /// the sample.) Connections learn it when they open.
 const MEASURE_TABLES: &str = "PRAGMA optimize = 0x10012";
 
-pub use auto_merge::{parse_style, style_name};
+pub use auto_merge::{Stopped, parse_style, style_name};
 pub use backup::{BackupReport, backup};
 pub use activity::{Activity, IssueAction, label_json, time as json_time};
 pub use admin::{AdminUser, SiteSettings, SiteStats};
@@ -121,7 +121,7 @@ pub use repos::{
     ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, IssuesFound, MAX_PINS, MAX_TOPICS, Repo, RepoChange,
     RepoHeaderStats, Stargazer, StateFilter, Transferred, parse_topics,
 };
-pub use reviews::{InlineAnchor, ReviewState, Verdict, suggestion, suggestion_digest};
+pub use reviews::{CommentPart, InlineAnchor, ReviewState, Verdict, comment_parts, suggestion, suggestion_digest};
 pub use projects::{IssueCard, KANBAN, Project, ProjectCard, ProjectColumn, ProjectOwner, card_repo};
 pub use signatures::{Committer, GpgKey, Verification, parse_gpg_key};
 pub use ssh_keys::{MAX_KEYS, SshKey, parse_public_key};
@@ -598,6 +598,7 @@ impl Core {
     /// every six hours, in the background: with a lot of files it takes a
     /// while, which starting doesn't wait for.
     pub fn start_maintenance(&self) {
+        self.auto_merge_regularly();
         let core = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));

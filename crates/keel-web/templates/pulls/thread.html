@@ -1,5 +1,5 @@
 <div class="thread{% if t.outdated %} outdated{% endif %}" id="thread-{{ t.id }}">
-  {% if !t.in_diff %}
+  {% if t.in_diff.is_none() %}
   <div class="thread-file">
     <span class="mono">{{ crate::render::file_name(t.path) }}</span>
     {% if t.outdated %}<span class="badge">Outdated</span>{% endif %}
@@ -30,7 +30,7 @@
   {% if let Some(g) = t.later %}<p class="gap" data-gap><a href="?at={{ g.show }}#comment-{{ g.show }}">{{ g.count }} more {% if g.count == 1 %}reply{% else %}replies{% endif %}</a></p>{% endif %}
   {% if t.can_reply %}
   <form method="post" action="{{ t.reply_url }}" class="form thread-reply">
-    <input type="hidden" name="back" value="{% if t.in_diff %}files{% endif %}">
+    <input type="hidden" name="back" value="{% if let Some(back) = t.in_diff %}{{ back }}{% endif %}">
     <textarea name="body" rows="2" placeholder="Reply…" aria-label="Reply" required></textarea>
     <div class="row-actions"><button class="btn btn-small">Reply</button></div>
   </form>

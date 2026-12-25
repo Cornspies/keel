@@ -6,13 +6,13 @@ use crate::{EntryKind, GitRepo, Result};
 /// git's default `diff.renameLimit`: once added × deleted files are more
 /// than its square, renames are only found where the content is the same.
 const RENAME_LIMIT: usize = 1000;
-/// Files larger than this are shown as binary: changed, without their
-/// lines. Diffing one means holding both versions in memory, and a diff
-/// that long isn't read anyway.
+/// Files larger than this are only named: diffing one means holding both
+/// versions in memory, and a diff that long isn't read anyway.
 const MAX_DIFF_FILE_BYTES: usize = 4 * 1024 * 1024;
-/// Once a diff has compared this much, both versions of each file counted,
-/// it only names the files that follow. Comparing takes memory and time
-/// also where little of it is shown (a file that's one long line, say).
+/// A diff compares this much, both versions of each file counted, beginning
+/// with the smallest files. It only names those that are left. Comparing
+/// takes memory and time also where little of it is shown (a file that's one
+/// long line, say).
 const MAX_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
 /// Renamed files are only found by similar content if there's no more than
 /// this to read for it.
@@ -21,6 +21,8 @@ const MAX_RENAME_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Longer lines are cut off: they're generated files or data.
 const MAX_LINE_BYTES: usize = 4000;
+/// Files that a diff leaves out are named, up to this many.
+const MAX_OTHERS: usize = 1000;
 /// How much is gone through to find which files changed. It's far more than
 /// a diff shows, but renames are only found among those.
 const LOOKED_AT: Limits = Limits { read: 64 << 20, entries: 10_000, paths: 8 << 20 };
@@ -77,8 +79,10 @@ pub struct FileDiff {
     pub binary: bool,
     /// The patch was too large to include; only stats are available.
     pub collapsed: bool,
-    /// Not even those are: too much came before it.
+    /// Not even those are: there's too much to compare.
     pub uncounted: bool,
+    /// Nor would they be if it was the only one: one version is too large.
+    pub large: bool,
     pub hunks: Vec<Hunk>,
 }
 
@@ -102,20 +106,41 @@ impl FileDiff {
     }
 }
 
-/// What's left of a diff's limits.
-struct Budget {
-    lines: usize,
+/// What the lines of a file take of a diff's limits, or what's left of them.
+#[derive(Clone, Copy)]
+struct Lines {
+    count: usize,
     text: usize,
-    compared: u64,
+}
+
+impl Lines {
+    fn fit(self, left: Self) -> bool {
+        self.count <= left.count && self.text <= left.text
+    }
+
+    fn minus(self, taken: Self) -> Self {
+        Self { count: self.count - taken.count, text: self.text - taken.text }
+    }
+
+    /// Which part of `all` it is, to compare it with others.
+    fn share(self, all: Self) -> u128 {
+        let part = |n: usize, of: usize| (n as u128 * (1 << 32)) / of.max(1) as u128;
+        part(self.count, all.count).max(part(self.text, all.text))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CommitDiff {
     pub files: Vec<FileDiff>,
+    /// Lines of those files.
     pub additions: usize,
     pub deletions: usize,
-    /// More files changed than are shown; the rest were left out.
-    pub truncated: bool,
+    /// How many files changed, with those that aren't in `files`.
+    pub total: usize,
+    /// There may be even more: there was too much to go through.
+    pub incomplete: bool,
+    /// The paths of files that aren't in `files`: the first [`MAX_OTHERS`].
+    pub others: Vec<String>,
 }
 
 impl CommitDiff {
@@ -125,22 +150,36 @@ impl CommitDiff {
     pub fn position(&self, path: &str, new: bool) -> Option<usize> {
         self.files.iter().position(|f| f.path() == path && f.side(new).is_some())
     }
+
+    /// Whether the file shown as `path` is in `files` or didn't change.
+    /// Otherwise it's one of those that aren't in it, or could be.
+    pub fn covers(&self, path: &str) -> bool {
+        let all_named = !self.incomplete && self.files.len() + self.others.len() == self.total;
+        !self.others.iter().any(|other| other == path) && (all_named || self.files.iter().any(|f| f.path() == path))
+    }
 }
 
 impl GitRepo {
     /// Diff between two commits (`old` = `None` for the empty tree).
     /// Rendering huge diffs is what makes code hosts slow, so the work is
-    /// bounded: at most `max_files` files, and once `max_lines` diff lines
-    /// (or [`MAX_TEXT_BYTES`]) have been collected, further files are
-    /// reported with stats only, and in the end not even with those
-    /// ([`MAX_COMPARED_BYTES`]).
+    /// bounded: it has the first `max_files` files and names the others. It
+    /// shows at most `max_lines` lines of them (and [`MAX_TEXT_BYTES`]),
+    /// those of the smallest changes first, so that a long file doesn't hide
+    /// the short ones after it. The other files are reported with stats only,
+    /// or not even with those ([`MAX_COMPARED_BYTES`]).
     pub fn diff_range(&self, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
+        self.diff(old, new, max_files, max_lines, None)
+    }
+
+    /// [`diff_range`](Self::diff_range), of all changed files or `only` of
+    /// the one that's shown with this path.
+    pub(crate) fn diff(&self, old: Option<Oid>, new: Oid, max_files: usize, max_lines: usize, only: Option<&str>) -> Result<CommitDiff> {
         let (old, new) = (old.map(|c| self.root(c)).transpose()?, self.root(new)?);
         // libgit2 goes through all files of both sides, changed or not, of
         // which there can be billions, unless it's told which ones matter.
         let mut changed: Vec<Vec<u8>> = Vec::new();
         let compared = self.compare(old, Some(new), LOOKED_AT, |_, _| true, |d| changed.push(d.path.to_vec()))?;
-        let mut out = CommitDiff { truncated: !compared.complete, ..CommitDiff::default() };
+        let mut out = CommitDiff { incomplete: !compared.complete, ..CommitDiff::default() };
         if !compared.complete {
             // To libgit2, the name of a file is also that of a folder that
             // took its place, with everything in it. If that comes after
@@ -190,28 +229,76 @@ impl GitRepo {
         find.renames(true).exact_match_only(much);
         diff.find_similar(Some(&mut find))?;
 
-        let mut budget = Budget { lines: max_lines, text: MAX_TEXT_BYTES, compared: MAX_COMPARED_BYTES };
-        for idx in 0..diff.deltas().len() {
-            if out.files.len() == max_files {
-                out.truncated = true;
-                break;
+        // Which of them are in `files`, and what comparing each takes.
+        let mut shown: Vec<(usize, u64)> = Vec::new();
+        for (idx, delta) in diff.deltas().enumerate() {
+            let file = named_only(&delta);
+            out.total += 1;
+            if only.is_some_and(|only| only != file.path()) {
+                continue;
             }
-            let delta = diff.get_delta(idx).expect("index in range");
-            // Larger ones aren't compared.
+            if shown.len() == max_files {
+                if out.others.len() < MAX_OTHERS {
+                    out.others.push(file.path().to_owned());
+                }
+                continue;
+            }
             let sizes = [size(delta.old_file()), size(delta.new_file())];
-            let compared = if sizes.iter().any(|s| *s > MAX_DIFF_FILE_BYTES as u64) { 0 } else { sizes.iter().sum() };
-            let file = if compared > budget.compared {
-                budget.compared = 0;
-                named_only(&delta)
-            } else {
-                budget.compared -= compared;
-                let Some(patch) = Patch::from_diff(&diff, idx)? else { continue };
-                file_diff(&patch, &mut budget)?
-            };
-            out.additions += file.additions;
-            out.deletions += file.deletions;
-            out.files.push(file);
+            let large = sizes.iter().any(|s| *s > MAX_DIFF_FILE_BYTES as u64);
+            shown.push((idx, sizes.iter().sum()));
+            out.files.push(FileDiff { large, ..file });
         }
+        let mut order: Vec<usize> = (0..shown.len()).filter(|&i| !out.files[i].large).collect();
+        order.sort_by_key(|&i| shown[i].1);
+        let mut left = MAX_COMPARED_BYTES;
+        order.retain(|&i| {
+            let fits = shown[i].1 <= left;
+            left -= if fits { shown[i].1 } else { left };
+            fits
+        });
+        order.sort_unstable();
+
+        // Usually all of their lines are shown. Otherwise those of the
+        // smallest changes are: which ones is only known at the end, so some
+        // are then read again, rather than keeping all until then.
+        let all = Lines { count: max_lines, text: MAX_TEXT_BYTES };
+        let (mut left, mut enough) = (all, true);
+        let mut taken: Vec<(usize, Lines)> = Vec::new();
+        for i in order {
+            let file = &mut out.files[i];
+            let Some(patch) = Patch::from_diff(&diff, shown[i].0)? else {
+                // Nothing to show.
+                (file.collapsed, file.uncounted) = (false, false);
+                continue;
+            };
+            let Some(lines) = count_lines(&patch, file, all)? else { continue };
+            taken.push((i, lines));
+            enough &= lines.fit(left);
+            if enough {
+                left = left.minus(lines);
+                file.hunks = hunks(&patch)?;
+                file.collapsed = false;
+            }
+        }
+        if !enough {
+            taken.sort_by_key(|(i, lines)| (lines.share(all), *i));
+            left = all;
+            for (i, lines) in taken {
+                let file = &mut out.files[i];
+                let shows = lines.fit(left);
+                if shows {
+                    left = left.minus(lines);
+                }
+                if !shows {
+                    file.hunks.clear();
+                } else if file.collapsed && let Some(patch) = Patch::from_diff(&diff, shown[i].0)? {
+                    file.hunks = hunks(&patch)?;
+                }
+                file.collapsed = !shows;
+            }
+        }
+        out.additions = out.files.iter().map(|f| f.additions).sum();
+        out.deletions = out.files.iter().map(|f| f.deletions).sum();
         Ok(out)
     }
 }
@@ -257,39 +344,39 @@ fn named_only(delta: &git2::DiffDelta<'_>) -> FileDiff {
         binary: false,
         collapsed: true,
         uncounted: true,
+        large: false,
         hunks: Vec::new(),
     }
 }
 
-fn file_diff(patch: &Patch<'_>, budget: &mut Budget) -> Result<FileDiff> {
-    let mut file = named_only(&patch.delta());
+/// Fills in what `patch`, the change of `file`, says about it, except for
+/// its lines. Returns what those take, if it has any and that's not more than
+/// `all`.
+fn count_lines(patch: &Patch<'_>, file: &mut FileDiff, all: Lines) -> Result<Option<Lines>> {
     (_, file.additions, file.deletions) = patch.line_stats()?;
     file.binary = patch.delta().flags().is_binary();
     file.uncounted = false;
-    file.collapsed = false;
+    file.collapsed = !file.binary;
     if file.binary {
-        return Ok(file);
+        return Ok(None);
     }
-
-    let (mut lines, mut text) = (0, 0);
+    let mut lines = Lines { count: 0, text: 0 };
     for h in 0..patch.num_hunks() {
         let n = patch.num_lines_in_hunk(h).unwrap_or(0);
-        lines += n;
+        lines.count += n;
         // Not worth counting any further.
-        if lines > budget.lines {
-            break;
+        if !lines.fit(all) {
+            return Ok(None);
         }
         for l in 0..n {
-            text += patch.line_in_hunk(h, l)?.content().len().min(MAX_LINE_BYTES);
+            lines.text += patch.line_in_hunk(h, l)?.content().len().min(MAX_LINE_BYTES);
         }
     }
-    if lines > budget.lines || text > budget.text {
-        file.collapsed = true;
-        return Ok(file);
-    }
-    budget.lines -= lines;
-    budget.text -= text;
+    Ok(Some(lines).filter(|lines| lines.fit(all)))
+}
 
+fn hunks(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
+    let mut hunks = Vec::with_capacity(patch.num_hunks());
     for h in 0..patch.num_hunks() {
         let (hunk, n) = patch.hunk(h)?;
         let mut lines = Vec::with_capacity(n);
@@ -314,12 +401,12 @@ fn file_diff(patch: &Patch<'_>, budget: &mut Budget) -> Result<FileDiff> {
                 cut,
             });
         }
-        file.hunks.push(Hunk {
+        hunks.push(Hunk {
             header: line_text(hunk.header()).0.trim_end().to_owned(),
             lines,
         });
     }
-    Ok(file)
+    Ok(hunks)
 }
 
 /// A line as it's shown: without its end, and cut off if it's very long.
@@ -388,7 +475,8 @@ mod tests {
         assert!(d.position("bin.dat", true).is_some() && d.position("bin.dat", false).is_none());
 
         let d = repo.diff_commit(c, 1, 1000).unwrap();
-        assert!(d.truncated);
+        assert_eq!((d.files.len(), d.total, d.incomplete), (1, 3, false));
+        assert_eq!(d.others, ["bin.dat", "new.txt"]);
 
         // A very large file is reported as changed, without its lines
         // (and without being read).
@@ -398,10 +486,70 @@ mod tests {
         let big = s.commit("a large file");
         let d = s.open().diff_commit(big, 100, 1000).unwrap();
         let file = d.files.iter().find(|f| f.path() == "big.txt").unwrap();
-        assert!(file.binary && file.hunks.is_empty() && file.status == DiffStatus::Added);
+        assert!(file.large && file.uncounted && !file.binary && file.hunks.is_empty() && file.status == DiffStatus::Added);
         assert_eq!(d.files.len(), 3, "the others are still shown");
         let d = repo.diff_commit(c, 100, 2).unwrap();
         assert!(d.files.iter().find(|f| f.path() == "a.txt").unwrap().collapsed);
+    }
+
+    /// Whatever comes first, the smallest changes are shown.
+    #[test]
+    fn smallest_changes_first() {
+        let s = Scratch::new();
+        for i in 0..20 {
+            s.write(&format!("same/{i}"), "line\n");
+        }
+        s.write("moved", &"some content that is long enough to be found again\n".repeat(20));
+        let old = s.commit("old");
+        s.write("a-data", &"1\n".repeat(999));
+        s.write("b-data", &"2\n".repeat(700));
+        s.write("c-script", "x\ny\n");
+        s.write("d-data", &"3\n".repeat(250));
+        s.write("e-data", &"4\n".repeat(2000));
+        s.write("f-long", &"5".repeat(MAX_TEXT_BYTES / 2));
+        std::fs::rename(s.dir.path().join("moved"), s.dir.path().join("new-name")).unwrap();
+        for i in 0..20 {
+            s.write(&format!("same/{i}"), "other\n");
+        }
+        let new = s.commit("new");
+        let repo = s.open();
+        let diff = |files, lines| repo.diff_range(Some(old), new, files, lines).unwrap();
+        let shown = |d: &CommitDiff| d.files.iter().filter(|f| !f.collapsed).map(|f| f.path().to_owned()).collect::<Vec<_>>();
+        let named = |d: &CommitDiff| d.files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>();
+        // As if there was no limit.
+        let all = diff(100, 1_000_000);
+        assert_eq!((all.files.len(), all.total, shown(&all).len()), (27, 27, 27));
+        // The same but for the lines of the longest.
+        let d = diff(100, 1000);
+        assert_eq!(named(&d), named(&all), "in the same order");
+        let collapsed: Vec<&str> = d.files.iter().filter(|f| f.collapsed).map(|f| f.path()).collect();
+        assert_eq!(collapsed, ["a-data", "e-data"], "700 + 250 + 2 + 20 × 2 + the long line fit");
+        for (some, whole) in d.files.iter().zip(&all.files) {
+            assert_eq!((some.additions, some.deletions, some.uncounted), (whole.additions, whole.deletions, false));
+            assert_eq!((some.old_path.as_deref(), some.new_id), (whole.old_path.as_deref(), whole.new_id));
+            if !some.collapsed {
+                assert_eq!(format!("{:?}", some.hunks), format!("{:?}", whole.hunks), "{}", some.path());
+            } else {
+                assert!(some.hunks.is_empty());
+            }
+        }
+        assert_eq!((d.additions, d.deletions), (all.additions, all.deletions));
+        // Also those that weren't kept at first.
+        assert_eq!(shown(&diff(100, 60)).len(), 23, "script, long line, rename, 20 small ones");
+        assert_eq!(shown(&diff(100, 0)), ["new-name"], "nothing has no lines");
+        // Those that are left out are named, and each can be asked for.
+        let d = diff(3, 1000);
+        assert_eq!((d.files.len(), d.total, d.others.len()), (3, 27, 24));
+        assert!(d.covers("a-data") && !d.covers("e-data") && d.covers("nothing"), "{:?}", d.others);
+        let unsure = CommitDiff { incomplete: true, ..d.clone() };
+        assert!(unsure.covers("a-data") && !unsure.covers("nothing"));
+        assert_eq!([named(&d), d.others].concat(), named(&all));
+        let one = |path: &str| repo.file_diff_since(&[old], new, path, 5000).unwrap();
+        let d = one("e-data");
+        assert_eq!((named(&d), d.additions, d.total, d.others.len(), d.files[0].collapsed), (vec!["e-data".to_owned()], 2000, 27, 0, false));
+        let renamed = &one("new-name").files[0];
+        assert_eq!((renamed.status, renamed.old_path.as_deref()), (DiffStatus::Renamed, Some("moved")));
+        assert!(one("moved").files.is_empty() && one("nothing").files.is_empty());
     }
 
     /// What git itself says has changed.
@@ -440,7 +588,7 @@ mod tests {
         let repo = s.open();
         for (old, new) in [(one, two), (two, one)] {
             let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
-            assert!(!d.truncated);
+            assert!(!d.incomplete && d.others.is_empty());
             assert_eq!(names(&d), by_git(&s, old, new));
         }
         assert_eq!(repo.diff_range(Some(two), two, 100, 1000).unwrap().files.len(), 0);
@@ -469,17 +617,17 @@ mod tests {
         let started = std::time::Instant::now();
         // Beside what changes, it doesn't matter.
         let d = repo.diff_range(Some(with("more", "one\n")), with("more", "two\n"), 100, 1000).unwrap();
-        assert_eq!((names(&d), d.truncated), (vec!["M file".to_owned()], false));
+        assert_eq!((names(&d), d.incomplete), (vec!["M file".to_owned()], false));
         // Where it's what changes, the first ones are shown.
         for (old, new) in [(base, with("more", "two\n")), (with("more", "two\n"), base)] {
             let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
-            assert_eq!((d.files.len(), d.truncated), (100, true));
+            assert_eq!((d.files.len(), d.others.len(), d.incomplete), (100, MAX_OTHERS, true));
             assert_eq!(names(&d)[0], "M file");
         }
         // Also in the place of a file, where another change comes between.
         for (old, new) in [(base, with("f0", "two\n")), (with("f0", "two\n"), base)] {
             let d = repo.diff_range(Some(old), new, 100, 1000).unwrap();
-            assert_eq!((d.files.len(), d.truncated), (100, true));
+            assert_eq!((d.files.len(), d.others.len(), d.incomplete), (100, MAX_OTHERS, true));
             assert!(d.files.iter().all(|f| f.path().starts_with("f0/")), "not the file, which has the same name: {:?}", names(&d));
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
@@ -507,9 +655,11 @@ mod tests {
         assert!(text <= MAX_TEXT_BYTES + 44 * 100, "{text}");
         let long: Vec<_> = d.files.iter().filter(|f| f.path().starts_with("long/")).collect();
         assert!(long[0].hunks[0].lines[0].content.ends_with(" more bytes)") && long[0].additions == 1);
-        assert_eq!(long.iter().filter(|f| f.uncounted).count(), 40 - 16, "16 × 4 MiB are compared");
-        let short = d.files.iter().find(|f| f.path() == "short.js").unwrap();
-        assert!(short.uncounted, "nothing is, after those");
+        let compared: usize = d.files.iter().filter(|f| !f.uncounted).map(|f| std::fs::metadata(s.dir.path().join(f.path())).unwrap().len() as usize).sum();
+        assert!((60 << 20..=64 << 20).contains(&compared), "{compared}");
+        for small in ["short.js", "text/0", "text/2"] {
+            assert!(!d.files.iter().find(|f| f.path() == small).unwrap().uncounted, "{small} comes before larger ones");
+        }
 
         s.write("other.js", &format!("{}\nend\n", "é".repeat(MAX_LINE_BYTES)));
         let d = repo.diff_commit(s.commit("one more"), 300, 100).unwrap();

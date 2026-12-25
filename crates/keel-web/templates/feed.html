@@ -7,7 +7,7 @@
       {% if !e.commits.is_empty() %}
       <ul class="feed-commits">
         {% for (short, summary, url) in e.commits %}<li><a class="mono" href="{{ url }}">{{ short }}</a> {{ summary }}</li>{% endfor %}
-        {% if e.more_commits > 0 %}<li class="muted">and {{ e.more_commits }} more</li>{% endif %}
+        {% if e.more_commits > 0 %}<li class="muted">and {{ e.more_commits }}{% if e.uncounted %}+{% endif %} more</li>{% endif %}
       </ul>
       {% endif %}
       {% if !e.excerpt.is_empty() %}<blockquote class="feed-excerpt">{{ e.excerpt }}</blockquote>{% endif %}

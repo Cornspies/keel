@@ -429,6 +429,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/pull/{number}/comments", post(pulls::inline_comment))
         .route("/{owner}/{repo}/pull/{number}/comments/{id}/reply", post(pulls::reply))
         .route("/{owner}/{repo}/pull/{number}/review", post(pulls::review))
+        .route("/{owner}/{repo}/pull/{number}/reviews/{id}/dismiss", post(pulls::dismiss_review))
         .route("/{owner}/{repo}/watch", post(notifications::watch))
         .route("/{owner}/{repo}/star", post(stars::star))
         .route("/{owner}/{repo}/stargazers", get(stars::stargazers))

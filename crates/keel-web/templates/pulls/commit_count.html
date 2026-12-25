@@ -1,0 +1,1 @@
+{% match pr.commit_count.as_deref() %}{% when Some("1") %}1 commit{% when Some(n) %}{{ n }} commits{% when None %}commits{% endmatch %}

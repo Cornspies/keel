@@ -175,6 +175,8 @@ impl Core {
         .execute(&self.db)
         .await?;
         self.unread_cache.invalidate(&user.id);
+        // Their reviews may count from now on, or not any more.
+        self.auto_merge_soon(repo.id);
         Ok(())
     }
 
@@ -190,6 +192,7 @@ impl Core {
         self.revoke_mail_for_lost_access(&mut *tx, Some(user_id), Some(repo_id)).await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user_id);
+        self.auto_merge_soon(repo_id);
         Ok(())
     }
 
@@ -306,6 +309,7 @@ impl Core {
         .await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user.id);
+        self.auto_merge_soon_in(Some(org.id));
         Ok(())
     }
 
@@ -324,6 +328,7 @@ impl Core {
         self.revoke_mail_for_lost_access(&mut *tx, Some(user_id), None).await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user_id);
+        self.auto_merge_soon_in(Some(org.id));
         Ok(())
     }
 

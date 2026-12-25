@@ -142,6 +142,23 @@ pub struct Mail {
 }
 
 /// Why someone gets a notification, for the email footer.
+/// What a notification email begins with. `what` is like `pull request #3 in
+/// ada/engine`; `activity` is as [`Core::notify`] gets it.
+fn what_happened(who: Option<&str>, activity: &str, what: &str) -> String {
+    let who = who.unwrap_or("Someone");
+    match activity {
+        crate::activity::AUTO_MERGE_STOPPED => format!("{activity} for {what}"),
+        "turned off auto-merge" => format!("{who} {activity} for {what}"),
+        "commented" => format!("{who} commented on {what}"),
+        "requested changes" => format!("{who} requested changes to {what}"),
+        "assigned you" => format!("{who} assigned you to {what}"),
+        "requested your review" => format!("{who} asked you to review {what}"),
+        "dismissed your review" => format!("{who} dismissed your review of {what}"),
+        "marked ready for review" => format!("{who} marked {what} as ready for review"),
+        _ => format!("{who} {activity} {what}"),
+    }
+}
+
 fn reason_phrase(reason: &str, repo: &str) -> String {
     match reason {
         "assigned" => "you were assigned".into(),
@@ -149,6 +166,7 @@ fn reason_phrase(reason: &str, repo: &str) -> String {
         "mentioned" => "you were mentioned".into(),
         "author" => "you opened it".into(),
         "participating" => "you commented on it".into(),
+        "auto_merge" => "you turned on auto-merge".into(),
         "subscribed" => "you subscribed to it".into(),
         _ => format!("you watch {repo}"),
     }
@@ -711,11 +729,10 @@ impl Core {
             quote.push_str("\n[…]");
         }
         let body = format!(
-            "{who} {activity} {what} #{n} in {full}: {title}\n{quote}\n\n-- \nView it: {url}\n\
+            "{happened}: {title}\n{quote}\n\n-- \nView it: {url}\n\
              You're receiving this because {why}. Unsubscribe from this {what} on its page,\n\
              or change your email settings: {base}/settings/notifications\n{last}",
-            who = actor.map_or("Someone", |a| a.username.as_str()),
-            n = issue.number,
+            happened = what_happened(actor.map(|a| a.username.as_str()), activity, &format!("{what} #{} in {full}", issue.number)),
             title = issue.title,
             quote = if quote.is_empty() { String::new() } else { format!("\n{quote}") },
             why = reason_phrase(reason, &full),

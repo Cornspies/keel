@@ -25,8 +25,8 @@
   {% endif %}
   {% else if item.kind == "approved" || item.kind == "changes_requested" %}
   <div class="event event-{{ item.kind }}" id="comment-{{ item.id }}">
-    <span class="state-dot state-{{ item.kind }}" aria-hidden="true"></span>
-    {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}
+    <span class="state-dot state-{% if item.dismissed || item.outsider %}label{% else %}{{ item.kind }}{% endif %}" aria-hidden="true"></span>
+    {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.dismissed %} <span class="badge" title="This verdict was taken back and doesn’t count any more">Dismissed</span>{% else if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}{% if item.outsider %} <span class="small" title="Only reviews by people who can push to this repository count">· no write access</span>{% endif %}
   </div>
   {% if !item.body.is_empty() %}<div class="box comment review-comment">
     {% if let Some(html) = item.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
@@ -63,6 +63,12 @@
     {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "review_requested" %}requested a review from{% else %}removed the review request for{% endif %} <strong>{{ item.target }}</strong>
     <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
+  {% else if item.kind == "review_dismissed" %}
+  <div class="event" id="event-{{ item.id }}">
+    <span class="state-dot state-review" aria-hidden="true"></span>
+    {% let who = item.author %}{% include "issues/author.html" %} dismissed {% if item.target == item.author.name %}their{% else %}<strong>{{ item.target }}</strong>’s{% endif %} review
+    <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+  </div>
   {% else if item.kind == "milestoned" || item.kind == "demilestoned" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-label" aria-hidden="true"></span>
@@ -88,14 +94,14 @@
   {% else if item.kind == "auto_merge_enabled" || item.kind == "auto_merge_disabled" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-review" aria-hidden="true"></span>
-    {% if item.by_nobody && item.kind == "auto_merge_disabled" %}Auto-merge was disabled
+    {% if item.by_nobody && item.kind == "auto_merge_disabled" %}Auto-merge was turned off.{% if !item.target.is_empty() %} {{ item.target }}{% endif %}
     {% else %}{% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "auto_merge_enabled" %}enabled{% else %}disabled{% endif %} auto-merge{% endif %}
     <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   {% else %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-{% if item.kind == "reopened" %}open{% else %}{{ item.kind }}{% endif %}" aria-hidden="true"></span>
-    {% let who = item.author %}{% include "issues/author.html" %} {{ item.kind }} this <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+    {% if item.by_nobody && item.kind == "merged" %}This was merged{% else %}{% let who = item.author %}{% include "issues/author.html" %} {{ item.kind }} this{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   {% endif %}
   {% endfor %}

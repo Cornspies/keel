@@ -494,14 +494,13 @@ impl Core {
         self.follow_up(async move {
             core.maintain(repo_id, path.clone()).await;
             core.count_arrived(repo_id, room.as_deref()).await;
-            let branches: Vec<String> =
-                changes.iter().filter_map(|c| c.name.strip_prefix("refs/heads/")).map(str::to_owned).collect();
+            let branches: Vec<_> = changes.iter().filter(|c| c.name.starts_with("refs/heads/")).cloned().collect();
             let known = !changes.is_empty();
             if known {
                 core.record(crate::Activity::Push { repo_id, pusher, changes }).await;
             }
             let synced = match known {
-                true => core.sync_branches(repo_id, pusher, branches).await,
+                true => core.sync_branches(repo_id, pusher, &branches).await,
                 false => core.sync_pulls(repo_id, pusher).await,
             };
             if let Err(e) = synced {

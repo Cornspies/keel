@@ -9,35 +9,106 @@ use keel_git::{Identity, Oid, RefChange, replace_line};
 use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, ensure_room, insert_comment, touch, validate_comment};
 use crate::protection::pinned_head;
+use crate::pulls::ensure_open;
 use crate::{Access, Behind, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
 
 const MAX_REVIEWERS: usize = 10;
 
-/// The first suggested change in a comment: the lines of a ```` ```suggestion ````
-/// block, which replace the commented line (empty: delete it).
-pub fn suggestion(body: &str) -> Option<String> {
-    let mut lines = body.lines();
-    let fence = lines.by_ref().find_map(|l| {
-        let t = l.trim_start();
-        let ticks = t.len() - t.trim_start_matches('`').len();
-        (ticks >= 3 && t[ticks..].trim() == "suggestion").then(|| &t[..ticks])
-    })?;
-    let mut out = Vec::new();
-    for l in lines {
-        if l.trim_start().starts_with(fence) && l.trim().trim_start_matches('`').is_empty() {
-            return Some(out.join("\n"));
-        }
-        out.push(l);
-    }
-    None
+/// Part of a comment on a line of a diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentPart<'a> {
+    /// Lines of Markdown.
+    Text(Vec<&'a str>),
+    /// The lines to put in place of the one that was commented on, from a
+    /// ```` ```suggestion ```` block. If there are none, it's to be deleted.
+    Suggestion(Vec<&'a str>),
 }
 
-/// SHA-256 hex digest of the comment's first suggestion block, so applying
+/// Takes a comment apart into text and up to `most` suggested changes; the
+/// others stay in the text. What a comment looks like and what applying its
+/// suggestion does both go by this.
+pub fn comment_parts(body: &str, most: usize) -> Vec<CommentPart<'_>> {
+    /// What a line may open a block of code with, or close it if nothing
+    /// follows: so many backticks or tildes.
+    struct Fence<'a> {
+        mark: char,
+        len: usize,
+        info: &'a str,
+    }
+    fn fence(line: &str) -> Option<Fence<'_>> {
+        let t = line.trim_start();
+        let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = t.len() - t.trim_start_matches(mark).len();
+        let info = t[len..].trim();
+        // ```like this``` isn't one.
+        (len >= 3 && !(mark == '`' && info.contains('`'))).then_some(Fence { mark, len, info })
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let fences: Vec<Option<Fence>> = lines.iter().map(|line| fence(line)).collect();
+    // From how many on nothing closes a block. Without that, a comment with
+    // thousands of fences would be searched to its end for each.
+    let mut never = [('`', usize::MAX), ('~', usize::MAX)];
+    let mut parts = Vec::new();
+    let mut text = Vec::new();
+    let (mut at, mut found) = (0, 0);
+    while let Some(line) = lines.get(at) {
+        let block = fences[at].as_ref().and_then(|open| {
+            let (_, never) = never.iter_mut().find(|(mark, _)| *mark == open.mark)?;
+            if open.len >= *never {
+                return None;
+            }
+            let closes = |f: &Option<Fence>| f.as_ref().is_some_and(|f| f.info.is_empty() && f.mark == open.mark && f.len >= open.len);
+            let end = fences[at + 1..].iter().position(closes);
+            if end.is_none() {
+                *never = open.len;
+            }
+            Some((open.info, at + 1 + end?))
+        });
+        match block {
+            Some(("suggestion", end)) if found < most => {
+                if !text.is_empty() {
+                    parts.push(CommentPart::Text(std::mem::take(&mut text)));
+                }
+                parts.push(CommentPart::Suggestion(lines[at + 1..end].to_vec()));
+                found += 1;
+                at = end + 1;
+            }
+            // What's in another block is just shown.
+            Some((_, end)) => {
+                text.extend(&lines[at..=end]);
+                at = end + 1;
+            }
+            None => {
+                text.push(line);
+                at += 1;
+            }
+        }
+    }
+    if !text.is_empty() {
+        parts.push(CommentPart::Text(text));
+    }
+    parts
+}
+
+/// The first change that a comment suggests, which is the one that can be
+/// applied: the lines to put in place of the one that was commented on.
+pub fn suggestion(body: &str) -> Option<Vec<&str>> {
+    comment_parts(body, 1).into_iter().find_map(|part| match part {
+        CommentPart::Suggestion(lines) => Some(lines),
+        CommentPart::Text(_) => None,
+    })
+}
+
+/// SHA-256 hex digest of the comment's first [`suggestion`], so applying
 /// from a stale page fails if the author edited the suggestion meanwhile.
 pub fn suggestion_digest(body: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let text = suggestion(body)?;
-    Some(hex::encode(Sha256::digest(text.as_bytes())))
+    let mut sha = Sha256::new();
+    for line in suggestion(body)? {
+        sha.update(line.as_bytes());
+        sha.update(b"\n");
+    }
+    Some(hex::encode(sha.finalize()))
 }
 
 /// Where an inline comment is made.
@@ -97,11 +168,26 @@ impl Verdict {
 /// Somebody's latest verdict on a pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewState {
+    /// The review in the timeline.
+    pub id: i64,
     /// Their username.
     pub by: String,
     pub verdict: Verdict,
     /// Which commit they looked at, if that's known.
     pub commit: Option<String>,
+    /// Whether it counts for branch rules: if they can push to the
+    /// repository, and didn't open the pull request themselves.
+    pub counts: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReviewRow {
+    review_id: i64,
+    verdict: String,
+    commit_id: Option<String>,
+    limited: bool,
+    #[sqlx(flatten)]
+    user: User,
 }
 
 impl Core {
@@ -190,9 +276,7 @@ impl Core {
         if issue.is_author(author) {
             return invalid("You can't review your own pull request.");
         }
-        if !issue.is_open() {
-            return invalid("This pull request is not open.");
-        }
+        ensure_open(issue)?;
         if !body.trim().is_empty() {
             validate_comment(body)?;
         }
@@ -244,22 +328,60 @@ impl Core {
         Ok(id)
     }
 
-    /// Each reviewer's latest verdict.
-    pub async fn review_states(&self, issue_id: i64) -> Result<Vec<ReviewState>> {
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT u.username, c.kind, c.commit_id FROM comments c JOIN users u ON u.id = c.author_id
+    /// Each reviewer's latest verdict, unless it was dismissed. What they
+    /// said before doesn't come back then.
+    pub async fn review_states(&self, repo: &Repo, issue: &Issue) -> Result<Vec<ReviewState>> {
+        let rows: Vec<ReviewRow> = sqlx::query_as(concat!(
+            "SELECT c.id AS review_id, c.kind AS verdict, c.commit_id, c.limited, ",
+            user_columns!(u),
+            " FROM comments c JOIN users u ON u.id = c.author_id
              WHERE c.id IN (SELECT MAX(id) FROM comments
                             WHERE issue_id = ?1 AND kind IN ('approved', 'changes_requested')
                             GROUP BY author_id)
-             ORDER BY c.id",
-        )
-        .bind(issue_id)
+               AND c.dismissed_at IS NULL
+             ORDER BY c.id"
+        ))
+        .bind(issue.id)
         .fetch_all(&self.db)
         .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(by, kind, commit)| Some(ReviewState { by, verdict: Verdict::parse(&kind)?, commit }))
-            .collect())
+        let mut states = Vec::with_capacity(rows.len());
+        for ReviewRow { review_id: id, verdict, commit_id: commit, limited, mut user } in rows {
+            let Some(verdict) = Verdict::parse(&verdict) else { continue };
+            user.is_admin &= !limited;
+            let counts = !issue.is_author(&user) && self.access(repo, Some(&user)).await? >= Access::Write;
+            states.push(ReviewState { id, by: user.username, verdict, commit, counts });
+        }
+        Ok(states)
+    }
+
+    /// Takes the verdict of review `id` back as `actor`, who wrote it or has
+    /// write access: it counts no more and is in the way no more, until its
+    /// author reviews the pull request again. What they wrote stays.
+    pub async fn dismiss_review(&self, repo: &Repo, issue: &Issue, actor: &User, id: i64) -> Result<()> {
+        if !issue.is_pull {
+            return Err(Error::NotFound);
+        }
+        ensure_open(issue)?;
+        let Some(review) = self.review_states(repo, issue).await?.into_iter().find(|r| r.id == id) else {
+            return invalid("That review doesn’t count any more: there’s a newer one, or it was dismissed.");
+        };
+        if review.by != actor.username && self.access(repo, Some(actor)).await? < Access::Write {
+            return invalid("Only people with write access can dismiss reviews.");
+        }
+        let mut tx = self.write_tx().await?;
+        let done = sqlx::query("UPDATE comments SET dismissed_at = ?2 WHERE id = ?1 AND dismissed_at IS NULL")
+            .bind(id)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Ok(());
+        }
+        insert_comment(&mut tx, issue.id, Some(actor.id), "review_dismissed", &review.by).await?;
+        tx.commit().await?;
+        self.record(Activity::ReviewDismissed { issue_id: issue.id, comment_id: id, actor: actor.id }).await;
+        self.auto_merge_soon(issue.repo_id);
+        Ok(())
     }
 }
 
@@ -371,9 +493,8 @@ impl Core {
         let Some(replacement) = suggestion(&comment.body) else {
             return invalid("That comment doesn't suggest a change.");
         };
-        if !issue.is_open() {
-            return invalid("This pull request is not open.");
-        }
+        let replacement: Vec<String> = replacement.into_iter().map(str::to_owned).collect();
+        ensure_open(issue)?;
         ensure_issue_unarchived(&self.db, issue.id).await?;
         if comment.side.as_deref() != Some("new") {
             return invalid("Only suggestions on added or unchanged lines can be applied.");
@@ -392,11 +513,14 @@ impl Core {
         if self.is_mirror(head_repo.id).await? {
             return invalid("The branch is in a mirror, which can't be changed here.");
         }
-        let room = self.reserve_repo_storage(head_repo.id, replacement.len() as u64 + 1).await?;
+        let bytes: usize = replacement.iter().map(|line| line.len() + 2).sum();
+        let room = self.reserve_repo_storage(head_repo.id, bytes.max(1) as u64).await?;
         if !self.may_update_branch(head_repo.id, &pull.head_ref, false, false).await? {
             return invalid(format!("{} is protected; change it through a pull request.", pull.head_ref));
         }
-        let (Some(path), Some(line), Some(blob)) = (comment.path.clone(), comment.line, comment.blob_id.clone()) else {
+        let blob = comment.blob_id.as_deref().and_then(|id| Oid::from_str(id).ok());
+        let (Some(path), Some(line), Some(blob)) = (comment.path.clone(), comment.line.and_then(|l| u32::try_from(l).ok()), blob)
+        else {
             return Err(Error::NotFound);
         };
         let suggester = comment.author.clone().unwrap_or_else(|| "ghost".into());
@@ -408,38 +532,30 @@ impl Core {
                 let Some(tip) = g.branch_tip(&branch) else {
                     return Ok(conflict("The branch of this pull request no longer exists."));
                 };
-                let mut outdated = false;
+                let mut found = false;
                 let who = Identity::new(&name, &email).signed_by(&*signer);
-                let result = g.commit_file_edit(&branch, tip, &path, &message, &who, |text, id| {
-                    let text = std::str::from_utf8(text).ok().filter(|_| id.to_string() == blob);
-                    match text.and_then(|t| replace_line(t, line as usize, &replacement)) {
-                        Some(t) => Ok(t.into_bytes()),
-                        None => {
-                            outdated = true;
-                            Err(keel_git::Error::Other("outdated".into()))
-                        }
-                    }
+                let result = g.commit_file_edit(&branch, tip, &path, &message, &who, |text, now| {
+                    // The rest of the file can have changed since.
+                    let line = if now == blob { Some(line) } else { g.line_map(blob, now)?.and_then(|map| map.line(line)) };
+                    let text = std::str::from_utf8(text).ok();
+                    let new = text.zip(line).and_then(|(text, line)| replace_line(text, line as usize, &replacement));
+                    found = new.is_some();
+                    new.map(String::into_bytes).ok_or_else(|| keel_git::Error::Other("the line changed".into()))
                 });
-                match result {
-                    Ok(commit) => Ok(Ok((tip, commit))),
-                    Err(_) if outdated => Ok(conflict("The file changed since this was suggested.")),
+                Ok(match result {
+                    Ok(commit) => Ok((tip, commit)),
+                    // Or the file is gone.
+                    Err(keel_git::Error::Other(_)) if !found => conflict("The line changed since this was suggested."),
+                    Err(keel_git::Error::Moved) => {
+                        conflict(format!("Somebody pushed to {branch} at the same moment. Reload and try again."))
+                    }
                     // E.g. a `.gitmodules` git would refuse in a push.
-                    Err(keel_git::Error::Refused(why)) => Ok(invalid(format!("Can't apply this suggestion: {why}."))),
-                    // E.g. no room for git to check it: not a change of branch.
-                    Err(e @ keel_git::Error::Io(_)) => Ok(Err(e.into())),
-                    Err(e) => Err(e),
-                }
+                    Err(keel_git::Error::Refused(why)) => invalid(format!("Can't apply this suggestion: {why}.")),
+                    Err(e) => Err(e.into()),
+                })
             })
             .await;
-        let (old, commit) = match edited {
-            Ok(result) => result?,
-            // E.g. the file is gone, or someone pushed meanwhile.
-            Err(Error::Internal(e)) => {
-                tracing::info!("applying suggestion {}: {e:#}", comment.id);
-                return conflict("The branch changed since this was suggested. Reload and try again.");
-            }
-            Err(e) => return Err(e),
-        };
+        let (old, commit) = edited??;
         let change = RefChange::branch(&pull.head_ref, Some(old), Some(commit));
         self.after_arrival(head_repo.id, Some(user.id), vec![change], Some(Arc::new(room))).await?;
         Ok(commit)
@@ -509,17 +625,45 @@ mod tests {
         // Reviews.
         assert!(core.add_review(&pull, &ada, Verdict::Approved, "", None).await.is_err(), "own pull request");
         // This one has no commits to look at.
-        let bobs = |verdict| ReviewState { by: "bob".into(), verdict, commit: None };
-        core.add_review(&pull, &bob, Verdict::ChangesRequested, "Needs tests", None).await.unwrap();
-        assert_eq!(core.review_states(pull.id).await.unwrap(), [bobs(Verdict::ChangesRequested)]);
-        core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
-        assert_eq!(core.review_states(pull.id).await.unwrap(), [bobs(Verdict::Approved)]);
+        let bobs = |id, verdict, counts| ReviewState { id, by: "bob".into(), verdict, commit: None, counts };
+        let first = core.add_review(&pull, &bob, Verdict::ChangesRequested, "Needs tests", None).await.unwrap();
+        let states = async || core.review_states(&repo, &pull).await.unwrap();
+        assert_eq!(states().await, [bobs(first, Verdict::ChangesRequested, false)], "bob can't write");
+        let second = core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
+        assert_eq!(states().await, [bobs(second, Verdict::Approved, false)]);
         assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().comment_count, 1, "only reviews with text");
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        assert_eq!(states().await, [bobs(second, Verdict::Approved, true)]);
+
+        // Dismissed reviews don't count, and what they replaced doesn't
+        // come back.
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        for (id, by, why) in [(second, &eve, "write access"), (first, &ada, "newer"), (root.id, &ada, "newer")] {
+            let err = core.dismiss_review(&repo, &pull, by, id).await.unwrap_err();
+            assert!(matches!(&err, Error::Invalid(m) if m.contains(why)), "{err:?}");
+        }
+        let hook = crate::HookOwner::Repo(repo.id);
+        let hook = core.create_webhook(hook, "https://ci.example.com/x", "", &["pull_request_review".into()], true).await.unwrap();
+        core.dismiss_review(&repo, &pull, &ada, second).await.unwrap();
+        assert!(states().await.is_empty());
+        assert!(core.dismiss_review(&repo, &pull, &ada, second).await.is_err(), "it is already");
+        let last = core.comments(pull.id).await.unwrap().pop().unwrap();
+        assert_eq!((last.kind.as_str(), last.author.as_deref(), last.body.as_str()), ("review_dismissed", Some("ada"), "bob"));
+        assert!(core.comment(pull.id, second).await.unwrap().unwrap().dismissed_at.is_some());
+        let told = core.notifications(bob.id, true, 0, 10).await.unwrap().remove(0);
+        assert_eq!((told.activity.as_str(), told.actor.as_deref()), ("dismissed your review", Some("ada")));
+        let sent = core.deliveries(hook.id, 10).await.unwrap().remove(0);
+        let payload: serde_json::Value = serde_json::from_str(&sent.payload).unwrap();
+        assert_eq!((sent.action.as_str(), &payload["review"]["state"]), ("dismissed", &serde_json::json!("dismissed")));
+        assert_eq!((&payload["review"]["author_association"], &payload["sender"]["login"]), (&"COLLABORATOR".into(), &"ada".into()));
+        // One's own can always be taken back. Another one counts again.
+        let evil = core.add_review(&pull, &eve, Verdict::ChangesRequested, "Hm", None).await.unwrap();
+        core.dismiss_review(&repo, &pull, &eve, evil).await.unwrap();
+        let third = core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
+        assert_eq!(states().await, [bobs(third, Verdict::Approved, true)]);
 
         // Review requests: only people with write access, not the author;
         // reviewing clears the request.
-        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
-        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
         core.set_review_requests(&repo, &pull, &ada, &[ada.id, bob.id, eve.id]).await.unwrap();
         assert_eq!(core.review_requests(pull.id).await.unwrap(), [(bob.id, "bob".to_owned())]);
         core.add_review(&pull, &bob, Verdict::Approved, "", None).await.unwrap();
@@ -536,16 +680,90 @@ mod tests {
 
     #[test]
     fn suggestions() {
-        assert_eq!(suggestion("Try:\n```suggestion\nlet x = 1;\n```\nok").as_deref(), Some("let x = 1;"));
-        assert_eq!(suggestion("```suggestion\na\nb\n```").as_deref(), Some("a\nb"));
-        assert_eq!(suggestion("```suggestion\n```").as_deref(), Some(""), "deletes the line");
-        assert_eq!(suggestion("````suggestion\n```\n````").as_deref(), Some("```"));
-        assert_eq!(suggestion("```rust\nx\n```"), None);
-        assert_eq!(suggestion("```suggestion\nunclosed"), None);
-        let d1 = suggestion_digest("```suggestion\na\n```").unwrap();
-        let d2 = suggestion_digest("```suggestion\nb\n```").unwrap();
-        assert_ne!(d1, d2);
+        let lines = |body| suggestion(body).map(|lines| lines.join("|"));
+        assert_eq!(lines("Try:\n```suggestion\nlet x = 1;\n```\nok").as_deref(), Some("let x = 1;"));
+        assert_eq!(lines("```suggestion\r\na\r\nb\r\n```").as_deref(), Some("a|b"));
+        assert_eq!(lines("````suggestion\n```\n````").as_deref(), Some("```"));
+        assert_eq!(suggestion("```suggestion\n```").unwrap(), [""; 0], "deletes the line");
+        assert_eq!(suggestion("```suggestion\n\n```").unwrap(), [""], "makes it empty");
+        assert_eq!(suggestion("```suggestion\na\n\n```").unwrap(), ["a", ""]);
+        for body in ["```rust\nx\n```", "```suggestion\nunclosed", "plain text", "```suggestion``` is\nhow\n```\nx\n```"] {
+            assert_eq!(suggestion(body), None, "{body}");
+        }
+        // How to write one isn't one.
+        let how = "Write this:\n````md\n```suggestion\nx\n```\n````\n~~~\n```suggestion\ny\n```\n~~~\nor\n```suggestion\nz\n```";
+        assert_eq!(lines(how).as_deref(), Some("z"));
+        // Neither is what follows a block that doesn't end.
+        assert_eq!(lines("````\n```suggestion\nx\n```").as_deref(), Some("x"), "that's no block");
+        use CommentPart::{Suggestion, Text};
+        let two = "a\n```suggestion\nb\n```\n\n```suggestion\nc\n```\nd";
+        let all = [Text(vec!["a"]), Suggestion(vec!["b"]), Text(vec![""]), Suggestion(vec!["c"]), Text(vec!["d"])];
+        assert_eq!(comment_parts(two, 9), all);
+        let first = [Text(vec!["a"]), Suggestion(vec!["b"]), Text(vec!["", "```suggestion", "c", "```", "d"])];
+        assert_eq!(comment_parts(two, 1), first);
+        assert_eq!(comment_parts("", 1), []);
+
+        // Every other text has another digest.
+        let bodies = ["```suggestion\na\n```", "```suggestion\nb\n```", "```suggestion\n```", "```suggestion\n\n```", "```suggestion\na\n\n```"];
+        let digests: std::collections::HashSet<_> = bodies.iter().map(|body| suggestion_digest(body).unwrap()).collect();
+        assert_eq!(digests.len(), bodies.len());
         assert_eq!(suggestion_digest("plain text"), None);
+
+        // Doesn't take long, whatever it is.
+        let started = std::time::Instant::now();
+        let fences: String = (3..200).rev().map(|n| format!("{}a\n", "`".repeat(n))).collect();
+        for body in ["```a\n".repeat(13_000), fences + &"```a\n".repeat(9_000), "```\n~~~\n".repeat(8_000)] {
+            assert_eq!(suggestion(&body), None);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// Suggestions on different lines of a file can all be applied, one
+    /// after the other, also after other changes.
+    #[tokio::test]
+    async fn suggestions_follow_their_lines() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let edit = |branch: &str, new_branch: Option<&str>, text: &str, base: Option<Oid>| {
+            let write = crate::FileWrite { path: "list".into(), content: Some(text.into()), from: None, new: base.is_none() };
+            crate::FileEdit { branch: branch.into(), base, new_branch: new_branch.map(Into::into), message: "Edit".into(), files: vec![write] }
+        };
+        core.commit_file_edit(&repo, &ada, edit("main", None, "zero\n", None)).await.unwrap();
+        let main = core.git(repo.id, |g| Ok(g.branch_tip("main"))).await.unwrap();
+        let text = "one\ntwo\nthree\nfour\nfive\n";
+        let (_, head) = core.commit_file_edit(&repo, &ada, edit("main", Some("topic"), text, main)).await.unwrap();
+        let pull = core.create_pull(&repo, &ada, "List", "", "main", &repo, "topic", false).await.unwrap();
+        let blob = core.git(repo.id, move |g| Ok(g.blob_info(head, "list")?.unwrap().id)).await.unwrap();
+        let suggest = async |line: i64, new: &str| {
+            let anchor =
+                InlineAnchor { path: "list".into(), new_side: true, line, commit_id: head, blob_id: blob, hunk: "@@ -1 +1 @@".into() };
+            let id = core.add_inline_comment(&pull, &ada, &anchor, &format!("```suggestion\n{new}```")).await.unwrap();
+            core.comment(pull.id, id).await.unwrap().unwrap()
+        };
+        let now = async || {
+            let data = core.git(repo.id, |g| Ok(g.blob(g.branch_tip("topic").unwrap(), "list", usize::MAX)?.unwrap().data)).await;
+            String::from_utf8(data.unwrap()).unwrap()
+        };
+        let [first, longer, gone, blank, same] =
+            [suggest(1, "ONE\n").await, suggest(2, "2a\n2b\n2c\n").await, suggest(3, "").await, suggest(5, "\n").await, suggest(1, "eins\n").await];
+        core.apply_suggestion(&pull, &longer, &ada, None).await.unwrap();
+        core.apply_suggestion(&pull, &first, &ada, None).await.unwrap();
+        core.apply_suggestion(&pull, &gone, &ada, None).await.unwrap();
+        core.apply_suggestion(&pull, &blank, &ada, None).await.unwrap();
+        assert_eq!(now().await, "ONE\n2a\n2b\n2c\nfour\n\n");
+        // Those whose line changed can't be, nor again.
+        for old in [&same, &first, &gone] {
+            let err = core.apply_suggestion(&pull, old, &ada, None).await.unwrap_err();
+            assert!(matches!(&err, Error::Conflict(m) if m == "The line changed since this was suggested."), "{err:?}");
+        }
+        // Nor if the file is gone.
+        let four = suggest(4, "4\n").await;
+        let tip = core.git(repo.id, |g| Ok(g.branch_tip("topic"))).await.unwrap();
+        let delete = crate::FileWrite { path: "list".into(), content: None, from: None, new: false };
+        core.commit_file_edit(&repo, &ada, crate::FileEdit { files: vec![delete], ..edit("topic", None, "", tip) }).await.unwrap();
+        let err = core.apply_suggestion(&pull, &four, &ada, None).await.unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m == "The line changed since this was suggested."), "{err:?}");
     }
 
     #[tokio::test]

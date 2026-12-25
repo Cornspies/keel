@@ -4,6 +4,8 @@
 //! the branch only if it still points where we expect (compare-and-swap),
 //! so a concurrent push can't be overwritten.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,17 +22,24 @@ pub struct Identity<'a> {
     pub name: &'a str,
     pub email: &'a str,
     pub signer: Option<&'a dyn Signer>,
+    /// Who wrote what's committed, as `Name <address>`, if somebody else.
+    pub author: Option<&'a str>,
 }
 
 impl<'a> Identity<'a> {
     /// Unsigned commits by `name <email>`.
     pub fn new(name: &'a str, email: &'a str) -> Self {
-        Self { name, email, signer: None }
+        Self { name, email, signer: None, author: None }
     }
 
     /// The same, signed by `signer`.
     pub fn signed_by(self, signer: &'a dyn Signer) -> Self {
         Self { signer: Some(signer), ..self }
+    }
+
+    /// The same, of what `author` wrote (see [`Squashed::authors`]).
+    pub fn for_author(self, author: Option<&'a str>) -> Self {
+        Self { author, ..self }
     }
 }
 
@@ -80,6 +89,38 @@ pub struct Conflicts {
 /// Files with conflicts that are named.
 const MAX_CONFLICTS: usize = 100;
 
+/// The commits that a branch has and another hasn't.
+#[derive(Clone, Debug, Default)]
+pub struct Range {
+    /// The newest of them, oldest first.
+    pub newest: Vec<CommitSummary>,
+    /// How many there are.
+    pub total: usize,
+    /// There are even more: not all were counted.
+    pub more: bool,
+}
+
+/// How far they are counted, beyond the newest.
+const COUNTED: usize = 100_000;
+
+/// What the commits say that are squashed into one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Squashed {
+    /// The first lines of the newest commits' messages, oldest first.
+    pub summaries: Vec<String>,
+    /// How many commits there are before those.
+    pub earlier: usize,
+    /// Who wrote them, as `Name <address>`: whoever wrote the oldest commit
+    /// that isn't a merge comes first, and those that messages name as
+    /// co-authors after the authors. Everybody once, going by the address.
+    pub authors: Vec<String>,
+}
+
+/// Commits that are read to find out who wrote them: the newest.
+const AUTHORS_OF: usize = 20_000;
+/// How much of the end of a message is searched for co-authors.
+const TRAILERS: usize = 8 * 1024;
+
 /// Most merge bases that are merged into one (see [`GitRepo::joined`]). Two
 /// are common in histories where branches are merged both ways, and more
 /// than a few aren't.
@@ -92,6 +133,33 @@ fn short(id: Oid) -> String {
 const GIT_MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MERGE_STDOUT: usize = 8 * 1024 * 1024;
 const MAX_MERGE_STDERR: usize = 256 * 1024;
+
+/// The author of `commit` as it's written there, with the time: libgit2
+/// leaves out quotes at the end of a name, and takes none that's empty.
+fn author_line<'c>(commit: &'c git2::Commit<'_>) -> Option<Cow<'c, str>> {
+    let line = commit.raw_header_bytes().split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"author "))?;
+    Some(decode(commit, line))
+}
+
+/// `content`, a commit, with another author: a name and an address, with
+/// the time that's there unless `author` has its own.
+fn with_author(content: &str, author: &str) -> Option<String> {
+    let (start, rest) = content.split_once("\nauthor ")?;
+    let (line, rest) = rest.split_once('\n')?;
+    let time = if author.ends_with('>') { &line[line.rfind('>')? + 1..] } else { "" };
+    Some(format!("{start}\nauthor {author}{time}\n{rest}"))
+}
+
+/// The name and address in `line` (`Name <address>`, and what follows), if
+/// it has both, and its address in lowercase.
+fn name_and_address(line: &str) -> Option<(String, String)> {
+    let (name, rest) = line.split_once('<')?;
+    let (address, _) = rest.split_once('>')?;
+    let (name, address) = (name.trim(), address.trim());
+    // Otherwise git would refuse the commit in a push.
+    let fits = |s: &str| !s.is_empty() && s.len() <= 300 && !s.contains(|c: char| c.is_control() || "<>".contains(c));
+    (fits(name) && fits(address)).then(|| (format!("{name} <{address}>"), address.to_lowercase()))
+}
 
 fn run(cmd: &mut Command) -> Result<String> {
     let out = crate::run_bounded(cmd, GIT_MERGE_TIMEOUT, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
@@ -142,11 +210,22 @@ impl GitRepo {
     /// they have none), with the bounds of [`diff_range`](Self::diff_range).
     /// Writes nothing to the repository.
     pub fn diff_since(&self, bases: &[Oid], head: Oid, max_files: usize, max_lines: usize) -> Result<CommitDiff> {
+        self.changes(bases, head, max_files, max_lines, None)
+    }
+
+    /// The same, but of the files that [`diff_since`](Self::diff_since)
+    /// finds, only those that it shows as `path`: one, or two if a file was
+    /// replaced by a link, say. None if there's no such change.
+    pub fn file_diff_since(&self, bases: &[Oid], head: Oid, path: &str, max_lines: usize) -> Result<CommitDiff> {
+        self.changes(bases, head, 2, max_lines, Some(path))
+    }
+
+    fn changes(&self, bases: &[Oid], head: Oid, max_files: usize, max_lines: usize, only: Option<&str>) -> Result<CommitDiff> {
         if bases.len() < 2 {
-            return self.diff_range(bases.first().copied(), head, max_files, max_lines);
+            return self.diff(bases.first().copied(), head, max_files, max_lines, only);
         }
         let scratch = self.scratch()?;
-        scratch.diff_range(scratch.joined(bases)?, head, max_files, max_lines)
+        scratch.diff(scratch.joined(bases)?, head, max_files, max_lines, only)
     }
 
     /// What changes since `bases` (see [`merge_bases`](Self::merge_bases))
@@ -229,19 +308,67 @@ impl GitRepo {
 
     /// The commits of `head` since `bases`, its
     /// [`merge_bases`](Self::merge_bases) with a branch: the newest `limit`,
-    /// oldest first.
-    pub fn commits_since(&self, bases: &[Oid], head: Oid, limit: usize) -> Result<Vec<CommitSummary>> {
+    /// and how many there are.
+    pub fn commits_since(&self, bases: &[Oid], head: Oid, limit: usize) -> Result<Range> {
         let mut walk = self.repo.revwalk()?;
         walk.push(head)?;
         for base in bases {
             walk.hide(*base)?;
         }
-        let mut out = walk
+        let mut newest = walk
+            .by_ref()
             .take(limit)
             .map(|id| Ok(crate::read::summarize(&self.repo.find_commit(id?)?)))
             .collect::<Result<Vec<_>>>()?;
-        out.reverse();
-        Ok(out)
+        newest.reverse();
+        // Costs next to nothing where something is hidden: then libgit2 has
+        // gone through all of them before it returned the first.
+        let total = newest.len() + walk.by_ref().take(COUNTED).count();
+        Ok(Range { newest, total, more: walk.next().is_some() })
+    }
+
+    /// What the commits of `head` since `bases` (see
+    /// [`commits_since`](Self::commits_since)) say, for the one that they
+    /// are squashed into: the newest `limit` of their summaries, and who
+    /// wrote them.
+    pub fn squashed(&self, bases: &[Oid], head: Oid, limit: usize) -> Result<Squashed> {
+        let mut walk = self.repo.revwalk()?;
+        walk.push(head)?;
+        for base in bases {
+            walk.hide(*base)?;
+        }
+        let mut found = Squashed::default();
+        // Newest first, as the commits come.
+        let (mut authors, mut others) = (Vec::new(), Vec::new());
+        for id in walk.by_ref().take(AUTHORS_OF) {
+            let commit = self.repo.find_commit(id?)?;
+            if found.summaries.len() < limit {
+                found.summaries.push(crate::read::summarize(&commit).summary);
+            } else {
+                found.earlier += 1;
+            }
+            if commit.parent_count() < 2 {
+                authors.extend(author_line(&commit).and_then(|line| name_and_address(&line)));
+            }
+            let message = commit.message_raw_bytes();
+            for line in message[message.len().saturating_sub(TRAILERS)..].rsplit(|&b| b == b'\n') {
+                let line = decode(&commit, line);
+                if let Some((key, value)) = line.split_once(':')
+                    && key.trim().eq_ignore_ascii_case("co-authored-by")
+                {
+                    others.extend(name_and_address(value));
+                }
+            }
+        }
+        found.earlier += walk.count();
+        found.summaries.reverse();
+        let mut known = HashSet::new();
+        for (who, address) in authors.into_iter().rev().chain(others.into_iter().rev()) {
+            if known.insert(address) {
+                found.authors.push(who);
+            }
+        }
+        Ok(found)
     }
 
     /// Would merging `head` into `base` succeed without conflicts? Writes
@@ -307,8 +434,10 @@ impl GitRepo {
     }
 
     /// Merges `head` into branch `base_branch`, which must still point at
-    /// `base`. Returns the new tip of the base branch, or
-    /// [`Error::Refused`] if git would refuse a file the merge makes.
+    /// `base` (or it's [`Error::Moved`]). Returns the new tip of the base
+    /// branch, or [`Error::Refused`] if git would refuse a file the merge
+    /// makes. If nothing changes, a squash or rebase makes no commits, and
+    /// that's `base`.
     pub fn merge(
         &self,
         base_branch: &str,
@@ -325,10 +454,13 @@ impl GitRepo {
         }
         let tree = match self.merged(base, head)? {
             Mergeability::Clean(tree) => tree,
-            Mergeability::Conflicts(_) => return Err(Error::Other("the branches have conflicts".into())),
-            Mergeability::Unrelated => return Err(Error::Other("the branches have no commit in common".into())),
+            Mergeability::Conflicts(_) => return Err(Error::Conflicts),
+            Mergeability::Unrelated => return Err(Error::Refused("the branches have no commit in common".into())),
         };
         let (ours, theirs) = (self.repo.find_commit(base)?, self.repo.find_commit(head)?);
+        if style == MergeStyle::Squash && tree == ours.tree_id() {
+            return Ok(base);
+        }
         // Pushes don't check this tree: e.g. a `.gitmodules` git refuses.
         self.fsck_new_files(tree, &[ours.tree_id(), theirs.tree_id()])?;
         let mut parents = vec![ours];
@@ -360,6 +492,14 @@ impl GitRepo {
         if commits.len() > REBASE_LIMIT {
             return Err(Error::Rebase(format!("more than {REBASE_LIMIT} commits to rebase")));
         }
+        // First, as it can't be done whatever else there is.
+        for &id in &commits {
+            match self.repo.find_commit(id)?.parent_count() {
+                1 => {}
+                0 => return Err(Error::Rebase(format!("{} is the first commit of another history", short(id)))),
+                _ => return Err(Error::Rebase(format!("{} is a merge commit", short(id)))),
+            }
+        }
         let committer = git2::Signature::now(who.name, who.email)?;
         let mut tip = self.repo.find_commit(base)?;
         let started = Instant::now();
@@ -369,11 +509,7 @@ impl GitRepo {
                 return Err(Error::Rebase("it takes too long".into()));
             }
             let commit = self.repo.find_commit(id)?;
-            let parent = match commit.parent_count() {
-                1 => commit.parent_id(0)?,
-                0 => return Err(Error::Rebase(format!("{} is the first commit of another history", short(id)))),
-                _ => return Err(Error::Rebase(format!("{} is a merge commit", short(id)))),
-            };
+            let parent = commit.parent_id(0)?;
             let tree = match self.merge_tree(Some(parent), tip.id(), id, left.min(GIT_MERGE_TIMEOUT))? {
                 Some(Mergeability::Clean(tree)) => tree,
                 Some(Mergeability::Conflicts(Conflicts { files, more })) => {
@@ -390,13 +526,7 @@ impl GitRepo {
             self.fsck_new_files(tree, &[tip.tree_id(), commit.tree_id()])?;
             let message = decode(&commit, commit.message_raw_bytes());
             let new = self.commit_content(&committer, &committer, &message, tree, &[&tip])?;
-            // The line with the author stays as it is: libgit2 leaves out
-            // quotes at the end of a name, and takes none that's empty.
-            let author = commit.raw_header_bytes().split(|&b| b == b'\n').find(|line| line.starts_with(b"author "));
-            let new = author.zip(new.split_once("\nauthor ")).and_then(|(author, (start, rest))| {
-                let (_, rest) = rest.split_once('\n')?;
-                Some(format!("{start}\n{}\n{rest}", decode(&commit, author)))
-            });
+            let new = author_line(&commit).and_then(|author| with_author(&new, &author));
             let new = new.ok_or_else(|| Error::Rebase(format!("{} has no author", short(id))))?;
             tip = self.repo.find_commit(self.write_commit(&new, who)?)?;
         }
@@ -413,7 +543,11 @@ impl GitRepo {
         parents: &[&git2::Commit<'_>],
         who: &Identity<'_>,
     ) -> Result<Oid> {
-        self.write_commit(&self.commit_content(author, committer, message, tree, parents)?, who)
+        let mut content = self.commit_content(author, committer, message, tree, parents)?;
+        if let Some(author) = who.author {
+            content = with_author(&content, author).ok_or_else(|| Error::Other("the commit has no author".into()))?;
+        }
+        self.write_commit(&content, who)
     }
 
     /// A commit as it's written.
@@ -438,7 +572,8 @@ impl GitRepo {
     }
 
     /// Sets (`new` = `Some`) or deletes a ref. With `old`, only if the ref
-    /// currently points there. Makes no new branch or tag if there are
+    /// currently points there (zero: if there's none); otherwise it's
+    /// [`Error::Moved`]. Makes no new branch or tag if there are
     /// [`MAX_REFS`](crate::MAX_REFS).
     pub fn update_ref(&self, name: &str, new: Option<Oid>, old: Option<Oid>) -> Result<()> {
         // Full ref names only, so the name can't be taken for an option.
@@ -458,7 +593,10 @@ impl GitRepo {
         if let Some(old) = old {
             cmd.arg(old.to_string());
         }
-        run(&mut cmd).map(|_| ())
+        match (run(&mut cmd), old) {
+            (Err(Error::Other(_)), Some(old)) if self.ref_target(name).unwrap_or(Oid::ZERO_SHA1) != old => Err(Error::Moved),
+            (done, _) => done.map(|_| ()),
+        }
     }
 
     /// The commit a branch points at.
@@ -544,7 +682,8 @@ mod tests {
         let [base] = bases[..] else { panic!("{bases:?}") };
         for from in [main, base] {
             let commits = repo.commits_since(&[from], feature, 10).unwrap();
-            assert_eq!(commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["feature: change a", "feature: add new"]);
+            assert_eq!((commits.total, commits.more), (2, false));
+            assert_eq!(commits.newest.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["feature: change a", "feature: add new"]);
         }
         assert_eq!(repo.diff_since(&bases, feature, 10, 100).unwrap().files.len(), 2);
         let files = || walk_dir(&s.dir.path().join(".git"));
@@ -555,8 +694,13 @@ mod tests {
 
         let who = Identity::new("Ada", "ada@example.com");
         // Stale expectation: refused, branch unchanged.
-        assert!(repo.merge("main", base, feature, MergeStyle::Merge, "m", &who).is_err());
+        for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
+            assert!(matches!(repo.merge("main", base, feature, style, "m", &who), Err(Error::Moved)), "{style:?}");
+        }
         assert_eq!(repo.branch_tip("main"), Some(main));
+        for (name, old) in [("refs/heads/main", base), ("refs/heads/main", Oid::ZERO_SHA1), ("refs/heads/gone", base)] {
+            assert!(matches!(repo.update_ref(name, Some(feature), Some(old)), Err(Error::Moved)), "{name}");
+        }
 
         let merged = repo.merge("main", main, feature, MergeStyle::Merge, "Merge feature", &who).unwrap();
         assert_eq!(repo.branch_tip("main"), Some(merged));
@@ -572,6 +716,64 @@ mod tests {
         let squashed = repo.merge("main", main, feature, MergeStyle::Squash, "Feature (#1)", &who).unwrap();
         assert_eq!(repo.commit_detail(squashed).unwrap().parents, [main]);
         assert_eq!(s.git(&["show", "main:new.txt"]), "x");
+        // Again: nothing changes, so there's no commit.
+        for style in [MergeStyle::Squash, MergeStyle::Rebase] {
+            assert_eq!(repo.merge("main", squashed, feature, style, "Feature (#1)", &who).unwrap(), squashed, "{style:?}");
+        }
+        assert_eq!(repo.branch_tip("main"), Some(squashed));
+    }
+
+    #[test]
+    fn who_wrote_what_is_squashed() {
+        let s = Scratch::new();
+        s.write("a", "1");
+        let base = s.commit("base");
+        let repo = s.open();
+        // git leaves out a quote at the end of a name, but older commits, and
+        // those of other programs, have some.
+        let tree = repo.repo.find_commit(base).unwrap().tree_id();
+        let time = "1700000000 +0000";
+        let raw = format!("tree {tree}\nparent {base}\nauthor Zoë \"Z\" <zoe@example.com> {time}\ncommitter A <a@a> {time}\n\nfirst\n");
+        let first = repo.repo.odb().unwrap().write(git2::ObjectType::Commit, raw.as_bytes()).unwrap();
+        s.git(&["checkout", "-q", "-b", "feature", &first.to_string()]);
+        let by = |author: &str, message: &str| {
+            s.git(&["commit", "-q", "--allow-empty", "--author", author, "-m", message]);
+        };
+        by("Bob <bob@example.com>", "second\n\nCo-authored-by: Cat <cat@example.com>\nco-AUTHORED-by:Zoë <ZOE@example.com>\nCo-authored-by: nobody\n");
+        by("Bob B. <Bob@Example.com>", "third\n\nCo-authored-by: Dan <dan@example.com>");
+        s.git(&["checkout", "-q", "-b", "side", "main"]);
+        by("Side <side@example.com>", "aside");
+        s.git(&["checkout", "-q", "feature"]);
+        s.git(&["merge", "-q", "--no-ff", "-m", "merged", "side"]);
+        let head = repo.branch_tip("feature").unwrap();
+        let found = repo.squashed(&[base], head, 100).unwrap();
+        assert_eq!((found.summaries.len(), found.earlier), (5, 0));
+        assert_eq!(found.summaries.last().unwrap(), "merged");
+        let mut authors = found.authors.clone();
+        assert_eq!(authors.remove(0), "Zoë \"Z\" <zoe@example.com>", "who wrote the oldest");
+        authors.sort();
+        // Neither the merge's author, nor anybody twice.
+        assert_eq!(authors, ["Bob <bob@example.com>", "Cat <cat@example.com>", "Dan <dan@example.com>", "Side <side@example.com>"]);
+        let newest = repo.squashed(&[base], head, 2).unwrap();
+        assert_eq!((newest.summaries.len(), newest.earlier, newest.authors), (2, 3, found.authors.clone()));
+
+        // They are the author of what's committed, exactly as they were.
+        s.git(&["commit", "-q", "--allow-empty", "-m", "more"]);
+        s.write("b", "2");
+        let head = s.commit("adds b");
+        let who = Identity::new("Ada", "ada@example.com").for_author(Some(&found.authors[0]));
+        repo.merge("main", base, head, MergeStyle::Squash, "All (#1)", &who).unwrap();
+        assert_eq!(s.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"]), "Zoë \"Z\" <zoe@example.com>|Ada <ada@example.com>");
+        assert_eq!(s.git(&["log", "-1", "--format=%at", "main"]), s.git(&["log", "-1", "--format=%ct", "main"]));
+        s.git(&["fsck", "--strict"]);
+
+        assert_eq!(name_and_address(" Ada  <a@b> 17 +0100").unwrap().0, "Ada <a@b>");
+        for odd in ["", "Ada", "Ada <>", "<a@b>", "Ada <a@b", "A>da <a@b>", "Ada <a<b>", "A\tda <a@b>"] {
+            assert_eq!(name_and_address(odd), None, "{odd:?}");
+        }
+        let commit = "tree 1\nparent 2\nauthor A <a@a> 5 +0000\ncommitter A <a@a> 5 +0000\n\nauthor of this\n";
+        assert_eq!(with_author(commit, "B <b@b>").unwrap(), commit.replacen("A <a@a>", "B <b@b>", 1));
+        assert_eq!(with_author(commit, "B <b@b> 7 +0200").unwrap(), commit.replacen("A <a@a> 5 +0000", "B <b@b> 7 +0200", 1));
     }
 
     /// When only one side changed anything, its files are the result, as
@@ -834,7 +1036,7 @@ mod tests {
         let main = combined.branch_tip("main").unwrap();
         let bases = combined.merge_bases(main, new).unwrap();
         assert_eq!(bases, base.merge_bases(main, parent.id()).unwrap());
-        assert_eq!(combined.commits_since(&bases, new, 10).unwrap().last().unwrap().summary, "fork only");
+        assert_eq!(combined.commits_since(&bases, new, 10).unwrap().newest.last().unwrap().summary, "fork only");
         assert!(matches!(combined.mergeability(main, new).unwrap(), Mergeability::Clean(_)));
         assert!(!base.has_commit(new));
     }
@@ -873,7 +1075,7 @@ mod tests {
         let shown = repo.diff_since(&bases, head, 10, 100).unwrap();
         let files: Vec<&str> = shown.files.iter().map(|f| f.path()).collect();
         assert_eq!(files, ["README", "login"], "undoing the fix is shown");
-        let commits: Vec<String> = repo.commits_since(&bases, head, 10).unwrap().into_iter().map(|c| c.summary).collect();
+        let commits: Vec<String> = repo.commits_since(&bases, head, 10).unwrap().newest.into_iter().map(|c| c.summary).collect();
         assert_eq!(commits, ["Typo"]);
         assert!(matches!(repo.mergeability(main, head).unwrap(), Mergeability::Clean(_)));
         assert_eq!(walk_dir(&s.dir.path().join(".git")), stored, "looking at it adds nothing");
@@ -893,7 +1095,7 @@ mod tests {
         let main = repo.branch_tip("main").unwrap();
         assert_eq!(repo.merge_bases(main, pages).unwrap(), []);
         assert_eq!(repo.diff_since(&[], pages, 10, 100).unwrap().files.len(), 2, "all of it is new");
-        assert_eq!(repo.commits_since(&[], pages, 10).unwrap().len(), 1);
+        assert_eq!(repo.commits_since(&[], pages, 10).unwrap().total, 1);
         assert_eq!(repo.mergeability(main, pages).unwrap(), Mergeability::Unrelated);
         let who = Identity::new("Ada", "ada@example.com");
         for style in [MergeStyle::Merge, MergeStyle::Squash] {

@@ -49,6 +49,8 @@ pub struct Pushed {
     pub commits: Vec<CommitDetail>,
     /// How many there are.
     pub total: usize,
+    /// There are even more: not all were counted.
+    pub more: bool,
     /// The old tip is no longer contained.
     pub forced: bool,
 }
@@ -70,7 +72,8 @@ impl GitRepo {
     }
 
     /// For each of `changes`, the commits it brought: at most `limit` of
-    /// them, and how many there are in total (counting stops at `count_to`).
+    /// them, and how many there are in total (for a new ref, counting stops
+    /// at `count_to`).
     /// `before` are all refs before the push, as for a new ref it's what
     /// none of those had.
     ///
@@ -91,24 +94,32 @@ impl GitRepo {
                     return Ok(Pushed::default());
                 };
                 let old = change.old.and_then(commit);
-                let ids = match (old, &fresh) {
-                    (None, Some(fresh)) if change.old.is_none() => reached(new, fresh, count_to),
-                    _ => {
-                        let mut walk = self.repo.revwalk()?;
-                        walk.push(new)?;
-                        if let Some(old) = old {
-                            walk.hide(old)?;
-                        }
-                        walk.take(count_to).collect::<std::result::Result<_, _>>()?
+                let walk = |most: usize| -> Result<(Vec<Oid>, usize)> {
+                    let mut walk = self.repo.revwalk()?;
+                    walk.push(new)?;
+                    if let Some(old) = old {
+                        walk.hide(old)?;
                     }
+                    let ids = walk.by_ref().take(most).collect::<std::result::Result<Vec<_>, _>>()?;
+                    // Counting the others costs next to nothing where
+                    // something is hidden: libgit2 has gone through all of
+                    // them before it returned the first.
+                    let rest = if old.is_some() { walk.count() } else { 0 };
+                    Ok((ids, rest))
                 };
+                let (ids, rest) = match (old, &fresh) {
+                    (None, Some(fresh)) if change.old.is_none() => (reached(new, fresh, count_to + 1), 0),
+                    (None, _) => walk(count_to + 1)?,
+                    (Some(_), _) => walk(limit)?,
+                };
+                let more = old.is_none() && ids.len() > count_to;
                 let forced = match old {
                     Some(old) => !self.is_ancestor(old, new)?,
                     None => false,
                 };
                 let mut room = MAX_MESSAGE;
                 let mut commits = Vec::with_capacity(ids.len().min(limit));
-                for &id in ids.iter().take(limit) {
+                for &id in ids.iter().take(limit.min(count_to)) {
                     let mut commit = self.commit_detail(id)?;
                     if commit.message.len() > room {
                         commit.message = commit.commit.summary.clone();
@@ -117,7 +128,7 @@ impl GitRepo {
                     commits.push(commit);
                 }
                 commits.reverse();
-                Ok(Pushed { commits, total: ids.len(), forced })
+                Ok(Pushed { commits, total: ids.len() + rest - usize::from(more), more, forced })
             })
             .collect()
     }

@@ -37,6 +37,7 @@ fn reason_label(reason: &str) -> &'static str {
         "mentioned" => "Mentioned",
         "author" => "Author",
         "participating" => "Participating",
+        "auto_merge" => "Auto-merge",
         "subscribed" => "Subscribed",
         _ => "Watching",
     }

@@ -219,7 +219,8 @@ document.addEventListener("click", (event) => {
   const add = event.target.closest(".add-comment");
   if (add && inlineTemplate) {
     event.preventDefault();
-    const key = `${add.dataset.side}:${add.dataset.line}:${add.dataset.path}`;
+    const at = { ...add.dataset, path: add.closest("table").dataset.path };
+    const key = `${at.side}:${at.line}:${at.path}`;
     let row = add.closest("tr");
     // Below the line's existing threads, unless a form is already open.
     while (row.nextElementSibling?.classList.contains("thread-row")) {
@@ -229,7 +230,7 @@ document.addEventListener("click", (event) => {
     }
     const form = inlineTemplate.content.firstElementChild.cloneNode(true);
     form.dataset.for = key;
-    for (const key of ["path", "side", "line"]) form.elements[key].value = add.dataset[key];
+    for (const key of ["path", "side", "line"]) form.elements[key].value = at[key];
     if (add.dataset.side === "new" && !("cut" in add.dataset)) {
       // The line's text, without the "+" button.
       const code = add.closest("td").cloneNode(true);

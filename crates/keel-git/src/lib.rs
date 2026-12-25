@@ -13,6 +13,7 @@ mod files;
 mod incoming;
 mod last_commits;
 mod lfs;
+mod lines;
 mod memory;
 mod merge;
 mod mirror;
@@ -36,8 +37,9 @@ pub use files::{FileChanges, FileRef, MAX_FILES, cat_blob_command};
 pub use incoming::{check_objects, copy_commits};
 pub use last_commits::{Effort, LastCommits};
 pub use lfs::parse_lfs_pointer;
+pub use lines::LineMap;
 pub use memory::{Stopped, Watched, Whose, at_once, stop_running, total_memory, watch};
-pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Signer};
+pub use merge::{Conflicts, Identity, MergeStyle, Mergeability, Range, Signer, Squashed};
 pub use blame::{Blame, BlameCommit, BlameHunk, IGNORE_REVS_FILE};
 pub use mirror::{Fetching, Remote, import_fetch, ls_remote, mirror_fetch, mirror_push, remove_leftover_fetch};
 pub use push::{Pushed, RefChange, Refs, ref_changes};
@@ -358,6 +360,12 @@ pub enum Error {
     /// show.
     #[error("{0}")]
     Rebase(String),
+    /// Two branches can't be merged without somebody's help.
+    #[error("the branches have conflicts")]
+    Conflicts,
+    /// A branch isn't where it was expected any more: somebody pushed.
+    #[error("the branch has changed meanwhile")]
+    Moved,
     /// Something is too large to be read, or to be copied where there's no
     /// room for it; fine to show.
     #[error("{0}")]

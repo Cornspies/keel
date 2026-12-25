@@ -343,6 +343,7 @@ check "pull request page" contains "$(curl -s "$B/ada/engine/pull/$PR")" "wants 
 check "files tab" contains "$(curl -s "$B/ada/engine/pull/$PR/files")" "fast.txt"
 check "duplicate pull request is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "base=main&head=feature/fast&title=x" "$B/ada/engine/pulls")" "already open"
 check "issue URL redirects to pull" is "$(status "$B/ada/engine/issues/$PR")" 303
+check "and the other way round" is "$(curl -s -o /dev/null -w '%{redirect_url}' "$B/ada/engine/pull/1/files")" "$B/ada/engine/issues/1"
 check "pull ref is fetchable" git -C "$T/c1" fetch -q origin "refs/pull/$PR/head"
 check "pushing to pull refs is refused" bash -c "! git -C '$W' push -q '$ADA_HTTP' HEAD:refs/pull/$PR/head"
 git -C "$W" replace "$(git -C "$W" rev-parse HEAD~1)" HEAD
@@ -364,7 +365,7 @@ git -C "$W" push -q "$ADA_HTTP" main
 check "open conflicting pull request" is "$(post "$T/ada" /ada/engine/pulls base=main head=conflict title=Conflict)" 303
 PR2=$((PR + 1))
 check "conflicts are reported" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PR2")" "README.md"
-check "conflicting merge is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d style=merge "$B/ada/engine/pull/$PR2/merge")" "Merging failed"
+check "conflicting merge is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d style=merge "$B/ada/engine/pull/$PR2/merge")" "There are conflicts with main"
 git -C "$W" push -q "$ADA_HTTP" "$(git -C "$W" commit-tree -m "Another start" "HEAD^{tree}"):refs/heads/apart"
 check "branches with nothing in common compare" contains "$(curl -s -b "$T/ada" "$B/ada/engine/compare/main...apart")" "Another start"
 check "but can't be merged" contains "$(curl -s -b "$T/ada" -H "$O" -d "base=main&head=apart&title=x" "$B/ada/engine/pulls")" "have no commit in common"
@@ -382,6 +383,11 @@ echo "== code search"
 eventually_contains() { # <url> <text>: retries for up to 5s (indexing is asynchronous)
     for _ in $(seq 1 50); do curl -s "$1" | grep -q -- "$2" && return 0; sleep 0.1; done
     echo "missing '$2' in $1"
+    return 1
+}
+eventually_contains_as() { # <cookies> <url> <text>: the same, signed in
+    for _ in $(seq 1 50); do curl -s -b "$1" "$2" | grep -q -- "$3" && return 0; sleep 0.1; done
+    echo "missing '$3' in $2"
     return 1
 }
 check "repo search finds content" eventually_contains "$B/ada/engine/search?q=faster" "fast.txt"
@@ -550,6 +556,9 @@ D=$(received push '"message":"Hooked commit"')
 check "deliveries are signed" is "$(cut -d' ' -f2 "$D.hdr")" "sha256=$(openssl dgst -sha256 -hmac s3cret -r "$D.json" | cut -d' ' -f1)"
 check "opening an issue is delivered" is "$(post "$T/bob" /ada/engine/issues title="Hook me" body="cc @eve")" 303
 check "issues event" received issues '"title":"Hook me"'
+HOOK_ISSUE=$(curl -s "$B/ada/engine/issues" | grep -o 'href="/ada/engine/issues/[0-9]*"' | head -1 | grep -o '[0-9]*')
+check "bob comments on it" is "$(post "$T/bob" "/ada/engine/issues/$HOOK_ISSUE/comments" body="Hook this")" 303
+check "the event says what he is to the repository" received issue_comment '"author_association":"NONE"'
 HOOK=$(curl -s -b "$T/ada" "$B/ada/engine/settings/hooks" | grep -o 'settings/hooks/[0-9]*' | head -1 | grep -o '[0-9]*$')
 logged() { for _ in $(seq 1 50); do curl -s -b "$T/ada" "$B/ada/engine/settings/hooks/$HOOK" | grep -q "HTTP 200" && return 0; sleep 0.1; done; return 1; }
 check "delivery log shows the response" logged
@@ -704,7 +713,7 @@ check "bad patterns are rejected" contains "$(curl -s -b "$T/ada" -H "$O" -d "pa
 check "branches page marks it" contains "$(curl -s "$B/ada/engine/branches")" "badge-protected"
 git -C "$W" checkout -q main && git -C "$W" fetch -q "$ADA_HTTP" main && git -C "$W" reset -q --hard FETCH_HEAD
 MAIN=$(git -C "$W" rev-parse HEAD)
-printf 'speed = 1\n' >"$W/config.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Add config"
+printf 'speed = 1\nsize = 1\n' >"$W/config.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Add config"
 check "direct pushes are refused" bash -c "git -C '$W' push '$ADA_HTTP' main 2>&1 | grep -q 'must be made through a pull request'"
 check "over SSH too" bash -c "git -C '$W' push 'ssh://git@127.0.0.1:$SSH_PORT/ada/engine.git' main 2>&1 | grep -q 'protected'"
 check "main didn't move" is "$(git ls-remote "$B/ada/engine.git" refs/heads/main | cut -f1)" "$MAIN"
@@ -726,23 +735,35 @@ check "filter by review requests" contains "$(curl -s "$B/ada/engine/pulls?revie
 FILES=$(curl -s -b "$T/bob" "$B/ada/engine/pull/$PP/files")
 HEAD=$(grep -o 'name="head" value="[0-9a-f]*"' <<<"$FILES" | head -1 | cut -d'"' -f4)
 check "lines offer suggestions" contains "$FILES" "Suggest a change"
-check "bob suggests a change" is "$(post "$T/bob" /ada/engine/pull/$PP/comments path=config.txt side=new line=1 "head=$HEAD" body=$'Faster:\n```suggestion\nspeed = 2\n```')" 303
+check "bob suggests a change" is "$(post "$T/bob" /ada/engine/pull/$PP/comments path=config.txt side=new line=1 "head=$HEAD" body=$'Faster:\n```suggestion\n# Fast\nspeed = 2\n```')" 303
+check "and another one" is "$(post "$T/bob" /ada/engine/pull/$PP/comments path=config.txt side=new line=2 "head=$HEAD" body=$'```suggestion\nsize = 2\n```')" 303
 check "it shows as a change" contains "$(curl -s "$B/ada/engine/pull/$PP/files")" "Suggested change"
 check "readers can't apply it" bash -c "! curl -s -b '$T/eve2' '$B/ada/engine/pull/$PP/files' | grep -q 'Apply suggestion'"
 FILES_VIEW=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP/files")
 APPLY=$(grep -o 'pull/[0-9]*/comments/[0-9]*/apply' <<<"$FILES_VIEW" | head -1)
 EXPECTED=$(grep -o 'name="expected" value="[0-9a-f]*"' <<<"$FILES_VIEW" | head -1 | cut -d'"' -f4)
+APPLY2=$(grep -o 'pull/[0-9]*/comments/[0-9]*/apply' <<<"$FILES_VIEW" | tail -1)
+EXPECTED2=$(grep -o 'name="expected" value="[0-9a-f]*"' <<<"$FILES_VIEW" | tail -1 | cut -d'"' -f4)
 check "wrong expected digest doesn't apply it" contains "$(curl -s -b "$T/ada" -H "$O" -d expected=0000000000000000000000000000000000000000000000000000000000000000 "$B/ada/engine/$APPLY")" "edited"
 check "and leaves the branch unchanged" bash -c "! curl -s '$B/ada/engine/raw/tune/config.txt' | grep -q 'speed = 2'"
 check "ada applies it" is "$(post "$T/ada" "/ada/engine/$APPLY" "expected=$EXPECTED")" 303
-check "the branch has the change" is "$(curl -s "$B/ada/engine/raw/tune/config.txt")" "speed = 2"
-check "applying twice is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED" "$B/ada/engine/$APPLY")" "file changed"
+check "the branch has the change" is "$(curl -s "$B/ada/engine/raw/tune/config.txt" | tr '\n' ' ')" "# Fast speed = 2 size = 1 "
+check "applying twice is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d "expected=$EXPECTED" "$B/ada/engine/$APPLY")" "The line changed since"
+FILES_VIEW=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP/files")
+check "the other one moved along with its line" is "$(grep -o 'comments/[0-9]*/apply' <<<"$FILES_VIEW")" "${APPLY2#pull/*/}"
+check "and can be applied, too" is "$(post "$T/ada" "/ada/engine/$APPLY2" "expected=$EXPECTED2")" 303
+check "the branch has both" is "$(curl -s "$B/ada/engine/raw/tune/config.txt" | tr '\n' ' ')" "# Fast speed = 2 size = 2 "
 check "stale head is rejected on web review" contains "$(curl -s -b "$T/bob" -H "$O" -d verdict=approve -d head=0000000000000000000000000000000000000000 "$B/ada/engine/pull/$PP/review")" "New commits were pushed"
 check "bob approves" is "$(post "$T/bob" /ada/engine/pull/$PP/review verdict=approve)" 303
 check "the request is done" bash -c "! curl -s '$B/ada/engine/pulls?review_requested=bob' | grep -q 'Tune speed'"
 check "merge box counts the approval" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP")" "1 approving review"
+DISMISS=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP" | grep -o "/ada/engine/pull/$PP/reviews/[0-9]*/dismiss" | head -1)
+check "readers can't dismiss it" contains "$(curl -s -b "$T/eve2" -H "$O" -d x=1 "$B$DISMISS")" "Only people with write access can dismiss reviews"
+check "ada dismisses it" is "$(post "$T/ada" "$DISMISS" x=1)" 303
+check "then it doesn't count" contains "$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP")" "(0 so far)"
+check "bob approves again" is "$(post "$T/bob" /ada/engine/pull/$PP/review verdict=approve)" 303
 check "merge it" is "$(post "$T/ada" /ada/engine/pull/$PP/merge style=squash delete_branch=on)" 303
-check "main has the suggestion" is "$(curl -s "$B/ada/engine/raw/main/config.txt")" "speed = 2"
+check "main has the suggestions" is "$(curl -s "$B/ada/engine/raw/main/config.txt" | tr '\n' ' ')" "# Fast speed = 2 size = 2 "
 
 echo "== milestones"
 check "readers can't create milestones" is "$(post "$T/eve2" /ada/engine/milestones title=v1)" 403
@@ -796,7 +817,7 @@ check "list issues by label" is "$(api "$RW" GET "/repos/ada/engine/issues?label
 check "comment on it" is "$(api_status "$RW" POST "/repos/ada/engine/issues/$AI/comments" -d '{"body":"Via curl"}')" 201
 check "comments are listed" is "$(curl -s "$API/repos/ada/engine/issues/$AI/comments" | field '[0]["body"]')" "Via curl"
 check "close it" is "$(api "$RW" PATCH "/repos/ada/engine/issues/$AI" -d '{"state":"closed","milestone":null}' | field '["state"]')" closed
-check "file contents" is "$(curl -s "$API/repos/ada/engine/contents/config.txt" | field '["content"]' | base64 -d)" "speed = 2"
+check "file contents" is "$(curl -s "$API/repos/ada/engine/contents/config.txt" | field '["content"]' | base64 -d)" $'# Fast\nspeed = 2\nsize = 2'
 check "directory listings" contains "$(curl -s "$API/repos/ada/engine/contents")" '"README.md"'
 check "branches say what's protected" is "$(curl -s "$API/repos/ada/engine/branches/main" | field '["protected"]')" True
 check "commits are paged with Link headers" contains "$(curl -s -D - -o /dev/null "$API/repos/ada/engine/commits?per_page=1")" 'rel="next"'
@@ -814,7 +835,11 @@ check "merging is refused" is "$(api_status "$RW" PUT "/repos/ada/engine/pulls/$
 page=$(curl -s -b "$T/bob" -H "$O" --data-urlencode "name=api" --data-urlencode "write=on" --data-urlencode "password=password-new" "$B/settings/tokens")
 BOBTOK=$(grep -o 'value="keel_[A-Za-z0-9_-]*"' <<<"$page" | cut -d'"' -f2)
 check "stale commit_id is rejected on API review" is "$(api_status "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE","commit_id":"0000000000000000000000000000000000000000"}')" 409
-check "bob approves through the API" is "$(api "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE"}' | field '["state"]')" APPROVED
+REVIEW=$(api "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE"}')
+check "bob approves through the API" is "$(field '["state"]' <<<"$REVIEW")" APPROVED
+check "ada dismisses that" is "$(api "$RW" PUT "/repos/ada/engine/pulls/$AP/reviews/$(field '["id"]' <<<"$REVIEW")/dismissals" -d '{"message":"Too soon"}' | field '["state"]')" DISMISSED
+check "so it's blocked again" contains "$(curl -s "$API/repos/ada/engine/pulls/$AP" | field '["merge_blocked_by"]')" "approving review"
+check "bob approves again" is "$(api_status "$BOBTOK" POST "/repos/ada/engine/pulls/$AP/reviews" -d '{"event":"APPROVE"}')" 201
 check "stale sha is rejected on API merge" is "$(api_status "$RW" PUT "/repos/ada/engine/pulls/$AP/merge" -d '{"sha":"0000000000000000000000000000000000000000"}')" 409
 check "merge through the API" is "$(api "$RW" PUT "/repos/ada/engine/pulls/$AP/merge" -d '{"merge_method":"squash","delete_branch":true}' | field '["merged"]')" True
 check "main has it" is "$(curl -s "$B/ada/engine/raw/main/api.txt")" api
@@ -1505,7 +1530,7 @@ check "create a repository for it" is "$(post "$T/ada" /new name=flow)" 303
 FLOW="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/flow.git"
 FW=$T/flow
 git init -q -b main "$FW" && echo one >"$FW/a.txt" && git -C "$FW" add -A && git -C "$FW" commit -qm one && git -C "$FW" push -q "$FLOW" main
-git -C "$FW" checkout -q -b wip && echo two >"$FW/b.txt" && git -C "$FW" add -A && git -C "$FW" commit -qm two && git -C "$FW" push -q "$FLOW" wip
+git -C "$FW" checkout -q -b wip && echo two >"$FW/b.txt" && git -C "$FW" add -A && git -C "$FW" commit -qm two --author="Cam <cam@example.com>" && git -C "$FW" push -q "$FLOW" wip
 WIP=$(git -C "$FW" rev-parse HEAD)
 check "open a draft" is "$(post "$T/ada" /ada/flow/pulls base=main head=wip title="Work in progress" draft=1)" 303
 check "it says so" contains "$(curl -s -b "$T/ada" "$B/ada/flow/pull/1")" "still a draft"
@@ -1527,11 +1552,16 @@ check "and it merges by itself" automerged
 check "as whoever turned it on" contains "$(curl -s "$B/ada/flow/pull/1")" "<strong>ada</strong> merged"
 git -C "$FW" fetch -q "$FLOW" main
 check "squashed" is "$(git -C "$FW" log -1 --format=%s FETCH_HEAD)" "Work in progress (#1)"
+check "with the contributor as the author" is "$(git -C "$FW" log -1 --format='%an <%ae>, %cn' FETCH_HEAD)" "Cam <cam@example.com>, ada"
 check "and the branch is gone" is "$(git ls-remote "$B/ada/flow.git" refs/heads/wip | wc -l)" 0
 git -C "$FW" checkout -q -b later FETCH_HEAD && echo three >"$FW/c.txt" && git -C "$FW" add -A && git -C "$FW" commit -qm three && git -C "$FW" push -q "$FLOW" later
 check "open drafts with the API" is "$(api "$RW" POST /repos/ada/flow/pulls -d '{"title":"Later","head":"later","base":"main","draft":true}' | field '["draft"]')" True
 check "turning it off again" bash -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -b '$T/ada' -H '$O' -d x=1 '$B/ada/flow/pull/2/ready')\" = 303 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' -b '$T/ada' -H '$O' -d style=merge '$B/ada/flow/pull/2/auto-merge')\" = 303 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' -b '$T/ada' -H '$O' -d x=1 '$B/ada/flow/pull/2/auto-merge/disable')\" = 303 ]"
 check "is in the timeline" contains "$(curl -s "$B/ada/flow/pull/2")" "disabled auto-merge"
+check "turn it on once more" is "$(post "$T/ada" /ada/flow/pull/2/auto-merge style=merge)" 303
+echo four >"$FW/c.txt" && git -C "$FW" commit -qam four && git -C "$FW" push -q "$FLOW" later
+check "new commits turn it off, which says why" eventually_contains "$B/ada/flow/pull/2" "Auto-merge was turned off. New commits were pushed."
+check "ada is told" eventually_contains_as "$T/ada" "$B/notifications" "Auto-merge was turned off"
 
 echo "== repository templates"
 check "make flow a template" is "$(post "$T/ada" /ada/flow/settings description=Starter template=on)" 303
@@ -1893,10 +1923,12 @@ ENDLESS=$(git -C "$MANYW" commit-tree -p main -m endless "${ITEM##* }")
 check "push folders with a billion files" timeout 20 git -C "$MANYW" push -q "$MANY" "$ENDLESS:refs/heads/endless"
 check "their pages work" is "$(rows /tree/endless) $(rows /tree/endless/f1/f2/f3) $(rows /tree/endless/f1/f2/f3/f4/f5/f6/f7/f8)" "10 10 10"
 check "with their last commits" is "$(page "/last-commits/$ENDLESS/f1" | field '["f9"]["summary"]')" endless
-check "the commit shows the first files" contains "$(page "/commit/$ENDLESS" | tr -d '\n')" "300 changed files.*left out because the change is very large"
-check "so does a comparison" contains "$(page /compare/main...endless | tr -d '\n')" "300 changed files.*left out because the change is very large"
+check "the commit shows the first files" contains "$(page "/commit/$ENDLESS" | tr -d '\n')" "300 of [0-9,]*+ changed files.*The others are named below"
+check "names others" contains "$(page "/commit/$ENDLESS" | tr -d '\n')" "Other files that changed.*?file=f0%2F.*There are more"
+check "a comparison shows the first ones, too" contains "$(page /compare/main...endless | tr -d '\n')" "300 of [0-9,]*+ changed files.*The others are named below"
 check "open a pull request" is "$(post "$T/ada" /ada/many/pulls title=Endless head=endless base=main)" 303
-check "it shows them, too" contains "$(page /pull/1/files | tr -d '\n')" "300 changed files.*left out because the change is very large"
+check "it shows them, too" contains "$(page /pull/1/files | tr -d '\n')" "300 of [0-9,]*+ changed files.*The others are named below"
+check "one of the others has a page" contains "$(page "/pull/1/files$(page /pull/1/files | grep -o '?file=[^"]*#changes' | tail -1 | cut -d'#' -f1)" | tr -d '\n')" "1 of [0-9,]*+ changed files.*Show all changes"
 check "a search finds the first ones" contains "$(page "/search?q=needle&ref=endless")" "Showing the first 50 files matching .*needle.* in .*endless"
 check "there's no archive of them" contains "$(page /archive/endless.tar.gz)" "There are too many files for an archive"
 git -C "$MANYW" push -q "$MANY" "$ENDLESS:main"

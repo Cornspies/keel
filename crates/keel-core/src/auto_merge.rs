@@ -1,11 +1,13 @@
 //! Draft pull requests, and merging automatically once nothing blocks it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use keel_git::MergeStyle;
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
+use crate::pulls::ensure_open;
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
 /// Merging the pull requests of a repository automatically.
@@ -15,6 +17,23 @@ pub(crate) struct AutoMerge {
     pass: tokio::sync::Mutex<()>,
     /// A pass is wanted that hasn't begun yet.
     wanted: AtomicBool,
+}
+
+/// How often all pull requests with auto-merge on are looked at, for what
+/// nothing else notices.
+const LOOK_AGAIN: Duration = Duration::from_secs(300);
+
+/// Auto-merge that was on until somebody, or keel, turned it off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// Who had turned it on.
+    pub by: i64,
+    /// Why keel turned it off, in a sentence or two. Empty if somebody did.
+    pub why: String,
+}
+
+impl Stopped {
+    pub(crate) const NEW_COMMITS: &str = "New commits were pushed.";
 }
 
 pub fn style_name(style: MergeStyle) -> &'static str {
@@ -33,7 +52,8 @@ pub fn parse_style(name: &str) -> Option<MergeStyle> {
 impl Core {
     /// Marks an open pull request as a draft, or ready for review. Its
     /// author and people with write access may. Turning it into a draft
-    /// also turns auto-merge off.
+    /// also turns auto-merge off. So does the other way, in case it was
+    /// turned on at the same moment as that.
     pub async fn set_draft(&self, repo: &Repo, issue: &Issue, user: &User, draft: bool) -> Result<()> {
         if !issue.is_pull {
             return Err(Error::NotFound);
@@ -41,9 +61,7 @@ impl Core {
         if !issue.is_author(user) && self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only the author and people with write access can do that.");
         }
-        if !issue.is_open() {
-            return invalid("This pull request is not open.");
-        }
+        ensure_open(issue)?;
         let mut tx = self.write_tx().await?;
         let changed = sqlx::query("UPDATE pull_requests SET is_draft = ?2 WHERE issue_id = ?1 AND is_draft != ?2")
             .bind(issue.id)
@@ -55,15 +73,12 @@ impl Core {
         }
         let kind = if draft { "converted_to_draft" } else { "ready_for_review" };
         insert_comment(&mut tx, issue.id, Some(user.id), kind, "").await?;
-        let auto_merge_was_on = draft && clear_auto_merge(&mut tx, issue.id).await?;
-        if auto_merge_was_on {
-            insert_comment(&mut tx, issue.id, Some(user.id), "auto_merge_disabled", "").await?;
-        }
+        let stopped = stop_waiting(&mut tx, issue.id, Some(user.id), "").await?;
         tx.commit().await?;
         let action = if draft { IssueAction::ConvertedToDraft } else { IssueAction::ReadyForReview };
         self.record(Activity::Issue { issue_id: issue.id, actor: Some(user.id), action }).await;
-        if auto_merge_was_on {
-            let action = IssueAction::AutoMergeDisabled;
+        if let Some(stopped) = stopped {
+            let action = IssueAction::AutoMergeDisabled(stopped);
             self.record(Activity::Issue { issue_id: issue.id, actor: Some(user.id), action }).await;
         }
         Ok(())
@@ -86,9 +101,7 @@ impl Core {
         if self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only people with write access can merge.");
         }
-        if !issue.is_open() {
-            return invalid("This pull request is not open.");
-        }
+        ensure_open(issue)?;
         if self.is_mirror(repo.id).await? {
             return invalid("This repository is a mirror and can't be changed here.");
         }
@@ -111,10 +124,13 @@ impl Core {
         }
         let mut tx = self.write_tx().await?;
         let was_on = pull.auto_merge_by.is_some();
-        sqlx::query(
+        // Not if it was closed or became a draft meanwhile, which would
+        // have turned it off.
+        let done = sqlx::query(
             "UPDATE pull_requests
              SET auto_merge_by = ?2, auto_merge_style = ?3, auto_merge_delete = ?4, auto_merge_head = ?5
-             WHERE issue_id = ?1",
+             WHERE issue_id = ?1 AND NOT is_draft
+               AND EXISTS (SELECT 1 FROM issues i WHERE i.id = issue_id AND i.state = 'open')",
         )
         .bind(issue.id)
         .bind(user.id)
@@ -123,6 +139,9 @@ impl Core {
         .bind(&head_str)
         .execute(&mut *tx)
         .await?;
+        if done.rows_affected() == 0 {
+            return conflict("Somebody closed this pull request or made it a draft. Reload and try again.");
+        }
         if !was_on {
             insert_comment(&mut tx, issue.id, Some(user.id), "auto_merge_enabled", "").await?;
         }
@@ -143,15 +162,16 @@ impl Core {
         if !issue.is_author(user) && by != &user.username && self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only the author and people with write access can do that.");
         }
-        self.stop_auto_merge(issue, Some(user.id)).await
+        self.stop_auto_merge(issue, Some(user.id), "").await
     }
 
-    pub(crate) async fn stop_auto_merge(&self, issue: &Issue, actor: Option<i64>) -> Result<()> {
+    /// Turns it off as `actor`, or as keel because of `why`.
+    async fn stop_auto_merge(&self, issue: &Issue, actor: Option<i64>, why: &str) -> Result<()> {
         let mut tx = self.write_tx().await?;
-        if clear_auto_merge(&mut tx, issue.id).await? {
-            insert_comment(&mut tx, issue.id, actor, "auto_merge_disabled", "").await?;
+        if let Some(stopped) = stop_waiting(&mut tx, issue.id, actor, why).await? {
             tx.commit().await?;
-            self.record(Activity::Issue { issue_id: issue.id, actor, action: IssueAction::AutoMergeDisabled }).await;
+            let action = IssueAction::AutoMergeDisabled(stopped);
+            self.record(Activity::Issue { issue_id: issue.id, actor, action }).await;
         }
         Ok(())
     }
@@ -174,10 +194,46 @@ impl Core {
         });
     }
 
+    /// [`auto_merge_soon`](Self::auto_merge_soon) for all repositories of
+    /// `owner` with such pull requests, or of everybody: when what decides
+    /// about merging changed for all of them, say who counts as a reviewer.
+    pub(crate) fn auto_merge_soon_in(&self, owner: Option<i64>) {
+        let core = self.clone();
+        self.follow_up(async move {
+            let waiting: std::result::Result<Vec<(i64,)>, _> = sqlx::query_as(
+                "SELECT DISTINCT i.repo_id FROM pull_requests p JOIN issues i ON i.id = p.issue_id
+                 JOIN repositories r ON r.id = i.repo_id
+                 WHERE p.auto_merge_by IS NOT NULL AND i.state = 'open' AND (?1 IS NULL OR r.owner_id = ?1)",
+            )
+            .bind(owner)
+            .fetch_all(&core.db)
+            .await;
+            match waiting {
+                Ok(repos) => repos.into_iter().for_each(|(repo,)| core.auto_merge_soon(repo)),
+                Err(e) => tracing::warn!("looking for pull requests to merge automatically: {e}"),
+            }
+        });
+    }
+
+    /// Looks at all pull requests with auto-merge on every few minutes, in
+    /// the background. What they wait for has them merged at once; this is
+    /// for what doesn't, and for what went wrong then.
+    pub(crate) fn auto_merge_regularly(&self) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + LOOK_AGAIN, LOOK_AGAIN);
+            loop {
+                interval.tick().await;
+                core.auto_merge_soon_in(None);
+            }
+        });
+    }
+
     /// Merges the pull requests into `repo_id` with auto-merge on whose
     /// base branch's rules are now met. Those that still wait (on checks,
-    /// reviews or conflicts) stay as they are; auto-merge turns off if
-    /// whoever turned it on can't merge any more or the head changed.
+    /// reviews or conflicts) stay as they are. Auto-merge turns off if
+    /// whoever turned it on can't merge any more, if the head changed, or
+    /// if merging is refused although nothing is left to wait for.
     pub async fn run_auto_merge(&self, repo_id: i64) -> Result<()> {
         let merging = self.auto_merge.of(repo_id);
         let _pass = merging.pass.lock().await;
@@ -207,17 +263,17 @@ impl Core {
     async fn try_auto_merge(&self, repo_id: i64, number: i64, by: i64) -> Result<()> {
         let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
         let Some(issue) = self.issue(repo_id, number).await? else { return Ok(()) };
-        let user = match self.user_by_id(by).await?.filter(|u| !u.disabled) {
-            Some(user) if self.access(&repo, Some(&user)).await? >= Access::Write => user,
-            _ => return self.stop_auto_merge(&issue, None).await,
-        };
+        let Some(user) = self.user_by_id(by).await? else { return Ok(()) };
+        if user.disabled || self.access(&repo, Some(&user)).await? < Access::Write {
+            return self.stop_auto_merge(&issue, None, &format!("{} can’t merge here any more.", user.username)).await;
+        }
         let Some(pull) = self.pull(issue.id).await? else { return Ok(()) };
         let tips = self.pull_tips(&issue, &pull).await?;
         // With newer commits than were copied, it's stopped once those are.
         let (Some(base), Some(head), None) = (tips.base, tips.head, &tips.behind) else { return Ok(()) };
         let head_str = head.to_string();
         if pull.auto_merge_head.as_ref() != Some(&head_str) {
-            return self.stop_auto_merge(&issue, None).await;
+            return self.stop_auto_merge(&issue, None, Stopped::NEW_COMMITS).await;
         }
         if self.unmergeable.contains_key(&(base, head))
             || self.merge_check(&repo, &issue, &pull, Some(&head_str)).await?.blocked().is_some()
@@ -227,7 +283,15 @@ impl Core {
         let style = parse_style(&pull.auto_merge_style).unwrap_or(MergeStyle::Merge);
         match self.merge_pull(&repo, &issue, &user, style, pull.auto_merge_delete, Some(&head_str)).await {
             Ok(_) => tracing::info!("auto-merged {}/{}#{number}", repo.owner, repo.name),
-            Err(Error::Invalid(why)) => tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name),
+            Err(Error::Invalid(why)) => {
+                tracing::debug!("{}/{}#{number} not auto-merged: {why}", repo.owner, repo.name);
+                // If the rules changed at this moment, it goes on waiting.
+                // Otherwise that wouldn't help.
+                let open = self.issue(repo_id, number).await?.is_some_and(|i| i.is_open());
+                if open && self.merge_check(&repo, &issue, &pull, Some(&head_str)).await?.blocked().is_none() {
+                    return self.stop_auto_merge(&issue, None, &why).await;
+                }
+            }
             // Conflicts, or the branches moved meanwhile: a push tries
             // again, but not every check and review until then.
             Err(Error::Conflict(why)) => {
@@ -240,16 +304,34 @@ impl Core {
     }
 }
 
-/// Turns auto-merge off; whether it was on.
-pub(crate) async fn clear_auto_merge(conn: &mut sqlx::SqliteConnection, issue_id: i64) -> Result<bool> {
-    let done = sqlx::query(
-        "UPDATE pull_requests SET auto_merge_by = NULL, auto_merge_head = NULL
-         WHERE issue_id = ?1 AND auto_merge_by IS NOT NULL",
-    )
-    .bind(issue_id)
-    .execute(conn)
-    .await?;
-    Ok(done.rows_affected() > 0)
+/// Turns auto-merge off without a word. Returns who had turned it on, if it
+/// was.
+pub(crate) async fn clear_auto_merge(conn: &mut sqlx::SqliteConnection, issue_id: i64) -> Result<Option<i64>> {
+    let on: Option<(i64,)> =
+        sqlx::query_as("SELECT auto_merge_by FROM pull_requests WHERE issue_id = ?1 AND auto_merge_by IS NOT NULL")
+            .bind(issue_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if on.is_some() {
+        sqlx::query("UPDATE pull_requests SET auto_merge_by = NULL, auto_merge_head = NULL WHERE issue_id = ?1")
+            .bind(issue_id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(on.map(|(by,)| by))
+}
+
+/// Turns auto-merge off as `actor`, or as keel because of `why`, and says so
+/// in the timeline. `None` if it wasn't on.
+pub(crate) async fn stop_waiting(
+    conn: &mut sqlx::SqliteConnection,
+    issue_id: i64,
+    actor: Option<i64>,
+    why: &str,
+) -> Result<Option<Stopped>> {
+    let Some(by) = clear_auto_merge(conn, issue_id).await? else { return Ok(None) };
+    insert_comment(conn, issue_id, actor, "auto_merge_disabled", why).await?;
+    Ok(Some(Stopped { by, why: why.to_owned() }))
 }
 
 #[cfg(test)]
@@ -346,5 +428,211 @@ mod tests {
                 "merged"
             ]
         );
+    }
+
+    use crate::pulls::tests::Work;
+
+    fn rule(approvals: i64, checks: &str) -> crate::BranchRule {
+        crate::BranchRule {
+            id: 0,
+            pattern: "main".into(),
+            require_pull: false,
+            required_approvals: approvals,
+            dismiss_stale: false,
+            allow_force_push: false,
+            required_checks: checks.into(),
+            require_signed: false,
+        }
+    }
+
+    /// Opens a pull request of `branch`, which gets a file of that name.
+    async fn open(core: &Core, work: &Work, repo: &Repo, by: &User, branch: &str) -> Issue {
+        work.branch(branch, "main");
+        work.commit(branch, "1");
+        work.push(core, repo, branch);
+        core.create_pull(repo, by, branch, "", "main", repo, branch, false).await.unwrap()
+    }
+
+    async fn state(core: &Core, issue: &Issue) -> (String, Option<String>) {
+        core.finish().await;
+        let state = core.issue(issue.repo_id, issue.number).await.unwrap().unwrap().state;
+        (state, core.pull(issue.id).await.unwrap().unwrap().auto_merge_by)
+    }
+
+    #[tokio::test]
+    async fn says_why_it_stopped() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        core.save_branch_rule(repo.id, &rule(0, "ci")).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        let issue = open(&core, &work, &repo, &ada, "topic").await;
+        let enable = async |user, style| {
+            core.enable_auto_merge(&repo, &issue, user, style, false, None).await.unwrap();
+            core.finish().await;
+        };
+        let last = async || {
+            let last = core.comments(issue.id).await.unwrap().pop().unwrap();
+            (last.kind, last.author, last.body)
+        };
+        let stopped = |why: &str| ("auto_merge_disabled".to_owned(), None, why.to_owned());
+        let told = async || {
+            let all = core.notifications(bob.id, true, 0, 10).await.unwrap();
+            core.mark_all_read(bob.id).await.unwrap();
+            all.into_iter().map(|n| (n.activity, n.actor, n.reason)).collect::<Vec<_>>()
+        };
+
+        // New commits.
+        enable(&bob, MergeStyle::Merge).await;
+        told().await;
+        work.commit("topic", "2");
+        work.push(&core, &repo, "topic");
+        core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), None));
+        assert_eq!(last().await, stopped("New commits were pushed."));
+        let off = |activity: &str, by: Option<&str>| (activity.to_owned(), by.map(str::to_owned), "auto_merge".to_owned());
+        assert_eq!(told().await, [off("Auto-merge was turned off", None)]);
+
+        // Somebody else, and whoever turned it on.
+        enable(&bob, MergeStyle::Merge).await;
+        core.disable_auto_merge(&repo, &issue, &ada).await.unwrap();
+        assert_eq!(last().await, ("auto_merge_disabled".into(), Some("ada".into()), String::new()));
+        assert_eq!(told().await, [off("turned off auto-merge", Some("ada"))]);
+        enable(&bob, MergeStyle::Merge).await;
+        core.disable_auto_merge(&repo, &issue, &bob).await.unwrap();
+        assert!(told().await.is_empty());
+
+        // They can't merge any more: that's noticed at once.
+        enable(&bob, MergeStyle::Merge).await;
+        core.set_collaborator(&repo, "bob", Access::Read).await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), None));
+        assert_eq!(last().await, stopped("bob can’t merge here any more."));
+        assert_eq!(told().await, [off("Auto-merge was turned off", None)]);
+
+        // With everything green, but in a way that can't work.
+        work.git(&["checkout", "-q", "main"]);
+        work.commit("other", "1");
+        work.push(&core, &repo, "main");
+        work.git(&["checkout", "-q", "topic"]);
+        work.git(&["merge", "-q", "--no-edit", "main"]);
+        let merge = work.tip().to_string();
+        work.push(&core, &repo, "topic");
+        work.git(&["checkout", "-q", "main"]);
+        work.commit("other", "2");
+        work.push(&core, &repo, "main");
+        core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        enable(&bob, MergeStyle::Rebase).await;
+        assert_eq!(state(&core, &issue).await, ("open".into(), Some("bob".into())), "waits for the check");
+        core.set_status(&repo, &ada, &merge, "success", "ci", "", "").await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), None));
+        assert_eq!(last().await, stopped(&format!("Couldn’t rebase: {} is a merge commit. Merge or squash it instead.", &merge[..10])));
+
+        // Conflicts can be resolved, so it waits for that.
+        work.git(&["checkout", "-q", "topic"]);
+        work.commit("other", "3");
+        work.push(&core, &repo, "topic");
+        core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
+        core.set_status(&repo, &ada, &work.tip().to_string(), "success", "ci", "", "").await.unwrap();
+        enable(&bob, MergeStyle::Merge).await;
+        core.run_auto_merge(repo.id).await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), Some("bob".into())));
+    }
+
+    /// What was waited for can also change without a push, review or check.
+    #[tokio::test]
+    async fn merges_when_the_rules_change() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        let guild = core.create_org(&ada, "guild").await.unwrap();
+        let repo = core.create_repo(&guild, "engine", "", false).await.unwrap();
+        core.save_branch_rule(repo.id, &rule(1, "")).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        let approve = async |issue: &Issue, by: &User| core.add_review(issue, by, crate::Verdict::Approved, "", None).await.unwrap();
+        let enable = async |issue: &Issue| core.enable_auto_merge(&repo, issue, &ada, MergeStyle::Merge, false, None).await.unwrap();
+        let waits = ("open".to_owned(), Some("ada".to_owned()));
+        let merged = ("merged".to_owned(), None);
+
+        let one = open(&core, &work, &repo, &ada, "one").await;
+        approve(&one, &bob).await;
+        enable(&one).await;
+        assert_eq!(state(&core, &one).await, waits, "bob's approval doesn't count");
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        assert_eq!(state(&core, &one).await, merged);
+
+        let two = open(&core, &work, &repo, &ada, "two").await;
+        approve(&two, &eve).await;
+        enable(&two).await;
+        assert_eq!(state(&core, &two).await, waits);
+        core.set_org_member(&guild, "eve", crate::OrgRole::Member).await.unwrap();
+        assert_eq!(state(&core, &two).await, merged);
+
+        // An objection is in the way until whoever made it can't write any
+        // more, or it's dismissed.
+        core.save_branch_rule(repo.id, &crate::BranchRule { pattern: "ma*".into(), ..rule(1, "") }).await.unwrap();
+        for (name, leaves) in [("three", true), ("four", false)] {
+            let issue = open(&core, &work, &repo, &ada, name).await;
+            approve(&issue, &bob).await;
+            core.set_org_member(&guild, "eve", crate::OrgRole::Member).await.unwrap();
+            let id = core.add_review(&issue, &eve, crate::Verdict::ChangesRequested, "", None).await.unwrap();
+            enable(&issue).await;
+            assert_eq!(state(&core, &issue).await, waits, "{name}");
+            match leaves {
+                true => core.remove_org_member(&guild, eve.id).await.unwrap(),
+                false => core.dismiss_review(&repo, &issue, &ada, id).await.unwrap(),
+            }
+            assert_eq!(state(&core, &issue).await, merged, "{name}");
+        }
+
+        // Without a rule.
+        let five = open(&core, &work, &repo, &ada, "five").await;
+        enable(&five).await;
+        assert_eq!(state(&core, &five).await, waits);
+        for rule in core.branch_rules(repo.id).await.unwrap() {
+            core.delete_branch_rule(repo.id, rule.id).await.unwrap();
+        }
+        assert_eq!(state(&core, &five).await, merged);
+
+        // What nothing notices is found by looking at all of them.
+        core.save_branch_rule(repo.id, &rule(1, "")).await.unwrap();
+        let six = open(&core, &work, &repo, &ada, "six").await;
+        enable(&six).await;
+        assert_eq!(state(&core, &six).await, waits);
+        sqlx::query("DELETE FROM branch_protections").execute(&core.db).await.unwrap();
+        core.auto_merge_soon_in(Some(bob.id));
+        assert_eq!(state(&core, &six).await, waits, "it's in none of bob's");
+        core.auto_merge_soon_in(None);
+        assert_eq!(state(&core, &six).await, merged);
+    }
+
+    /// Whoever turns it on can be a moment later than whoever closes it.
+    #[tokio::test]
+    async fn turned_on_too_late() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.save_branch_rule(repo.id, &rule(1, "")).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        let issue = open(&core, &work, &repo, &ada, "topic").await;
+        core.set_issue_open(&issue, &ada, false).await.unwrap();
+        let err = core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        // However it got there, it doesn't survive that.
+        let on = async || {
+            sqlx::query("UPDATE pull_requests SET auto_merge_by = ?1").bind(ada.id).execute(&core.db).await.unwrap();
+            core.issue(repo.id, 1).await.unwrap().unwrap()
+        };
+        core.set_issue_open(&on().await, &ada, true).await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), None));
+        core.set_draft(&repo, &issue, &ada, true).await.unwrap();
+        core.set_draft(&repo, &on().await, &ada, false).await.unwrap();
+        assert_eq!(state(&core, &issue).await, ("open".into(), None));
     }
 }
