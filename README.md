@@ -18,7 +18,7 @@ CI is external: trigger builds via webhooks and report results with commit statu
 
 ## Quick start
 
-Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`; rebasing pull requests takes `2.40+`) on `PATH` at runtime.
+Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`; rebasing pull requests, and a second look at conflicts between branches that were merged in both directions, take `2.40+`) on `PATH` at runtime.
 
 ```sh
 cargo build --release

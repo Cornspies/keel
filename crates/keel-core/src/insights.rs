@@ -430,7 +430,7 @@ mod tests {
         const D: i64 = 19_700;
         commit("Ada", "ada@example.com", (D + 10) * DAY);
         commit("Bob", "bob@example.com", (D + 10) * DAY + 5);
-        commit("Ada L.", "ADA@example.com", (D + 12) * DAY);
+        commit("Ada Lovelace", "ADA@example.com", (D + 12) * DAY);
         let remote = core.repo_path(&repo);
         push(&["push", "-q", remote.to_str().unwrap(), "main"]);
 
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(a.total(), 3);
         assert_eq!(a.days.get(&(D + 10)), Some(&2));
         let top: Vec<_> = core.contributors(&a, 10).await.unwrap().top.into_iter().map(|(c, _)| c).collect();
-        assert_eq!((top[0].name.as_str(), top[0].commits), ("Ada L.", 2), "latest name, emails ignore case");
+        assert_eq!((top[0].name.as_str(), top[0].commits), ("Ada Lovelace", 2), "latest name, emails ignore case");
         assert_eq!(top[1].name, "Bob");
 
         // Only the new commits are counted after a push.

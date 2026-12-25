@@ -750,13 +750,15 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
 
         core.delete_repo(&one).await.unwrap();
+        // With its folders.
+        let gone = core.config.data_dir.join("lfs/aa");
         for _ in 0..500 {
-            if !core.lfs_path(&own).exists() {
+            if !gone.exists() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(!core.config.data_dir.join("lfs/aa").exists(), "with its folders");
+        assert!(!gone.exists() && !core.lfs_path(&own).exists());
         assert!(core.lfs_path(&shared).is_file() && core.lfs_path(&other).is_file() && core.lfs_path(&left).is_file());
 
         assert_eq!(prune_later(&core).await, 1);

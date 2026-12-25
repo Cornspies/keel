@@ -301,8 +301,9 @@ mod tests {
         s.git(&["commit", "-q", "--allow-empty", "-F", ".git/message"]);
         assert!(check(false).unwrap_err().to_string().starts_with("the commit "));
         s.git(&["reset", "-q", "--soft", "HEAD~"]);
-        // A folder with half a million files.
         check(false).unwrap();
+        // A folder with half a million files, where nothing else is too large.
+        let s = Scratch::new();
         let mut data = Vec::new();
         for i in 0..MAX_FOLDER / 28 {
             data.extend_from_slice(format!("100644 {i:07}\0").as_bytes());

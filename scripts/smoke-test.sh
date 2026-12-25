@@ -150,15 +150,18 @@ serve --mail-from "keel <git@example.com>"
 signup() { # signup <user> <cookie jar>
     curl -s -c "$2" -o /dev/null -H "$O" -d "username=$1&email=$1@example.com&password=password-$1" "$B/register"
 }
+form() { # form <data...>: as options for curl, in FORM
+    local field
+    FORM=()
+    for field in "$@"; do FORM+=(--data-urlencode "$field"); done
+}
 post() { # post <jar> <path> <data...>
-    local jar=$1 path=$2
-    shift 2
-    curl -s -b "$jar" -c "$jar" -o /dev/null -w '%{http_code}' -H "$O" "${@/#/--data-urlencode=}" "$B$path"
+    form "${@:3}"
+    curl -s -b "$1" -c "$1" -o /dev/null -w '%{http_code}' -H "$O" "${FORM[@]}" "$B$2"
 }
 posted() { # posted <jar> <path> <data...>: the page that answers
-    local jar=$1 path=$2
-    shift 2
-    curl -s -b "$jar" -H "$O" "${@/#/--data-urlencode=}" "$B$path"
+    form "${@:3}"
+    curl -s -b "$1" -H "$O" "${FORM[@]}" "$B$2"
 }
 
 echo "== accounts"
@@ -1930,7 +1933,7 @@ check "not all" small "$(curl -s "$B/ada/long/commits/main")" 20000
 check "the folder page neither" is "$(curl -s "$B/ada/long/tree/main/" | grep -c "$(printf 'S%.0s' $(seq 1 400))")" 0
 check "nor the feed" is "$(sql "SELECT max(length(data)) < 2000 FROM events WHERE repo_id = $LONG_REPO")" 1
 check "the commit's page has the rest" contains "$(curl -s "$B/ada/long/commit/$LONG_ID")" '<pre class="commit-body">…SSS'
-check "up to a limit" is "$(curl -s "$API/repos/ada/long/commits/$LONG_ID" | field '["commit"]["message"]' | wc -m)" 65538
+check "up to a limit" is "$(curl -s "$API/repos/ada/long/commits/$LONG_ID" | field '["commit"]["message"]' | LC_ALL=C.UTF-8 wc -m)" 65538
 python3 -c 'print("Large\n\n" + "x" * 5 * 1024 * 1024)' >"$T/message"
 git -C "$LONGW" commit -q --allow-empty -F "$T/message"
 check "commits of 5 MiB are refused" contains "$(git -C "$LONGW" push "$LONG" main:large 2>&1)" "takes 6 MiB, and commits and tags can have at most 4 MiB"
