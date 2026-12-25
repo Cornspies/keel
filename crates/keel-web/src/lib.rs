@@ -26,6 +26,7 @@ mod kept;
 mod labels;
 mod lastcommit;
 mod lfs;
+mod markdown;
 mod notifications;
 mod oidc;
 mod orgs;
@@ -65,7 +66,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -162,7 +163,7 @@ pub struct Inner {
     oidc: Option<oidc::Provider>,
     /// Fetches images for [`images`], a few at a time.
     image_client: reqwest::Client,
-    image_slots: Arc<tokio::sync::Semaphore>,
+    image_turns: images::Turns,
 
     /// Unread notifications per user id, looked up with the session on each
     /// request so that page headers can show it.
@@ -204,7 +205,7 @@ impl AppState {
         Self(Arc::new(Inner {
             image_client: images::client(&core.config.outbound()),
             oidc: core.config.oidc.clone().map(oidc::Provider::new),
-            image_slots: Arc::new(tokio::sync::Semaphore::new(images::CONCURRENT_IMAGES)),
+            image_turns: images::Turns::new(),
             search: search::open_index(&core.config.data_dir),
             core,
             assets: assets::Assets::new(),
@@ -487,23 +488,32 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/releases/{id}/delete", post(releases::delete))
         .route(
             "/{owner}/{repo}/releases/{id}/assets",
-            post(releases::upload).layer(axum::extract::DefaultBodyLimit::disable()),
+            post(releases::upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/{owner}/{repo}/releases/{id}/assets/{asset}/delete", post(releases::delete_asset))
-        .route("/{owner}/{repo}/wiki", get(wiki::index).post(wiki::create))
+        .route("/{owner}/{repo}/wiki", get(wiki::index).post(wiki::create).layer(DefaultBodyLimit::max(wiki::MAX_FORM)))
         .route("/{owner}/{repo}/wiki/_pages", get(wiki::pages))
         .route("/{owner}/{repo}/wiki/_new", get(wiki::new_form))
         .route("/{owner}/{repo}/wiki/_raw/{*path}", get(wiki::raw))
         .route("/{owner}/{repo}/wiki/{page}", get(wiki::show))
-        .route("/{owner}/{repo}/wiki/{page}/edit", get(wiki::edit_form).post(wiki::update))
+        .route(
+            "/{owner}/{repo}/wiki/{page}/edit",
+            get(wiki::edit_form).post(wiki::update).layer(DefaultBodyLimit::max(wiki::MAX_FORM)),
+        )
         .route("/{owner}/{repo}/wiki/{page}/delete", post(wiki::delete))
         .route("/{owner}/{repo}/wiki/{page}/history", get(wiki::history))
-        .route("/{owner}/{repo}/edit/{*rest}", get(edit::edit_form).post(edit::save))
-        .route("/{owner}/{repo}/new/{*rest}", get(edit::new_form).post(edit::create))
+        .route(
+            "/{owner}/{repo}/edit/{*rest}",
+            get(edit::edit_form).post(edit::save).layer(DefaultBodyLimit::max(edit::MAX_EDIT_FORM)),
+        )
+        .route(
+            "/{owner}/{repo}/new/{*rest}",
+            get(edit::new_form).post(edit::create).layer(DefaultBodyLimit::max(edit::MAX_EDIT_FORM)),
+        )
         .route("/{owner}/{repo}/delete/{*rest}", get(edit::delete_form).post(edit::delete))
         .route(
             "/{owner}/{repo}/upload/{*rest}",
-            get(edit::upload_form).post(edit::upload).layer(axum::extract::DefaultBodyLimit::max(edit::MAX_UPLOAD + 1024 * 1024)),
+            get(edit::upload_form).post(edit::upload).layer(DefaultBodyLimit::max(edit::MAX_UPLOAD + 1024 * 1024)),
         )
         .route("/{owner}/{repo}/fork", get(forks::form).post(forks::create))
         .route("/{owner}/{repo}/forks", get(forks::list))

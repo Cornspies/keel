@@ -43,7 +43,7 @@
   <ul class="card-list">
     {% for a in r.assets %}
     <li class="card-row">
-      <div><a class="mono" href="{{ a.url }}">{{ a.name }}</a> <span class="muted small">{{ a.size }} · {{ a.downloads }} download{% if a.downloads != 1 %}s{% endif %}</span></div>
+      <div><a class="mono" href="{{ a.url }}">{{ crate::render::file_name(a.name) }}</a> <span class="muted small">{{ a.size }} · {{ a.downloads }} download{% if a.downloads != 1 %}s{% endif %}</span></div>
       <form method="post" action="/{{ repo.owner }}/{{ repo.name }}/releases/{{ r.id }}/assets/{{ a.id }}/delete"><button class="btn btn-small btn-danger">Delete</button></form>
     </li>
     {% endfor %}

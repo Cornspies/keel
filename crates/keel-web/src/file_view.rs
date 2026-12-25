@@ -7,7 +7,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use keel_git::{EntryKind, GitRepo, Oid, TreeEntry};
 
-use crate::render::escape;
+use crate::render::{escape, file_name};
 use crate::repo::{encode_path, join, load, with_git};
 use crate::session::Viewer;
 use crate::{AppError, AppResult, AppState};
@@ -141,7 +141,7 @@ impl Tree<'_> {
             shown += 1;
             let full = join(level.dir, &e.name);
             if e.kind == EntryKind::Dir && on_way && !rest.is_empty() {
-                self.out.push_str(&format!(r#"<li><details open><summary class="tree-dir">{}</summary>"#, escape(&e.name)));
+                self.out.push_str(&format!(r#"<li><details open><summary class="tree-dir">{}</summary>"#, escape(&file_name(&e.name))));
                 self.folder(rest)?;
                 self.out.push_str("</details></li>");
             } else {
@@ -162,15 +162,15 @@ impl Tree<'_> {
 
     /// Writes a file, or a folder that's closed.
     fn entry(&mut self, e: &TreeEntry, path_url: &str, current: bool) {
-        let (base, rev_url, name) = (self.base, &self.rev_url, escape(&e.name));
+        let (base, rev_url, name) = (self.base, &self.rev_url, escape(&file_name(&e.name)));
         self.out.push_str(&match e.kind {
             EntryKind::Dir => format!(
                 r#"<li><details data-src="{base}/tree-list/{rev_url}/{path_url}"><summary class="tree-dir">{name}</summary><ul class="tree-list"><li><a class="tree-more" href="{base}/tree/{rev_url}/{path_url}">Open folder</a></li></ul></details></li>"#
             ),
-            kind => {
-                let mode = if kind == EntryKind::Submodule { "tree" } else { "blob" };
+            EntryKind::Submodule => format!(r#"<li><span class="tree-file">{name}</span></li>"#),
+            _ => {
                 let aria = if current { r#" aria-current="page""# } else { "" };
-                format!(r#"<li><a class="tree-file" href="{base}/{mode}/{rev_url}/{path_url}"{aria}>{name}</a></li>"#)
+                format!(r#"<li><a class="tree-file" href="{base}/blob/{rev_url}/{path_url}"{aria}>{name}</a></li>"#)
             }
         });
     }
@@ -181,8 +181,9 @@ struct ListedEntry {
     name: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dir: bool,
-    /// Its page.
-    url: String,
+    /// Its page; submodules have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     /// Where a folder's entries are, in this form.
     #[serde(skip_serializing_if = "Option::is_none")]
     src: Option<String>,
@@ -219,9 +220,9 @@ pub async fn tree_list(
             let dir = e.kind == EntryKind::Dir;
             list.push(ListedEntry {
                 dir,
-                url: url(if dir || e.kind == EntryKind::Submodule { "tree" } else { "blob" }),
+                url: (e.kind != EntryKind::Submodule).then(|| url(if dir { "tree" } else { "blob" })),
                 src: dir.then(|| url("tree-list")),
-                name: e.name,
+                name: file_name(&e.name).into_owned(),
             });
         }
         Ok(Listed { more: total - list.len(), entries: list })

@@ -30,7 +30,7 @@
     <h3>Files</h3>
     <ul class="plain">
       {% for a in r.assets %}
-      <li><a href="{{ a.url }}" class="mono">{{ a.name }}</a> <span class="muted small">{{ a.size }}{% if a.downloads > 0 %} · {{ a.downloads }} download{% if a.downloads != 1 %}s{% endif %}{% endif %}</span></li>
+      <li><a href="{{ a.url }}" class="mono">{{ crate::render::file_name(a.name) }}</a> <span class="muted small">{{ a.size }}{% if a.downloads > 0 %} · {{ a.downloads }} download{% if a.downloads != 1 %}s{% endif %}{% endif %}</span></li>
       {% endfor %}
       {% if !r.draft %}
       <li><a href="{{ r.zip_url }}" rel="nofollow">Source code (zip)</a></li>

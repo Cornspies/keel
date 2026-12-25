@@ -18,7 +18,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::{AppResult, html};
-use crate::render::escape;
+use crate::render::code_into;
 use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::Viewer;
 use crate::{AppError, AppState, Page};
@@ -344,13 +344,13 @@ fn highlight(line: &str, ranges: &[(usize, usize)]) -> String {
         if a < pos || a >= b || b > end || !line.is_char_boundary(a) || !line.is_char_boundary(b) {
             continue;
         }
-        out.push_str(&escape(&line[pos..a]));
+        code_into(&mut out, line, pos..a);
         out.push_str("<mark>");
-        out.push_str(&escape(&line[a..b]));
+        code_into(&mut out, line, a..b);
         out.push_str("</mark>");
         pos = b;
     }
-    out.push_str(&escape(&line[pos..end]));
+    code_into(&mut out, line, pos..end);
     if end < line.len() {
         out.push('…');
     }

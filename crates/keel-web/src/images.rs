@@ -9,7 +9,8 @@
 //! with a few checked redirects), only passes on images, up to 10 MiB, and
 //! serves them sandboxed (an SVG opened directly can't run scripts).
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -18,12 +19,19 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::AppState;
 
 const MAX_IMAGE_BYTES: u64 = 10 << 20;
-/// Images fetched at once; more get `503` rather than waiting.
-pub(crate) const CONCURRENT_IMAGES: usize = 32;
+/// Images loaded at once, and how many of them from one website: one that
+/// doesn't answer can't keep those of others waiting.
+const AT_ONCE: usize = 128;
+const AT_ONCE_PER_SITE: usize = 16;
+/// How many more may wait for their turn, and how long. Browsers ask for all
+/// images of a page at once, and don't ask again for one that failed.
+const WAITING: usize = 256;
+const MAX_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(10) };
 const IMAGE_TYPES: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -114,14 +122,16 @@ pub(crate) fn client(outbound: &keel_core::Outbound) -> reqwest::Client {
 }
 
 /// What an `<img src>` becomes: images on other servers go through the
-/// proxy; keel's own (relative, or absolute on its origin) ones stay.
-/// Browsers ignore tabs and line breaks in URLs and read `\` as `/`, so
+/// proxy, and keel's own (absolute on its origin, or without one) stay.
+/// `None` for what isn't an image but a page of keel: the browser would open
+/// that as whoever looks at the text, and an issue opened that way counts as
+/// read. Browsers ignore tabs and line breaks in URLs and read `\` as `/`, so
 /// `/\host/x.png` would be another server too.
-pub(crate) fn img_src(src: &str) -> String {
+pub(crate) fn img_src(src: &str) -> Option<String> {
     rewrite_src(src, OWN.get())
 }
 
-fn rewrite_src(src: &str, own: Option<&reqwest::Url>) -> String {
+fn rewrite_src(src: &str, own: Option<&reqwest::Url>) -> Option<String> {
     let normalized: String = src
         .trim_start_matches(|c: char| c <= ' ')
         .chars()
@@ -134,15 +144,74 @@ fn rewrite_src(src: &str, own: Option<&reqwest::Url>) -> String {
     } else if normalized.starts_with("//") {
         format!("https:{normalized}")
     } else {
-        return src.to_owned();
+        // Without a host it means the same whatever keel's address is.
+        let here = reqwest::Url::parse("http://keel/").ok()?;
+        let url = file_here(here.join(&normalized).ok().filter(|url| url.origin() == here.origin())?)?;
+        return Some(url.query().map_or(url.path().to_owned(), |query| format!("{}?{query}", url.path())));
     };
     if let Ok(url) = reqwest::Url::parse(&absolute)
         && is_own(&url, own)
     {
-        return url.into();
+        return file_here(url).map(Into::into);
     }
     let encoded: String = form_urlencoded::byte_serialize(absolute.as_bytes()).collect();
-    format!("/_image?url={encoded}&sig={}", mac(&absolute))
+    Some(format!("/_image?url={encoded}&sig={}", mac(&absolute)))
+}
+
+/// An address on keel's own origin, if there's a file and not a page. The
+/// page of a file in a repository becomes the file, as on GitHub.
+fn file_here(mut url: reqwest::Url) -> Option<reqwest::Url> {
+    let parts: Vec<&str> = url.path_segments()?.collect();
+    let raw = match parts[..] {
+        ["avatars" | "static", _] | ["_image"] => None,
+        [_, _, "raw", _, _, ..] | [_, _, "releases", "download", _, _, ..] | [_, _, "wiki", "_raw", _, ..] => None,
+        [owner, repo, "blob", rev, _, ..] => Some(format!("/{owner}/{repo}/raw/{rev}/{}", parts[4..].join("/"))),
+        _ => return None,
+    };
+    if let Some(raw) = raw {
+        url.set_path(&raw);
+    }
+    Some(url)
+}
+
+/// Turns for loading images from other servers.
+pub(crate) struct Turns {
+    /// Taken by whoever loads one or waits.
+    here: Arc<Semaphore>,
+    all: Arc<Semaphore>,
+    sites: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+impl Turns {
+    pub(crate) fn new() -> Self {
+        Self { here: Arc::new(Semaphore::new(AT_ONCE + WAITING)), all: Arc::new(Semaphore::new(AT_ONCE)), sites: Mutex::default() }
+    }
+
+    /// Waits for a turn to load an image from `url`; `None` if there are too
+    /// many before it.
+    async fn next(&self, url: &reqwest::Url) -> Option<[OwnedSemaphorePermit; 3]> {
+        let here = self.here.clone().try_acquire_owned().ok()?;
+        let site = self.site(url);
+        let turn = async { Some([here, site.acquire_owned().await.ok()?, self.all.clone().acquire_owned().await.ok()?]) };
+        tokio::time::timeout(MAX_WAIT, turn).await.ok()?
+    }
+
+    fn site(&self, url: &reqwest::Url) -> Arc<Semaphore> {
+        // `a.example.com` and `b.example.com` are the same website.
+        let host = url.host_str().unwrap_or_default();
+        let site = match url.domain() {
+            Some(name) => name.rsplitn(3, '.').take(2).collect::<Vec<_>>().join("."),
+            None => host.to_owned(),
+        };
+        let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        sites.retain(|_, turns| turns.strong_count() > 0);
+        if let Some(turns) = sites.get(&site).and_then(Weak::upgrade) {
+            return turns;
+        }
+        let turns = Arc::new(Semaphore::new(AT_ONCE_PER_SITE));
+        sites.insert(site, Arc::downgrade(&turns));
+        turns
+    }
 }
 
 #[derive(Deserialize)]
@@ -169,7 +238,7 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
     if is_own(&url, OWN.get()) || keel_hooks::check_url(&url, &state.core.config.outbound()).is_err() {
         return not_found();
     }
-    let Ok(permit) = Arc::clone(&state.image_slots).try_acquire_owned() else {
+    let Some(turn) = state.image_turns.next(&url).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")], "Busy\n").into_response();
     };
     let res = match state.image_client.get(url).header(header::ACCEPT, "image/*").send().await {
@@ -197,7 +266,7 @@ pub async fn image(State(state): State<AppState>, Query(q): Query<ImageQuery>) -
     // Streamed, and cut off at the limit even if the length wasn't given.
     let mut seen = 0u64;
     let body = res.bytes_stream().map(move |chunk| {
-        let _held = &permit;
+        let _held = &turn;
         let chunk = chunk.map_err(std::io::Error::other)?;
         seen += chunk.len() as u64;
         if seen > MAX_IMAGE_BYTES {
@@ -220,8 +289,7 @@ mod tests {
 
     #[test]
     fn rewrites_other_servers_images() {
-        assert_eq!(img_src("/ada/engine/raw/main/logo.png"), "/ada/engine/raw/main/logo.png");
-        assert_eq!(img_src("logo.png"), "logo.png");
+        let img_src = |src: &str| super::img_src(src).unwrap();
         let proxied = img_src("https://img.shields.io/badge/x-y-green.svg");
         assert!(proxied.starts_with("/_image?url=https%3A%2F%2Fimg.shields.io%2Fbadge%2Fx-y-green.svg&sig="));
         // Ways of writing another server that browsers accept.
@@ -238,14 +306,81 @@ mod tests {
     #[test]
     fn leaves_keels_own_images() {
         let own = reqwest::Url::parse("https://git.example.com").unwrap();
-        let own = Some(&own);
-        assert_eq!(rewrite_src("https://git.example.com/ada/engine/raw/main/x.png", own), "https://git.example.com/ada/engine/raw/main/x.png");
-        assert_eq!(rewrite_src("HTTPS://GIT.example.com:443/x.png", own), "https://git.example.com/x.png");
-        assert_eq!(rewrite_src("//git.example.com/x.png", own), "https://git.example.com/x.png");
+        let rewrite_src = |src: &str| super::rewrite_src(src, Some(&own)).unwrap();
+        assert_eq!(rewrite_src("https://git.example.com/ada/engine/raw/main/x.png"), "https://git.example.com/ada/engine/raw/main/x.png");
+        assert_eq!(rewrite_src("HTTPS://GIT.example.com:443/avatars/ada"), "https://git.example.com/avatars/ada");
+        assert_eq!(rewrite_src("//git.example.com/avatars/ada"), "https://git.example.com/avatars/ada");
         // Another scheme, port or host is another origin.
         for other in ["http://git.example.com/x.png", "https://git.example.com:8443/x.png", "https://git.example.com.evil.example/x.png"] {
-            assert!(rewrite_src(other, own).starts_with("/_image?url="), "{other}");
+            assert!(rewrite_src(other).starts_with("/_image?url="), "{other}");
         }
+    }
+
+    /// The browser of whoever looks at a text opens what an image in it
+    /// leads to, so that has to be a file.
+    #[test]
+    fn pages_are_no_images() {
+        let own = reqwest::Url::parse("https://git.example.com").unwrap();
+        let here = |src: &str| {
+            let there = rewrite_src(&format!("https://git.example.com{src}"), Some(&own));
+            let here = rewrite_src(src, Some(&own));
+            assert_eq!(there, here.as_ref().map(|src| format!("https://git.example.com{src}")), "{src}");
+            here
+        };
+        for file in [
+            "/ada/engine/raw/main/logo.png",
+            "/ada/engine/raw/feature/x/docs/a%20b.png?x=1",
+            "/ada/engine/releases/download/v1/shot.png",
+            "/ada/engine/wiki/_raw/shot.png",
+            "/avatars/ada",
+            "/_image?url=a&sig=b",
+        ] {
+            assert_eq!(here(file).as_deref(), Some(file));
+        }
+        assert_eq!(here("/ada/engine/blob/main/docs/logo.png?raw=true").as_deref(), Some("/ada/engine/raw/main/docs/logo.png?raw=true"));
+        assert_eq!(here("/ada/engine/issues/../raw/main/x.png").as_deref(), Some("/ada/engine/raw/main/x.png"));
+        for page in [
+            "/",
+            "/ada/engine",
+            "/ada/engine/issues/3",
+            "/ada/engine/pull/3/files",
+            "/ada/engine/raw/main/../../issues/3",
+            "/ada/engine/raw/main/%2e%2E/.%2e/issues/3",
+            "/ada/engine/raw/main/..\\..\\issues/3",
+            "/ada/engine/raw/main",
+            "/ada/engine/blob/main",
+            "/logout",
+        ] {
+            assert_eq!(here(page), None, "{page}");
+        }
+        for page in ["", "?x", "#x", "ftp://example.com/x.png", "javascript:x"] {
+            assert_eq!(rewrite_src(page, Some(&own)), None, "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sites_take_turns() {
+        let turns = Turns::new();
+        let next = |url: &str| {
+            let url = reqwest::Url::parse(url).unwrap();
+            let turns = &turns;
+            async move { turns.next(&url).await }
+        };
+        let mut held = Vec::new();
+        for n in 0..AT_ONCE_PER_SITE {
+            held.push(next(&format!("https://{n}.slow.example/x.png")).await.expect("a turn"));
+        }
+        assert!(next("https://slow.example/x.png").await.is_none(), "one website has only so many");
+        assert!(next("http://192.0.2.7/x.png").await.is_some());
+        let other = next("https://other.example/x.png").await.expect("others don't wait for it");
+        // The next in line goes on when one is done.
+        let (waited, ()) = tokio::join!(next("https://slow.example/x.png"), async { drop(held.pop()) });
+        assert!(waited.is_some());
+        drop((waited, other, held));
+        assert_eq!(turns.all.available_permits(), AT_ONCE);
+        // More than can wait are turned away at once.
+        let _all = turns.here.clone().acquire_many_owned((AT_ONCE + WAITING) as u32).await.unwrap();
+        assert!(next("https://other.example/x.png").await.is_none());
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Listing files for indexing.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use git2::Oid;
 
 use crate::trees::{Item, Limits, WHOLE_COMMIT};
@@ -88,6 +91,30 @@ impl GitRepo {
         Ok(compared.complete.then_some(out))
     }
 
+    /// The addresses of the submodules in `commit` by their paths, from its
+    /// `.gitmodules`: as somebody wrote them there.
+    pub fn submodule_addresses(&self, commit: Oid) -> Result<HashMap<String, String>> {
+        const MAX_SIZE: usize = 1 << 20;
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let file = self.blob_info(commit, ".gitmodules")?.filter(|file| file.size <= MAX_SIZE && !file.is_link);
+        let Some(file) = file else { return Ok(HashMap::new()) };
+        let mut cmd = self.command();
+        cmd.args(["config", "--no-includes", "-z", &format!("--blob={}", file.id)]);
+        cmd.args(["--get-regexp", r"^submodule\..*\.(path|url)$"]);
+        let out = crate::run_bounded(&mut cmd, TIMEOUT, 4 * MAX_SIZE, 64 * 1024)?;
+        let mut found: HashMap<&str, (Option<&str>, Option<&str>)> = HashMap::new();
+        // (Nothing is found where it's damaged.)
+        let settings = std::str::from_utf8(&out.stdout).unwrap_or_default();
+        for (key, value) in settings.split('\0').filter_map(|setting| setting.split_once('\n')) {
+            if let Some(name) = key.strip_suffix(".path") {
+                found.entry(name).or_default().0 = Some(value);
+            } else if let Some(name) = key.strip_suffix(".url") {
+                found.entry(name).or_default().1 = Some(value);
+            }
+        }
+        Ok(found.into_values().filter_map(|(path, address)| Some((path?.to_owned(), address?.to_owned()))).collect())
+    }
+
     /// Size of a blob without loading it.
     pub fn blob_size(&self, id: Oid) -> Result<usize> {
         let (size, _) = self.repo.odb()?.read_header(id)?;
@@ -108,6 +135,27 @@ impl GitRepo {
 mod tests {
     use super::*;
     use crate::read::tests::Scratch;
+
+    #[test]
+    fn submodules() {
+        let s = Scratch::new();
+        s.write("a", "1");
+        let none = s.commit("no submodules");
+        s.write(
+            ".gitmodules",
+            "[submodule \"lib.x\"]\n\tpath = libs/x\n\turl = https://example.com/x.git\n[Submodule \"b\"]\nPATH = \"libs/b \\\"c\\\"\"\nurl = ../b\n\
+             [submodule \"no path\"]\n\turl = https://example.com/none\n[submodule \"flag\"]\n\tpath\n\turl = x\n[other \"o\"]\n\tpath = o\n\turl = o\n",
+        );
+        let some = s.commit("submodules");
+        s.write(".gitmodules", "[submodule \"x\"\n");
+        let damaged = s.commit("damaged");
+        let repo = s.open();
+        assert!(repo.submodule_addresses(none).unwrap().is_empty() && repo.submodule_addresses(damaged).unwrap().is_empty());
+        let mut found: Vec<_> = repo.submodule_addresses(some).unwrap().into_iter().collect();
+        found.sort();
+        let is = |path: &str, address: &str| (path.to_owned(), address.to_owned());
+        assert_eq!(found, [is("libs/b \"c\"", "../b"), is("libs/x", "https://example.com/x.git")]);
+    }
 
     #[test]
     fn lists_and_diffs_files() {

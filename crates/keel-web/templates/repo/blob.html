@@ -32,6 +32,8 @@
         <p class="blob-note">Binary file not shown. <a href="{{ raw_url }}">Download</a></p>
         {% when BlobContent::Lfs { size, stored } %}
         <p class="blob-note">Git LFS ({{ size }}).{% if *stored %} <a href="{{ raw_url }}">Download</a>{% else %} Not uploaded.{% endif %}</p>
+        {% when BlobContent::Link { to, url } %}
+        <p class="blob-note">Symbolic link to {% if let Some(u) = url %}<a class="mono" href="{{ u }}">{{ crate::render::file_name(to) }}</a>{% else %}<span class="mono">{{ crate::render::file_name(to) }}</span>, which isn’t in this repository{% endif %}.</p>
         {% when BlobContent::TooLarge %}
         <p class="blob-note">File too large to display. <a href="{{ raw_url }}">View raw</a></p>
         {% endmatch %}

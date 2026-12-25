@@ -486,7 +486,51 @@ pub(crate) struct EntryView {
     /// `tree` or `blob`: what its page is.
     pub mode: &'static str,
     pub kind: &'static str,
+    pub submodule: Option<SubmoduleView>,
     pub last: Option<CommitView>,
+}
+
+/// Another repository's commit that's an entry of a folder.
+pub(crate) struct SubmoduleView {
+    /// The start of the commit's id.
+    pub commit: String,
+    /// The repository's address, as `.gitmodules` has it.
+    pub address: String,
+    pub url: Option<String>,
+}
+
+/// The page of the submodule's `commit`, if `address` is a repository's
+/// here, or the address itself, if browsers can open it.
+fn submodule_url(config: &keel_core::Config, repo: &Repo, address: &str, commit: Oid) -> Option<String> {
+    let address = address.trim_end_matches('/');
+    let mut names: Vec<&str> = address.split(['/', ':']).collect();
+    // Beside this one.
+    let relative = address.starts_with("./") || address.starts_with("../");
+    if relative {
+        names = vec![&repo.owner, &repo.name];
+        for name in address.split('/') {
+            match name {
+                "." => {}
+                ".." => {
+                    names.pop()?;
+                }
+                name => names.push(name),
+            }
+        }
+        if names.len() != 2 {
+            return None;
+        }
+    }
+    if let [.., owner, name] = names[..] {
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        let same = |clone_url: String| clone_url.strip_suffix(".git") == Some(address.strip_suffix(".git").unwrap_or(address));
+        if relative || same(config.http_clone_url(owner, name)) || config.ssh_clone_url(owner, name).is_some_and(same) {
+            return Some(format!("/{}/{}/tree/{commit}", encode_path(owner), encode_path(name)));
+        }
+    }
+    // (Not with a password in it.)
+    let for_browsers = (address.starts_with("https://") || address.starts_with("http://")) && !address.contains('@');
+    for_browsers.then(|| address.to_owned())
 }
 
 #[derive(Template)]
@@ -552,8 +596,11 @@ enum TreeData {
         entries: Vec<TreeEntry>,
         total: usize,
         latest: Option<CommitSummary>,
-        /// Its name and text.
-        readme: Option<(String, String)>,
+        /// The addresses of the submodules here, by their paths.
+        submodules: HashMap<String, String>,
+        /// Its name, its path (which is another one, if it's a link) and
+        /// its text.
+        readme: Option<(String, String, String)>,
         refs: RefNames,
         /// At the top of the tree: which licenses there are, and their files.
         licenses: Vec<(Option<&'static str>, String)>,
@@ -622,27 +669,36 @@ async fn render_tree(
 
         let latest = latest_commit(&st, g, resolved.commit, &resolved.path)?;
 
-        // They can be on another page.
-        let find = |wanted: fn(&str) -> bool| {
-            g.find_entries(resolved.commit, &resolved.path, SPELLINGS, |name, kind| {
-                matches!(kind, EntryKind::File | EntryKind::Executable) && wanted(name)
-            })
+        let submodules = match entries.iter().any(|e| e.kind == EntryKind::Submodule) {
+            true => g.submodule_addresses(resolved.commit)?,
+            false => HashMap::new(),
         };
-        let text = |file: &TreeEntry, max: usize| -> AppResult<Option<Vec<u8>>> {
-            if g.blob_size(file.id)? > max {
-                return Ok(None);
+
+        // They can be on another page. (Links have the path of what they
+        // lead to instead of their own.)
+        let find = |wanted: fn(&str) -> bool| -> AppResult<Vec<(String, String)>> {
+            let found = g.find_entries(resolved.commit, &resolved.path, SPELLINGS, |name, kind| {
+                matches!(kind, EntryKind::File | EntryKind::Executable | EntryKind::Symlink) && wanted(name)
+            })?;
+            let mut files = Vec::new();
+            for file in found {
+                let path = join(&resolved.path, &file.name);
+                let path = if file.kind == EntryKind::Symlink { g.link_target(resolved.commit, &path)? } else { Some(path) };
+                files.extend(path.map(|path| (file.name, path)));
             }
-            Ok(Some(g.read_blob(file.id)?).filter(|b| !b.binary).map(|b| b.data))
+            Ok(files)
+        };
+        let text = |path: &str, max: usize| -> AppResult<Option<String>> {
+            Ok(g.blob(resolved.commit, path, max)?.filter(|b| !b.binary).map(|b| text_of(b.data)))
         };
         let readme = match find(|name| README_NAMES.contains(&name.to_ascii_lowercase().as_str()))?.into_iter().next() {
-            Some(file) => text(&file, MAX_DISPLAY_BYTES)?.map(|data| (file.name, text_of(data))),
+            Some((name, path)) => text(&path, MAX_DISPLAY_BYTES)?.map(|text| (name, path, text)),
             None => None,
         };
         let mut licenses = Vec::new();
         if resolved.path.is_empty() {
-            for file in find(crate::repo_side::is_license_file)? {
-                let text = text(&file, 256 * 1024)?.unwrap_or_default();
-                licenses.push((file.name, text_of(text)));
+            for (name, path) in find(crate::repo_side::is_license_file)? {
+                licenses.push((name, text(&path, 256 * 1024)?.unwrap_or_default()));
             }
         }
 
@@ -660,6 +716,7 @@ async fn render_tree(
             entries,
             total,
             latest,
+            submodules,
             readme,
         })
     })
@@ -673,7 +730,7 @@ async fn render_tree(
             encode_path(&r.path)
         ))
         .into_response()),
-        TreeData::Dir { resolved, default_branch, entries, total, latest, readme, refs, licenses, tree } => {
+        TreeData::Dir { resolved, default_branch, entries, total, latest, submodules, readme, refs, licenses, tree } => {
             // Old commits are what crawlers look at.
             let by_id = resolved.commit.to_string().starts_with(&resolved.rev);
             let (last, more) = lastcommit::for_page(&state, &repo, resolved.commit, &resolved.path, !by_id).await;
@@ -695,10 +752,15 @@ async fn render_tree(
                         EntryKind::Executable => ("exec", "blob"),
                         EntryKind::File => ("file", "blob"),
                     };
+                    let submodule = (e.kind == EntryKind::Submodule).then(|| {
+                        let address = submodules.get(&join(&resolved.path, &e.name)).cloned().unwrap_or_default();
+                        SubmoduleView { commit: e.id.to_string()[..10].to_owned(), url: submodule_url(&state.core.config, &repo, &address, e.id), address }
+                    });
                     EntryView {
                         name_url: encode_path(&e.name),
                         mode,
                         kind,
+                        submodule,
                         last: last.as_ref().and_then(|l| l.by_name.get(&e.name)).map(|c| CommitView::new(&base, c)),
                         name: e.name,
                     }
@@ -710,9 +772,10 @@ async fn render_tree(
                 format!("{} at {} · {}/{}", resolved.path, resolved.rev, repo.owner, repo.name)
             };
             let (readme_name, readme) = match readme {
-                Some((name, text)) => {
+                Some((name, path, text)) => {
                     let (blob, raw) = (format!("{base}/blob/{rev_url}"), format!("{base}/raw/{rev_url}"));
-                    let html = Renderer::file(&name, blob, raw, &resolved.path).one(&state, text).await?;
+                    let (dir, file) = path.rsplit_once('/').unwrap_or(("", &path));
+                    let html = Renderer::file(file, blob, raw, dir).one(&state, text).await?;
                     (name, Some(html))
                 }
                 None => (String::new(), None),
@@ -834,6 +897,8 @@ pub(crate) enum BlobContent {
     TooLarge,
     /// A Git LFS pointer: the file's size, and whether it was uploaded.
     Lfs { size: String, stored: bool },
+    /// A symbolic link: the path in it, and the page of what it leads to.
+    Link { to: String, url: Option<String> },
 }
 
 #[derive(Template)]
@@ -888,8 +953,12 @@ pub async fn blob(
         // Only what can be shown is read: a file can be gigabytes.
         let blob = if size <= MAX_DISPLAY_BYTES { Some(g.read_blob(file.id)?) } else { None };
 
-        let lfs = blob.as_ref().and_then(|b| keel_core::parse_pointer(&b.data));
-        let content = if let Some((_, size)) = &lfs {
+        let lfs = blob.as_ref().filter(|_| !file.is_link).and_then(|b| keel_core::parse_pointer(&b.data));
+        let content = if file.is_link {
+            let to = blob.as_ref().map(|b| String::from_utf8_lossy(&b.data).into_owned()).unwrap_or_default();
+            let url = g.link_target(r.commit, &r.path)?.map(|path| format!("{link_base}/blob/{}", encode_path(&join(&r.rev, &path))));
+            BlobContent::Link { to, url }
+        } else if let Some((_, size)) = &lfs {
             // Whether it's stored is checked below.
             BlobContent::Lfs { size: human_size(*size as usize), stored: false }
         } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
@@ -2039,6 +2108,99 @@ mod tests {
         let sub = async |page| tree(State(state.clone()), Viewer(None), Path(("ada".into(), "x".into(), "main/sub".into())), Query(TreeQuery { page })).await;
         assert!(!text(sub(Some(1)).await).await.contains(r#"class="pager""#));
         assert!(matches!(sub(Some(2)).await, Err(AppError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn submodule_addresses() {
+        let (_state, repo, _dir) = scratch_state("submodule-addresses", &[("a", "a")]).await;
+        let commit: Oid = "0123456789012345678901234567890123456789".parse().unwrap();
+        let ssh = |public_port| Some(keel_core::SshConfig { public_host: "git.example.com".into(), public_port });
+        let mut config = keel_core::Config { base_url: "https://git.example.com".into(), ssh: ssh(22), ..Default::default() };
+        let here = format!("/bob/lib/tree/{commit}");
+        for address in [
+            "https://git.example.com/bob/lib.git",
+            "https://git.example.com/bob/lib",
+            "https://git.example.com/bob/lib/",
+            "git@git.example.com:bob/lib.git",
+            "../../bob/lib.git",
+            "../../bob/./lib",
+        ] {
+            assert_eq!(submodule_url(&config, &repo, address, commit), Some(here.clone()), "{address}");
+        }
+        assert_eq!(submodule_url(&config, &repo, "../lib.git", commit), Some(format!("/ada/lib/tree/{commit}")));
+        config.ssh = ssh(2222);
+        assert_eq!(submodule_url(&config, &repo, "ssh://git@git.example.com:2222/bob/lib.git", commit), Some(here));
+        // Elsewhere, if a browser can open it.
+        for address in ["https://example.com/bob/lib.git", "http://example.com/lib", "https://git.example.com/lib.git"] {
+            assert_eq!(submodule_url(&config, &repo, address, commit).as_deref(), Some(address));
+        }
+        for address in [
+            "", ".", "..", "/", "./lib", "../../../lib", "../../../../a/b", "/srv/git/lib.git", "file:///srv/bob/lib.git", "git@example.com:bob/lib.git",
+            "ssh://git@example.com/bob/lib.git", "javascript:alert(1)//bob/lib", "https://me:secret@example.com/bob/lib.git", "HTTPS",
+        ] {
+            assert_eq!(submodule_url(&config, &repo, address, commit), None, "{address}");
+        }
+    }
+
+    /// Links say where they lead to, and submodules are other repositories.
+    #[tokio::test]
+    async fn links_and_submodules() {
+        let site = Site::start("links", |_| {}).await;
+        let repo = site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let path = site.state.core.repo_path(&repo);
+        let blob = |content: &str| git(&path, &["hash-object", "-w", "--stdin"], content);
+        let tree = |entries: &str| git(&path, &["mktree", "--missing"], entries);
+        let module = "0123456789012345678901234567890123456789";
+        let docs = tree(&format!("100644 blob {}\tintro.md\n120000 blob {}\tself\n", blob("# Hello\n\n[more](more.md)"), blob("../docs")));
+        let modules = blob("[submodule \"lib\"]\npath = lib\nurl = ../lib.git\n[submodule \"far\"]\npath = far\nurl = https://example.com/far\n");
+        let top = tree(&format!(
+            "040000 tree {docs}\tdocs\n120000 blob {}\tREADME.md\n120000 blob {}\tout\n100644 blob {modules}\t.gitmodules\n\
+             160000 commit {module}\tlib\n160000 commit {module}\tfar\n160000 commit {module}\tunknown\n",
+            blob("docs/intro.md"),
+            blob("/etc/<passwd>"),
+        ));
+        git(&path, &["update-ref", "refs/heads/main", &git(&path, &["commit-tree", &top, "-m", "links"], "")], "");
+
+        let mut browser = site.signed_in("ada", 0).await;
+        let page = browser.get("/ada/x").await;
+        page.has(&[
+            // Links in a README lead to where its text is.
+            r#"href="/ada/x/blob/main/docs/more.md""#,
+            &format!(r#"title="A submodule: ../lib.git"><a href="/ada/lib/tree/{module}">lib</a> <span class="muted small mono">@ 0123456789</span>"#),
+            r#"title="A submodule: https://example.com/far"><a href="https://example.com/far" rel="nofollow noopener noreferrer">far</a>"#,
+            r#"title="A submodule">unknown <span"#,
+        ]);
+        browser.get("/ada/x/blob/main/README.md").await.has(&[r#"Symbolic link to <a class="mono" href="/ada/x/blob/main/docs/intro.md">docs/intro.md</a>."#]);
+        let page = browser.get("/ada/x/blob/main/out").await;
+        page.has(&[r#"Symbolic link to <span class="mono">/etc/&#60;passwd&#62;</span>, which isn’t in this repository."#, r#"<span class="tree-file">lib</span>"#]);
+        assert!(!page.text.contains("/ada/x/edit/main/out"));
+        browser.get("/ada/x/blob/main/docs/self").await.has(&[r#"href="/ada/x/blob/main/docs">../docs</a>"#]);
+        assert_eq!(browser.get("/ada/x/blob/main/docs").await.to(), "/ada/x/tree/main/docs");
+        browser.get("/ada/x/tree-list/main").await.has(&[r#"{"name":"lib"}"#]);
+
+        // Their content is only a path, which nobody takes for a text.
+        let tip = || git(&path, &["rev-parse", "refs/heads/main"], "");
+        let before = tip();
+        browser.on = "/ada/x/edit/main/README.md".into();
+        let form = [("path", "README.md"), ("text", "Hello"), ("base", &before), ("branch", "main")];
+        for answer in [browser.get("/ada/x/edit/main/README.md").await, browser.post("/ada/x/edit/main/README.md", &form).await] {
+            assert_eq!(answer.status, 400);
+            answer.has(&["README.md is a symbolic link."]);
+        }
+        assert_eq!(tip(), before);
+
+        let (core, ada) = (&site.state.core, site.user("ada").await);
+        let page = keel_core::WikiEdit { page: None, title: "Home", text: "Hello", message: "", base: None };
+        core.save_wiki_page(&repo, &ada, page).await.unwrap();
+        let wiki = core.wiki_path(repo.id);
+        let link = git(&wiki, &["hash-object", "-w", "--stdin"], "Home.md");
+        let top = git(&wiki, &["ls-tree", "HEAD"], "") + &format!("\n120000 blob {link}\tStart.md\n");
+        let top = git(&wiki, &["mktree"], &top);
+        git(&wiki, &["update-ref", "HEAD", &git(&wiki, &["commit-tree", &top, "-m", "links"], "")], "");
+        browser.on = "/ada/x/wiki/Start/edit".into();
+        let page = browser.post("/ada/x/wiki/Start/edit", &[("title", "Start"), ("text", "Hello")]).await;
+        page.has(&["This page is a symbolic link to another file."]);
+        assert_eq!(git(&wiki, &["show", "HEAD:Start.md"], ""), "Home.md");
     }
 
     /// A commit that a forced push replaced can be opened until it's

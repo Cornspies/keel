@@ -35,7 +35,11 @@
     {% for e in entries %}
       <tr data-name="{{ e.name }}">
         <td class="icon"><span class="ficon ficon-{{ e.kind }}" aria-hidden="true"></span></td>
-        <td class="name"><a href="/{{ repo.owner }}/{{ repo.name }}/{{ e.mode }}/{{ dir_url }}/{{ e.name_url }}">{{ e.name }}</a>{% if e.kind == "submodule" %} <span class="muted small">(submodule)</span>{% endif %}</td>
+        {% if let Some(s) = e.submodule %}
+        <td class="name" title="A submodule{% if !s.address.is_empty() %}: {{ s.address }}{% endif %}">{% if let Some(u) = s.url %}<a href="{{ u }}"{% if !u.starts_with('/') %} rel="nofollow noopener noreferrer"{% endif %}>{{ crate::render::file_name(e.name) }}</a>{% else %}{{ crate::render::file_name(e.name) }}{% endif %} <span class="muted small mono">@ {{ s.commit }}</span></td>
+        {% else %}
+        <td class="name"><a href="/{{ repo.owner }}/{{ repo.name }}/{{ e.mode }}/{{ dir_url }}/{{ e.name_url }}">{{ crate::render::file_name(e.name) }}</a></td>
+        {% endif %}
         {% if let Some(c) = e.last %}
         <td class="msg"><a class="muted" href="{{ c.url }}">{{ c.summary }}</a></td>
         <td class="when muted"><time title="{{ c.when_full }}">{{ c.when }}</time></td>

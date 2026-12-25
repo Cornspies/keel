@@ -21,11 +21,12 @@ const FAVICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3
 /// Which links Chromium-based browsers may load while the pointer rests on
 /// them (the Speculation Rules API), so the page is there by the click.
 /// Only pages that change nothing when loaded: not signing in or out,
+/// issues and pull requests (whose notifications then count as read),
 /// downloads (which are counted), raw files, git, or `nofollow` links
 /// (blame, which is costly).
 const SPECULATION_RULES: &str = r#"{"prefetch":[{"where":{"and":[
   {"href_matches":"/*"},
-  {"not":{"href_matches":["/login*","/logout*","/password/*","/email/*","/admin*","/settings*","/new*","/register*","/setup*","/invites*","/notifications*","/search*","/*/*/archive/*","/*/*/releases/download/*","/*/*/raw/*","/*/*/wiki/_raw/*","/*/*/wiki/_new*","/*/*/wiki/_edit*","/*/*/blame/*","/*/*/compare/*","/*/*/edit/*","/*/*/upload/*","/*/*/delete/*","/*/*/settings*","/_image*","/avatars/*","/*.git/*","/*/*.git/*","/api/*","/metrics*"]}},
+  {"not":{"href_matches":["/login*","/logout*","/password/*","/email/*","/admin*","/settings*","/new*","/register*","/setup*","/invites*","/notifications*","/search*","/*/*/issues/*","/*/*/pull/*","/*/*/archive/*","/*/*/releases/download/*","/*/*/raw/*","/*/*/wiki/_raw/*","/*/*/wiki/_new*","/*/*/wiki/_edit*","/*/*/blame/*","/*/*/compare/*","/*/*/edit/*","/*/*/upload/*","/*/*/delete/*","/*/*/settings*","/_image*","/avatars/*","/*.git/*","/*/*.git/*","/api/*","/metrics*"]}},
   {"not":{"selector_matches":"[rel~=nofollow], [download], [data-no-prefetch]"}}
 ]},"eagerness":"moderate"}]}"#;
 

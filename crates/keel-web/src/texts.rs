@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::error::{AppError, AppResult};
-use crate::render::{self, LinkBase};
+use crate::markdown::{Kind, Links, is_markdown, markdown};
+use crate::render;
 use crate::repo::{encode_path, with_git};
 use crate::AppState;
 
@@ -63,21 +64,6 @@ impl Texts {
     pub(crate) fn size(&self) -> (u64, u64) {
         (self.kept.weighted_size(), MAX_KEPT)
     }
-}
-
-/// What a text is, and so where its links go.
-#[derive(Debug)]
-enum Style {
-    /// A comment, description or note: links go into the default branch,
-    /// `#1` and `@name` to the issues of the repository and to people.
-    Comment { blob: String, raw: String, repo_url: String },
-    /// The same on a board of an organization: `#1` stays text.
-    Note,
-    /// A Markdown file in the folder `dir`.
-    File { blob: String, raw: String, dir: String },
-    Wiki { pages: String, raw: String },
-    /// Text that isn't Markdown.
-    Plain,
 }
 
 /// A text to render.
@@ -133,45 +119,50 @@ fn beginning(text: &str) -> String {
     }
 }
 
-/// Renders the texts of a page.
+/// Renders the texts of a page: Markdown, by what its links mean, or (for
+/// `None`) text that isn't.
 #[derive(Clone)]
-pub(crate) struct Renderer(Arc<Style>);
+pub(crate) struct Renderer(Option<Arc<Links>>);
 
 impl Renderer {
-    /// For comments, descriptions and notes in a repository.
+    /// For comments, descriptions and notes in a repository: links go into
+    /// its default branch, `#1` and `@name` to its issues and to people.
     pub(crate) async fn new(state: &AppState, repo: &Repo) -> AppResult<Self> {
         let repo_url = format!("/{}/{}", repo.owner, repo.name);
         let branch = with_git(state, repo, |g| Ok(g.default_branch()?.unwrap_or_else(|| "main".into()))).await?;
         let branch = encode_path(&branch);
-        let (blob, raw) = (format!("{repo_url}/blob/{branch}"), format!("{repo_url}/raw/{branch}"));
-        Ok(Self(Arc::new(Style::Comment { blob, raw, repo_url })))
+        let (pages, files) = (format!("{repo_url}/blob/{branch}"), format!("{repo_url}/raw/{branch}"));
+        Ok(Self::with(Links { pages, files, repo: repo_url, ..Links::default() }))
     }
 
     /// For notes that don't belong to a repository.
     pub(crate) fn outside_repo() -> Self {
-        Self(Arc::new(Style::Note))
+        Self::with(Links::default())
     }
 
-    /// For the file `name` in the folder `dir`, and links to `blob` and
-    /// `raw` followed by a path.
-    pub(crate) fn file(name: &str, blob: String, raw: String, dir: &str) -> Self {
-        let markdown = matches!(crate::repo::extension(name).as_str(), "md" | "markdown");
-        Self(Arc::new(if markdown { Style::File { blob, raw, dir: dir.to_owned() } } else { Style::Plain }))
+    /// For the file `name` in the folder `dir`, and links to `pages` and
+    /// `files` followed by a path.
+    pub(crate) fn file(name: &str, pages: String, files: String, dir: &str) -> Self {
+        if !is_markdown(name) {
+            return Self(None);
+        }
+        Self::with(Links { kind: Kind::File, pages, files, dir: dir.to_owned(), ..Links::default() })
     }
 
-    /// For wiki pages: links to `pages` and `raw` followed by a name.
-    pub(crate) fn wiki(pages: String, raw: String) -> Self {
-        Self(Arc::new(Style::Wiki { pages, raw }))
+    /// For wiki pages: links to `pages` and `files` followed by a name.
+    pub(crate) fn wiki(pages: String, files: String) -> Self {
+        Self::with(Links { kind: Kind::Wiki, pages, files, ..Links::default() })
     }
 
-    /// All that the HTML of a text depends on.
-    fn key(&self, text: &Text) -> Key {
-        let (kind, places) = match &*self.0 {
-            Style::Comment { blob, raw, repo_url } => (0, [blob.as_str(), raw, repo_url]),
-            Style::Note => (1, ["", "", ""]),
-            Style::File { blob, raw, dir } => (2, [blob.as_str(), raw, dir]),
-            Style::Wiki { pages, raw } => (3, [pages.as_str(), raw, ""]),
-            Style::Plain => (4, ["", "", ""]),
+    fn with(links: Links) -> Self {
+        Self(Some(Arc::new(links)))
+    }
+
+    /// All that the HTML of a text depends on; for `id`, see [`Self::all`].
+    fn key(&self, id: i64, text: &Text) -> Key {
+        let (kind, places) = match self.0.as_deref() {
+            Some(l) => (l.kind as u8, [l.pages.as_str(), &l.files, &l.dir, &l.repo]),
+            None => (u8::MAX, [""; 4]),
         };
         let line = match text {
             Text::Simple(_) => ["no line", ""],
@@ -180,6 +171,7 @@ impl Renderer {
         };
         let mut hash = Sha256::new();
         hash.update([kind]);
+        hash.update(id.to_le_bytes());
         for part in places.into_iter().chain(line).chain([text.source()]) {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part);
@@ -188,47 +180,50 @@ impl Renderer {
     }
 
     /// Renders a text, however long it takes; that's limited.
-    fn render(&self, text: &Text) -> String {
+    fn render(&self, id: i64, text: &Text) -> String {
         let source = text.source();
-        let comment = |source: &str, max: usize| match &*self.0 {
-            Style::Comment { blob, raw, repo_url } => {
-                render::markdown_with_refs(source, &LinkBase { blob, raw, dir: "" }, repo_url, max)
-            }
-            _ => render::markdown(source, &LinkBase { blob: "", raw: "", dir: "" }, max),
-        };
-        let html = match &*self.0 {
-            Style::Comment { .. } | Style::Note => match text {
-                Text::Simple(_) => comment(source, MAX_TEXT_HTML),
-                Text::OnLine(_, line) => crate::pulls::render_with_suggestions(source, line.as_deref(), MAX_TEXT_HTML, &comment),
-            },
-            Style::File { blob, raw, dir } => render::markdown(source, &LinkBase { blob, raw, dir }, MAX_DOCUMENT_HTML),
-            Style::Wiki { pages, raw } => render::wiki_markdown(source, pages, raw, MAX_DOCUMENT_HTML),
-            Style::Plain => Some(format!("<pre class=\"plain-doc\">{}</pre>", render::escape(source))),
+        let Some(links) = &self.0 else { return format!("<pre class=\"plain-doc\">{}</pre>", render::escape(source)) };
+        // No heading has a "." in its id.
+        let ids = if id == 0 { String::new() } else { format!("{id}.") };
+        let max = if links.kind == Kind::Comment { MAX_TEXT_HTML } else { MAX_DOCUMENT_HTML };
+        let markdown = |source: &str, max: usize| markdown(source, links, &ids, max);
+        let html = match text {
+            Text::Simple(_) => markdown(source, max),
+            Text::OnLine(_, line) => crate::pulls::render_with_suggestions(source, line.as_deref(), max, &markdown),
         };
         html.unwrap_or_else(|| render::as_written(source, TOO_COMPLEX))
     }
 
     /// The HTML of one text, which is what the page is about.
     pub(crate) async fn one(&self, state: &AppState, text: String) -> AppResult<Arc<str>> {
-        let found = self.up_to(usize::MAX, state, vec![Text::Simple(text)]).await?;
+        self.numbered(state, 0, text).await
+    }
+
+    /// The HTML of a text with a number, see [`Self::all`].
+    pub(crate) async fn numbered(&self, state: &AppState, id: i64, text: String) -> AppResult<Arc<str>> {
+        let found = self.up_to(usize::MAX, state, vec![(id, Text::Simple(text))]).await?;
         Ok(found.into_iter().next().flatten().unwrap_or_default())
     }
 
     /// The HTML of all texts on a page; `None` for those that are left out,
     /// because the ones before them already make the page long enough. The
-    /// first never is.
-    pub(crate) async fn all(&self, state: &AppState, texts: Vec<Text>) -> AppResult<Vec<Option<Arc<str>>>> {
+    /// first never is. Each comes with a number that no other there has: it
+    /// keeps the places in it (headings, footnotes) apart from theirs. 0 is
+    /// for the text that the page is about: links from elsewhere lead there.
+    pub(crate) async fn all(&self, state: &AppState, texts: Vec<(i64, Text)>) -> AppResult<Vec<Option<Arc<str>>>> {
         self.up_to(MAX_PAGE_HTML, state, texts).await
     }
 
-    /// The texts of a list's entries.
-    pub(crate) async fn list(&self, state: &AppState, texts: Vec<String>) -> AppResult<Vec<Listed>> {
+    /// The texts of a list's entries, with their numbers (see
+    /// [`Self::all`]).
+    pub(crate) async fn list(&self, state: &AppState, texts: Vec<(i64, String)>) -> AppResult<Vec<Listed>> {
         let is_empty = |text: &String| text.trim().is_empty();
-        let there: Vec<Text> = texts.iter().filter(|text| !is_empty(text)).cloned().map(Text::Simple).collect();
+        let there: Vec<(i64, Text)> =
+            texts.iter().filter(|(_, text)| !is_empty(text)).map(|(id, text)| (*id, Text::Simple(text.clone()))).collect();
         let mut html = self.all(state, there).await?.into_iter();
         Ok(texts
             .into_iter()
-            .map(|text| {
+            .map(|(_, text)| {
                 if is_empty(&text) {
                     return Listed::Empty;
                 }
@@ -237,16 +232,16 @@ impl Renderer {
             .collect())
     }
 
-    async fn up_to(&self, max: usize, state: &AppState, texts: Vec<Text>) -> AppResult<Vec<Option<Arc<str>>>> {
-        let texts: Vec<(Key, Text)> = texts.into_iter().map(|text| (self.key(&text), text)).collect();
-        let found: Vec<Option<Arc<str>>> = texts.iter().map(|(key, _)| state.texts.kept.get(key)).collect();
+    async fn up_to(&self, max: usize, state: &AppState, texts: Vec<(i64, Text)>) -> AppResult<Vec<Option<Arc<str>>>> {
+        let texts: Vec<(Key, i64, Text)> = texts.into_iter().map(|(id, text)| (self.key(id, &text), id, text)).collect();
+        let found: Vec<Option<Arc<str>>> = texts.iter().map(|(key, ..)| state.texts.kept.get(key)).collect();
         if found.iter().all(Option::is_some) {
             return Ok(that_fit(max, found));
         }
         let turn = tokio::time::timeout(MAX_WAIT, state.texts.slots.clone().acquire_owned()).await;
         let Ok(turn) = turn else {
             let plain = |text: &Text| render::as_written(text.source(), TOO_BUSY).into();
-            return Ok(that_fit(max, found.into_iter().zip(&texts).map(|(html, (_, text))| Some(html.unwrap_or_else(|| plain(text))))));
+            return Ok(that_fit(max, found.into_iter().zip(&texts).map(|(html, (.., text))| Some(html.unwrap_or_else(|| plain(text))))));
         };
         let turn = turn.map_err(|e| AppError::Internal(e.into()))?;
         let (this, state) = (self.clone(), state.clone());
@@ -255,7 +250,7 @@ impl Renderer {
         let html = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let started = Instant::now();
-            let html = texts.iter().enumerate().map(|(n, (key, text))| {
+            let html = texts.iter().enumerate().map(|(n, (key, id, text))| {
                 // Another page may have had it rendered meanwhile.
                 if let Some(html) = state.texts.kept.get(key) {
                     return Some(html);
@@ -263,7 +258,7 @@ impl Renderer {
                 if n > 0 && started.elapsed() > MAX_PAGE_TIME {
                     return None;
                 }
-                let html: Arc<str> = this.render(text).into();
+                let html: Arc<str> = this.render(*id, text).into();
                 state.texts.kept.insert(*key, html.clone());
                 Some(html)
             });
@@ -326,7 +321,8 @@ mod tests {
         let (state, repo, _dir) = state("lines").await;
         let comments = Renderer::new(&state, &repo).await.unwrap();
         let body = || "```suggestion\nnew\n```".to_owned();
-        let texts = vec![Text::OnLine(body(), Some("old".into())), Text::OnLine(body(), Some("older".into())), Text::OnLine(body(), None), simple(body())];
+        let texts = [Text::OnLine(body(), Some("old".into())), Text::OnLine(body(), Some("older".into())), Text::OnLine(body(), None), simple(body())];
+        let texts = (1..).zip(texts).collect();
         let html: Vec<Arc<str>> = comments.all(&state, texts).await.unwrap().into_iter().flatten().collect();
         assert!(html[0].contains(">old<") && html[1].contains(">older<"), "{html:?}");
         assert!(html[2].contains("suggestion-head") && !html[2].contains("old"), "{html:?}");
@@ -338,7 +334,7 @@ mod tests {
         let (state, _, _dir) = state("long").await;
         let notes = Renderer::outside_repo();
         // Each becomes a little more than 60,000 bytes.
-        let texts = |n: usize| (0..n).map(|n| simple(format!("{n}{}", "x".repeat(60_000)))).collect::<Vec<_>>();
+        let texts = |n: usize| (0..n as i64).map(|n| (n, simple(format!("{n}{}", "x".repeat(60_000))))).collect::<Vec<_>>();
         let shown = |html: Vec<Option<Arc<str>>>| html.iter().map(Option::is_some).collect::<Vec<_>>();
         let fit = MAX_PAGE_HTML / 60_010;
         let html = shown(notes.all(&state, texts(fit + 20)).await.unwrap());
@@ -354,7 +350,7 @@ mod tests {
         let long = format!("{}.", "word ".repeat(12_000));
         let mut list = vec![String::new(), long.clone(), " \n".into()];
         list.extend((0..fit + 20).map(|n| format!("{n} {long}")));
-        let list = notes.list(&state, list).await.unwrap();
+        let list = notes.list(&state, (0..).zip(list).collect()).await.unwrap();
         assert!(matches!(list[0], Listed::Empty) && list[1].html().is_some() && matches!(list[2], Listed::Empty));
         let last = list.last().unwrap().beginning().unwrap();
         assert!(last.starts_with(&format!("{} word word", fit + 19)) && last.ends_with('…') && last.len() < 400, "{last}");

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use git2::Oid;
 
 use crate::incoming::Incoming;
+use crate::read::decode;
 use crate::{CommitDiff, CommitSummary, Error, GitRepo, Result};
 
 /// Name and email recorded on the commits keel makes, and what signs them.
@@ -271,7 +272,8 @@ impl GitRepo {
     /// `merge_base` if given. `None` if git is too old for that.
     fn merge_tree(&self, merge_base: Option<Oid>, ours: Oid, theirs: Oid, limit: Duration) -> Result<Option<Mergeability>> {
         let mut cmd = self.command();
-        cmd.args(["merge-tree", "--write-tree", "--name-only", "--no-messages"]);
+        // With `-z`, names are as they are.
+        cmd.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"]);
         if let Some(b) = merge_base {
             cmd.arg(format!("--merge-base={b}"));
         }
@@ -282,8 +284,8 @@ impl GitRepo {
             MAX_MERGE_STDERR,
         )?;
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut lines = stdout.lines();
-        let tree = lines.next().and_then(|l| Oid::from_str(l.trim()).ok());
+        let mut parts = stdout.split('\0');
+        let tree = parts.next().and_then(|id| Oid::from_str(id).ok());
         match (out.status.code(), tree) {
             (Some(0), Some(tree)) => {
                 // Written meanwhile, by another process.
@@ -291,7 +293,7 @@ impl GitRepo {
                 Ok(Some(Mergeability::Clean(tree)))
             }
             (Some(1), _) => {
-                let mut names = lines.take_while(|l| !l.is_empty());
+                let mut names = parts.take_while(|name| !name.is_empty());
                 let files = names.by_ref().take(MAX_CONFLICTS).map(str::to_owned).collect();
                 Ok(Some(Mergeability::Conflicts(Conflicts { files, more: names.count() })))
             }
@@ -367,10 +369,11 @@ impl GitRepo {
                 return Err(Error::Rebase("it takes too long".into()));
             }
             let commit = self.repo.find_commit(id)?;
-            if commit.parent_count() != 1 {
-                return Err(Error::Rebase(format!("{} is a merge commit", short(id))));
-            }
-            let parent = commit.parent_id(0)?;
+            let parent = match commit.parent_count() {
+                1 => commit.parent_id(0)?,
+                0 => return Err(Error::Rebase(format!("{} is the first commit of another history", short(id)))),
+                _ => return Err(Error::Rebase(format!("{} is a merge commit", short(id)))),
+            };
             let tree = match self.merge_tree(Some(parent), tip.id(), id, left.min(GIT_MERGE_TIMEOUT))? {
                 Some(Mergeability::Clean(tree)) => tree,
                 Some(Mergeability::Conflicts(Conflicts { files, more })) => {
@@ -383,17 +386,19 @@ impl GitRepo {
             if tree == tip.tree_id() {
                 continue;
             }
-            let author = commit.author();
-            let author = git2::Signature::new(
-                &String::from_utf8_lossy(author.name_bytes()),
-                &String::from_utf8_lossy(author.email_bytes()),
-                &author.when(),
-            )?;
-            let message = String::from_utf8_lossy(commit.message_raw_bytes());
             // Each commit lands, not just the last one.
             self.fsck_new_files(tree, &[tip.tree_id(), commit.tree_id()])?;
-            let new = self.create_commit(&author, &committer, &message, tree, &[&tip], who)?;
-            tip = self.repo.find_commit(new)?;
+            let message = decode(&commit, commit.message_raw_bytes());
+            let new = self.commit_content(&committer, &committer, &message, tree, &[&tip])?;
+            // The line with the author stays as it is: libgit2 leaves out
+            // quotes at the end of a name, and takes none that's empty.
+            let author = commit.raw_header_bytes().split(|&b| b == b'\n').find(|line| line.starts_with(b"author "));
+            let new = author.zip(new.split_once("\nauthor ")).and_then(|(author, (start, rest))| {
+                let (_, rest) = rest.split_once('\n')?;
+                Some(format!("{start}\n{}\n{rest}", decode(&commit, author)))
+            });
+            let new = new.ok_or_else(|| Error::Rebase(format!("{} has no author", short(id))))?;
+            tip = self.repo.find_commit(self.write_commit(&new, who)?)?;
         }
         Ok(tip.id())
     }
@@ -408,13 +413,26 @@ impl GitRepo {
         parents: &[&git2::Commit<'_>],
         who: &Identity<'_>,
     ) -> Result<Oid> {
-        let tree = self.folder(tree)?;
+        self.write_commit(&self.commit_content(author, committer, message, tree, parents)?, who)
+    }
+
+    /// A commit as it's written.
+    fn commit_content(
+        &self,
+        author: &git2::Signature<'_>,
+        committer: &git2::Signature<'_>,
+        message: &str,
+        tree: Oid,
+        parents: &[&git2::Commit<'_>],
+    ) -> Result<String> {
+        let buffer = self.repo.commit_create_buffer(author, committer, message, &*self.folder(tree)?, parents)?;
+        String::from_utf8(buffer.to_vec()).map_err(|_| Error::Other("commit isn't UTF-8".into()))
+    }
+
+    fn write_commit(&self, content: &str, who: &Identity<'_>) -> Result<Oid> {
         let Some(signer) = who.signer else {
-            return Ok(self.repo.commit(None, author, committer, message, &tree, parents)?);
+            return Ok(self.repo.odb()?.write(git2::ObjectType::Commit, content.as_bytes())?);
         };
-        let buffer = self.repo.commit_create_buffer(author, committer, message, &tree, parents)?;
-        drop(tree);
-        let content = std::str::from_utf8(&buffer).map_err(|_| Error::Other("commit isn't UTF-8".into()))?;
         let signature = signer.sign(content.as_bytes()).map_err(|e| Error::Other(format!("signing the commit: {e}")))?;
         Ok(self.repo.commit_signed(content, &signature, None)?)
     }
@@ -618,6 +636,53 @@ mod tests {
         let clash = repo.branch_tip("clash").unwrap();
         let err = repo.rebase(tip, clash, &who).unwrap_err().to_string();
         assert!(err.contains("conflicts in b.txt"), "{err}");
+
+        // Commits that can't be replayed.
+        let refused = |args: &[&str], why: &str| {
+            s.git(args);
+            let err = repo.rebase(tip, repo.branch_tip("odd").unwrap(), &who).unwrap_err().to_string();
+            assert!(err.ends_with(why), "{err}");
+            s.git(&["checkout", "-q", "main"]);
+            s.git(&["branch", "-D", "odd"]);
+        };
+        s.git(&["checkout", "-q", "--orphan", "odd"]);
+        refused(&["commit", "-q", "-m", "alone"], "is the first commit of another history");
+        s.git(&["checkout", "-q", "-b", "odd", &format!("{main}~1")]);
+        refused(&["merge", "-q", "--no-ff", "-m", "merged", "feature"], "is a merge commit");
+    }
+
+    /// What a replayed commit says stays the same, whatever it is.
+    #[test]
+    fn rebasing_unusual_commits() {
+        let (s, repo) = bare_with_branches();
+        let main = repo.branch_tip("main").unwrap();
+        let base = repo.merge_bases(main, repo.branch_tip("feature").unwrap()).unwrap()[0];
+        let commit = |n: usize, author: &[u8], rest: &[u8]| {
+            s.git(&["checkout", "-q", "--detach", &base.to_string()]);
+            s.write("new.txt", &n.to_string());
+            s.git(&["add", "-A"]);
+            let tree = s.git(&["write-tree"]);
+            let mut raw = format!("tree {tree}\nparent {base}\nauthor ").into_bytes();
+            raw.extend_from_slice(author);
+            raw.extend_from_slice(b" 1700000000 +0100\ncommitter A <a@example.com> 1700000000 +0100\n");
+            raw.extend_from_slice(rest);
+            let id = repo.repo.odb().unwrap().write(git2::ObjectType::Commit, &raw).unwrap();
+            let who = Identity::new("Bob", "bob@example.com");
+            let new = repo.repo.find_commit(repo.rebase(main, id, &who).unwrap()).unwrap();
+            assert_eq!(new.parent_id(0).unwrap(), main);
+            assert_eq!((new.author().when().seconds(), new.author().when().offset_minutes()), (1_700_000_000, 60));
+            assert!(new.message_encoding().unwrap().is_none());
+            let header = String::from_utf8(new.raw_header_bytes().to_vec()).unwrap();
+            assert!(header.contains("\ncommitter Bob <bob@example.com> "), "{header}");
+            let author = header.lines().nth(2).unwrap().strip_prefix("author ").unwrap();
+            (author.strip_suffix(" 1700000000 +0100").unwrap().to_owned(), String::from_utf8(new.message_raw_bytes().to_vec()).unwrap())
+        };
+        let is = |author: &str, message: &str| (author.to_owned(), message.to_owned());
+        assert_eq!(commit(1, "Jane \"JJ\" <jj@example.com>".as_bytes(), "\nGröße\nauthor x\n".as_bytes()), is("Jane \"JJ\" <jj@example.com>", "Größe\nauthor x\n"));
+        assert_eq!(commit(2, b" <>", b"\nNobody\n"), is(" <>", "Nobody\n"));
+        assert_eq!(commit(3, b"J\xf6rg <j@example.com>", b"encoding ISO-8859-1\n\nGr\xf6\xdfe\n\nmehr"), is("Jörg <j@example.com>", "Größe\n\nmehr"));
+        assert_eq!(commit(4, b"J\xf6rg <j@example.com>", b"\nGr\xf6\xdfe\n"), is("Jörg <j@example.com>", "Größe\n"));
+        assert_eq!(commit(5, b"\x82\xa0 <a@example.com>", b"encoding Shift_JIS\n\n\x82\xa2\n"), is("あ <a@example.com>", "い\n"));
     }
 
     #[test]
@@ -733,6 +798,17 @@ mod tests {
         assert_eq!(repo.mergeability(main, feature).unwrap(), Mergeability::Conflicts(Conflicts { files: vec!["a.txt".into()], more: 0 }));
         let who = Identity::new("Ada", "ada@example.com");
         assert!(repo.merge("main", main, feature, MergeStyle::Merge, "m", &who).is_err());
+
+        // Files are called what they're called.
+        let names = ["a b\"c", "line\nbreak", "ä\t.txt"];
+        for branch in ["one", "two"] {
+            s.git(&["checkout", "-q", "-b", branch, "feature"]);
+            names.iter().for_each(|name| s.write(name, branch));
+            s.commit(branch);
+        }
+        let (one, two) = (repo.branch_tip("one").unwrap(), repo.branch_tip("two").unwrap());
+        let Mergeability::Conflicts(found) = repo.mergeability(one, two).unwrap() else { panic!("no conflicts") };
+        assert_eq!((found.files, found.more), (names.map(str::to_owned).to_vec(), 0));
 
         repo.update_ref("refs/pull/1/head", Some(feature), None).unwrap();
         assert_eq!(repo.ref_tip("refs/pull/1/head"), Some(feature));

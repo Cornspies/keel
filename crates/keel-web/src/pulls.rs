@@ -17,7 +17,7 @@ use crate::issues::{
     AtQuery, Bodies, Body, Conversation, ListQuery, Reactions, comment_url, conversation, conversation_head, issue_url, list_page,
     load_issue,
 };
-use crate::render::{datetime, escape, relative_time};
+use crate::render::{code, datetime, relative_time};
 use crate::repo::{CommitView, RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::{Renderer, Text};
@@ -823,10 +823,10 @@ pub(crate) fn render_with_suggestions(
         }
         out.push_str("<div class=\"suggestion\"><div class=\"suggestion-head\">Suggested change</div><table class=\"code diff\"><tbody>");
         if let Some(o) = original {
-            out.push_str(&format!("<tr class=\"del\"><td class=\"lc\">{}</td></tr>", escape(o)));
+            out.push_str(&format!("<tr class=\"del\"><td class=\"lc\">{}</td></tr>", code(o)));
         }
         for l in &block {
-            out.push_str(&format!("<tr class=\"add\"><td class=\"lc\">{}</td></tr>", escape(l)));
+            out.push_str(&format!("<tr class=\"add\"><td class=\"lc\">{}</td></tr>", code(l)));
         }
         if block.is_empty() {
             out.push_str("<tr class=\"ctx\"><td class=\"lc muted\">(delete the line)</td></tr>");

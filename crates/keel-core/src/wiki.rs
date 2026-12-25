@@ -58,12 +58,36 @@ impl WikiPage {
     }
 }
 
+/// The title of the page `name`: hyphens are spaces, except where titles
+/// had some themselves. `Notes---2025` was "Notes - 2025", and what
+/// `A--B` was can't be told, so it stays as it is.
 pub fn page_title(name: &str) -> String {
-    name.replace('-', " ")
+    let mut title = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('-') {
+        title.push_str(&rest[..at]);
+        let after = rest[at..].trim_start_matches('-');
+        let hyphens = rest.len() - at - after.len();
+        let between = !title.is_empty() && !after.is_empty();
+        match hyphens {
+            1 if between => title.push(' '),
+            3.. if between => {
+                title.push(' ');
+                title.push_str(&"-".repeat(hyphens - 2));
+                title.push(' ');
+            }
+            n => title.push_str(&"-".repeat(n)),
+        }
+        rest = after;
+    }
+    title.push_str(rest);
+    title
 }
 
-/// The page name for a title: "Getting Started" is `Getting-Started`.
+/// The page name for a title: "Getting Started" is `Getting-Started`, and
+/// so is "Getting Started.md".
 pub fn page_name(title: &str) -> Result<String> {
+    let title = without_extension(title.trim());
     let name: String = title.split_whitespace().collect::<Vec<_>>().join("-");
     if name.is_empty() {
         return invalid("Pages need a title.");
@@ -79,6 +103,10 @@ pub fn page_name(title: &str) -> Result<String> {
         return invalid("Only _Sidebar and _Footer can start with “_”.");
     }
     Ok(name)
+}
+
+fn without_extension(name: &str) -> &str {
+    EXTENSIONS.iter().find_map(|ext| name.strip_suffix(ext)).unwrap_or(name)
 }
 
 /// The page name of a file, if it's a page.
@@ -101,8 +129,41 @@ fn pages_at(g: &GitRepo, commit: Oid) -> keel_git::Result<Vec<WikiPage>> {
     Ok(pages)
 }
 
-fn find_page(pages: &[WikiPage], name: &str) -> Option<WikiPage> {
-    pages.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned()
+/// The page `name`, ignoring case.
+fn page_named<'a>(pages: &'a [WikiPage], name: &str) -> Option<&'a WikiPage> {
+    pages.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+/// The page an address or a link means. Files can have any name, so the one
+/// with just this name comes first; then without the extension, by title,
+/// and with other spaces or hyphens (there are two) between the words.
+fn find_page<'a>(pages: &'a [WikiPage], name: &str) -> Option<&'a WikiPage> {
+    let bare = without_extension(name);
+    let words = |name: &str| {
+        let words = name.split(|c: char| matches!(c, '-' | '\u{2010}') || c.is_whitespace()).filter(|w| !w.is_empty());
+        words.collect::<Vec<_>>().join("-").to_lowercase()
+    };
+    page_named(pages, name)
+        .or_else(|| page_named(pages, bare))
+        .or_else(|| {
+            let title = title_key(bare);
+            pages.iter().find(|p| title_key(&p.name) == title)
+        })
+        .or_else(|| {
+            let wanted = words(bare);
+            pages.iter().find(|p| !wanted.is_empty() && words(&p.name) == wanted)
+        })
+}
+
+/// The same for all names whose titles look the same, but for the case.
+fn title_key(name: &str) -> String {
+    as_shown(&page_title(name)).to_lowercase()
+}
+
+/// A title the way pages show it and forms send it back: without line
+/// breaks, and with single spaces.
+fn as_shown(title: &str) -> String {
+    title.replace(['\r', '\n'], "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A page's contents.
@@ -216,7 +277,8 @@ impl Core {
         .await
     }
 
-    /// A page by name (ignoring case), now or at commit `rev`.
+    /// The page that an address or a link means by `name`, now or at commit
+    /// `rev`.
     pub async fn wiki_page(&self, repo_id: i64, name: &str, rev: Option<Oid>) -> Result<Option<WikiContent>> {
         if !self.has_wiki(repo_id) {
             return Ok(None);
@@ -230,7 +292,7 @@ impl Core {
                     None => return Ok(None),
                 },
             };
-            let Some(page) = find_page(&pages_at(g, commit)?, &name) else { return Ok(None) };
+            let Some(page) = find_page(&pages_at(g, commit)?, &name).cloned() else { return Ok(None) };
             // A file too large to be a page (someone pushed it) isn't one.
             let Some(blob) = g.blob(commit, &page.path, MAX_PAGE_BYTES)? else { return Ok(None) };
             let last = g.log(commit, &page.path, 0, 1)?.into_iter().next();
@@ -266,17 +328,23 @@ impl Core {
         let name = name.to_owned();
         self.wiki_git(repo_id, move |g| {
             let Some((_, tip)) = wiki_tip(g)? else { return Ok(None) };
-            let Some(page) = find_page(&pages_at(g, tip)?, &name) else { return Ok(None) };
+            let Some(page) = find_page(&pages_at(g, tip)?, &name).cloned() else { return Ok(None) };
             let log = g.log(tip, &page.path, skip, limit)?;
             Ok(Some((page, log)))
         })
         .await
     }
 
-    /// Creates or changes a page as `user`. Returns its name.
+    /// Creates or changes a page as `user`. Returns its name, which stays
+    /// the same if the title does: names that were pushed don't have to be
+    /// ones that titles make.
     pub async fn save_wiki_page(&self, repo: &Repo, user: &User, edit: WikiEdit<'_>) -> Result<String> {
         crate::issues::ensure_unarchived(&self.db, repo.id).await?;
-        let name = page_name(edit.title)?;
+        let named = match page_name(edit.title) {
+            Err(Error::Invalid(why)) if edit.page.is_some() => Err(why),
+            name => Ok(name?),
+        };
+        let title = as_shown(edit.title);
         let text = edit.text.replace("\r\n", "\n");
         // Wikis count towards the owner's storage.
         let room = self.reserve_repo_storage(repo.id, text.len() as u64 + 1).await?;
@@ -284,7 +352,6 @@ impl Core {
         let old = edit.page.map(str::to_owned);
         let (message, base) = (edit.message.trim().to_owned(), edit.base);
         let (who_name, who_email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
-        let new_name = name.clone();
         let saved = self
             .wiki_git(repo.id, move |g| {
                 let who = Identity::new(&who_name, &who_email).signed_by(&*signer);
@@ -298,18 +365,38 @@ impl Core {
                         Some(t) => pages_at(g, t)?,
                         None => Vec::new(),
                     };
-                    let existing = find_page(&pages, &new_name);
-                    let (changes, default_message, action) = match &old {
-                        None => {
-                            if existing.is_some() {
-                                return Ok(Err(format!("There already is a page called “{}”.", page_title(&new_name))));
-                            }
-                            (vec![(format!("{new_name}.md"), true)], format!("Create {}", page_title(&new_name)), WikiAction::Created)
+                    let page = match &old {
+                        None => None,
+                        // This one, and no other with a similar name.
+                        Some(old) => match page_named(&pages, old) {
+                            None => return Ok(Err("Someone deleted this page while you were editing it.".into())),
+                            page => page,
+                        },
+                    };
+                    let name = match (page, &named) {
+                        (Some(page), _) if as_shown(&page.title()) == title => page.name.clone(),
+                        (_, Ok(name)) => name.clone(),
+                        (_, Err(why)) => return Ok(Err(why.clone())),
+                    };
+                    let taken = |path: &str| -> keel_git::Result<bool> {
+                        let others = pages.iter().filter(|p| page.is_none_or(|page| page.path != p.path));
+                        let title = title_key(&name);
+                        if others.into_iter().any(|p| title_key(&p.name) == title) {
+                            return Ok(true);
                         }
-                        Some(old) => {
-                            let Some(page) = find_page(&pages, old) else {
-                                return Ok(Err("Someone deleted this page while you were editing it.".into()));
-                            };
+                        // (Very large wikis have files that aren't among them.)
+                        Ok(tip.map_or(Ok(None), |tip| g.blob_info(tip, path))?.is_some())
+                    };
+                    let called = || format!("There already is a page called “{}”.", page_title(&name));
+                    let (changes, default_message, action) = match page {
+                        None => {
+                            let path = format!("{name}{}", EXTENSIONS[0]);
+                            if taken(&path)? {
+                                return Ok(Err(called()));
+                            }
+                            (vec![(path, true)], format!("Create {}", page_title(&name)), WikiAction::Created)
+                        }
+                        Some(page) => {
                             // Changed since the editor opened? (Other pages may have.)
                             if let (Some(base), Some(tip)) = (base, tip)
                                 && base != tip
@@ -323,16 +410,19 @@ impl Core {
                                     ));
                                 }
                             }
-                            if page.name == new_name {
-                                (vec![(page.path.clone(), true)], format!("Update {}", page_title(&new_name)), WikiAction::Edited)
+                            if tip.map_or(Ok(None), |tip| g.blob_info(tip, &page.path))?.is_some_and(|file| file.is_link) {
+                                return Ok(Err("This page is a symbolic link to another file. Change it with git.".into()));
+                            }
+                            if page.name == name {
+                                (vec![(page.path.clone(), true)], format!("Update {}", page.title()), WikiAction::Edited)
                             } else {
-                                if existing.is_some_and(|e| e.path != page.path) {
-                                    return Ok(Err(format!("There already is a page called “{}”.", page_title(&new_name))));
+                                let dir = page.path.rfind('/').map_or("", |at| &page.path[..=at]);
+                                let ext = EXTENSIONS.iter().find(|e| page.path.ends_with(*e)).unwrap_or(&EXTENSIONS[0]);
+                                let path = format!("{dir}{name}{ext}");
+                                if taken(&path)? {
+                                    return Ok(Err(called()));
                                 }
-                                let dir = page.path.rsplit_once('/').map_or("", |(d, _)| d);
-                                let ext = EXTENSIONS.iter().find(|e| page.path.ends_with(*e)).copied().unwrap_or(".md");
-                                let path = if dir.is_empty() { format!("{new_name}{ext}") } else { format!("{dir}/{new_name}{ext}") };
-                                let message = format!("Rename {} to {}", page.title(), page_title(&new_name));
+                                let message = format!("Rename {} to {}", page.title(), page_title(&name));
                                 (vec![(page.path.clone(), false), (path, true)], message, WikiAction::Edited)
                             }
                         }
@@ -341,7 +431,7 @@ impl Core {
                     let files: Vec<(&str, Option<&[u8]>)> =
                         changes.iter().map(|(p, write)| (p.as_str(), write.then_some(text.as_bytes()))).collect();
                     match g.commit_files(&branch, tip, &files, &message, &who) {
-                        Ok(commit) => return Ok(Ok((commit, action))),
+                        Ok(commit) => return Ok(Ok((commit, action, name))),
                         // A push or another edit moved the branch: try again.
                         Err(_) if wiki_tip(g)?.map(|(_, t)| t) != tip => continue,
                         Err(e) => return Err(e),
@@ -350,12 +440,13 @@ impl Core {
                 Ok(Err("The wiki is changing too fast; try again.".into()))
             })
             .await?;
-        let (commit, action) = saved.or_else(invalid)?;
+        let (commit, action, name) = saved.or_else(invalid)?;
         let change = WikiChange { name: name.clone(), action, commit };
         self.after_wiki_change(repo, Some(user.id), vec![change], Some(Arc::new(room))).await;
         Ok(name)
     }
 
+    /// Deletes the page `name` (ignoring case).
     pub async fn delete_wiki_page(&self, repo: &Repo, user: &User, name: &str) -> Result<()> {
         if !self.has_wiki(repo.id) {
             return Err(Error::NotFound);
@@ -368,7 +459,7 @@ impl Core {
                 let who = Identity::new(&who_name, &who_email).signed_by(&*signer);
                 for _ in 0..ATTEMPTS {
                     let Some((branch, tip)) = wiki_tip(g)? else { return Ok(None) };
-                    let Some(page) = find_page(&pages_at(g, tip)?, &name) else { return Ok(None) };
+                    let Some(page) = page_named(&pages_at(g, tip)?, &name).cloned() else { return Ok(None) };
                     match g.commit_files(&branch, Some(tip), &[(&page.path, None)], &format!("Delete {}", page.title()), &who) {
                         Ok(commit) => return Ok(Some((page.name, commit))),
                         Err(_) if wiki_tip(g)?.map(|(_, t)| t) != Some(tip) => continue,
@@ -431,7 +522,7 @@ impl Core {
                     "summary": null,
                     "action": c.action.as_str(),
                     "sha": c.commit.to_string(),
-                    "html_url": format!("{url}/{}", form_urlencoded::byte_serialize(c.name.as_bytes()).collect::<String>()),
+                    "html_url": format!("{url}/{}", form_urlencoded::byte_serialize(c.name.as_bytes()).collect::<String>().replace('+', "%20")),
                 })
             })
             .collect();
@@ -564,9 +655,19 @@ mod tests {
         assert_eq!(page_title("Getting-Started"), "Getting Started");
         assert_eq!(page_name("C++ tips & tricks").unwrap(), "C++-tips-&-tricks");
         assert_eq!(page_name("_sidebar").unwrap(), "_sidebar");
-        for bad in ["", "  ", "a/b", ".hidden", "what?", "x#y", "_pages", "_new", &"a".repeat(101)] {
+        assert_eq!((page_name("README.md").unwrap(), page_name("Getting started .markdown").unwrap()), ("README".into(), "Getting-started".into()));
+        for bad in ["", "  ", "a/b", ".hidden", "what?", "x#y", "_pages", "_new", ".md", &"a".repeat(101)] {
             assert!(page_name(bad).is_err(), "{bad}");
         }
+        // Hyphens of a title are still there afterwards.
+        for title in ["Notes - 2025", "A -- B", "-x", "x-", "- x", "a--b", "-", "---", "What - when - why", "Ä - ö"] {
+            let name = page_name(title).unwrap();
+            assert_eq!(page_name(&page_title(&name)).unwrap(), name, "{title}");
+        }
+        for title in ["Notes - 2025", "A -- B", "-x", "x-", "a--b", "What - when - why", "Ä - ö"] {
+            assert_eq!(page_title(&page_name(title).unwrap()), title);
+        }
+        assert_eq!(page_title("half-time-"), "half time-");
         assert_eq!(name_of("docs/Setup.md"), Some("Setup"));
         assert_eq!(name_of("Home.markdown"), Some("Home"));
         assert_eq!(name_of("image.png"), None);
@@ -632,6 +733,75 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the wiki is still there");
+    }
+
+    #[test]
+    fn finding_pages() {
+        let pages = |names: &[&str]| names.iter().map(|n| WikiPage { name: (*n).to_owned(), path: format!("{n}.md") }).collect::<Vec<_>>();
+        let found = |all: &[&str], name: &str| find_page(&pages(all), name).map(|p| p.name.clone());
+        let is = |all: &[&str], name: &str, page: &str| assert_eq!(found(all, name).as_deref(), Some(page), "{name} in {all:?}");
+        let all = ["Getting Started", "Getting-Started", "getting--started", "Notes---2025", "README.md", "README", "C#"];
+        for name in all {
+            is(&all, name, name);
+        }
+        is(&all, "getting started", "Getting Started");
+        is(&all, "Getting-Started.md", "Getting-Started");
+        is(&all, "Notes - 2025", "Notes---2025");
+        is(&all, "Notes 2025", "Notes---2025");
+        is(&all, "Notes‐2025.markdown", "Notes---2025");
+        is(&["Getting Started"], "Getting-Started", "Getting Started");
+        is(&["a--b", "a-b"], "a b", "a-b");
+        assert_eq!(found(&all, "Notes"), None);
+        assert_eq!(found(&["-", "--"], " "), None);
+        assert_eq!(found(&["a"], ""), None);
+    }
+
+    /// Names that only a push can make, or that titles make in two ways.
+    #[tokio::test]
+    async fn pages_keep_their_names() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.ensure_wiki(repo.id).await.unwrap();
+        let g = GitRepo::open(&core.wiki_path(repo.id)).unwrap();
+        let who = Identity::new("ada", "ada@example.com");
+        let long = "x".repeat(120);
+        let names = ["Getting Started", " two  spaces ", "C#", "What?", "100%", "[Draft]", ".hidden", "Notes---2025", "-x", "README.md", &long, "a\\b:c"];
+        let paths: Vec<String> = names.iter().map(|n| format!("docs/{n}.md")).collect();
+        let files: Vec<(&str, Option<&[u8]>)> = paths.iter().map(|p| (p.as_str(), Some(&b"text"[..]))).collect();
+        g.commit_files(WIKI_BRANCH, None, &files, "Pages", &who).unwrap();
+        for name in names {
+            let page = core.wiki_page(repo.id, name, None).await.unwrap().unwrap().page;
+            assert_eq!(page.name, name);
+            // As a form sends it, unchanged, or with what browsers leave out.
+            let title = page.title();
+            let edit = |title, text| WikiEdit { page: Some(name), title, text, message: "", base: None };
+            assert_eq!(core.save_wiki_page(&repo, &ada, edit(&title, "other")).await.unwrap(), name);
+            assert_eq!(core.save_wiki_page(&repo, &ada, edit(&format!(" {} ", as_shown(&title)), "more")).await.unwrap(), name);
+            let saved = core.wiki_page(repo.id, name, None).await.unwrap().unwrap();
+            assert_eq!((saved.page.path, saved.text.as_str()), (format!("docs/{name}.md"), "more"));
+        }
+        let edit = |page, title| WikiEdit { page, title, text: "x", message: "", base: None };
+        // Other titles follow the rules.
+        assert!(core.save_wiki_page(&repo, &ada, edit(Some("C#"), "C# again")).await.is_err());
+        assert_eq!(core.save_wiki_page(&repo, &ada, edit(Some("C#"), "C sharp")).await.unwrap(), "C-sharp");
+        assert_eq!(core.wiki_page(repo.id, "C sharp", None).await.unwrap().unwrap().page.path, "docs/C-sharp.md");
+        // Two pages don't get the same title.
+        for (page, title) in [(None, "getting started"), (Some("-x"), "Getting  Started"), (None, "Notes - 2025.md"), (None, "-x")] {
+            let err = core.save_wiki_page(&repo, &ada, edit(page, title)).await.unwrap_err();
+            assert!(matches!(&err, Error::Invalid(why) if why.starts_with("There already is a page")), "{title}: {err}");
+        }
+        assert_eq!(core.save_wiki_page(&repo, &ada, edit(None, "Notes 2025")).await.unwrap(), "Notes-2025", "not the same as “Notes - 2025”");
+        // Changing and deleting don't guess which page is meant.
+        core.delete_wiki_page(&repo, &ada, "notes-2025").await.unwrap();
+        assert_eq!(core.wiki_page(repo.id, "Notes-2025", None).await.unwrap().unwrap().page.name, "Notes---2025");
+        assert!(core.delete_wiki_page(&repo, &ada, "Notes-2025").await.is_err());
+        assert!(core.save_wiki_page(&repo, &ada, edit(Some("Notes-2025"), "Notes 2025")).await.is_err());
+        for name in names.iter().filter(|n| **n != "C#") {
+            core.delete_wiki_page(&repo, &ada, name).await.unwrap();
+        }
+        let left: Vec<String> = core.wiki_pages(repo.id).await.unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(left, ["C-sharp"]);
     }
 
     #[tokio::test]

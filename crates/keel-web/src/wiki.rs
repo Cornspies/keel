@@ -20,6 +20,8 @@ use crate::texts::Renderer;
 use crate::{AppError, AppState, Page};
 
 const HISTORY_PAGE: usize = 30;
+/// The largest form with a page: most characters take three times as much.
+pub(crate) const MAX_FORM: usize = 6 * 1024 * 1024 + 64 * 1024;
 /// Pages listed beside a page; all of them are on `_pages`.
 const SIDE_PAGES: usize = 25;
 
@@ -29,13 +31,6 @@ fn base(repo: &Repo) -> String {
 
 fn page_url(repo: &Repo, name: &str) -> String {
     format!("{}/{}", base(repo), encode_path(name))
-}
-
-/// A page name from a URL: `Getting Started` and `Getting-Started.md`
-/// both mean `Getting-Started`.
-fn wanted(page: &str) -> String {
-    let page = [".md", ".markdown"].iter().find_map(|e| page.strip_suffix(e)).unwrap_or(page);
-    page.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
 pub(crate) struct PageLink {
@@ -143,10 +138,12 @@ pub async fn show(
         Some(r) => Some(Oid::from_str(r).map_err(|_| AppError::NotFound)?),
         None => None,
     };
-    let want = wanted(&page);
-    let Some(content) = state.core.wiki_page(repo.id, &want, rev).await? else {
-        if rev.is_none() && access >= Access::Write && keel_core::page_name(&want).is_ok() {
-            let title: String = form_urlencoded::byte_serialize(keel_core::page_title(&want).as_bytes()).collect();
+    let Some(content) = state.core.wiki_page(repo.id, &page, rev).await? else {
+        if rev.is_none()
+            && access >= Access::Write
+            && let Ok(name) = keel_core::page_name(&page)
+        {
+            let title: String = form_urlencoded::byte_serialize(keel_core::page_title(&name).as_bytes()).collect();
             return Ok(Redirect::to(&format!("{}/_new?title={title}", base(&repo))).into_response());
         }
         return Err(AppError::NotFound);
@@ -165,9 +162,9 @@ async fn show_page(state: &AppState, viewer: Option<User>, repo: &Repo, access: 
     let rev = old.then_some(content.commit);
     let mut around: [Arc<str>; 2] = Default::default();
     if !content.page.is_special() {
-        for (slot, special) in around.iter_mut().zip(keel_core::WIKI_SPECIAL) {
+        for ((slot, special), number) in around.iter_mut().zip(keel_core::WIKI_SPECIAL).zip(1..) {
             if let Some(c) = state.core.wiki_page(repo.id, special, rev).await? {
-                *slot = renderer.one(state, c.text).await?;
+                *slot = renderer.numbered(state, number, c.text).await?;
             }
         }
     }
@@ -261,7 +258,7 @@ pub async fn history(
     let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
     let (found, mut log) = state
         .core
-        .wiki_history(repo.id, &wanted(&page), page_no.saturating_sub(1).saturating_mul(HISTORY_PAGE), HISTORY_PAGE + 1)
+        .wiki_history(repo.id, &page, page_no.saturating_sub(1).saturating_mul(HISTORY_PAGE), HISTORY_PAGE + 1)
         .await?
         .ok_or(AppError::NotFound)?;
     let more = log.len() > HISTORY_PAGE;
@@ -315,7 +312,7 @@ struct EditView {
     page: Page,
     repo: RepoView,
     wiki: WikiNav,
-    /// The page being edited; `None` for a new one.
+    /// The address of the page being edited; `None` for a new one.
     editing: Option<String>,
     action: String,
     title: String,
@@ -341,10 +338,8 @@ struct Draft {
 }
 
 async fn edit_page(state: &AppState, user: User, repo: &Repo, access: Access, editing: Option<String>, d: Draft, error: Option<String>) -> AppResult {
-    let action = match &editing {
-        Some(name) => format!("{}/edit", page_url(repo, name)),
-        None => base(repo),
-    };
+    let url = editing.as_deref().map(|name| page_url(repo, name));
+    let action = url.as_ref().map_or_else(|| base(repo), |url| format!("{url}/edit"));
     let heading = match &editing {
         Some(name) => format!("Edit {}", keel_core::page_title(name)),
         None => "New page".into(),
@@ -353,7 +348,7 @@ async fn edit_page(state: &AppState, user: User, repo: &Repo, access: Access, ed
         wiki: nav(state, repo, access, editing.as_deref().unwrap_or_default()).await?,
         repo: repo_view(state, repo, access, Some(&user)).await?,
         page: Page::new(state, Some(user), format!("{heading} · {}/{} wiki", repo.owner, repo.name)),
-        editing,
+        editing: url,
         action,
         title: d.title,
         text: d.text,
@@ -409,7 +404,7 @@ pub async fn edit_form(
     Path((owner, name, page)): Path<(String, String, String)>,
 ) -> AppResult {
     let (repo, access) = writer_repo(&state, &user, &owner, &name).await?;
-    let content = state.core.wiki_page(repo.id, &wanted(&page), None).await?.ok_or(AppError::NotFound)?;
+    let content = state.core.wiki_page(repo.id, &page, None).await?.ok_or(AppError::NotFound)?;
     let d = Draft { title: content.page.title(), text: content.text, message: String::new(), base: content.commit.to_string() };
     edit_page(&state, user, &repo, access, Some(content.page.name), d, None).await
 }
@@ -421,7 +416,7 @@ pub async fn update(
     Form(f): Form<PageForm>,
 ) -> AppResult {
     let (repo, access) = writer_repo(&state, &user, &owner, &name).await?;
-    save(&state, user, &repo, access, Some(wanted(&page)), f).await
+    save(&state, user, &repo, access, Some(page), f).await
 }
 
 async fn save(state: &AppState, user: User, repo: &Repo, access: Access, editing: Option<String>, f: PageForm) -> AppResult {
@@ -448,19 +443,6 @@ pub async fn delete(
     Path((owner, name, page)): Path<(String, String, String)>,
 ) -> AppResult {
     let (repo, _) = writer_repo(&state, &user, &owner, &name).await?;
-    state.core.delete_wiki_page(&repo, &user, &wanted(&page)).await?;
+    state.core.delete_wiki_page(&repo, &user, &page).await?;
     Ok(Redirect::to(&base(&repo)).into_response())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_addresses() {
-        assert_eq!(wanted("Getting Started"), "Getting-Started");
-        assert_eq!(wanted("Getting-Started.md"), "Getting-Started");
-        assert_eq!(wanted("Notes.markdown"), "Notes");
-        assert_eq!(wanted("Home"), "Home");
-    }
 }

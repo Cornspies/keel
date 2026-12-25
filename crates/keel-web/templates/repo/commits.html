@@ -3,7 +3,7 @@
 {% include "repo/header.html" %}
 <div class="toolbar">
   {% include "repo/refswitch.html" %}
-  {% if !path.is_empty() %}<span class="muted">History for</span> <span class="mono">{{ path }}</span>{% endif %}
+  {% if !path.is_empty() %}<span class="muted">History for</span> <span class="mono">{{ crate::render::file_name(path) }}</span>{% endif %}
   {% if let Some((name, all)) = author_filter %}<span class="filter-chip">Commits by <strong>{{ name }}</strong> <a href="{{ all }}" title="Show everyone's commits" aria-label="Show everyone's commits">×</a></span>{% endif %}
 </div>
 {% if commits.is_empty() %}

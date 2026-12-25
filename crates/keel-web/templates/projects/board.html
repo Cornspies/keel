@@ -3,7 +3,7 @@
 {% include "projects/header.html" %}
 <div class="board-head">
   <div>
-    <h2 class="board-title">{{ project.title }}{% if !project.is_open %} <span class="badge">Closed</span>{% endif %}</h2>
+    <h2 class="board-title"><bdi>{{ project.title }}</bdi>{% if !project.is_open %} <span class="badge">Closed</span>{% endif %}</h2>
     {% if let Some(html) = project.description.html() %}<div class="markdown muted">{{ html|safe }}</div>{% endif %}
   </div>
   <div class="spacer"></div>

@@ -21,7 +21,7 @@ pub(crate) const MAX_FOLDER: usize = 16 << 20;
 const MAX_WAY: usize = 2 * MAX_FOLDER;
 /// The longest paths that are looked up, as on Linux, and how many folders
 /// they can go through.
-const MAX_PATH: usize = 4096;
+pub(crate) const MAX_PATH: usize = 4096;
 pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Reading a folder of this size takes no permission.

@@ -110,7 +110,7 @@ pub async fn index(
     let more = milestones.len() as i64 > PER_PAGE;
     milestones.truncate(PER_PAGE as usize);
     let (open_count, closed_count) = state.core.milestone_counts(repo.id).await?;
-    let descriptions = milestones.iter().map(|m| m.description.clone()).collect();
+    let descriptions = milestones.iter().map(|m| (m.id, m.description.clone())).collect();
     let descriptions = Renderer::new(&state, &repo).await?.list(&state, descriptions).await?;
     let url = |page: i64| format!("/{}/{}/milestones?state={}&page={page}", repo.owner, repo.name, if show_open { "open" } else { "closed" });
     html(ListPage {

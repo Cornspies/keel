@@ -202,7 +202,7 @@ pub async fn index(
     let more = projects.len() as i64 > PER_PAGE;
     projects.truncate(PER_PAGE as usize);
     let (open_count, closed_count) = state.core.project_counts(home.owner).await?;
-    let descriptions = projects.iter().map(|p| p.description.clone()).collect();
+    let descriptions = projects.iter().map(|p| (p.id, p.description.clone())).collect();
     let descriptions = home.renderer(&state).await?.list(&state, descriptions).await?;
     let url = |page: i64| format!("{}?state={}&page={page}", home.url(), if show_open { "open" } else { "closed" });
     html(ListPage {
@@ -395,7 +395,7 @@ async fn board_page(state: &AppState, viewer: Option<User>, home: &Home, project
     let mut labels = state.core.first_labels_of(&issue_ids, CARD_LABELS).await?;
     let mut assignees = state.core.assignees_of(&issue_ids).await?;
     // The description, then the notes.
-    let texts = std::iter::once(project.description.clone()).chain(cards.iter().map(|c| c.note.clone().unwrap_or_default())).collect();
+    let texts = std::iter::once((0, project.description.clone())).chain(cards.iter().map(|c| (c.id, c.note.clone().unwrap_or_default()))).collect();
     let mut texts = home.renderer(state).await?.list(state, texts).await?.into_iter();
     let description = texts.next().unwrap_or_default();
     let mut by_column: HashMap<i64, Vec<CardView>> = HashMap::new();

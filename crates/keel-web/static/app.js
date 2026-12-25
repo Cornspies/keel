@@ -110,7 +110,10 @@ document.addEventListener("toggle", async (event) => {
         details.append(summary, inner);
         li.append(details);
       } else {
-        li.append(Object.assign(document.createElement("a"), { className: "tree-file", href: e.url, textContent: e.name }));
+        // (Submodules have no page.)
+        const link = document.createElement(e.url ? "a" : "span");
+        if (e.url) link.href = e.url;
+        li.append(Object.assign(link, { className: "tree-file", textContent: e.name }));
       }
       return li;
     });
@@ -306,6 +309,20 @@ if (linked && new URLSearchParams(location.search).get("at") !== linked[1]) {
     location.replace(`?at=${linked[1]}${linked[0]}`);
   }
 }
+
+// Links to a heading in a text, as on GitHub (`#install`). There its id has a
+// prefix, so that no text can take the ids of the page.
+const showHeading = () => {
+  let place;
+  try {
+    place = decodeURIComponent(location.hash.slice(1));
+  } catch {} // It's no such link.
+  if (!place || document.getElementById(place)) return;
+  const find = (id) => document.getElementById(id) ?? document.getElementsByName(id)[0];
+  (find(`user-content-${place}`) ?? find(`user-content-${place.toLowerCase()}`))?.scrollIntoView();
+};
+addEventListener("hashchange", showHeading);
+showHeading();
 
 // Pages that show work in progress (like an import) reload until it's done.
 const refresh = document.querySelector("[data-refresh]");

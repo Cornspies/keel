@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use git2::{Oid, Repository, Sort};
 
-use crate::trees::MAX_DEPTH;
+use crate::trees::{MAX_DEPTH, MAX_PATH};
 use crate::{Error, Result};
 
 /// A bare repository opened for reading.
@@ -121,6 +121,8 @@ pub struct Blob {
 pub struct BlobInfo {
     pub id: Oid,
     pub size: usize,
+    /// It's a symbolic link: its content is the path of something else.
+    pub is_link: bool,
 }
 
 /// Folders with more entries than this are listed in git's order, in which
@@ -159,13 +161,22 @@ pub(crate) fn short(id: Oid) -> String {
 }
 
 /// What `commit` has in `bytes`, as text: UTF-8, or what the commit says it
-/// is, as old ones can.
-fn decode<'a>(commit: &git2::Commit<'_>, bytes: &'a [u8]) -> Cow<'a, str> {
+/// is, as old ones can. What isn't UTF-8 without saying so is taken for
+/// Latin-1, as git does when it makes commits.
+pub(crate) fn decode<'a>(commit: &git2::Commit<'_>, bytes: &'a [u8]) -> Cow<'a, str> {
     let encoding = commit.message_encoding().ok().flatten().and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes()));
-    match encoding.filter(|e| e.is_ascii_compatible()) {
-        Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
-        None => String::from_utf8_lossy(bytes),
+    if let Some(encoding) = encoding.filter(|e| e.is_ascii_compatible()) {
+        return encoding.decode_without_bom_handling(bytes).0;
     }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    let mut text = String::with_capacity(bytes.len() + bytes.len() / 8);
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.push_str(&encoding_rs::WINDOWS_1252.decode_without_bom_handling(chunk.invalid()).0);
+    }
+    text.into()
 }
 
 /// `text` if it has at most `max` characters, or that many and `…`.
@@ -207,6 +218,25 @@ pub(crate) fn summarize(commit: &git2::Commit<'_>) -> CommitSummary {
         summary: beginning(commit, line.trim_ascii(), MAX_SUBJECT),
         author: signature(commit, &commit.author()),
     }
+}
+
+/// The path that a link at `path` means by `target`, unless it's outside.
+fn from_here(path: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut names: Vec<&str> = path.split('/').collect();
+    names.pop();
+    for name in target.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop()?;
+            }
+            name => names.push(name),
+        }
+    }
+    Some(names.join("/"))
 }
 
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -441,10 +471,13 @@ impl GitRepo {
     pub fn commit_detail(&self, id: Oid) -> Result<CommitDetail> {
         let commit = self.repo.find_commit(id)?;
         let bytes = commit.message_bytes().trim_ascii_end();
-        let message = match bytes.get(..MAX_MESSAGE) {
+        let message = if bytes.len() > MAX_MESSAGE {
             // Without half a character at the end.
-            Some(start) if bytes.len() > MAX_MESSAGE => format!("{}…", decode(&commit, start).trim_end_matches('\u{fffd}')),
-            _ => decode(&commit, bytes).into_owned(),
+            let within = |end: &usize| bytes[*end] & 0xc0 == 0x80;
+            let end = (MAX_MESSAGE - 3..=MAX_MESSAGE).rev().find(|end| !within(end)).unwrap_or(MAX_MESSAGE);
+            format!("{}…", decode(&commit, &bytes[..end]).trim_end_matches('\u{fffd}'))
+        } else {
+            decode(&commit, bytes).into_owned()
         };
         Ok(CommitDetail {
             commit: summarize(&commit),
@@ -519,7 +552,30 @@ impl GitRepo {
     /// nothing of its content is loaded. `None` if there's no file there.
     pub fn blob_info(&self, commit: Oid, path: &str) -> Result<Option<BlobInfo>> {
         let Some(item) = self.item_at(self.root(commit)?, path)?.filter(|item| item.is_file()) else { return Ok(None) };
-        Ok(Some(BlobInfo { id: item.id, size: self.blob_size(item.id)? }))
+        Ok(Some(BlobInfo { id: item.id, size: self.blob_size(item.id)?, is_link: item.kind() == EntryKind::Symlink }))
+    }
+
+    /// Where the symbolic link at `path` leads to: the path of a file or
+    /// folder of this commit. `None` if there's none, or the link leads out
+    /// of the repository.
+    pub fn link_target(&self, commit: Oid, path: &str) -> Result<Option<String>> {
+        /// Links to links that are followed.
+        const MAX_LINKS: usize = 8;
+        let root = self.root(commit)?;
+        let mut path = path.to_owned();
+        for _ in 0..=MAX_LINKS {
+            let Some(item) = self.item_at(root, &path)? else { return Ok(None) };
+            if item.kind() != EntryKind::Symlink {
+                return Ok(Some(path));
+            }
+            if self.blob_size(item.id)? > MAX_PATH {
+                return Ok(None);
+            }
+            let link = self.repo.find_blob(item.id)?;
+            let Some(target) = std::str::from_utf8(link.content()).ok().and_then(|to| from_here(&path, to)) else { return Ok(None) };
+            path = target;
+        }
+        Ok(None)
     }
 
     /// The file at `path`, if there's one of at most `max` bytes. A larger
@@ -747,7 +803,48 @@ pub(crate) mod tests {
         // What isn't what it says it is.
         s.git(&["-c", "i18n.commitEncoding=nonsense", "commit", "-q", "--allow-empty", "-F", path.to_str().unwrap()]);
         let id = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
-        assert_eq!(s.open().commit_summary(id).unwrap().summary, "Gr\u{fffd}\u{fffd}e");
+        assert_eq!(s.open().commit_summary(id).unwrap().summary, "Grüße");
+        // Only some of it.
+        let tree = s.git(&["rev-parse", "HEAD^{tree}"]);
+        let raw = [format!("tree {tree}\n").as_bytes(), b"author \xc4da <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\n\x84Gr\xc3\xbc\xdfe\x93"].concat();
+        let repo = s.open();
+        let id = repo.repo.odb().unwrap().write(git2::ObjectType::Commit, &raw).unwrap();
+        let commit = repo.commit_summary(id).unwrap();
+        assert_eq!((commit.summary.as_str(), commit.author.name.as_str()), ("„Grüße“", "Äda"));
+    }
+
+    #[test]
+    fn symbolic_links() {
+        let s = Scratch::new();
+        s.write("docs/new.md", "New");
+        let links = [
+            ("README.md", "docs/new.md"),
+            ("docs/old.md", "./new.md"),
+            ("docs/deep/x", "..//old.md"),
+            ("folder", "docs/deep/.."),
+            ("top", "docs/.."),
+            ("out", "../docs/new.md"),
+            ("root", "/docs/new.md"),
+            ("nowhere", "docs/none.md"),
+            ("round", "round"),
+            ("within", "folder/new.md"),
+        ];
+        std::fs::create_dir_all(s.dir.path().join("docs/deep")).unwrap();
+        for (path, target) in links {
+            std::os::unix::fs::symlink(target, s.dir.path().join(path)).unwrap();
+        }
+        let c = s.commit("links");
+        let repo = s.open();
+        let info = |path| repo.blob_info(c, path).unwrap().unwrap().is_link;
+        assert!(info("README.md") && info("folder") && !info("docs/new.md"));
+        let leads = |path| repo.link_target(c, path).unwrap();
+        for path in ["README.md", "docs/old.md", "docs/deep/x", "docs/new.md"] {
+            assert_eq!(leads(path).as_deref(), Some("docs/new.md"), "{path}");
+        }
+        assert_eq!((leads("folder").as_deref(), leads("top").as_deref()), (Some("docs"), Some("")));
+        for path in ["out", "root", "nowhere", "round", "within", "none"] {
+            assert_eq!(leads(path), None, "{path}");
+        }
     }
 
     #[test]

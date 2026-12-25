@@ -123,6 +123,9 @@ body {
 }
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
+/* Names and titles can turn text around: that ends where they do. */
+a, strong, .branch, .label, .mono { unicode-bidi: isolate; }
+.markdown :is(a, strong) { unicode-bidi: normal; }
 h1, h2, h3 { line-height: 1.25; }
 h1 { font-size: 24px; margin: 24px 0 8px; }
 h2 { font-size: 18px; margin: 28px 0 12px; }
@@ -327,7 +330,15 @@ input:focus, textarea:focus { outline: 2px solid var(--link); outline-offset: -1
   user-select: none; white-space: nowrap;
 }
 .code .ln a { color: inherit; }
-.code .lc { padding: 0 16px 0 8px; white-space: pre; }
+/* Long lines wrap: nothing in them is out of sight. */
+.code .lc { padding: 0 16px 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Characters that can't be seen or that turn text around (the server marks
+   them): their names, in boxes that keep what they do inside. */
+i[data-c] { display: inline-block; unicode-bidi: isolate; font-size: 0; }
+i[data-c]::before {
+  content: attr(data-c); padding: 0 3px; margin: 0 1px; border: 1px solid var(--warn-border); border-radius: 3px;
+  font: 600 10px/14px var(--mono); color: var(--warn-text); background: var(--bg);
+}
 .code tr:target { background: var(--hunk-bg); }
 .code tbody tr:first-child td { padding-top: 8px; }
 .code tbody tr:last-child td { padding-bottom: 8px; }
@@ -633,17 +644,14 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 .diff tr.thread-row > td { padding: 8px 16px 8px 80px; background: var(--bg-subtle); white-space: normal; font: 14px/1.5 var(--sans); }
 @media (max-width: 700px) { .diff tr.thread-row > td { padding-left: 8px; } }
 .thread { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); max-width: 820px; overflow: hidden; }
-/* In a diff whose long lines scroll sideways, a thread or comment form stays
-   in view: held at its cell's indent and no wider than the code box's visible
-   width (100cqi). */
+/* However wide the code or a table in a thread is, neither the thread nor a
+   comment form is wider than the box of the diff (100cqi). */
 .diff-file .code-scroll { container-type: inline-size; }
-.diff .thread, .diff .inline-form { position: sticky; left: 80px; max-width: min(820px, 100cqi - 96px); }
-@media (max-width: 700px) { .diff .thread, .diff .inline-form { left: 8px; max-width: calc(100cqi - 24px); } }
+.diff .thread, .diff .inline-form { max-width: min(820px, 100cqi - 96px); }
+@media (max-width: 700px) { .diff .thread, .diff .inline-form { max-width: calc(100cqi - 24px); } }
 .thread-box .thread { border: 0; border-radius: 0; max-width: none; }
 .thread-file { display: flex; gap: 8px; align-items: center; padding: 8px 16px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
 .thread-context { border-bottom: 1px solid var(--border); }
-/* Snippets in a thread have no room to scroll sideways: long lines wrap. */
-.thread-context .lc, .suggestion .lc { white-space: pre-wrap; overflow-wrap: anywhere; }
 .thread-context tbody tr:first-child td, .thread-context tbody tr:last-child td { padding-top: 0; padding-bottom: 0; }
 .thread-comment { border-bottom: 1px solid var(--border-muted); }
 .thread-comment .comment-head { display: flex; align-items: center; gap: 8px; padding: 8px 16px 0; }

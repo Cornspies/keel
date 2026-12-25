@@ -132,7 +132,7 @@ impl Bodies {
     /// left out.
     pub(crate) async fn render(state: &AppState, renderer: &Renderer, mut texts: Vec<(i64, Text)>, at: Option<i64>) -> AppResult<Self> {
         texts.sort_by_key(|(id, _)| at != Some(*id));
-        let (ids, texts): (Vec<i64>, Vec<Text>) = texts.into_iter().unzip();
+        let ids: Vec<i64> = texts.iter().map(|(id, _)| *id).collect();
         Ok(Self(ids.into_iter().zip(renderer.all(state, texts).await?).collect()))
     }
 

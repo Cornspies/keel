@@ -1,11 +1,11 @@
-//! HTML rendering helpers: syntax highlighting, Markdown, dates and sizes.
+//! HTML rendering helpers: syntax highlighting, dates and sizes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use syntect::highlighting::{Color, FontStyle};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -302,7 +302,7 @@ fn highlight_for(filename: &str, text: &str, max: Duration) -> Vec<String> {
         let shown = shown.strip_suffix('\r').unwrap_or(shown).len();
         enough = enough || scopes.len() > MAX_HIGHLIGHT_DEPTH || thread_time() - started > max;
         if enough || shown > MAX_HIGHLIGHT_LINE_BYTES {
-            lines.push(escape(&line[..shown]));
+            lines.push(code(&line[..shown]));
             continue;
         }
         let Ok(changes) = parser.parse_line(line, ss) else {
@@ -312,7 +312,8 @@ fn highlight_for(filename: &str, text: &str, max: Duration) -> Vec<String> {
         let (mut at, mut open) = (0, Look::default());
         // The text up to each change of scopes, then the rest of the line.
         for (end, change) in changes.iter().map(|(end, change)| (*end, Some(change))).chain([(line.len(), None)]) {
-            let piece = &line[at.min(shown)..end.min(shown)];
+            let range = at.min(shown)..end.min(shown);
+            let piece = &line[range.clone()];
             at = end;
             // Blank text looks the same in any colour: no reason to end
             // a span for it.
@@ -339,7 +340,7 @@ fn highlight_for(filename: &str, text: &str, max: Duration) -> Vec<String> {
                     open = look;
                 }
             }
-            escape_into(&mut html, piece);
+            code_into(&mut html, &line[..shown], range);
             if let Some(change) = change
                 && scopes.apply(change).is_err()
             {
@@ -355,7 +356,114 @@ fn highlight_for(filename: &str, text: &str, max: Duration) -> Vec<String> {
 }
 
 pub fn plain_lines(text: &str) -> Vec<String> {
-    text.lines().map(escape).collect()
+    text.lines().map(code).collect()
+}
+
+/// Characters that can't be seen, or that change the direction of the text
+/// around them. With them code can do something else than it seems to: a
+/// check can be a comment in fact, and a program be in what looks like an
+/// empty text. These are Unicode's `Default_Ignorable_Code_Point`, control
+/// characters, and those that end a line in some languages.
+fn is_hidden(c: char) -> bool {
+    matches!(c,
+        '\0'..='\x08' | '\n'..='\x1f' | '\x7f'..='\u{9f}'
+        | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Whether a hidden character is an ordinary part of the text it's in: what
+/// joins emoji and the letters of some scripts, and what says how the
+/// character before it looks. (A row of those can carry anything.)
+fn is_ordinary(c: char, before: Option<char>, after: Option<char>) -> bool {
+    let seen = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && !c.is_whitespace() && !is_hidden(c));
+    match c {
+        '\u{200c}' | '\u{200d}' => (seen(before) || before == Some('\u{fe0f}')) && seen(after),
+        '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' => {
+            seen(before) || after == Some('\u{20e3}') && matches!(before, Some('0'..='9' | '#' | '*'))
+        }
+        // Files can begin with it.
+        '\u{feff}' => before.is_none(),
+        _ => false,
+    }
+}
+
+/// The parts of `text[range]`, in order: `None` for text as it's seen, and
+/// for hidden characters in a row what to call them.
+fn parts(text: &str, range: Range<usize>) -> impl Iterator<Item = (&str, Option<String>)> {
+    let mut at = range.start;
+    std::iter::from_fn(move || {
+        if at >= range.end {
+            return None;
+        }
+        let mut before = text[..at].chars().next_back();
+        let mut chars = text[at..range.end].char_indices().map(|(n, c)| (at + n, c)).peekable();
+        let mut next = || {
+            let (start, c) = chars.next()?;
+            let after = chars.peek().map(|(_, c)| *c).or_else(|| text[start + c.len_utf8()..].chars().next());
+            let hidden = is_hidden(c) && !is_ordinary(c, before, after);
+            before = Some(c);
+            Some((start, c, hidden))
+        };
+        let (start, first, hidden) = next()?;
+        let (mut count, mut end) = (1, range.end);
+        while let Some((start, _, same)) = next() {
+            if same != hidden {
+                end = start;
+                break;
+            }
+            count += 1;
+        }
+        at = end;
+        let name = hidden.then(|| match count {
+            1 => format!("U+{:04X}", first as u32),
+            n => format!("U+{:04X} and {} more", first as u32, n - 1),
+        });
+        Some((&text[start..end], name))
+    })
+}
+
+/// A line of code, as HTML. Hidden characters are still in it, so that
+/// copying it works, but the stylesheet shows their names, and they have
+/// no effect on the rest.
+pub fn code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + line.len() / 8);
+    code_into(&mut out, line, 0..line.len());
+    out
+}
+
+/// The part `range` of a line.
+pub(crate) fn code_into(out: &mut String, line: &str, range: Range<usize>) {
+    if line[range.clone()].bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+        return escape_into(out, &line[range]);
+    }
+    for (part, name) in parts(line, range) {
+        match name {
+            None => escape_into(out, part),
+            Some(name) => {
+                out.push_str("<i data-c=\"");
+                out.push_str(&name);
+                out.push_str("\">");
+                // (As it is, a browser would make a line break of it.)
+                out.push_str(&part.replace('\r', "&#13;"));
+                out.push_str("</i>");
+            }
+        }
+    }
+}
+
+/// A file's name, with the names of hidden characters in it:
+/// `notes_[U+202E]txt.sh` would look like `notes_hs.txt`.
+pub fn file_name(name: &str) -> Cow<'_, str> {
+    if !name.chars().any(is_hidden) {
+        return Cow::Borrowed(name);
+    }
+    let shown = parts(name, 0..name.len()).map(|(part, hidden)| match hidden {
+        None => Cow::Borrowed(part),
+        Some(hidden) => Cow::Owned(format!("[{hidden}]")),
+    });
+    Cow::Owned(shown.collect())
 }
 
 pub fn escape(s: &str) -> String {
@@ -377,291 +485,10 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
-/// Where relative links in a Markdown file should point.
-pub struct LinkBase<'a> {
-    /// e.g. `/ada/engine/blob/main`
-    pub blob: &'a str,
-    /// e.g. `/ada/engine/raw/main`
-    pub raw: &'a str,
-    /// Directory of the Markdown file inside the repo, e.g. `docs`.
-    pub dir: &'a str,
-}
-
-/// Renders Markdown to at most `max` bytes of sanitized HTML; `None` if
-/// that's too little, or it's too much work. Relative links are rewritten to
-/// point into the repository, relative images to raw file URLs.
-pub fn markdown(src: &str, base: &LinkBase<'_>, max: usize) -> Option<String> {
-    render_markdown(src, base, None, max)
-}
-
-/// Markdown for issues and comments: additionally links `#123` to issues
-/// and pull requests of the repository at `repo_url`, and `@name` to
-/// profiles.
-pub fn markdown_with_refs(src: &str, base: &LinkBase<'_>, repo_url: &str, max: usize) -> Option<String> {
-    render_markdown(src, base, Some(repo_url), max)
-}
-
-/// Markdown for wiki pages: relative links and `[[Page]]` or
-/// `[[Text|Page]]` (as on GitHub) go to pages of the wiki at `wiki_url`,
-/// relative images to its files at `raw_url`.
-pub fn wiki_markdown(src: &str, wiki_url: &str, raw_url: &str, max: usize) -> Option<String> {
-    let base = LinkBase { blob: wiki_url, raw: raw_url, dir: "" };
-    let options = MARKDOWN_OPTIONS | Options::ENABLE_WIKILINKS;
-    finish_markdown(wiki_links(Parser::new_ext(src, options), wiki_url), &base, max)
-}
-
-/// A wiki link's target: the page `name` (spaces as in titles), maybe
-/// with an `#anchor`.
-fn wiki_href(wiki_url: &str, target: &str) -> String {
-    let (name, anchor) = match target.split_once('#') {
-        Some((n, a)) => (n, format!("#{a}")),
-        None => (target, String::new()),
-    };
-    let name = name.split_whitespace().collect::<Vec<_>>().join("-");
-    if name.is_empty() {
-        return anchor;
-    }
-    format!("{wiki_url}/{}{anchor}", crate::repo::encode_path(&name.replace('/', "-")))
-}
-
-/// Resolves wiki links. pulldown-cmark reads `[[a|b]]` the Obsidian way
-/// (page `a`, text `b`); wikis from GitHub mean the opposite.
-fn wiki_links<'a>(mut events: impl Iterator<Item = Event<'a>>, wiki_url: &str) -> impl Iterator<Item = Event<'a>> {
-    // The rest of a link.
-    let mut link = VecDeque::new();
-    std::iter::from_fn(move || {
-        if let Some(event) = link.pop_front() {
-            return Some(event);
-        }
-        let event = events.next()?;
-        let Event::Start(Tag::Link { link_type: LinkType::WikiLink { has_pothole }, dest_url, title, id }) = event else {
-            return Some(event);
-        };
-        let mut inner = Vec::new();
-        for e in events.by_ref() {
-            if matches!(e, Event::End(TagEnd::Link)) {
-                break;
-            }
-            inner.push(e);
-        }
-        let (target, text) = if has_pothole {
-            let target: String = inner
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Text(t) | Event::Code(t) => Some(t.as_ref()),
-                    _ => None,
-                })
-                .collect();
-            (target, vec![Event::Text(dest_url)])
-        } else {
-            (dest_url.to_string(), inner)
-        };
-        link.extend(text);
-        link.push_back(Event::End(TagEnd::Link));
-        let href = wiki_href(wiki_url, target.trim());
-        Some(Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url: href.into(), title, id }))
-    })
-}
-
-const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_FOOTNOTES)
-    .union(Options::ENABLE_HEADING_ATTRIBUTES);
-
-fn render_markdown(src: &str, base: &LinkBase<'_>, repo_url: Option<&str>, max: usize) -> Option<String> {
-    let options = MARKDOWN_OPTIONS;
-    // Inside code and links, `#1` and `@x` are left alone.
-    let mut verbatim = 0usize;
-    let events = Parser::new_ext(src, options).flat_map(move |event| {
-        match &event {
-            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => verbatim += 1,
-            Event::End(pulldown_cmark::TagEnd::CodeBlock | pulldown_cmark::TagEnd::Link) => {
-                verbatim = verbatim.saturating_sub(1)
-            }
-            _ => {}
-        }
-        match (event, repo_url) {
-            (Event::Text(text), Some(url)) if verbatim == 0 => linkify(&text, url),
-            (e, _) => vec![e],
-        }
-    });
-    finish_markdown(events, base, max)
-}
-
-/// HTML that ends in an error where it gets longer than `max`.
-struct Limited {
-    html: String,
-    max: usize,
-}
-
-impl std::fmt::Write for Limited {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if s.len() > self.max - self.html.len() {
-            return Err(std::fmt::Error);
-        }
-        self.html.push_str(s);
-        Ok(())
-    }
-}
-
-/// Rewrites relative links and images, renders and sanitizes, within the
-/// limits.
-fn finish_markdown<'a>(events: impl Iterator<Item = Event<'a>>, base: &LinkBase<'_>, max: usize) -> Option<String> {
-    let rewrite = |url: CowStr<'static>, prefix: &str| -> CowStr<'static> {
-        match resolve_relative(base.dir, &url) {
-            Some(path) => format!("{prefix}/{path}").into(),
-            None => url,
-        }
-    };
-    let events = events.map(|event| match event {
-        Event::Start(Tag::Link { link_type, dest_url, title, id }) => Event::Start(Tag::Link {
-            link_type,
-            dest_url: rewrite(dest_url.into_static(), base.blob),
-            title,
-            id,
-        }),
-        Event::Start(Tag::Image { link_type, dest_url, title, id }) => Event::Start(Tag::Image {
-            link_type,
-            dest_url: rewrite(dest_url.into_static(), base.raw),
-            title,
-            id,
-        }),
-        // Footnotes get ids with the prefix `SANITIZER` gives every id, and
-        // their references link to those.
-        Event::FootnoteReference(name) => Event::FootnoteReference(format!("{ID_PREFIX}fn-{name}").into()),
-        Event::Start(Tag::FootnoteDefinition(name)) => {
-            Event::Start(Tag::FootnoteDefinition(format!("{ID_PREFIX}fn-{name}").into()))
-        }
-        e => e,
-    });
-    let mut out = Limited { html: String::new(), max };
-    pulldown_cmark::html::write_html_fmt(&mut out, events).ok()?;
-    if !crate::html_cost::is_fine(&out.html, max) {
-        return None;
-    }
-    // It can get longer still: images get addresses of the image proxy.
-    Some(sanitize(&out.html)).filter(|html| html.len() <= max)
-}
-
 /// Text as it was written, for when it can't be shown with its formatting;
 /// `why` says so.
 pub fn as_written(src: &str, why: &str) -> String {
     format!("<p class=\"muted\"><em>{}</em></p>\n<pre class=\"plain-doc\">{}</pre>", escape(why), escape(src))
-}
-
-/// Prefixed to ids in rendered Markdown, so that they can't take the
-/// page's own (as on GitHub).
-const ID_PREFIX: &str = "user-content-";
-
-static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
-    let mut builder = ammonia::Builder::default();
-    builder
-        // Task lists: whatever an `<input>` was, it's left a disabled checkbox.
-        .add_tags(["input"])
-        .add_tag_attributes("input", ["checked"])
-        .set_tag_attribute_value("input", "type", "checkbox")
-        .set_tag_attribute_value("input", "disabled", "")
-        // Footnotes: their classes, and the ids their references link to.
-        .add_allowed_classes("sup", ["footnote-reference", "footnote-definition-label"])
-        .add_allowed_classes("div", ["footnote-definition"])
-        .add_tag_attributes("div", ["id"])
-        .id_prefix(Some(ID_PREFIX));
-    builder.attribute_filter(|element, attribute, value| match (element, attribute) {
-        ("img", "src") => Some(crate::images::img_src(value).into()),
-        // Its images would load directly, not through the proxy `src` uses.
-        ("img", "srcset") => None,
-        _ => Some(value.into()),
-    });
-    builder
-});
-
-/// Removes anything unsafe (scripts, event handlers, unknown tags), and
-/// sends images on other servers through the image proxy, raw `<img>` tags
-/// included.
-fn sanitize(html: &str) -> String {
-    SANITIZER.clean(html).to_string()
-}
-
-/// Splits text into plain text and links for `#123` and `@name`.
-fn linkify(text: &str, repo_url: &str) -> Vec<Event<'static>> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut plain_start = 0;
-    let mut i = 0;
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'&' || b == b'/';
-    while i < bytes.len() {
-        let after_boundary = i == 0 || !word(bytes[i - 1]);
-        let rest = &bytes[i + 1..];
-        let (len, html) = match bytes[i] {
-            b'#' if after_boundary => {
-                let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-                let ends_cleanly = rest.get(digits).is_none_or(|b| !b.is_ascii_alphanumeric());
-                if (1..=9).contains(&digits) && rest[0] != b'0' && ends_cleanly {
-                    let n = &text[i + 1..i + 1 + digits];
-                    (digits + 1, format!(r#"<a href="{repo_url}/issues/{n}">#{n}</a>"#))
-                } else {
-                    (0, String::new())
-                }
-            }
-            b'@' if after_boundary => {
-                let name_len = rest
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
-                    .count()
-                    .min(39);
-                let name = text[i + 1..i + 1 + name_len].trim_end_matches('-');
-                if !name.is_empty() && !name.starts_with('-') {
-                    (name.len() + 1, format!(r#"<a href="/{name}">@{name}</a>"#))
-                } else {
-                    (0, String::new())
-                }
-            }
-            _ => (0, String::new()),
-        };
-        if len == 0 {
-            i += 1;
-            continue;
-        }
-        if plain_start < i {
-            out.push(Event::Text(text[plain_start..i].to_owned().into()));
-        }
-        out.push(Event::InlineHtml(html.into()));
-        i += len;
-        plain_start = i;
-    }
-    if plain_start < text.len() {
-        out.push(Event::Text(text[plain_start..].to_owned().into()));
-    }
-    out
-}
-
-/// Resolves a relative URL against a directory in the repository. Returns
-/// `None` for absolute URLs, fragments and paths escaping the root.
-fn resolve_relative(dir: &str, url: &str) -> Option<String> {
-    if url.is_empty()
-        || url.starts_with(['#', '/', '?'])
-        || url.contains("://")
-        || url.starts_with("mailto:")
-        || url.starts_with("data:")
-    {
-        return None;
-    }
-    let (path, suffix) = match url.find(['#', '?']) {
-        Some(i) => url.split_at(i),
-        None => (url, ""),
-    };
-    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(format!("{}{suffix}", parts.join("/")))
 }
 
 /// "3 hours ago", "yesterday", "on 2024-03-01".
@@ -760,6 +587,52 @@ mod tests {
         assert!(Look::of(&stack(&["source.c", "meta.block.c"])).plain());
     }
 
+    /// The marks, and the text between them.
+    fn marked(html: &str) -> Vec<String> {
+        html.split("<i data-c=\"").flat_map(|part| part.split("</i>")).map(|part| part.split("\">").next().unwrap().to_owned()).filter(|part| !part.is_empty()).collect()
+    }
+
+    #[test]
+    fn hidden_characters_are_named() {
+        // A check that is a comment in fact.
+        let line = "/* admins only \u{202e} }\u{2066}if (isAdmin)\u{2069} \u{2066} begin */";
+        let html = code(line);
+        assert_eq!(marked(&html), ["/* admins only ", "U+202E", " }", "U+2066", "if (isAdmin)", "U+2069", " ", "U+2066", " begin */"]);
+        // Everything is still there.
+        let text = regex::Regex::new("<[^>]*>").unwrap().replace_all(&html, "").into_owned();
+        assert_eq!(text, line);
+        assert_eq!(code("if (a\u{200b}b) <x>\r"), "if (a<i data-c=\"U+200B\">\u{200b}</i>b) &lt;x&gt;<i data-c=\"U+000D\">&#13;</i>");
+        for hidden in ['\u{3164}', '\u{ffa0}', '\u{ad}', '\u{2028}', '\u{85}', '\x1b', '\u{200d}', '\u{feff}', '\u{e0041}', '\u{fe0f}', '\u{180e}'] {
+            assert_eq!(marked(&code(&format!("a{hidden}b"))), ["a".to_owned(), format!("U+{:04X}", hidden as u32), "b".to_owned()], "{hidden:?}");
+        }
+        // Many in a row, as programs are hidden in, have one name.
+        let row: String = (0..300u32).map(|n| char::from_u32(0xe0100 + n % 240).unwrap()).collect();
+        let html = code(&format!("eval(\"é{row}\")"));
+        assert_eq!(marked(&html), ["eval(&quot;é\u{e0100}", "U+E0101 and 298 more", "&quot;)"]);
+        assert!(html.contains(&row['\u{e0100}'.len_utf8()..]));
+
+        // What ordinary text has isn't named, nor anything that is seen.
+        for text in ["\tlet x = \"ü\";", "❤️ 👩‍💻 🏳️‍🌈 1️⃣ #️⃣ ☺︎", "می\u{200c}خواهم", "葛\u{e0100}城", "a\u{a0}b　c", "עברית العربية", "\u{feff}using System;", ""] {
+            assert_eq!(code(text), escape(text));
+        }
+
+        // The colours don't get in the way of it.
+        let lines = highlight_lines("a.js", "let a = \"👩‍💻❤️\"; // \u{202e}b\u{fe01}\n\tx\u{3164} = 1\n");
+        let names = |line: &str| marked(line).into_iter().filter(|part| part.starts_with("U+")).collect::<Vec<_>>();
+        assert_eq!((names(&lines[0]), names(&lines[1])), (vec!["U+202E".to_owned(), "U+FE01".to_owned()], vec!["U+3164".to_owned()]));
+        assert_eq!(names(&highlight_lines("a.js", &format!("{}\u{202e}", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES)))[0]), ["U+202E"]);
+        assert_eq!(names(&plain_lines("a\nb\u{200b}c")[1]), ["U+200B"]);
+    }
+
+    #[test]
+    fn file_names_show_hidden_characters() {
+        assert_eq!(file_name("notes_\u{202e}txt.sh"), "notes_[U+202E]txt.sh");
+        assert_eq!(file_name("a\nb\u{200b}\u{200b}"), "a[U+000A]b[U+200B and 1 more]");
+        for name in ["main.rs", "größe.txt", "❤️.md", "ملف.txt"] {
+            assert!(matches!(file_name(name), Cow::Borrowed(shown) if shown == name) || file_name(name) == name);
+        }
+    }
+
     #[test]
     fn highlighted_lines_are_balanced() {
         let src = "/* a\n multi-line comment */\nfn main() {\r\n    let s = \"<b>\";\n}\n";
@@ -836,120 +709,6 @@ mod tests {
         let deep = "(".repeat(400) + "\n";
         let lines = highlight_lines("a.js", &deep.repeat(50));
         assert_eq!((lines.len(), lines[49].as_str()), (50, deep.trim_end()));
-    }
-
-    fn md(src: &str, base: &LinkBase<'_>) -> String {
-        markdown(src, base, 100_000).unwrap()
-    }
-
-    /// What would become too long or take too long isn't rendered.
-    #[test]
-    fn markdown_has_limits() {
-        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        assert_eq!(markdown("*a*", &base, 21).as_deref(), Some("<p><em>a</em></p>\n"));
-        assert_eq!(markdown("*a*", &base, 17), None);
-        let max = 1024 * 1024;
-        let refs = |src: &str| markdown_with_refs(src, &base, "/a/r", max);
-        assert!(refs(&"#1 ".repeat(2_000)).is_some_and(|html| html.matches("<a ").count() == 2_000));
-        assert_eq!(refs(&"#1 ".repeat(20_000)), None);
-        // An image's address gets longer: it's fetched through the proxy.
-        let images = "![](http://a.b/::::::::::::)".repeat(100);
-        assert!(markdown(&images, &base, 20_000).is_some_and(|html| html.len() > 10_000));
-        assert_eq!(markdown(&images, &base, 10_000), None);
-        // These are short, but become long, or deep.
-        for src in ["<b>\n\n".repeat(10_000), "> ".repeat(30_000), format!("{}\n\n{}", "<b><i><u>".repeat(1_000), "x\n\n".repeat(10_000))] {
-            assert_eq!(refs(&src), None, "{}", &src[..20]);
-        }
-        assert_eq!(as_written("<b>", "It's too long."), "<p class=\"muted\"><em>It&#39;s too long.</em></p>\n<pre class=\"plain-doc\">&lt;b&gt;</pre>");
-    }
-
-    #[test]
-    fn markdown_links_and_sanitizing() {
-        let base = LinkBase {
-            blob: "/ada/engine/blob/main",
-            raw: "/ada/engine/raw/main",
-            dir: "docs",
-        };
-        let html = md(
-            "[a](guide.md#x) [b](../LICENSE) [c](https://x.org) [d](#top) ![i](img/logo.png)\n\n<script>alert(1)</script>",
-            &base,
-        );
-        assert!(html.contains(r#"href="/ada/engine/blob/main/docs/guide.md#x""#), "{html}");
-        assert!(html.contains(r#"href="/ada/engine/blob/main/LICENSE""#));
-        assert!(html.contains(r#"href="https://x.org""#));
-        assert!(html.contains(r##"href="#top""##));
-        assert!(html.contains(r#"src="/ada/engine/raw/main/docs/img/logo.png""#));
-        assert!(!html.contains("<script"));
-        assert_eq!(resolve_relative("", "../../etc/passwd"), None);
-    }
-
-    #[test]
-    fn images_elsewhere_go_through_the_proxy() {
-        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        let html = md(
-            "![ci](https://ci.example.com/badge.svg) ![local](logo.png)\n\n\
-             <img src=\"//tracker.example/pixel.gif\" srcset=\"https://tracker.example/2x.gif 2x\">",
-            &base,
-        );
-        assert!(html.contains(r#"src="/_image?url=https%3A%2F%2Fci.example.com%2Fbadge.svg&amp;sig="#), "{html}");
-        assert!(html.contains(r#"src="/_image?url=https%3A%2F%2Ftracker.example%2Fpixel.gif&amp;sig="#), "{html}");
-        assert!(html.contains(r#"src="/a/r/raw/main/logo.png""#));
-        assert!(!html.contains("srcset") && !html.contains("\"https://") && !html.contains("\"//"), "{html}");
-    }
-
-    #[test]
-    fn task_lists_and_footnotes() {
-        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        let html = md("- [x] done\n- [ ] open\n\nText[^1].\n\n[^1]: Note.\n\n<input type=\"text\" name=\"q\">\n", &base);
-        // Every `<input>` is a disabled checkbox (attributes in no set order).
-        assert_eq!(html.matches("<input ").count(), 3, "{html}");
-        assert_eq!(html.matches(r#"type="checkbox""#).count(), 3, "{html}");
-        assert_eq!(html.matches(r#"disabled="""#).count(), 3, "{html}");
-        assert_eq!(html.matches(r#"checked="""#).count(), 1, "{html}");
-        assert!(!html.contains("name=") && !html.contains(r#""text""#), "{html}");
-        assert!(html.contains(r##"<a href="#user-content-fn-1""##), "{html}");
-        assert!(
-            html.contains(r#"<div class="footnote-definition" id="user-content-fn-1"><sup class="footnote-definition-label">1</sup>"#),
-            "{html}"
-        );
-        // Markdown can't take the page's own ids.
-        assert!(md("<div id=\"readme\">x</div>", &base).contains(r#"id="user-content-readme""#));
-    }
-
-    #[test]
-    fn wiki_pages() {
-        let html = wiki_markdown(
-            "[[Getting Started]] [[the setup|Setup Guide#install]] [x](Other-Page) ![i](img/a.png) [[#top]]",
-            "/a/r/wiki",
-            "/a/r/wiki/_raw",
-            10_000,
-        )
-        .unwrap();
-        assert!(html.contains(r#"href="/a/r/wiki/Getting-Started" rel="noopener noreferrer">Getting Started</a>"#), "{html}");
-        assert!(html.contains(r#"href="/a/r/wiki/Setup-Guide#install" rel="noopener noreferrer">the setup</a>"#), "{html}");
-        assert!(html.contains(r#"href="/a/r/wiki/Other-Page""#));
-        assert!(html.contains(r#"src="/a/r/wiki/_raw/img/a.png""#));
-        assert!(html.contains(r##"href="#top""##), "{html}");
-        assert!(wiki_markdown("`[[x]]`", "/w", "/r", 100).unwrap().contains("<code>[[x]]</code>"));
-    }
-
-    #[test]
-    fn issue_references_and_mentions() {
-        let base = LinkBase { blob: "/a/r/blob/main", raw: "/a/r/raw/main", dir: "" };
-        let html = markdown_with_refs(
-            "Fixes #12, see @bob-x. Not #0, a#3, x@y.org, `#4` or [#5](https://x.org).\n\n```\n#6\n```",
-            &base,
-            "/a/r",
-            10_000,
-        )
-        .unwrap();
-        assert!(html.contains(r#"href="/a/r/issues/12" rel="noopener noreferrer">#12</a>"#), "{html}");
-        assert!(html.contains(r#"href="/bob-x" rel="noopener noreferrer">@bob-x</a>."#), "{html}");
-        for not in ["issues/0", "issues/3", "/y.org", "issues/4", "issues/5", "issues/6"] {
-            assert!(!html.contains(not), "{not} in {html}");
-        }
-        // Plain Markdown rendering leaves references alone.
-        assert!(!md("#12 @bob", &base).contains("<a"));
     }
 
     #[test]

@@ -24,6 +24,8 @@ use crate::{AppError, AppState, Page};
 
 /// Bigger files aren't edited in the browser.
 const MAX_EDIT: usize = 1024 * 1024;
+/// The largest form with one: most characters take three times as much.
+pub(crate) const MAX_EDIT_FORM: usize = 3 * MAX_EDIT + 64 * 1024;
 /// Per uploaded file, and for all files of an upload.
 pub(crate) const MAX_UPLOAD_FILE: usize = 25 * 1024 * 1024;
 pub(crate) const MAX_UPLOAD: usize = 100 * 1024 * 1024;
@@ -50,6 +52,8 @@ struct Spot {
     branch: String,
     tip: Option<Oid>,
     path: String,
+    /// There's a symbolic link: its content is only a path.
+    is_link: bool,
     /// Changes must go through a pull request.
     protected: bool,
     /// A free branch name for the changes, like `ada-patch-1`.
@@ -69,7 +73,7 @@ async fn writer(state: &AppState, user: &User, owner: &str, name: &str) -> AppRe
 
 async fn spot(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppResult<Spot> {
     let username = user.username.clone();
-    let (branch, tip, path, suggested_branch) = with_git(state, repo, move |g| {
+    let (branch, tip, path, is_link, suggested_branch) = with_git(state, repo, move |g| {
         let (branch, tip, path) = match g.resolve_branch_path(&rest) {
             Some((b, t, p)) => (b, Some(t), p),
             // An empty repository: the first commit goes to HEAD's branch.
@@ -89,7 +93,11 @@ async fn spot(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppRe
             .map(|n| format!("{username}-patch-{n}"))
             .find(|b| g.branch_tip(b).is_none())
             .expect("some number is free");
-        Ok((branch, tip, path, suggested))
+        let is_link = match tip {
+            Some(tip) => g.blob_info(tip, &path)?.is_some_and(|file| file.is_link),
+            None => false,
+        };
+        Ok((branch, tip, path, is_link, suggested))
     })
     .await?;
     Ok(Spot {
@@ -97,8 +105,21 @@ async fn spot(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppRe
         branch,
         tip,
         path,
+        is_link,
         suggested_branch,
     })
+}
+
+/// The `spot` of a file whose text people change.
+async fn editable(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppResult<Spot> {
+    let s = spot(state, repo, user, rest).await?;
+    if s.path.is_empty() {
+        return Err(AppError::NotFound);
+    }
+    if s.is_link {
+        return Err(AppError::BadRequest(format!("{} is a symbolic link. To change where it leads to, use git.", s.path)));
+    }
+    Ok(s)
 }
 
 /// The "commit changes" part of the forms.
@@ -222,8 +243,8 @@ pub async fn edit_form(
     Path((owner, name, rest)): Path<(String, String, String)>,
 ) -> AppResult {
     let (repo, access) = writer(&state, &user, &owner, &name).await?;
-    let s = spot(&state, &repo, &user, rest).await?;
-    let (Some(tip), false) = (s.tip, s.path.is_empty()) else { return Err(AppError::NotFound) };
+    let s = editable(&state, &repo, &user, rest).await?;
+    let tip = s.tip.ok_or(AppError::NotFound)?;
     let path = s.path.clone();
     // A file too large to edit isn't read to find that out.
     let blob = with_git(&state, &repo, move |g| {
@@ -241,7 +262,9 @@ pub async fn edit_form(
             )));
         }
     };
-    let crlf = text.contains("\r\n");
+    let Some(crlf) = mostly_crlf(&text) else {
+        return Err(AppError::BadRequest(format!("{} can't be edited in the browser, which would change its line endings.", s.path)));
+    };
     let commit = CommitBox::new(&s, format!("Update {}", file_name(&s.path)));
     html(EditFilePage {
         repo: RepoView::new(&state, &repo, access, Some(&user), "code", &s.branch).await?,
@@ -255,6 +278,15 @@ pub async fn edit_form(
         commit,
         error: None,
     })
+}
+
+/// Whether most lines end with `\r\n`. Browsers have one kind of line ending
+/// for a whole text, so in a file with both, the lines with the other kind
+/// change. `None` if there's also `\r` alone, as in very old files.
+fn mostly_crlf(text: &str) -> Option<bool> {
+    let count = |ending: &str| text.matches(ending).count();
+    let crlf = count("\r\n");
+    (count("\r") == crlf).then(|| 2 * crlf > count("\n"))
 }
 
 #[derive(Deserialize)]
@@ -285,10 +317,7 @@ pub async fn save(
     Form(f): Form<FileForm>,
 ) -> AppResult {
     let (repo, access) = writer(&state, &user, &owner, &name).await?;
-    let s = spot(&state, &repo, &user, rest).await?;
-    if s.path.is_empty() {
-        return Err(AppError::NotFound);
-    }
+    let s = editable(&state, &repo, &user, rest).await?;
     let new_path = if f.path.trim().is_empty() { s.path.clone() } else { f.path.trim().trim_matches('/').to_owned() };
     let renamed = new_path != s.path;
     let default_message = if renamed {
@@ -653,5 +682,65 @@ pub async fn upload(
             upload_page(&state, user, &repo, access, &s, commit, Some(msg)).await
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{Site, git};
+
+    #[test]
+    fn line_endings() {
+        assert_eq!(mostly_crlf("a\r\nb\r\nc"), Some(true));
+        assert_eq!(mostly_crlf("a\nb\r\nc\r\n"), Some(true));
+        assert_eq!(mostly_crlf("a\nb\r\n"), Some(false));
+        assert_eq!((mostly_crlf(""), mostly_crlf("a\n")), (Some(false), Some(false)));
+        assert_eq!((mostly_crlf("a\rb"), mostly_crlf("a\r\r\nb")), (None, None));
+    }
+
+    /// Whatever the editor opens can be saved again.
+    #[tokio::test]
+    async fn texts_that_are_saved() {
+        let site = Site::start("saved-texts", |_| {}).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        let text = |name: &str| git(&path, &["show", &format!("main:{name}")], "");
+        let mut browser = site.signed_in("ada", 0).await;
+        browser.on = "/ada/x/new/main".into();
+        // Forms take three times as many bytes for most characters.
+        let large = "ä".repeat(MAX_EDIT / 2);
+        assert_eq!(browser.post("/ada/x/new/main", &[("path", "large"), ("text", &large)]).await.to(), "/ada/x/blob/main/large");
+        assert!(text("large") == large);
+        browser.on = "/ada/x/edit/main/large".into();
+        assert!(browser.get("/ada/x/edit/main/large").await.text.contains(&large));
+        let changed = large.replace('ä', "ö");
+        assert_eq!(browser.post("/ada/x/edit/main/large", &[("path", "large"), ("text", &changed)]).await.to(), "/ada/x/blob/main/large");
+        assert!(text("large") == changed);
+        let page = browser.post("/ada/x/wiki", &[("title", "Large"), ("text", &changed.repeat(2))]).await;
+        assert_eq!(page.to(), "/ada/x/wiki/Large");
+
+        // Lines end as most did.
+        let files: [(&str, &[u8]); 3] = [("dos", b"a\r\nb\nc\r\nd\r\n"), ("unix", b"a\nb\r\nc\n"), ("old", b"a\rb\r")];
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        let tip = git(&path, &["rev-parse", "main"], "").parse().ok();
+        let changes = files.map(|(name, content)| (name, Some(content)));
+        keel_git::GitRepo::open(&path).unwrap().commit_files("main", tip, &changes, "files", &who).unwrap();
+        for (name, sent, saved) in [("dos", "a\r\nb\r\nc\r\nd\r\n!", "a\r\nb\r\nc\r\nd\r\n!"), ("unix", "a\r\nb\r\nc\r\n!", "a\nb\nc\n!")] {
+            let edit = format!("/ada/x/edit/main/{name}");
+            browser.on = edit.clone();
+            let page = browser.get(&edit).await;
+            let crlf = page.text.contains(r#"name="crlf" value="1""#);
+            assert_eq!(crlf, name == "dos");
+            let mut form = vec![("path", name), ("text", sent)];
+            form.extend(crlf.then_some(("crlf", "1")));
+            assert_eq!(browser.post(&edit, &form).await.status, 303);
+            assert_eq!(text(name), saved, "{name}");
+        }
+        let page = browser.get("/ada/x/edit/main/old").await;
+        page.has(&["old can&#39;t be edited in the browser, which would change its line endings."]);
+        assert_eq!(page.status, 400);
     }
 }

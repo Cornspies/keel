@@ -10,7 +10,7 @@
 <div class="box diff-file" id="{{ f.anchor }}">
   <div class="box-head file-head">
     <span class="diff-status diff-{{ f.status_class }}">{{ f.status }}</span>
-    <span class="mono">{% if let Some(old) = f.old_path %}{{ old }} → {% endif %}{{ f.path }}</span>
+    <span class="mono">{% if let Some(old) = f.old_path %}{{ crate::render::file_name(old) }} → {% endif %}{{ crate::render::file_name(f.path) }}</span>
     {% if let Some(kind) = f.kind %}<span class="badge">{{ kind }}</span>{% endif %}
     <span class="row-end">
     {% if !f.uncounted %}<span class="small"><span class="additions">+{{ f.additions }}</span> <span class="deletions">−{{ f.deletions }}</span></span>{% endif %}
@@ -28,9 +28,9 @@
     <table class="code diff{% if diff.inline.is_some() %} reviewable{% endif %}">
       <tbody>
       {% for h in f.hunks %}
-        <tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="lc">{{ h.header }}</td></tr>
+        <tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="lc">{{ crate::render::code(h.header)|safe }}</td></tr>
         {% for l in h.lines %}
-        <tr class="{{ l.class }}"{% if !l.anchor.is_empty() %} id="{{ l.anchor }}"{% endif %}><td class="ln">{% if let Some(n) = l.old %}{{ n }}{% endif %}</td><td class="ln">{% if let Some(n) = l.new %}{{ n }}{% endif %}</td><td class="lc">{% if let Some(ic) = diff.inline %}{% if ic.can_comment && !l.side.is_empty() %}<a class="add-comment" href="?comment={{ l.anchor }}#{{ l.anchor }}" data-path="{{ f.path }}" data-side="{{ l.side }}" data-line="{{ l.line }}"{% if l.cut %} data-cut{% endif %} title="Comment on this line" aria-label="Comment on line {{ l.line }}">+</a>{% endif %}{% endif %}{{ l.content }}</td></tr>
+        <tr class="{{ l.class }}"{% if !l.anchor.is_empty() %} id="{{ l.anchor }}"{% endif %}><td class="ln">{% if let Some(n) = l.old %}{{ n }}{% endif %}</td><td class="ln">{% if let Some(n) = l.new %}{{ n }}{% endif %}</td><td class="lc">{% if let Some(ic) = diff.inline %}{% if ic.can_comment && !l.side.is_empty() %}<a class="add-comment" href="?comment={{ l.anchor }}#{{ l.anchor }}" data-path="{{ f.path }}" data-side="{{ l.side }}" data-line="{{ l.line }}"{% if l.cut %} data-cut{% endif %} title="Comment on this line" aria-label="Comment on line {{ l.line }}">+</a>{% endif %}{% endif %}{{ crate::render::code(l.content)|safe }}</td></tr>
         {% for t in l.threads %}
         <tr class="thread-row"><td colspan="3">{% include "pulls/thread.html" %}</td></tr>
         {% endfor %}

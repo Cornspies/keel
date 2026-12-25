@@ -6,7 +6,7 @@
     <div class="wiki-head">
       <div>
         <h1 class="wiki-title">{{ title }}</h1>
-        <p class="muted small">{% if !edited_by.is_empty() %}{{ edited_by }} edited this page <time title="{{ edited_full }}">{{ edited }}</time> · {% endif %}<a href="{{ url }}/history">History</a></p>
+        <p class="muted small">{% if !edited_by.is_empty() %}<bdi>{{ edited_by }}</bdi> edited this page <time title="{{ edited_full }}">{{ edited }}</time> · {% endif %}<a href="{{ url }}/history">History</a></p>
       </div>
       {% if wiki.can_write %}
       <div class="row-actions">

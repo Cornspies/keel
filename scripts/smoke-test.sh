@@ -1263,6 +1263,12 @@ check "pushed pages appear" contains "$WDEPLOY" "<h1"
 check "with their images" contains "$WDEPLOY" 'src="/ada/engine/wiki/_raw/images/d.svg"'
 check "which are sandboxed" contains "$(curl -s -D - -o /dev/null "$B/ada/engine/wiki/_raw/images/d.svg")" "sandbox"
 check "pushes show in the feed" feed_has 'wiki/Deploying">Deploying'
+printf 'Since 2026' >"$T/wiki/Why C#?.md"
+git -C "$T/wiki" add -A && git -C "$T/wiki" commit -qm "Ask a question" && git -C "$T/wiki" push -q origin HEAD
+WHY=/ada/engine/wiki/Why%20C%23%3F
+check "pushed pages have any name" contains "$(curl -s "$B$WHY")" "Since 2026"
+check "and keep it when they're edited" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" --data-urlencode "title=Why C#?" -d "text=For years" "$B$WHY/edit")" "$B$WHY"
+check "titles keep their hyphens" is "$(curl -s -L -b "$T/ada" -H "$O" -d "title=Notes - 2026" -d text=x "$B/ada/engine/wiki" | grep -c '<h1.*Notes - 2026')" 1
 check "clone over SSH" git clone -q "ssh://git@127.0.0.1:$SSH_PORT/ada/engine.wiki.git" "$T/wiki-ssh"
 check "readers can't push" bash -c "! git -C '$T/wiki' push -q 'http://eve:password-reset@127.0.0.1:$HTTP_PORT/ada/engine.wiki.git' HEAD:refs/heads/x 2>/dev/null"
 check "missing wikis can't be cloned" bash -c "! git clone -q '$B/ada/engine-backup.wiki.git' '$T/nowiki' 2>/dev/null"
@@ -1306,6 +1312,21 @@ check "which starts a pull request" contains "$(curl -s -b "$T/ada" "$B/ada/engi
 TB3=$(git ls-remote "$B/ada/tracker.git" refs/heads/main | cut -f1)
 check "on any branch" is "$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d path=docs/README.md -d text=Fixed -d "base=$TB3" -d target=branch -d new_branch=fix "$B/ada/tracker/edit/main/docs/README.md")" "$B/ada/tracker/compare/main...fix"
 check "pull requests start with the template" contains "$(curl -s -b "$T/ada" "$B/ada/tracker/compare/main...fix")" "## What changed"
+post "$T/ada" /new name=links >/dev/null
+git init -q -b main "$T/links" && mkdir "$T/links/docs"
+echo '[more](more.md)' >"$T/links/docs/intro.md"
+ln -s docs/intro.md "$T/links/README.md"
+printf 'if (admin) { /*\xe2\x80\xae } \xe2\x81\xa6 always */\n' >"$T/links/trick.c"
+printf '[submodule "engine"]\n\tpath = engine\n\turl = ../engine.git\n' >"$T/links/.gitmodules"
+EMAIN=$(git ls-remote "$B/ada/engine.git" refs/heads/main | cut -f1)
+git -C "$T/links" add -A && git -C "$T/links" update-index --add --cacheinfo "160000,$EMAIN,engine" && git -C "$T/links" commit -qm "Link here and there"
+check "push links" git -C "$T/links" push -q "http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/links.git" HEAD:main
+check "they say where they lead to" contains "$(curl -s "$B/ada/links/blob/main/README.md")" 'Symbolic link to <a class="mono" href="/ada/links/blob/main/docs/intro.md">'
+check "and aren't edited as texts" is "$(status -b "$T/ada" "$B/ada/links/edit/main/README.md")" 400
+LINKS=$(curl -s "$B/ada/links")
+check "a README can be one" contains "$LINKS" 'href="/ada/links/blob/main/docs/more.md"'
+check "submodules lead to their repository" contains "$LINKS" "href=\"/ada/engine/tree/$EMAIN\""
+check "characters that turn text around are named" contains "$(curl -s "$B/ada/links/blob/main/trick.c")" 'data-c="U+202E"'
 
 echo "== issue templates"
 check "choose a template" contains "$(curl -s -b "$T/bob" "$B/ada/tracker/issues/new")" "Something is broken"

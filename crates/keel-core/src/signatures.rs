@@ -219,6 +219,7 @@ impl Verification {
             ),
             "bad_email" => format!("Signed with {signer}’s {kind} key {key}, but the committer email isn’t their verified email."),
             "expired_key" => format!("Signed with {signer}’s {kind} key {key} after it expired."),
+            "expired_signature" => format!("Signed with {signer}’s {kind} key {key}, but the signature has expired since."),
             "unknown_signature_type" => format!("Signed with an {kind} signature, which keel doesn’t check."),
             _ => "The signature can’t be read.".to_owned(),
         }

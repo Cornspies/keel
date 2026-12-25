@@ -19,7 +19,7 @@
   {% if let Some(t) = item.thread %}
   <div class="event event-review" id="event-{{ item.id }}">
     <span class="state-dot state-review" aria-hidden="true"></span>
-    {% let who = item.author %}{% include "issues/author.html" %} commented on <a class="mono" href="#thread-{{ t.id }}">{{ t.path }}</a> <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+    {% let who = item.author %}{% include "issues/author.html" %} commented on <a class="mono" href="#thread-{{ t.id }}">{{ crate::render::file_name(t.path) }}</a> <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   <div class="box thread-box">{% include "pulls/thread.html" %}</div>
   {% endif %}

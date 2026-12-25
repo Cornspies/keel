@@ -1,12 +1,12 @@
 <div class="thread{% if t.outdated %} outdated{% endif %}" id="thread-{{ t.id }}">
   {% if !t.in_diff %}
   <div class="thread-file">
-    <span class="mono">{{ t.path }}</span>
+    <span class="mono">{{ crate::render::file_name(t.path) }}</span>
     {% if t.outdated %}<span class="badge">Outdated</span>{% endif %}
   </div>
   {% if !t.hunk.is_empty() %}
   <table class="code diff thread-context"><tbody>
-    {% for (class, text) in t.hunk %}<tr class="{{ class }}"><td class="lc">{{ text }}</td></tr>{% endfor %}
+    {% for (class, text) in t.hunk %}<tr class="{{ class }}"><td class="lc">{{ crate::render::code(text)|safe }}</td></tr>{% endfor %}
   </tbody></table>
   {% endif %}
   {% endif %}

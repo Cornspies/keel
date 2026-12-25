@@ -124,7 +124,7 @@ pub async fn list(
     let more = releases.len() as i64 > PER_PAGE;
     releases.truncate(PER_PAGE as usize);
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
-    let notes = releases.iter().map(|r| r.notes.clone()).collect();
+    let notes = releases.iter().map(|r| (r.id, r.notes.clone())).collect();
     let notes = Renderer::new(&state, &repo).await?.list(&state, notes).await?;
     let mut views = Vec::new();
     for (r, notes) in releases.iter().zip(notes) {
@@ -156,7 +156,7 @@ pub async fn show(
         .filter(|r| can_edit || !r.draft)
         .ok_or(AppError::NotFound)?;
     let latest = state.core.latest_release(repo.id).await?.map(|r| r.id);
-    let notes = Renderer::new(&state, &repo).await?.list(&state, vec![release.notes.clone()]).await?;
+    let notes = Renderer::new(&state, &repo).await?.list(&state, vec![(0, release.notes.clone())]).await?;
     let v = view(&state, &repo, &release, latest, notes.into_iter().next().unwrap_or_default()).await?;
     html(ListPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "releases", "").await?,
