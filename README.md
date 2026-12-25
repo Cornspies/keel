@@ -171,7 +171,7 @@ server {
 server { listen 80; listen [::]:80; server_name git.example.com; return 301 https://$host$request_uri; }
 ```
 
-What goes over a limit waits for its turn first, and is refused with `429` only once too much is waiting. Every clone, fetch or push of a private repository over HTTPS takes two or three requests with credentials (5 a second after the first 60), and every Git LFS file and picture one request (20 a second after the first 100). People behind one address share these limits. keel sends `Strict-Transport-Security` itself if its base URL begins with `https://`.
+Requests over a limit wait for their turn first, and are refused with `429` only once too many are waiting. Every clone, fetch or push of a private repository over HTTPS takes two or three requests with credentials (5 a second after the first 60), and every Git LFS file and picture one request (20 a second after the first 100). From one address, 16 requests by git and 64 in all can be under way at the same moment; more are refused with `429` at once. People behind one address share these limits, so list the addresses of CI servers that start many jobs at once. keel sends `Strict-Transport-Security` itself if its base URL begins with `https://`.
 
 Ensure open file limits allow at least `4096` descriptors (`LimitNOFILE=` under systemd; keel tries to raise `RLIMIT_NOFILE` up to `65536` on startup).
 
