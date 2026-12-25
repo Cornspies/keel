@@ -17,7 +17,8 @@ pub struct PullRequest {
     pub base_ref: String,
     pub head_ref: String,
     /// The repository `head_ref` is in: the base repository or a fork of
-    /// it (or its parent). `None` if that repository was deleted.
+    /// it (or its parent). `None` if that repository was deleted, or if it
+    /// isn't here: see [`left_behind`](Self::left_behind).
     pub head_repo_id: Option<i64>,
     /// `owner/name` of the head repository.
     pub head_repo: Option<String>,
@@ -68,6 +69,12 @@ impl PullRequest {
         self.head_repo_id != Some(issue.repo_id)
     }
 
+    /// Whether it was imported, but not the repository its branch is in (a
+    /// fork, say). Then it stays as it was: with the commits it had.
+    pub(crate) fn left_behind(&self, issue: &Issue) -> bool {
+        self.head_repo_id.is_none() && issue.original_author.is_some()
+    }
+
     /// How to refer to the head branch from the base repository: `topic`,
     /// or `owner:topic` for a branch in a fork.
     pub fn head_label(&self, issue: &Issue) -> String {
@@ -109,7 +116,7 @@ pub fn related(base: &Repo, head: &Repo) -> bool {
 
 /// Whether a pull request from `head` into `base` would take a private
 /// repository's commits into a public one: those are refused.
-pub fn private_into_public(base: &Repo, head: &Repo) -> bool {
+pub(crate) fn private_into_public(base: &Repo, head: &Repo) -> bool {
     base.id != head.id && head.is_private && !base.is_private
 }
 

@@ -46,6 +46,8 @@ pub struct Metrics {
     mirror_runs: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     /// direction → bytes of Git LFS files transferred.
     lfs_bytes: Mutex<BTreeMap<&'static str, u64>>,
+    /// answer → web connections that found no place.
+    refused: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 impl Default for Metrics {
@@ -57,6 +59,7 @@ impl Default for Metrics {
             git_operations: Mutex::default(),
             mirror_runs: Mutex::default(),
             lfs_bytes: Mutex::default(),
+            refused: Mutex::default(),
         }
     }
 }
@@ -95,6 +98,12 @@ impl Metrics {
     /// A mirror run: `kind` is `pull` or `push`.
     pub fn mirror_run(&self, kind: &'static str, ok: bool) {
         *self.mirror_runs.lock().expect("metrics").entry((kind, if ok { "ok" } else { "failed" })).or_default() += 1;
+    }
+
+    /// A web connection that found no place: `answer` is the status that it
+    /// got, or `none`.
+    pub fn refused_connection(&self, answer: &'static str) {
+        *self.refused.lock().expect("metrics").entry(answer).or_default() += 1;
     }
 
     /// Git LFS bytes received (`upload`) or sent (`download`).
@@ -165,6 +174,13 @@ impl Core {
         metric("keel_lfs_files", "gauge", "Stored Git LFS files.", vec![format!(" {lfs_files}")]);
         metric("keel_lfs_stored_bytes", "gauge", "Size of the stored Git LFS files.", vec![format!(" {lfs_bytes}")]);
 
+        let data = self.config.data_dir.clone();
+        let disk = tokio::task::spawn_blocking(move || crate::system::disk_space(&data)).await.map_err(anyhow::Error::from)?;
+        if let Some((free, size)) = disk {
+            metric("keel_disk_free_bytes", "gauge", "Free space where the data directory is.", vec![format!(" {free}")]);
+            metric("keel_disk_size_bytes", "gauge", "All space where the data directory is.", vec![format!(" {size}")]);
+        }
+
         let request_snapshot: Vec<(String, Vec<((&'static str, u16), u64)>)> = m
             .http_requests
             .lock()
@@ -179,7 +195,8 @@ impl Core {
                 req_lines.push(format!("{{method=\"{method}\",route=\"{route}\",status=\"{status}\"}} {n}"));
             }
         }
-        metric("keel_http_requests_total", "counter", "HTTP requests, by method, route and status.", req_lines);
+        let help = "HTTP requests, by method, route and status (499: the client didn't wait for the answer).";
+        metric("keel_http_requests_total", "counter", help, req_lines);
         let duration_snapshot: Vec<(String, Histogram)> = m
             .http_durations
             .lock()
@@ -187,7 +204,7 @@ impl Core {
             .iter()
             .map(|(route, h)| (route.clone(), h.clone()))
             .collect();
-        let _ = writeln!(out, "# HELP keel_http_request_duration_seconds HTTP request durations, by route.");
+        let _ = writeln!(out, "# HELP keel_http_request_duration_seconds How long HTTP requests took, up to the end of the answer, by route.");
         let _ = writeln!(out, "# TYPE keel_http_request_duration_seconds histogram");
         for (route, h) in &duration_snapshot {
             let route = label(route);
@@ -206,6 +223,11 @@ impl Core {
                 let _ = writeln!(out, "{name}{l}");
             }
         };
+        metric(
+            "keel_http_connections_refused_total",
+            "Web connections that found all places taken, by the status they got.",
+            m.refused.lock().expect("metrics").iter().map(|(answer, n)| format!("{{status=\"{answer}\"}} {n}")).collect(),
+        );
         metric(
             "keel_git_operations_total",
             "Clones and fetches (upload-pack) and pushes (receive-pack), by transport.",

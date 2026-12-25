@@ -153,9 +153,12 @@ impl GitRepo {
     }
 
     /// The entries of the folder `path`, if there's one and it doesn't have
-    /// too many. Without those whose names aren't UTF-8: git gives none for
-    /// what they're shown as.
+    /// too many. Without those whose names aren't UTF-8, and those in folders
+    /// with such names: git gives none for what they're shown as.
     fn pending(&self, commit: Oid, path: &str) -> Result<Option<Pending>> {
+        if path.contains('\u{FFFD}') {
+            return Ok(None);
+        }
         let Some(id) = self.dir(commit, path)? else { return Ok(None) };
         let folder = self.folder(id)?;
         if folder.len() > MAX_ENTRIES {
@@ -310,7 +313,7 @@ impl GitRepo {
                 if left.is_zero() {
                     return Ok((found, false));
                 }
-                match git_log(git_dir, commit, &format!("{prefix}{name}"), None, 0, 1, left) {
+                match git_log(git_dir, commit, format!("{prefix}{name}"), None, 0, 1, left) {
                     Ok(latest) => found.extend(latest.first().map(|id| (name, *id))),
                     Err(Error::TimedOut | Error::NoMemory) => return Ok((found, false)),
                     Err(e) => return Err(e),

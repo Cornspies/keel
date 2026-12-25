@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use git2::{Oid, Reference};
 
@@ -53,6 +54,8 @@ fn each_file(dir: PathBuf, mut found: impl FnMut(&Path)) {
 }
 
 const KINDS: [&str; 2] = ["refs/heads", "refs/tags"];
+/// Where the commits of pull requests are kept: `refs/pull/<number>/head`.
+const PULLS: &str = "refs/pull";
 
 impl GitRepo {
     /// Changes whenever a branch or tag does, and costs much less than
@@ -60,6 +63,15 @@ impl GitRepo {
     /// read, and that one, which is always replaced by another, is only
     /// looked at.
     pub fn refs_version(&self) -> Result<[u8; 32]> {
+        self.version_of(&KINDS)
+    }
+
+    /// Changes whenever a branch, a tag or the commits of a pull request do.
+    pub fn pulls_version(&self) -> Result<[u8; 32]> {
+        self.version_of(&[KINDS[0], KINDS[1], PULLS])
+    }
+
+    fn version_of(&self, kinds: &[&str]) -> Result<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let path = self.repo.path();
         let mut hash = Sha256::new();
@@ -70,7 +82,7 @@ impl GitRepo {
         add(path.as_os_str().as_encoded_bytes());
         // First, as git does: when they get packed meanwhile, they are in
         // `packed-refs` before their files go.
-        for kind in KINDS {
+        for kind in kinds {
             each_file(path.join(kind), |file| {
                 add(file.as_os_str().as_encoded_bytes());
                 add(&std::fs::read(file).unwrap_or_default());
@@ -96,7 +108,7 @@ impl GitRepo {
     /// since they were packed count twice.
     pub fn count_refs(&self) -> Result<usize> {
         let path = self.repo.path();
-        let pulls = path.join("refs/pull");
+        let pulls = path.join(PULLS);
         let mut count = 0;
         each_file(path.join("refs"), |file| count += usize::from(!file.starts_with(&pulls)));
         let packed = match std::fs::File::open(path.join("packed-refs")) {
@@ -171,6 +183,32 @@ impl GitRepo {
         Ok(RefNames { branches: branches?, tags: tags? })
     }
 
+    /// The commits that pull requests have, but no branch or tag, with the
+    /// number of one that each is in: the newest `max`. That takes git most
+    /// of a second if some are based on an old commit of a large project, so
+    /// keep the result until [`pulls_version`](Self::pulls_version) changes.
+    pub fn only_in_pulls(&self, max: usize, timeout: Duration) -> Result<HashMap<Oid, i64>> {
+        /// A line has an id and the name of a ref.
+        const LINE: usize = 41 + 64;
+        let mut cmd = crate::command();
+        cmd.arg("--git-dir")
+            .arg(self.repo.path())
+            .args(["-c", "log.showSignature=false", "-c", "log.mailmap=false", "log", "--no-color", "--format=%H %S"])
+            .arg(format!("--max-count={max}"))
+            .arg(format!("--glob={PULLS}/*/head"))
+            .args(["--not", "--branches", "--tags", "--"]);
+        let out = crate::run_bounded(&mut cmd, timeout, max * LINE, 64 << 10)?;
+        if !out.status.success() {
+            return Err(Error::Other(format!("git log: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        let in_pull = |line: &str| {
+            let (id, name) = line.split_once(' ')?;
+            let number = name.strip_prefix(PULLS)?.strip_prefix('/')?.strip_suffix("/head")?;
+            Some((Oid::from_str(id).ok()?, number.parse().ok()?))
+        };
+        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(in_pull).collect())
+    }
+
     /// The branches that point at `commit`, at most `max`.
     pub fn branches_at(&self, commit: Oid, max: usize) -> Result<Vec<String>> {
         let mut found = Vec::new();
@@ -233,6 +271,39 @@ mod tests {
         names(&["main", "alias", "old"], &["v3", "v1", "v2"]);
         assert_eq!(s.open().branches_at(first, 10).unwrap(), ["alias", "old"]);
         assert_eq!(s.open().branches_at(first, 1).unwrap(), ["alias"]);
+    }
+
+    #[test]
+    fn commits_of_pull_requests() {
+        let s = Scratch::new();
+        let only = |max: usize| s.open().only_in_pulls(max, Duration::from_secs(30)).unwrap();
+        assert_eq!(only(10), HashMap::new(), "an empty repository");
+        s.write("a", "1");
+        s.commit("first");
+        assert_eq!(only(10), HashMap::new());
+        s.write("a", "2");
+        let merged = s.commit("merged");
+        s.git(&["update-ref", "refs/pull/1/head", "main"]);
+        s.git(&["switch", "-q", "--detach"]);
+        s.write("a", "3");
+        let tagged = s.commit("tagged");
+        s.write("a", "4");
+        let open = s.commit("open");
+        s.git(&["update-ref", "refs/pull/12/head", "HEAD"]);
+        s.git(&["switch", "-q", "--detach", "main"]);
+        s.write("a", "5");
+        let other = s.commit("another one");
+        s.git(&["update-ref", "refs/pull/7/head", "HEAD"]);
+        let versions = || (s.open().refs_version().unwrap(), s.open().pulls_version().unwrap());
+        let before = versions();
+        assert_eq!(only(10), HashMap::from([(other, 7), (tagged, 12), (open, 12)]));
+        assert_eq!(only(1), HashMap::from([(other, 7)]), "the newest");
+        s.git(&["update-ref", "refs/pull/8/head", &merged.to_string()]);
+        let after = versions();
+        assert!(before.0 == after.0 && before.1 != after.1);
+        s.git(&["tag", "v1", &tagged.to_string()]);
+        s.git(&["pack-refs", "--all"]);
+        assert_eq!(only(10), HashMap::from([(other, 7), (open, 12)]));
     }
 
     #[test]

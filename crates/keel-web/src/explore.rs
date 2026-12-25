@@ -2,11 +2,12 @@
 //! filtered by topic.
 
 use askama::Template;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use keel_core::{ExploreQuery, ExploreSort};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Query;
 use crate::pages::{RepoCard, cards};
 use crate::session::Viewer;
 use crate::{AppState, Page};

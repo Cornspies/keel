@@ -2,13 +2,14 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, DeployKey, Repo, User};
 use serde::Deserialize;
 
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::render::{date, relative_time};
 use crate::repo::RepoView;
 use crate::session::SignedIn;

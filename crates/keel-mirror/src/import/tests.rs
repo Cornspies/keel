@@ -80,7 +80,7 @@ fn github_json() {
         "user": { "login": "octocat", "html_url": "https://github.com/octocat" },
         "created_at": "2024-01-02T03:04:05Z", "updated_at": "2024-01-03T00:00:00Z", "closed_at": "2024-01-03T00:00:00Z",
         "merged_at": "2024-01-03T00:00:00Z", "merge_commit_sha": "abc", "draft": false,
-        "base": { "ref": "main", "repo": { "id": 1 } }, "head": { "ref": "fast", "sha": "def" },
+        "base": { "ref": "main", "repo": { "id": 1 } }, "head": { "ref": "fast", "sha": "def", "repo": { "id": 1 } },
         "labels": [{ "name": "perf", "color": "ededed" }], "milestone": { "title": "v1", "number": 1 },
     });
     let i = from::<Conversation>(pull.clone()).into_issue(true, WEB).unwrap();
@@ -88,8 +88,14 @@ fn github_json() {
     assert_eq!(i.author, "https://github.com/octocat");
     assert_eq!((&i.labels, i.milestone.as_deref()), (&vec!["perf".to_owned()], Some("v1")));
     let p = i.pull.unwrap();
-    assert_eq!((p.base_ref.as_str(), p.head_ref.as_str(), p.draft), ("main", "fast", false));
+    assert_eq!((p.base_ref.as_str(), p.head_ref.as_str(), p.from_fork, p.draft), ("main", "fast", false, false));
     assert_eq!((p.head_commit.as_deref(), p.merge_commit.as_deref()), (Some("def"), Some("abc")));
+    // Its branch can be in a fork, also one that's gone.
+    for fork in [json!({ "id": 2 }), json!(null)] {
+        let mut elsewhere = pull.clone();
+        elsewhere["head"]["repo"] = fork;
+        assert!(from::<Conversation>(elsewhere).into_issue(true, WEB).unwrap().pull.unwrap().from_fork);
+    }
     // One that wasn't merged has a commit, too, which merging it would
     // make.
     let mut open = pull.clone();
@@ -166,6 +172,17 @@ fn gitea_json() {
     assert!(m.closed && m.due_on.is_none() && m.closed_at.is_some());
     let issue = json!({ "number": 3, "title": "t", "state": "open", "pull_request": null, "repository": { "id": 1 } });
     assert!(from::<Conversation>(issue).into_issue(false, web).unwrap().pull.is_none());
+    for (base, head, from_fork) in [
+        (json!({ "repo_id": 7, "repo": { "id": 7 } }), json!({ "repo_id": 7, "repo": { "id": 7 } }), false),
+        (json!({ "repo_id": 7 }), json!({ "repo_id": 7, "repo": null }), false),
+        (json!({ "repo_id": 7, "repo": { "id": 7 } }), json!({ "repo_id": 8, "repo": { "id": 8 } }), true),
+        (json!({ "repo_id": 7, "repo": { "id": 7 } }), json!({ "repo_id": -1, "repo": null }), true),
+        // Nobody knows.
+        (json!({}), json!({}), true),
+    ] {
+        let pull = json!({ "number": 4, "title": "t", "state": "open", "base": base, "head": head });
+        assert_eq!(from::<Conversation>(pull.clone()).into_issue(true, web).unwrap().pull.unwrap().from_fork, from_fork, "{pull}");
+    }
 }
 
 /// What a server's API was asked for, as the paths and queries after the
@@ -187,8 +204,12 @@ fn lists(web: &str) -> HashMap<String, Vec<Value>> {
     };
     let pull = |number: u32, merged: Option<&str>| {
         let mut pull = conversation(number, "A pull request");
-        pull["base"] = json!({ "ref": "main" });
-        pull["head"] = json!({ "ref": format!("branch-{number}"), "sha": "" });
+        pull["base"] = json!({ "ref": "main", "repo": { "id": 1 } });
+        // The last one is from the `main` of a fork.
+        pull["head"] = match number {
+            5 => json!({ "ref": "main", "sha": "", "repo": { "id": 2 } }),
+            _ => json!({ "ref": format!("branch-{number}"), "sha": "", "repo": { "id": 1 } }),
+        };
         pull["merged_at"] = json!(merged);
         pull
     };
@@ -277,6 +298,9 @@ async fn everything_from_a_gitea() {
     let (file, pointer) = large.add(b"large");
     there.git(&["config", "tag.gpgsign", "false"]);
     let tip = there.publish(&[("large.bin", &pointer)]);
+    there.git(&["commit", "-q", "--allow-empty", "-m", "In a fork"]);
+    let in_fork = there.git(&["rev-parse", "HEAD"]);
+    there.git(&["push", "-q", "../octo/engine.git", "HEAD:refs/pull/5/head"]);
     let (core, _, bob) = keel(there.root.path(), None).await;
     let client = crate::client(&core.config.outbound());
     // The LFS server wants other credentials than those of imports.
@@ -301,6 +325,15 @@ async fn everything_from_a_gitea() {
         let issue = core.issue(repo.id, number).await.unwrap().unwrap();
         assert_eq!((issue.state.as_str(), issue.is_pull), (state, [2, 4, 5].contains(&number)), "{number}");
     }
+    // It has what the fork had, not what the branch of that name has here.
+    let issue = core.issue(repo.id, 5).await.unwrap().unwrap();
+    let pull = core.pull(issue.id).await.unwrap().unwrap();
+    assert_eq!((pull.head_repo_id, pull.head_label(&issue).as_str()), (None, "unknown:main"));
+    assert_eq!(pull.head_commit.as_ref(), Some(&in_fork));
+    let tips = core.pull_tips(&issue, &pull).await.unwrap();
+    assert_eq!((tips.head.unwrap().to_string(), tips.behind), (in_fork, None));
+    let issue = core.issue(repo.id, 4).await.unwrap().unwrap();
+    assert_eq!(core.pull(issue.id).await.unwrap().unwrap().head_repo_id, Some(repo.id));
     // In the order in which they were written, wherever they came from.
     assert_eq!(comments(&core, repo.id, 1).await, ["Comment 10", "Comment 30", "Comment 40"]);
     assert_eq!(comments(&core, repo.id, 2).await, ["Review 15", "Comment 20", "Review 25"]);
@@ -360,6 +393,46 @@ fn github(web: &str, asked: &Asked, requests: usize) -> Router {
         }
     };
     Router::new().route("/repos/{*rest}", get(list.clone())).route("/repositories/{*rest}", get(list))
+}
+
+/// Another keel has no list of all comments, but one for each issue.
+#[tokio::test]
+async fn comments_by_issue() {
+    let asked = Asked::default();
+    let there = Elsewhere::start(|_| {
+        let asked = asked.clone();
+        let issue = |number: u32, comments: Value| json!({ "number": number, "title": "x", "state": "open", "comments": comments });
+        let list = async move |Path(name): Path<String>, Query(q): Query<HashMap<String, String>>| -> Response {
+            asked.lock().unwrap().push(name.clone());
+            let items = match name.as_str() {
+                _ if q["page"] != "1" => json!([]),
+                "issues/comments" => return StatusCode::BAD_REQUEST.into_response(),
+                "issues" => json!([issue(1, json!(2)), issue(2, json!(0)), issue(3, json!(null))]),
+                "issues/1/comments" => json!([{ "body": "One", "created_at": minute(1) }, { "body": "Two", "created_at": minute(3) }]),
+                "issues/3/comments" => json!([{ "body": "Three", "created_at": minute(2) }]),
+                "pulls" => json!([issue(4, json!(1))]),
+                "pulls/4/comments" => json!([
+                    { "body": "Four", "path": "a.txt", "line": 1, "diff_hunk": "@@ -0,0 +1 @@\n+a", "created_at": minute(4) }
+                ]),
+                _ => json!([]),
+            };
+            items.to_string().into_response()
+        };
+        Router::new().route("/api/v1/repos/octo/engine", get(async || "{}")).route("/api/v1/repos/octo/engine/{*list}", get(list))
+    })
+    .await;
+    there.publish(&[("a.txt", "a")]);
+    let (core, _, bob) = keel(there.root.path(), None).await;
+    let client = crate::client(&core.config.outbound());
+    let importing = importing(&core, &client, &bob, &there, Clock::start()).await;
+    let repo = importing.repo.clone();
+    assert_eq!(importing.run().await, None);
+    assert_eq!(comments(&core, repo.id, 1).await, ["One", "Two"]);
+    assert_eq!(comments(&core, repo.id, 3).await, ["Three"]);
+    assert_eq!(comments(&core, repo.id, 4).await, ["**`a.txt`** line 1:\n\n```diff\n@@ -0,0 +1 @@\n+a\n```\n\nFour"]);
+    let asked = asked.lock().unwrap();
+    assert!(!asked.contains(&"issues/2/comments".to_owned()), "it has none");
+    assert!(!asked.contains(&"pulls/1/comments".to_owned()), "an issue has no lines");
 }
 
 #[tokio::test]

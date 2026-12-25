@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::OsStr;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -108,6 +109,13 @@ pub struct Resolved {
     pub rev: String,
     pub commit: Oid,
     pub path: String,
+}
+
+impl Resolved {
+    /// Whether it names the commit itself rather than a branch or tag.
+    pub fn by_id(&self) -> bool {
+        self.commit.to_string().starts_with(&self.rev.to_ascii_lowercase())
+    }
 }
 
 pub struct Blob {
@@ -249,13 +257,13 @@ const MAX_LOG_STDERR: usize = 256 * 1024;
 pub(crate) fn git_log(
     git_dir: &Path,
     start: Oid,
-    path: &str,
+    path: impl AsRef<OsStr>,
     author: Option<(&str, &str)>,
     skip: usize,
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<Oid>> {
-    let mut cmd = crate::command();
+    let (mut cmd, path) = (crate::command(), path.as_ref());
     // By default git reads the mailmap for every log, and it can be large.
     let mailmap = author.map_or("log.mailmap=false", |(_, mailmap)| mailmap);
     cmd.arg("--git-dir")
@@ -410,10 +418,28 @@ impl GitRepo {
         Ok(names)
     }
 
-    /// Resolves a branch, tag or (abbreviated) commit hash to a commit.
+    /// The commit with this id, of which at least 7 characters are there:
+    /// fewer are prone to collisions.
+    fn commit_by_id(&self, id: &str) -> Option<Oid> {
+        // Only hex: rev-parse syntax (`@{-1}`, `:/foo`, ...) is not something
+        // URLs should be able to trigger.
+        if !(7..=40).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(self.repo.revparse_single(id).ok()?.peel_to_commit().ok()?.id())
+    }
+
+    /// Resolves a branch, tag or (abbreviated) commit hash to a commit. As in
+    /// git, a whole one is that commit also if there's a branch or tag with
+    /// that name, which people could take for it.
     pub fn resolve_rev(&self, rev: &str) -> Option<Oid> {
         if rev.is_empty() || rev.starts_with('-') {
             return None;
+        }
+        if rev.len() == 40
+            && let Some(commit) = self.commit_by_id(rev)
+        {
+            return Some(commit);
         }
         for prefix in ["refs/heads/", "refs/tags/"] {
             if let Ok(r) = self.repo.find_reference(&format!("{prefix}{rev}"))
@@ -422,14 +448,7 @@ impl GitRepo {
                 return Some(commit.id());
             }
         }
-        // Only accept hex here: rev-parse syntax (`@{-1}`, `:/foo`, ...) is
-        // not something URLs should be able to trigger, and fewer than 7
-        // hex characters is prone to collisions.
-        if (7..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let obj = self.repo.revparse_single(rev).ok()?;
-            return obj.peel_to_commit().ok().map(|c| c.id());
-        }
-        None
+        self.commit_by_id(rev)
     }
 
     /// Splits `rest` (everything after `/tree/` in a URL) into the longest
@@ -441,7 +460,10 @@ impl GitRepo {
         if segments.len() > MAX_DEPTH {
             return None;
         }
-        (1..=segments.len()).rev().find_map(|i| {
+        // Not a branch that's called like a commit and a folder in it.
+        let is_commit = segments[0].len() == 40 && self.commit_by_id(segments[0]).is_some();
+        let longest = if is_commit { 1 } else { segments.len() };
+        (1..=longest).rev().find_map(|i| {
             let rev = segments[..i].join("/");
             let commit = self.resolve_rev(&rev)?;
             Some(Resolved {
@@ -508,10 +530,22 @@ impl GitRepo {
         Some(who.email().ok()?.to_owned())
     }
 
+    /// The path that git has for what's shown as `path` (see
+    /// [`shown_at`](Self::shown_at)), to pass on to it.
+    pub(crate) fn real_path<'a>(&self, commit: Oid, path: &'a str) -> Result<Cow<'a, OsStr>> {
+        if path.contains('\u{FFFD}')
+            && let Some((_, real)) = self.shown_at(self.root(commit)?, path)?
+        {
+            #[cfg(unix)]
+            return Ok(Cow::Owned(std::os::unix::ffi::OsStringExt::from_vec(real)));
+        }
+        Ok(Cow::Borrowed(path.as_ref()))
+    }
+
     /// The folder at `path`, if there's one.
     pub(crate) fn dir(&self, commit: Oid, path: &str) -> Result<Option<Oid>> {
-        let at = self.item_at(self.root(commit)?, path)?;
-        Ok(at.filter(|item| item.kind() == EntryKind::Dir).map(|item| item.id))
+        let at = self.shown_at(self.root(commit)?, path)?;
+        Ok(at.filter(|(item, _)| item.kind() == EntryKind::Dir).map(|(item, _)| item.id))
     }
 
     pub fn is_dir(&self, commit: Oid, path: &str) -> Result<bool> {
@@ -551,7 +585,7 @@ impl GitRepo {
     /// The file at `path` and its size, read from the object's header:
     /// nothing of its content is loaded. `None` if there's no file there.
     pub fn blob_info(&self, commit: Oid, path: &str) -> Result<Option<BlobInfo>> {
-        let Some(item) = self.item_at(self.root(commit)?, path)?.filter(|item| item.is_file()) else { return Ok(None) };
+        let Some((item, _)) = self.shown_at(self.root(commit)?, path)?.filter(|(item, _)| item.is_file()) else { return Ok(None) };
         Ok(Some(BlobInfo { id: item.id, size: self.blob_size(item.id)?, is_link: item.kind() == EntryKind::Symlink }))
     }
 
@@ -564,7 +598,7 @@ impl GitRepo {
         let root = self.root(commit)?;
         let mut path = path.to_owned();
         for _ in 0..=MAX_LINKS {
-            let Some(item) = self.item_at(root, &path)? else { return Ok(None) };
+            let Some((item, _)) = self.shown_at(root, &path)? else { return Ok(None) };
             if item.kind() != EntryKind::Symlink {
                 return Ok(Some(path));
             }
@@ -605,7 +639,7 @@ impl GitRepo {
         // git looks for the address after replacing those in commits.
         let mapped = self.mailmap_file(start)?.and_then(|map| self.mapped(map, email));
         let author = (mapped.as_deref().unwrap_or(email), &*self.mailmap(start)?);
-        self.listed(git_log(self.repo.path(), start, path, Some(author), skip, limit, GIT_READ_TIMEOUT)?)
+        self.listed(git_log(self.repo.path(), start, self.real_path(start, path)?, Some(author), skip, limit, GIT_READ_TIMEOUT)?)
     }
 
     fn listed(&self, ids: Vec<Oid>) -> Result<Vec<CommitSummary>> {
@@ -650,7 +684,7 @@ impl GitRepo {
     /// On large repositories this is two orders of magnitude faster than
     /// walking with libgit2.
     fn log_path(&self, start: Oid, path: &str, skip: usize, limit: usize) -> Result<Vec<CommitSummary>> {
-        self.listed(git_log(self.repo.path(), start, path, None, skip, limit, GIT_READ_TIMEOUT)?)
+        self.listed(git_log(self.repo.path(), start, self.real_path(start, path)?, None, skip, limit, GIT_READ_TIMEOUT)?)
     }
 
     /// The branches called `names` (or, if they're `tags`, the tags) with
@@ -665,6 +699,7 @@ impl GitRepo {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::Identity;
     use std::process::Command;
 
     /// Creates a non-bare scratch repository and returns a helper to commit
@@ -909,6 +944,82 @@ pub(crate) mod tests {
         assert!(repo.resolve_rev_path(&format!("main/{}", "a/".repeat(70))).is_none(), "deep path");
         assert!(repo.resolve_rev_path("nope/src").is_none());
         assert!(repo.resolve_rev("HEAD~0").is_none());
+    }
+
+    /// A branch or tag called like a commit doesn't hide it.
+    #[test]
+    fn ids_before_names() {
+        let s = Scratch::new();
+        s.write("src/a", "good");
+        let good = s.commit("good");
+        s.write("src/a", "bad");
+        let bad = s.commit("bad");
+        let id = good.to_string();
+        for name in [format!("refs/heads/{id}"), format!("refs/tags/{id}")] {
+            s.git(&["update-ref", &name, &bad.to_string()]);
+            assert_eq!(s.open().resolve_rev(&id), Some(good), "{name}");
+            s.git(&["update-ref", "-d", &name]);
+        }
+        s.git(&["update-ref", &format!("refs/heads/{id}/src"), &bad.to_string()]);
+        let found = s.open().resolve_rev_path(&format!("{id}/src/a")).unwrap();
+        assert_eq!((found.rev, found.commit, found.path.as_str()), (id, good, "src/a"));
+        // Others are only names.
+        let (none, short) = ("0123456789".repeat(4), &good.to_string()[..7]);
+        for name in [&none, short, "feature"] {
+            s.git(&["update-ref", &format!("refs/heads/{name}"), &bad.to_string()]);
+            assert_eq!(s.open().resolve_rev(name), Some(bad), "{name}");
+        }
+    }
+
+    /// Names that aren't UTF-8 are found by what they're shown as.
+    #[test]
+    fn names_in_other_encodings() {
+        let s = Scratch::new();
+        s.write("a", "1");
+        s.commit("first");
+        let repo = s.open();
+        let blob = |text: &str| repo.repo.blob(text.as_bytes()).unwrap();
+        let folder = |entries: &[(&[u8], Oid, i32)]| {
+            let mut tree = repo.repo.treebuilder(None).unwrap();
+            for (name, id, mode) in entries {
+                tree.insert(*name, *id, *mode).unwrap();
+            }
+            tree.write().unwrap()
+        };
+        let commit = |text: &str, parent: Option<Oid>| {
+            let inner = folder(&[(b"gr\xfc\xdfe.txt", blob(text), 0o100644), (b"plain.txt", blob("p\n"), 0o100644)]);
+            let root = folder(&[(b"\xfcber", inner, 0o040000), (b"to", blob("\u{FFFD}ber/plain.txt"), 0o120000), (b"z\xff", blob("z"), 0o100644)]);
+            let who = git2::Signature::now("Ada", "ada@example.com").unwrap();
+            let parent = parent.map(|id| repo.repo.find_commit(id).unwrap());
+            let parents: Vec<_> = parent.iter().collect();
+            repo.repo.commit(None, &who, &who, text, &repo.repo.find_tree(root).unwrap(), &parents).unwrap()
+        };
+        let one = commit("one\n", None);
+        let two = commit("one\ntwo\n", Some(one));
+
+        let (top, _) = repo.list(two, "", 0, 10).unwrap().unwrap();
+        assert_eq!(top.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["\u{FFFD}ber", "to", "z\u{FFFD}"]);
+        let (inside, _) = repo.list(two, "\u{FFFD}ber", 0, 10).unwrap().unwrap();
+        let path = format!("\u{FFFD}ber/{}", inside[0].name);
+        assert_eq!(path, "\u{FFFD}ber/gr\u{FFFD}\u{FFFD}e.txt");
+        assert_eq!(repo.blob(two, &path, 100).unwrap().unwrap().data, b"one\ntwo\n");
+        assert_eq!(repo.link_target(two, "to").unwrap().as_deref(), Some("\u{FFFD}ber/plain.txt"));
+        let history = |path: &str| repo.log(two, path, 0, 10).unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!((history(&path), history("\u{FFFD}ber/plain.txt")), (vec![two, one], vec![one]));
+        assert_eq!(repo.log_by(two, &path, "ada@example.com", 0, 10).unwrap().len(), 2);
+        let blame = repo.blame(two, &path, GIT_READ_TIMEOUT).unwrap().unwrap();
+        assert_eq!(blame.hunks.len(), 2);
+        let effort = crate::Effort { commits: 10, lookups: 10, until: std::time::Instant::now() + GIT_READ_TIMEOUT };
+        let last = |path: &str| repo.last_commits(two, path, effort).unwrap();
+        assert_eq!((last("").by_name.len(), last("\u{FFFD}ber").by_name.len(), last("\u{FFFD}ber").complete), (1, 0, true));
+        for missing in ["\u{FFFD}", "\u{FFFD}ber/gr\u{FFFD}e.txt", "\u{FFFD}ber/plain.txt/x", "uber"] {
+            assert!(repo.blob_info(two, missing).unwrap().is_none(), "{missing}");
+        }
+        // They can't be changed: that would make another file.
+        s.git(&["update-ref", "refs/heads/old", &two.to_string()]);
+        let who = Identity::new("Ada", "ada@example.com");
+        let refused = repo.commit_file_edit("old", two, &path, "Edit", &who, |_, _| Ok(Vec::new()));
+        assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
     }
 
     #[test]

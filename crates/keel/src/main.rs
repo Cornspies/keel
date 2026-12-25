@@ -435,7 +435,11 @@ async fn serve(args: ServeArgs) -> anyhow::Result<Core> {
     );
     let (stop, stopping) = watch::channel(false);
     let mut told = stopping.clone();
-    let mut web = Box::pin(serve_http(listener, app, HTTP_LIMITS, async move {
+    let refused = {
+        let core = core.clone();
+        move |answer| core.metrics().refused_connection(answer)
+    };
+    let mut web = Box::pin(serve_http(listener, app, HTTP_LIMITS, refused, async move {
         let _ = told.wait_for(|stop| *stop).await;
     }));
     let mut ssh = Box::pin({
@@ -537,11 +541,13 @@ const HTTP_LIMITS: HttpLimits = HttpLimits {
 /// [`HttpLimits`]. That gives hyper
 /// no timer, which turns off hyper's deadline for request headers, and waits
 /// for each connection's first byte (to tell HTTP/1 from HTTP/2, which keel
-/// isn't built with) for as long as it takes.
+/// isn't built with) for as long as it takes. Connections without a place are
+/// reported to `refused`, with the status that they get.
 async fn serve_http(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     limits: HttpLimits,
+    refused: impl Fn(&'static str) + Clone + Send + 'static,
     shutdown: impl Future<Output = ()>,
 ) {
     let mut http = hyper::server::conn::http1::Builder::new();
@@ -577,9 +583,10 @@ async fn serve_http(
         // Accepted rather than left in the kernel's backlog, so the client
         // hears back soon either way.
         let Ok(place) = queue.clone().try_acquire_owned() else {
+            refused("none");
             continue; // closes it
         };
-        let (http, app, busy) = (http.clone(), app.clone(), busy.clone());
+        let (http, app, busy, refused) = (http.clone(), app.clone(), busy.clone(), refused.clone());
         let (slots, mut stopping) = (slots.clone(), stopping.clone());
         open.spawn(async move {
             let waited = tokio::select! {
@@ -593,7 +600,10 @@ async fn serve_http(
                 }
                 // Its request is still read (within the same deadline), and
                 // answered with a 503 while it keeps its place.
-                _ => (busy, place),
+                _ => {
+                    refused("503");
+                    (busy, place)
+                }
             };
             let io = TrackedStream::new(stream, permit, limits.write_stall);
             serve_connection(http, app, io, limits.body_stall, stopping).await;
@@ -958,6 +968,8 @@ mod tests {
 
     struct Server {
         addr: SocketAddr,
+        /// What connections without a place got.
+        refused: Arc<std::sync::Mutex<Vec<&'static str>>>,
         stop: tokio::sync::oneshot::Sender<()>,
         done: tokio::task::JoinHandle<()>,
     }
@@ -973,10 +985,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let done = tokio::spawn(serve_http(listener, app, limits, async {
+        let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = refused.clone();
+        let done = tokio::spawn(serve_http(listener, app, limits, move |answer| noted.lock().unwrap().push(answer), async {
             let _ = stopped.await;
         }));
-        Server { addr, stop, done }
+        Server { addr, refused, stop, done }
     }
 
     const TICKS: usize = 8;
@@ -1123,6 +1137,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         assert!(response.to_ascii_lowercase().contains("retry-after:"), "{response}");
         assert!(started.elapsed() >= limits.wait);
+        assert_eq!(*server.refused.lock().unwrap(), ["503"]);
     }
 
     #[tokio::test]
@@ -1135,6 +1150,7 @@ mod tests {
         assert_eq!(exchange(server.addr, GET).await, "");
         // At once, rather than after waiting.
         assert!(started.elapsed() < PATIENCE / 2);
+        assert_eq!(*server.refused.lock().unwrap(), ["none"]);
     }
 
     #[tokio::test]

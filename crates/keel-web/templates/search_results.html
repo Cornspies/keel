@@ -17,7 +17,7 @@
       <table class="code">
         <tbody>
         {% for l in r.lines %}
-          <tr><td class="ln"><a href="{{ r.url }}">{{ l.number }}</a></td><td class="lc">{{ l.html|safe }}</td></tr>
+          <tr><td class="ln"><a href="{{ r.lines_url }}#L{{ l.number }}">{{ l.number }}</a></td><td class="lc">{{ l.html|safe }}</td></tr>
         {% endfor %}
         </tbody>
       </table>

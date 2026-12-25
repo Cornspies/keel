@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Repo, User, WikiContent, WikiEdit};
@@ -13,6 +13,7 @@ use keel_git::Oid;
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::render::{datetime, relative_time};
 use crate::repo::{RAW_CSP, RepoView, encode_path, file_response, load};
 use crate::session::{SignedIn, Viewer};

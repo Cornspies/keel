@@ -61,7 +61,8 @@ fn is_dot_git(part: &str) -> bool {
 }
 
 /// A path for a file: no empty, `.` or `..` parts, nothing in `.git` (or
-/// what some file system takes for it).
+/// what some file system takes for it), and no `\u{FFFD}`: names that aren't
+/// UTF-8 are shown with it, and what's written there would be another file.
 pub fn clean_path(path: &str) -> Result<String> {
     let path = path.trim().trim_matches('/');
     if path.is_empty() {
@@ -74,7 +75,7 @@ pub fn clean_path(path: &str) -> Result<String> {
         if part.is_empty() || part == "." || part == ".." || is_dot_git(part) {
             return invalid(format!("“{path}” isn't a valid path."));
         }
-        if part.chars().any(|c| c.is_control() || c == '\\') || part.len() > 255 {
+        if part.chars().any(|c| c.is_control() || matches!(c, '\\' | '\u{FFFD}')) || part.len() > 255 {
             return invalid(format!("“{part}” isn't a valid file name."));
         }
     }

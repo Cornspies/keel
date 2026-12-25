@@ -3,13 +3,14 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use keel_core::{MAX_PINS, Repo, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::orgs::owned_org;
 use crate::pages::RepoCard;
 use crate::session::SignedIn;
@@ -176,7 +177,7 @@ pub struct SavedQuery {
     saved: Option<String>,
 }
 
-pub async fn edit(State(state): State<AppState>, SignedIn(user): SignedIn, axum::extract::Query(q): axum::extract::Query<SavedQuery>) -> AppResult {
+pub async fn edit(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<SavedQuery>) -> AppResult {
     let who = user.clone();
     let notice = (q.saved.as_deref() == Some("about")).then_some("Saved.");
     profile_page(&state, user, &who, None, None, notice).await
@@ -186,7 +187,7 @@ pub async fn edit_org(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path(org): Path<String>,
-    axum::extract::Query(q): axum::extract::Query<SavedQuery>,
+    Query(q): Query<SavedQuery>,
 ) -> AppResult {
     let who = subject(&state, &user, Some(&org)).await?;
     let notice = (q.saved.as_deref() == Some("about")).then_some("Saved.");
@@ -260,35 +261,74 @@ pub async fn org_pins(
 
 /// The pinned repositories of a profile, as cards.
 pub(crate) async fn pinned_cards(state: &AppState, owner: &User, viewer: Option<&User>) -> AppResult<Vec<RepoCard>> {
-    showcase(state, &state.core.pinned_repos(owner.id, viewer).await?).await
+    Ok(showcase(state, &state.core.pinned_repos(owner.id, viewer).await?).await)
 }
 
 /// Cards for a few repositories, with each one's main language (from the
 /// cache the front pages fill; worked out if missing).
-pub(crate) async fn showcase(state: &AppState, repos: &[keel_core::Repo]) -> AppResult<Vec<RepoCard>> {
+pub(crate) async fn showcase(state: &AppState, repos: &[keel_core::Repo]) -> Vec<RepoCard> {
     cards_with_languages(state, repos, usize::MAX).await
 }
 
 /// Cards with each repository's main language, working out at most
 /// `budget` that aren't cached yet: each takes a walk of the files, so
 /// long lists fill in over a few visits instead of all at once.
-pub(crate) async fn cards_with_languages(state: &AppState, repos: &[keel_core::Repo], mut budget: usize) -> AppResult<Vec<RepoCard>> {
+pub(crate) async fn cards_with_languages(state: &AppState, repos: &[keel_core::Repo], mut budget: usize) -> Vec<RepoCard> {
     let mut out = Vec::with_capacity(repos.len());
     for r in repos {
         let mut card = RepoCard::from(r);
-        let head = crate::repo::with_git(state, r, |g| Ok(g.default_branch()?.and_then(|b| g.resolve_rev(&b)))).await?;
-        if let Some(head) = head {
-            let langs = match state.languages.get(&head) {
-                Some(hit) => Some(hit),
-                None if budget > 0 => {
-                    budget -= 1;
-                    Some(crate::repo_side::languages(state, r, head).await?)
-                }
-                None => None,
-            };
-            card.language = langs.and_then(|l| l.first().map(|l| (l.name, l.color)));
+        match main_language(state, r, &mut budget).await {
+            Ok(language) => card.language = language,
+            // A damaged repository doesn't take the page with it, where all
+            // the others are.
+            Err(e) => tracing::warn!("the main language of {}/{}: {e:?}", r.owner, r.name),
         }
         out.push(card);
     }
-    Ok(out)
+    out
+}
+
+async fn main_language(state: &AppState, repo: &keel_core::Repo, budget: &mut usize) -> AppResult<Option<(&'static str, &'static str)>> {
+    let head = crate::repo::with_git(state, repo, |g| Ok(g.default_branch()?.and_then(|b| g.resolve_rev(&b)))).await?;
+    let Some(head) = head else { return Ok(None) };
+    let languages = match state.languages.get(&head) {
+        Some(hit) => hit,
+        None if *budget > 0 => {
+            *budget -= 1;
+            crate::repo_side::languages(state, repo, head).await?
+        }
+        None => return Ok(None),
+    };
+    Ok(languages.first().map(|l| (l.name, l.color)))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::Site;
+
+    /// One repository that can't be read doesn't hide the others.
+    #[tokio::test]
+    async fn damaged_repositories() {
+        let site = Site::start("damaged", |_| {}).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        for owner in [&ada, &org] {
+            for name in ["whole", "damaged"] {
+                let repo = core.create_repo(owner, name, "", false).await.unwrap();
+                let who = keel_git::Identity::new("Ada", "ada@example.com");
+                let path = core.repo_path(&repo);
+                keel_git::GitRepo::open(&path).unwrap().commit_files("main", None, &[("a.rs", Some(b"fn a() {}\n"))], "x", &who).unwrap();
+                if name == "damaged" {
+                    std::fs::rename(&path, path.with_extension("away")).unwrap();
+                }
+            }
+        }
+        let mut browser = site.browser();
+        for page in ["/ada", "/ada?tab=repositories", "/acme", "/acme?tab=repositories"] {
+            let page = browser.get(page).await;
+            assert_eq!(page.status, 200);
+            page.has(&["/whole\"", "/damaged\"", "Rust"]);
+        }
+    }
 }

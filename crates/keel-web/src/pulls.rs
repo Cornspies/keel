@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{
     Access, Comment, CommentPart, Entry, Gap, InlineAnchor, Issue, PullRequest, PullTips, Repo, ReviewState, ThreadPlace, User, Verdict,
@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::changes::{self, DiffView, count, file_query, find_line};
 use crate::error::{AppResult, html, why};
+use crate::extract::{Path, Query};
 use crate::issues::{
     AtQuery, Bodies, Body, Conversation, EditedView, ListQuery, NotSaved, Problem, Reactions, comment_url, conversation, conversation_head,
     issue_url, list_page, load_issue,
@@ -445,24 +446,27 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
 async fn header(state: &AppState, repo: &Repo, viewer: Option<&User>, l: &Loaded, tab: &'static str) -> AppResult<PullHeader> {
     let url = format!("/{}/{}", repo.owner, repo.name);
     // A fork made private since stays unnamed to those who can't see it.
-    let head_visible = match l.pull.head_repo_id {
-        Some(id) if id == repo.id => true,
+    let head_repo = match l.pull.head_repo_id {
+        Some(id) if id == repo.id => Some(repo.clone()),
         Some(id) => match state.core.repo_by_id(id).await? {
-            Some(head) => state.core.access(&head, viewer).await? > Access::None,
-            None => false,
+            Some(head) if state.core.access(&head, viewer).await? > Access::None => Some(head),
+            _ => None,
         },
-        None => false,
+        None => None,
+    };
+    let head_url = match &head_repo {
+        Some(head) => {
+            let branch = l.pull.head_ref.clone();
+            let there = with_git(state, head, move |g| Ok(g.branch_tip(&branch).is_some())).await.unwrap_or_default();
+            there.then(|| format!("/{}/tree/{}", full_name(head), encode_path(&l.pull.head_ref)))
+        }
+        None => None,
     };
     let behind = l.tips.as_ref().and_then(|t| t.behind.as_ref());
     Ok(PullHeader {
         base_ref: l.pull.base_ref.clone(),
-        head_label: l.pull.head_label_for(&l.issue, head_visible),
-        head_url: l
-            .pull
-            .head_repo
-            .as_ref()
-            .filter(|_| head_visible)
-            .map(|r| format!("/{r}/tree/{}", encode_path(&l.pull.head_ref))),
+        head_label: l.pull.head_label_for(&l.issue, head_repo.is_some()),
+        head_url,
         commit_count: l.commits.as_ref().map(|c| count(c.total, c.more)),
         file_count: l.diff.as_ref().map(|d| count(d.total, d.incomplete)),
         notice: match behind {
@@ -758,7 +762,7 @@ pub async fn commits(
     let conv = conversation_head(&state, &repo, access, &l.issue, viewer.as_ref()).await?;
     html(CommitsTab {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "pulls", "").await?,
-        page: Page::new(&state, viewer, format!("Commits · Pull request #{number}")),
+        page: Page::new(&state, viewer, format!("Commits · Pull request #{number} · {}/{}", repo.owner, repo.name)),
         pr,
         conv,
         commits: match (&l.commits, l.head) {
@@ -931,7 +935,7 @@ impl Threads<'_> {
 
     fn comment(&self, c: &Comment) -> InlineView {
         let issue_base = format!("/{}/{}/issues/{}", self.repo.owner, self.repo.name, self.issue.number);
-        let mine = self.viewer.is_some_and(|v| c.author_id == Some(v.id));
+        let mine = !self.repo.is_archived() && self.viewer.is_some_and(|v| c.author_id == Some(v.id));
         let editable = mine || self.access >= Access::Write;
         let digest = if self.can_apply && c.side.as_deref() == Some("new") {
             keel_core::suggestion_digest(&c.body)
@@ -1053,7 +1057,6 @@ struct FilesTab<'a> {
     more: usize,
     /// Signed in and not the author: may approve or request changes.
     can_review: bool,
-    signed_in: bool,
     head_sha: String,
     /// A review that wasn't saved, and the verdict that was picked.
     review: Option<NotSaved>,
@@ -1107,7 +1110,6 @@ async fn files_page(
 ) -> AppResult {
     let pr = header(state, repo, viewer.as_ref(), l, "files").await?;
     let conv = conversation_head(state, repo, access, &l.issue, viewer.as_ref()).await?;
-    let signed_in = viewer.is_some();
     let head = l.head.map_or_else(String::new, |h| h.to_string());
     let one = match &q.file {
         Some(file) => Some(l.file(state, repo, file).await?),
@@ -1123,12 +1125,12 @@ async fn files_page(
     let (mut review, mut verdict, mut lost) = (None, String::new(), None);
     let mut form = (q.comment.unwrap_or_default(), None);
     match unsaved {
-        Some(Unsaved::Review(text, picked)) if signed_in && l.issue.is_open() => (review, verdict) = (Some(text), picked),
+        Some(Unsaved::Review(text, picked)) if conv.can_comment && l.issue.is_open() => (review, verdict) = (Some(text), picked),
         Some(Unsaved::Review(text, _)) => lost = Some(("Your review".into(), text)),
         Some(Unsaved::Comment(text, place)) => {
             let spot = place_threads(state, repo, shown, std::slice::from_ref(&place)).await?.remove(&place.id);
             match (spot, &diff) {
-                (Some(Spot::Shown(file, hunk, line)), Some(diff)) if !repo.is_archived() => {
+                (Some(Spot::Shown(file, hunk, line)), Some(diff)) if conv.can_comment => {
                     form = (diff.files[file].hunks[hunk].lines[line].anchor.clone(), Some(text));
                 }
                 _ => {
@@ -1186,7 +1188,7 @@ async fn files_page(
             back,
             query: q.file.as_deref().map_or_else(String::new, |file| format!("{}&", file_query(file))),
             head: head.clone(),
-            can_comment: signed_in && !repo.is_archived(),
+            can_comment: conv.can_comment,
             form_at: form.0,
             not_saved: form.1,
         });
@@ -1194,9 +1196,8 @@ async fn files_page(
     html(FilesTab {
         repo: RepoView::new(state, repo, access, viewer.as_ref(), "pulls", "").await?,
         can_review: viewer.as_ref().is_some_and(|v| !l.issue.is_author(v)) && l.issue.is_open() && !repo.is_archived(),
-        signed_in,
         head_sha: head,
-        page: Page::new(state, viewer, format!("Files changed · Pull request #{}", l.issue.number)),
+        page: Page::new(state, viewer, format!("Files changed · Pull request #{} · {}/{}", l.issue.number, repo.owner, repo.name)),
         review,
         verdict,
         lost,
@@ -1591,6 +1592,44 @@ mod tests {
         .unwrap();
         let issue = site.state.core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
         (repo, issue)
+    }
+
+    /// Archived repositories don't offer what they'd refuse, and nothing
+    /// leads to what was deleted.
+    #[tokio::test]
+    async fn what_pages_offer() {
+        let site = crate::tests::Site::start("offers", |_| ()).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let (repo, issue) = pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        core.add_comment(&issue, &bob, "Mine").await.unwrap();
+        let board = core.create_project(keel_core::ProjectOwner::Repo(repo.id), &ada, "Plan", "", true).await.unwrap();
+        let column = core.project_columns(board.id).await.unwrap()[0].id;
+        core.add_issue_card(&board, column, &issue, &ada).await.unwrap();
+        let mut browser = site.signed_in("bob", 0).await;
+        let files = "/ada/x/pull/1/files";
+        browser.get(files).await.has(&["action=\"/ada/x/pull/1/review\"", "class=\"add-comment\"", "<title>Files changed · Pull request #1 · ada/x · "]);
+        browser.get("/ada/x/pull/1/commits").await.has(&["<title>Commits · Pull request #1 · ada/x · "]);
+        browser.get("/ada/x/issues/1/edit").await.has(&["<title>Edit #1 · ada/x · ", "<h2>Edit #1</h2>"]);
+        let page = browser.get("/ada/x/pull/1").await;
+        page.has(&["/edit\">Edit</a>", "href=\"/ada/x/tree/topic\"", "href=\"/ada/x/projects/1\"><strong>Plan</strong>"]);
+
+        core.delete_project(&board, &ada).await.unwrap();
+        crate::tests::git(&core.repo_path(&repo), &["branch", "-D", "topic"], "");
+        let page = browser.get("/ada/x/pull/1").await;
+        page.has(&["<strong>Plan</strong>", "topic"]);
+        assert!(!page.text.contains("/ada/x/tree/topic") && !page.text.contains("/ada/x/projects/1"), "{}", page.text);
+
+        core.set_archived(repo.id, true, Some(ada.id)).await.unwrap();
+        let page = browser.get(files).await;
+        page.has(&["b.txt"]);
+        assert!(!page.text.contains("/pull/1/review\"") && !page.text.contains("add-comment"));
+        let page = browser.get("/ada/x/pull/1").await;
+        page.has(&["Mine"]);
+        for form in ["/edit\"", "/delete\"", "/reactions\"", "/comments\""] {
+            assert!(!page.text.contains(form), "{form}");
+        }
     }
 
     #[tokio::test]

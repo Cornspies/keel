@@ -2,11 +2,12 @@
 //! pull request.
 
 use askama::Template;
-use axum::extract::{Path, RawForm, State};
+use axum::extract::{RawForm, State};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Chosen, LABEL_COLORS, Label, Repo};
 
 use crate::error::{AppResult, html, why};
+use crate::extract::Path;
 use crate::issues::{issue_url, load_issue};
 use crate::repo::{RepoView, encode_path, load};
 use crate::session::{SignedIn, Viewer};
@@ -97,8 +98,10 @@ struct LabelsPage {
 
 struct LabelRow {
     label: LabelView,
-    /// How many open issues and pull requests have it.
-    open: i64,
+    /// How many open ones have it.
+    issues: i64,
+    pulls: i64,
+    pulls_url: String,
     form: LabelForm,
 }
 
@@ -151,13 +154,18 @@ async fn labels_page(
         page: Page::new(state, viewer, format!("Labels · {}/{}", repo.owner, repo.name)),
         labels: labels
             .iter()
-            .map(|l| LabelRow {
-                label: LabelView::new(repo, l, false),
-                open: counts.get(&l.id).copied().unwrap_or(0),
-                form: match changed.take_if(|(id, _)| *id == l.id) {
-                    Some((_, form)) => form,
-                    None => LabelForm::new(&l.name, &l.color, &l.description),
-                },
+            .map(|l| {
+                let (issues, pulls) = counts.get(&l.id).copied().unwrap_or_default();
+                LabelRow {
+                    label: LabelView::new(repo, l, false),
+                    issues,
+                    pulls,
+                    pulls_url: label_url(repo, &l.name, true),
+                    form: match changed.take_if(|(id, _)| *id == l.id) {
+                        Some((_, form)) => form,
+                        None => LabelForm::new(&l.name, &l.color, &l.description),
+                    },
+                }
             })
             .collect(),
         colors: LABEL_COLORS,

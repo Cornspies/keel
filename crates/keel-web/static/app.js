@@ -1,18 +1,24 @@
 // Progressive enhancement only: every page works without JavaScript.
 
-document.addEventListener("click", (event) => {
+document.addEventListener("click", async (event) => {
   const button = event.target.closest("[data-copy]");
-  if (button) {
-    const input = button.parentElement.querySelector("input");
-    input.select();
-    navigator.clipboard?.writeText(input.value).then(() => {
-      const label = button.textContent;
-      button.textContent = "Copied";
-      setTimeout(() => (button.textContent = label), 1500);
-    });
-    return;
+  if (!button) return;
+  const input = button.parentElement.querySelector("input");
+  input.select();
+  let copied = true;
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch {
+    // Browsers have no clipboard for pages that don't come over https.
+    copied = document.execCommand("copy");
   }
-  // Close open dropdowns when clicking elsewhere.
+  button.dataset.label ??= button.textContent;
+  button.textContent = copied ? "Copied" : "Not copied";
+  setTimeout(() => (button.textContent = button.dataset.label), 1500);
+});
+
+// Close open dropdowns when clicking elsewhere.
+document.addEventListener("click", (event) => {
   for (const open of document.querySelectorAll("details.dropdown[open]")) {
     if (!open.contains(event.target)) open.removeAttribute("open");
   }
@@ -420,15 +426,33 @@ function restoreDrafts() {
 }
 restoreDrafts();
 
-// Forms that update as soon as a choice changes (the compare page).
+// Forms that are sent as soon as something is picked from a list. Not while
+// somebody goes through it with the keyboard, which picks one after the
+// other: they have the form's button.
 for (const form of document.querySelectorAll("form[data-autosubmit]")) {
-  form.addEventListener("change", (event) => {
-    // A branch of another repository doesn't exist in the new one.
-    const reset = event.target.dataset.resets;
-    if (reset) form.elements[reset].disabled = true;
-    form.submit();
+  let pointed = false;
+  form.addEventListener("pointerdown", () => (pointed = true));
+  form.addEventListener("keydown", () => (pointed = false));
+  form.addEventListener("change", (event) => pointed && event.target.matches("select") && form.submit());
+  // A branch of another repository doesn't exist in the new one.
+  form.addEventListener("formdata", (event) => {
+    for (const list of form.querySelectorAll("[data-resets]")) {
+      if (!list.selectedOptions[0]?.defaultSelected) event.formData.delete(list.dataset.resets);
+    }
   });
 }
+
+// More files than an upload can have aren't even sent: the server would hang
+// up in the middle.
+document.addEventListener("change", (event) => {
+  const input = event.target;
+  if (!input.matches("input[type=file][data-limits]")) return;
+  const { limits, maxFiles, maxFile, maxTotal } = input.dataset;
+  const sizes = [...input.files].map((file) => file.size);
+  const tooMuch = sizes.length > maxFiles || sizes.some((size) => size > maxFile) || sizes.reduce((sum, size) => sum + size, 0) > maxTotal;
+  input.setCustomValidity(tooMuch ? limits : "");
+  input.reportValidity();
+});
 
 // Reactions: toggle without leaving the spot on the page. The server
 // answers with the updated page; only the reactions are swapped in.
@@ -445,6 +469,7 @@ document.addEventListener("submit", (event) => {
       const page = new DOMParser().parseFromString(html, "text/html");
       const fresh = page.getElementById(form.dataset.reactions);
       if (fresh) document.getElementById(form.dataset.reactions)?.replaceWith(fresh);
+      else location.reload();
     })
     .catch(() => {
       // Without the clicked button, a plain submit wouldn't say which reaction.
@@ -478,9 +503,17 @@ const showHeading = () => {
 addEventListener("hashchange", showHeading);
 showHeading();
 
-// Pages that show work in progress (like an import) reload until it's done.
+// Pages that show work in progress (like an import) reload until it's done,
+// unless somebody is using them just then, or doesn't see them.
 const refresh = document.querySelector("[data-refresh]");
-if (refresh) setTimeout(() => location.reload(), Number(refresh.dataset.refresh) * 1000);
+if (refresh) {
+  const inUse = () =>
+    document.hidden ||
+    document.activeElement?.matches("input, select, textarea") ||
+    document.querySelector("details.dropdown[open]") ||
+    [...document.querySelectorAll("input, textarea")].some((field) => field.value !== field.defaultValue);
+  setInterval(() => inUse() || location.reload(), Number(refresh.dataset.refresh) * 1000);
+}
 
 // The theme switch takes effect at once instead of reloading the page.
 document.addEventListener("submit", (event) => {

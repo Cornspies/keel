@@ -1,20 +1,21 @@
 //! Issue pages. The list, the timeline and the comment handlers are shared
 //! with pull requests, which are issues with extra data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{
-    Access, Comment, Edited, Error, Gap, Issue, IssueFilter, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS, ReactionGroup, Repo, ReviewState,
-    User,
+    Access, Comment, Edited, Error, Gap, Issue, IssueFilter, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS, ProjectOwner, ReactionGroup, Repo,
+    ReviewState, User,
 };
 use serde::Deserialize;
 
 use crate::error::{AppResult, html, why};
+use crate::extract::{Path, Query};
 use crate::labels::LabelView;
 use crate::milestones::milestone_url;
 use crate::pulls::{Shown, ThreadView, Threads, tab_of, thread_texts};
@@ -483,6 +484,14 @@ pub(crate) async fn conversation(
         Some(org) => state.core.org_board_access(org, viewer).await?,
         None => Access::None,
     };
+    // Those that are still there: entries stay when a board is deleted.
+    let (mut boards, mut boards_of_org) = (HashSet::new(), HashSet::new());
+    if part.entries.iter().any(|e| e.comment.kind.ends_with("_project")) {
+        boards = state.core.project_numbers(ProjectOwner::Repo(repo.id)).await?;
+        if let Some(org) = org.as_ref().filter(|_| org_boards >= Access::Read) {
+            boards_of_org = state.core.project_numbers(ProjectOwner::Org(org.id)).await?;
+        }
+    }
     let reviews = shown.map_or(&[][..], |s| &s.reviews);
     let outsider = |name: &str| issue.is_open() && reviews.iter().any(|r| r.by == name && !r.counts);
     // Whether there are newer commits than one that was reviewed.
@@ -510,14 +519,14 @@ pub(crate) async fn conversation(
         if board_org.as_ref().is_some_and(|name| !its_org(name)) {
             continue;
         }
-        let mine = viewer.is_some_and(|v| c.author_id == Some(v.id));
+        let mine = !repo.is_archived() && viewer.is_some_and(|v| c.author_id == Some(v.id));
         let editable = c.is_editable() && (mine || writer);
         let text = |key: &str| board.as_ref().and_then(|b| b[key].as_str()).unwrap_or_default().to_owned();
-        let board_url = board.as_ref().map(|b| {
+        let board_url = board.as_ref().and_then(|b| {
             let number = b["number"].as_i64().unwrap_or_default();
             match &board_org {
-                Some(org) => format!("/org/{org}/projects/{number}"),
-                None => format!("/{}/{}/projects/{number}", repo.owner, repo.name),
+                Some(org) => boards_of_org.contains(&number).then(|| format!("/org/{org}/projects/{number}")),
+                None => boards.contains(&number).then(|| format!("/{}/{}/projects/{number}", repo.owner, repo.name)),
             }
         });
         let review = matches!(c.kind.as_str(), "approved" | "changes_requested");
@@ -621,14 +630,14 @@ pub(crate) async fn conversation(
     let project_choices = if writer {
         let mut choices: Vec<(String, String)> = state
             .core
-            .open_projects(keel_core::ProjectOwner::Repo(repo.id))
+            .open_projects(ProjectOwner::Repo(repo.id))
             .await?
             .into_iter()
             .filter(|(number, _)| !on(None, *number))
             .map(|(number, title)| (number.to_string(), title))
             .collect();
         if let Some(org) = org.as_ref().filter(|_| org_boards >= Access::Write) {
-            let theirs = state.core.open_projects(keel_core::ProjectOwner::Org(org.id)).await?;
+            let theirs = state.core.open_projects(ProjectOwner::Org(org.id)).await?;
             choices.extend(
                 theirs
                     .into_iter()
@@ -1324,7 +1333,7 @@ async fn edit_page(
     typed: Option<(EditForm, Error)>,
 ) -> AppResult {
     let base = format!("/{}/{}/issues/{}", repo.owner, repo.name, issue.number);
-    let number = format!("Edit #{}", issue.number);
+    let heading = if comment.is_some() { "Edit comment".into() } else { format!("Edit #{}", issue.number) };
     let (digest, text) = comment.map_or_else(|| (issue.digest(), &issue.body), |c| (c.digest(), &c.body));
     let (typed, refused) = typed.map(|(f, e)| ((f.title, f.body), (f.was, e))).unzip();
     let edit = Editing::new(digest, refused, || match comment {
@@ -1334,8 +1343,8 @@ async fn edit_page(
     let (title, body) = typed.unwrap_or_else(|| (issue.title.clone(), text.clone()));
     html(EditPage {
         repo: RepoView::new(state, repo, access, Some(&user), if issue.is_pull { "pulls" } else { "issues" }, "").await?,
-        page: Page::new(state, Some(user), if comment.is_some() { "Edit comment" } else { &number }),
-        heading: if comment.is_some() { "Edit comment".into() } else { number },
+        page: Page::new(state, Some(user), format!("{heading} · {}/{}", repo.owner, repo.name)),
+        heading,
         action: comment.map_or_else(|| format!("{base}/edit"), |c| format!("{base}/comments/{}/edit", c.id)),
         cancel_url: comment.map_or_else(|| issue_url(repo, issue), |c| comment_url(repo, issue, "", c.id)),
         with_title: comment.is_none(),

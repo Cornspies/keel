@@ -10,7 +10,7 @@ Self-hosted git server. One binary, one data directory, no external services.
 - **Issues & pull requests**: shared numbering, Markdown (`#123`, `@name`), labels, assignees, milestones, reactions, `.github` templates, GitHub search qualifiers, line comments, one-click suggestions, merge/squash/rebase, drafts, auto-merge.
 - **Protection & CI**: pattern-based branch rules, required approvals/checks/verified commits, GitHub-compatible commit statuses.
 - **Organization**: topics, stars, Explore, pinned repos, user/org profiles, contribution calendar, activity feed, project boards, repo templates, archiving, renames/transfers (with redirects).
-- **Ecosystem**: Git LFS (HTTP/SSH, file locking), releases & assets (resumable downloads), git-backed wikis (`[[links]]`, `_Sidebar`, `_Footer`), pull/push mirrors, GitHub/Gitea/Forgejo importer.
+- **Ecosystem**: Git LFS (HTTP/SSH, file locking), releases & assets (resumable downloads), git-backed wikis (`[[links]]`, `_Sidebar`, `_Footer`), pull/push mirrors, importer from GitHub, Gitea, Forgejo, or another keel (code, issues, pull requests with their reviews, releases, wiki).
 - **Notifications & hooks**: web inbox, optional SMTP email, signed GitHub-format webhooks with retries and delivery log.
 - **Auth & admin**: Argon2id, TOTP 2FA + recovery codes, OpenID Connect (OIDC), scoped PATs, orgs, collaborators, admin & system dashboard, light/dark themes, GitHub-style JSON API.
 
@@ -101,7 +101,7 @@ To upgrade, make a backup, replace the program, and restart it: it brings the da
 When keel is told to stop (`SIGTERM`, or Ctrl+C), it takes no more connections. Requests, clones, and pushes that are under way get 8 s to finish, and what follows pushes (activity, webhooks, pull requests) 5 s more; then it ends, or at once if it's told again. Under systemd, set `KillMode=mixed`, or git is stopped together with keel and nothing can finish. Docker needs a stop timeout above 10 s for all of it (`--stop-timeout 20`, or `stop_grace_period: 20s` in a compose file).
 
 - `GET /healthz`: `200 {"status":"ok"}` when DB is reachable (`503` otherwise); adds version/uptime only with the metrics bearer token.
-- `GET /metrics`: Prometheus metrics when `--metrics-token` is set:
+- `GET /metrics`: Prometheus metrics when `--metrics-token` is set. Requests take until the last byte of their answer; those whose client didn't wait for it have the status 499. To notice trouble early, watch `keel_http_connections_refused_total` (all connections were in use) and `keel_disk_free_bytes`:
 
 ```yaml
 scrape_configs:
@@ -199,7 +199,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -d '{"merge_method":"squash"}' \
 | `GET`, `PUT /repos/{owner}/{repo}/topics` | `{"names": ["rust", "cli"]}` |
 | `GET /search/repositories`, `GET /search/issues` | web query syntax & sort params |
 | `GET`, `PUT`, `DELETE /user/starred/{owner}/{repo}`, `…/starred`, `…/stargazers` | `204` on match/success, `404` otherwise |
-| `POST /repos/migrate`, `GET /repos/{owner}/{repo}/import` | GitHub/Gitea migration & status polling |
+| `POST /repos/migrate`, `GET /repos/{owner}/{repo}/import` | import from GitHub, Gitea, Forgejo, or another keel, and how it's going |
 | `POST /repos/{owner}/{repo}/transfer` | `new_owner`: you or an organization you belong to |
 | `GET /repos/{owner}/{repo}/branches[/{branch}]`, `/tags` | includes `protected` flag |
 | `GET /repos/{owner}/{repo}/commits[/{sha}]`, `/contents[/{path}]` | includes `commit.verification`; contents are base64, folders in pages of up to 1,000 entries |
@@ -208,10 +208,11 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -d '{"merge_method":"squash"}' \
 | `GET`, `POST /repos/{owner}/{repo}/issues`, `PATCH …/issues/{n}`, `/issues/{n}/comments` | excludes pull requests |
 | `GET`, `POST`, `DELETE …/issues/{n}/reactions[/{id}]`, `…/comments/{id}/reactions[/{id}]` | `+1`, `-1`, `laugh`, `hooray`, `confused`, `heart`, `rocket`, `eyes` |
 | `GET`, `POST /repos/{owner}/{repo}/pulls`, `GET …/pulls/{n}` | includes `draft`, `auto_merge`, `approvals`, `merge_blocked_by` |
+| `GET /repos/{owner}/{repo}/pulls/{n}/reviews`, `GET …/pulls/{n}/comments` | reviews, and comments on lines |
 | `POST /repos/{owner}/{repo}/pulls/{n}/reviews`, `PUT …/pulls/{n}/merge` | optional `commit_id` / `sha` checks (`409` on mismatch) |
 | `PUT /repos/{owner}/{repo}/pulls/{n}/reviews/{id}/dismissals` | takes a verdict back: your own, or any with write access |
 | `GET /repos/{owner}/{repo}/projects[/{n}]`, `/orgs/{org}/projects[/{n}]` | `POST …/{n}/cards`, `POST …/cards/{id}/moves` |
-| `GET`, `POST /repos/{owner}/{repo}/releases`, `/latest`, `/tags/{tag}`, `PATCH`, `DELETE …/{id}` | assets: `POST …/{id}/assets?name=<file>`, `DELETE …/assets/{asset}` |
+| `GET`, `POST /repos/{owner}/{repo}/releases`, `/latest`, `/tags/{tag}`, `PATCH`, `DELETE …/{id}` | assets: `POST …/{id}/assets?name=<file>`, `DELETE …/assets/{asset}`; files of private repositories can be downloaded from their `browser_download_url` with the same header |
 
 ## Architecture & performance
 
@@ -223,7 +224,7 @@ crates/
   keel-search  Tantivy trigram code search index
   keel-hooks   webhook delivery worker (reqwest)
   keel-mail    SMTP outbox worker (lettre)
-  keel-mirror  pull/push mirrors, LFS client, GitHub/Gitea importer
+  keel-mirror  pull/push mirrors, LFS client, importer
   keel-web     axum router, askama HTML, JSON API, smart HTTP git, Git LFS
   keel-ssh     built-in SSH server (russh)
 scripts/
@@ -267,10 +268,10 @@ git -c gpg.ssh.allowedSignersFile=~/.ssh/allowed_signers verify-commit HEAD
 - **2FA & confirmation**: RFC 6238 TOTP + 10 hashed single-use recovery codes (10 failures / 15 min lock). Sensitive settings, 2FA, OIDC, and admin actions require current password + 2FA confirmation. What gives lasting access or can't be undone (collaborators, members, deploy keys, webhooks, push mirrors, transfers, deletions) asks for it unless that was in the last 10 minutes. A repository that a member moves to an organization they don't own leaves its deploy keys, webhooks, push mirrors, and collaborators behind. With 2FA on, HTTP git rejects passwords.
 - **CSRF & redirects**: checks `Sec-Fetch-Site`, `Origin`, or `Referer`; HTTPS rejects HTTP origins. Login redirects allow sanitized local paths only.
 - **Mail links**: single-use SHA-256 tokens placed in URL fragment (`#token=`) to stay out of HTTP logs; generic forgot-password response avoids account enumeration. Verification links only work signed in to the account they're for. An account gets 3 links a minute apart, then one per hour (resets) or day (verification); unverified addresses get 10 a day per mailbox, and 200 an hour altogether.
-- **Notices & notifications**: owners hear at their verified address of new tokens and keys, a changed password or address, and changed 2FA or single sign-on. An account causes at most 200 notification emails an hour, and gets at most 30. Mail that the server doesn't take waits for two days (links until they expire); `/admin` shows its last error.
+- **Notices & notifications**: notifications are kept for half a year after they were read, and unread ones for a year without news. Owners hear at their verified address of new tokens and keys, a changed password or address, and changed 2FA or single sign-on. An account causes at most 200 notification emails an hour, and gets at most 30. Mail that the server doesn't take waits for two days (links until they expire); `/admin` shows its last error.
 - **Storage & encryption**: DB secrets AES-256-GCM encrypted with `secret.key`; `data/` enforced `0700` and `keel.db*` `0600` at startup. Private repos return `404` (web/API) or `401` (git) to unauthorized users and withhold commits/forks/redirects. When one is made public, its earlier activity loses commit titles, deleted branches, and wiki page names; removed commits can still be opened by their id until they're pruned.
 - **Content & proxy isolation**: strict CSP; raw/LFS files served sandboxed with `X-Content-Type-Options: nosniff`; external Markdown images proxied via HMAC-signed `/_image` (max 10 MiB, never pages of keel itself); characters that are invisible or turn text around are named in code, diffs, and file names.
-- **SSRF & hooks**: webhooks (HMAC-SHA256 signed), mirrors, and imports block private/reserved/blocked CIDRs after DNS resolution (`http.curloptResolve` pinned for git), forbid redirects/proxies, and sanitize `.git*` paths and `.gitmodules`/`.gitattributes` via git validation. Repository hooks never run.
+- **SSRF & hooks**: webhooks (HMAC-SHA256 signed), mirrors, and imports block private/reserved/blocked CIDRs after DNS resolution (`http.curloptResolve` pinned for git), forbid redirects/proxies, and sanitize `.git*` paths and `.gitmodules`/`.gitattributes` via git validation. Repository hooks never run. A webhook's secret has to be entered again (or removed) when its address leads to another server. Up to 500 deliveries wait for a webhook, further ones are listed as not sent, and switching it off stops those that wait.
 - **Pushes**: `keel hook pre-receive` checks each push at the moment it takes effect, against the database as it is then: the pusher's access and credentials, branch rules (`*` within a path segment, `**` across them), verified commits, at most 10,000 branches and tags per push, and commits and tags of at most 4 MiB each. `replace` refs are disabled.
 - **Connection & process bounds**:
   - HTTP: max 1024 connections (256 waiting, header/body/stall timeouts), max 32 git processes (16 anonymous, 8/acct; one per 128 MiB of memory if that's fewer; 64 MiB gzip cap, `fsckObjects` on fetch/receive, `--max-push-size`), max 4 concurrent archives (3 anonymous, 2/acct) and 2 browser uploads (1/acct), max 1/2 CPUs for code search & blame (20 s blame timeout), and as many searches for words in issues (5 s). When others wait, clients slower than 16 KiB/s (git) or 64 KiB/s (archives, uploads) lose their turn.

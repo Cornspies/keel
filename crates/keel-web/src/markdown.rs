@@ -12,17 +12,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
+use keel_core::{MARKDOWN, with_links};
 use percent_encoding::percent_decode_str;
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
 use crate::repo::{encode_path, extension};
-
-const OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_FOOTNOTES)
-    .union(Options::ENABLE_HEADING_ATTRIBUTES);
 
 /// Prefixed to ids in rendered Markdown, so that they can't take the
 /// page's own (as on GitHub).
@@ -59,8 +54,8 @@ pub(crate) struct Links {
 /// little, or it's too much work. `ids` keeps the ids in it apart from those
 /// of other texts on the same page: all of them begin with it.
 pub(crate) fn markdown(src: &str, links: &Arc<Links>, ids: &str, max: usize) -> Option<String> {
-    let options = if links.kind == Kind::Wiki { OPTIONS | Options::ENABLE_WIKILINKS } else { OPTIONS };
-    let events = with_addresses(src, Parser::new_ext(src, options).into_offset_iter(), &links.repo);
+    let options = if links.kind == Kind::Wiki { MARKDOWN | Options::ENABLE_WIKILINKS } else { MARKDOWN };
+    let events = with_links(src, Parser::new_ext(src, options).into_offset_iter(), &links.repo);
     let events = wiki_links(events, &links.pages).map(|event| match event {
         // A note called "1" isn't the heading "1".
         Event::FootnoteReference(name) => Event::FootnoteReference(format!("fn-{name}").into()),
@@ -250,183 +245,6 @@ fn wiki_links<'a>(mut events: impl Iterator<Item = Event<'a>>, wiki_url: &str) -
         let href = wiki_href(wiki_url, target.trim());
         Some(Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url: href.into(), title, id }))
     })
-}
-
-/// Makes links of web addresses, and in the texts of a repository also of
-/// `#12` and `@name` (see [`linkify`]), but not in code and links.
-fn with_addresses<'a>(src: &'a str, events: impl Iterator<Item = (Event<'a>, Range<usize>)>, repo: &str) -> impl Iterator<Item = Event<'a>> {
-    let mut events = TextMergeWithOffset::new(events);
-    // Those that were looked at early, and what's to be returned next.
-    let (mut ahead, mut out) = (VecDeque::new(), VecDeque::new());
-    // How many elements the text is in in which it's left alone: made with
-    // Markdown, and written as HTML.
-    let (mut inside, mut inside_html) = (0usize, 0usize);
-    // Up to where it's known which addresses go on.
-    let mut tried = 0;
-    std::iter::from_fn(move || {
-        loop {
-            if let Some(event) = out.pop_front() {
-                return Some(event);
-            }
-            let (event, range) = ahead.pop_front().or_else(|| events.next())?;
-            match &event {
-                Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) => inside += 1,
-                Event::End(TagEnd::CodeBlock | TagEnd::Image | TagEnd::Link) => inside = inside.saturating_sub(1),
-                Event::Html(html) | Event::InlineHtml(html) => inside_html = still_open(html, inside_html),
-                Event::Text(text) if inside == 0 && inside_html == 0 => {
-                    let mut text = Cow::Borrowed(text.as_ref());
-                    if range.start >= tried
-                        && let Some(end) = goes_on(src, &text, &range)
-                    {
-                        tried = end;
-                        // Not the end of what the text is in, whose range
-                        // starts before it.
-                        let part = |r: &Range<usize>| range.end <= r.start && r.start < end;
-                        while ahead.back().is_none_or(|(_, r)| part(r))
-                            && let Some(next) = events.next()
-                        {
-                            ahead.push_back(next);
-                        }
-                        let count = ahead.iter().take_while(|(_, r)| part(r)).count();
-                        let last = count.checked_sub(1).map_or(0, |i| ahead[i].1.end);
-                        let as_written = ahead.iter().take(count).all(|(event, r)| match event {
-                            Event::Text(text) => src.get(r.clone()) == Some(text),
-                            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => r.end <= end,
-                            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => r.end <= end,
-                            _ => false,
-                        });
-                        if last >= end && as_written {
-                            ahead.drain(..count);
-                            text = Cow::Owned(format!("{text}{}", &src[range.end..last]));
-                        }
-                    }
-                    linkify(&text, repo, &mut out);
-                    continue;
-                }
-                _ => {}
-            }
-            return Some(event);
-        }
-    })
-}
-
-/// If `text`, which is what's written at `range`, ends in a web address that
-/// goes on where Markdown sees emphasis (`https://example.com/__init__.py`):
-/// where it ends.
-fn goes_on(src: &str, text: &str, range: &Range<usize>) -> Option<usize> {
-    if src.get(range.clone()) != Some(text) || !src[range.end..].starts_with(['*', '_', '~']) {
-        return None;
-    }
-    let word = text.rfind(|c: char| c.is_whitespace() || c == '<').map_or(0, |at| at + 1);
-    let word = text.get(word..)?;
-    let at = range.end - word.len() + ["http", "HTTP", "www."].iter().filter_map(|start| word.find(start)).min()?;
-    let end = at + web_address(&src[at..])?;
-    (end > range.end).then_some(end)
-}
-
-/// How many elements whose text is left alone are open after `html`, if
-/// there were `open` before it.
-fn still_open(html: &str, mut open: usize) -> usize {
-    for tag in html.split('<').skip(1) {
-        let (closing, tag) = tag.strip_prefix('/').map_or((false, tag), |tag| (true, tag));
-        let name = &tag[..tag.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(tag.len())];
-        let is_link = name.eq_ignore_ascii_case("a") && (closing || tag.to_ascii_lowercase().contains("href"));
-        if is_link || name.eq_ignore_ascii_case("code") || name.eq_ignore_ascii_case("pre") {
-            open = if closing { open.saturating_sub(1) } else { open + 1 };
-        }
-    }
-    open
-}
-
-/// The length of the web address that `text` starts with, if it does, by the
-/// rules of GitHub's Markdown: up to the next space, but without the
-/// punctuation of the sentence it's in.
-fn web_address(text: &str) -> Option<usize> {
-    let starts = |start: &str| text.get(..start.len()).is_some_and(|t| t.eq_ignore_ascii_case(start));
-    let host = match ["https://", "http://", "www."].into_iter().find(|start| starts(start))? {
-        "www." => text,
-        scheme => &text[scheme.len()..],
-    };
-    let before = text.len() - host.len();
-    let host = &host[..host.find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))).unwrap_or(host.len())];
-    let named = host.starts_with(char::is_alphanumeric) && !host.rsplit('.').take(2).any(|part| part.contains('_'));
-    if !named || (before == 0 && host.trim_end_matches('.').len() <= "www.".len()) {
-        return None;
-    }
-    let ends = |c: char| {
-        c.is_whitespace() || c.is_control() || matches!(c, '<' | '，' | '。' | '、' | '；' | '：' | '！' | '？' | '（' | '）' | '「' | '」' | '《' | '》')
-    };
-    let mut address = &text[..text.find(ends).unwrap_or(text.len())];
-    // How many closing brackets there are more than opening ones.
-    let count = |c: char| address.matches(c).count();
-    let mut unopened = [('(', ')'), ('[', ']'), ('{', '}')].map(|(open, close)| (close, count(close).saturating_sub(count(open))));
-    while let Some(last) = address.chars().next_back() {
-        let cut = match unopened.iter_mut().find(|(close, _)| *close == last) {
-            Some((_, more)) => {
-                let cut = *more > 0;
-                *more = more.saturating_sub(1);
-                cut
-            }
-            None => matches!(last, '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' | '…' | '”' | '’' | '»'),
-        };
-        if !cut {
-            break;
-        }
-        address = &address[..address.len() - last.len_utf8()];
-    }
-    (address.len() > before).then_some(address.len())
-}
-
-/// Splits text into plain text and links: for web addresses, and for `#12`
-/// and `@name` in the texts of the repository at `repo`, if there's one.
-fn linkify(text: &str, repo: &str, out: &mut VecDeque<Event<'_>>) {
-    let bytes = text.as_bytes();
-    let mut plain_start = 0;
-    let mut i = 0;
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'&' || b == b'/';
-    while i < bytes.len() {
-        let rest = &bytes[i + 1..];
-        // What's shown as the link, and where that leads.
-        let link = match bytes[i] {
-            b'h' | b'H' | b'w' | b'W' if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() => {
-                let in_name = matches!(bytes[i], b'w' | b'W') && i > 0 && matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'/' | b'@' | b':');
-                web_address(&text[i..]).filter(|_| !in_name).map(|len| {
-                    let address = &text[i..i + len];
-                    (address, if matches!(bytes[i], b'w' | b'W') { format!("http://{address}") } else { address.to_owned() })
-                })
-            }
-            b'#' if !repo.is_empty() && (i == 0 || !word(bytes[i - 1])) => {
-                let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-                let ends_cleanly = rest.get(digits).is_none_or(|b| !b.is_ascii_alphanumeric());
-                ((1..=9).contains(&digits) && rest[0] != b'0' && ends_cleanly).then(|| {
-                    let reference = &text[i..i + 1 + digits];
-                    (reference, format!("{repo}/issues/{}", &reference[1..]))
-                })
-            }
-            b'@' if !repo.is_empty() && (i == 0 || !word(bytes[i - 1])) => {
-                let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'-').count().min(39);
-                let name = text[i + 1..i + 1 + len].trim_end_matches('-');
-                (!name.is_empty() && !name.starts_with('-')).then(|| (&text[i..i + 1 + name.len()], format!("/{name}")))
-            }
-            _ => None,
-        };
-        let Some((shown, to)) = link else {
-            i += 1;
-            continue;
-        };
-        if plain_start < i {
-            out.push_back(Event::Text(text[plain_start..i].to_owned().into()));
-        }
-        let (title, id) = (CowStr::from(""), CowStr::from(""));
-        out.push_back(Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url: to.into(), title, id }));
-        out.push_back(Event::Text(shown.to_owned().into()));
-        out.push_back(Event::End(TagEnd::Link));
-        i += shown.len();
-        plain_start = i;
-    }
-    if plain_start < text.len() {
-        out.push_back(Event::Text(text[plain_start..].to_owned().into()));
-    }
 }
 
 /// The id that GitHub gives a heading: in lower case, without punctuation,

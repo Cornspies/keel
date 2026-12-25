@@ -32,13 +32,15 @@
         <span class="mono">{{ d.event }}</span>
         <span class="muted small mono">{{ d.guid }}</span>
         <span class="spacer"></span>
-        <span class="small">{% if let Some(s) = d.response_status %}HTTP {{ s }}{% else if d.status == "pending" && d.attempts == 0 %}queued{% else %}no response{% endif %}</span>
+        <span class="small">{% if let Some(s) = d.response_status %}HTTP {{ s }}{% else if d.attempts > 0 %}no response{% else if d.status == "pending" %}queued{% else %}not sent{% endif %}</span>
         <time class="muted small" title="{{ d.when_full }}">{{ d.when }}</time>
       </summary>
       <div class="delivery-body">
         <p class="small">
-          {% if d.status == "ok" %}Delivered{% else if d.status == "failed" %}Gave up{% else if d.attempts > 0 %}Failed; retrying {% if let Some(n) = d.next_attempt %}{{ n }}{% endif %}{% else %}Queued{% endif %}
-          after {{ d.attempts }} {% if d.attempts == 1 %}attempt{% else %}attempts{% endif %}{% if let Some(ms) = d.duration_ms %} · {{ ms }} ms{% endif %}.
+          {% if d.attempts == 0 %}{% if d.status == "pending" %}Queued.{% else %}Not sent.{% endif %}{% else %}
+          {% if d.status == "ok" %}Delivered{% else if d.status == "failed" %}Gave up{% else %}Failed{% endif %}
+          after {{ d.attempts }} {% if d.attempts == 1 %}attempt{% else %}attempts{% endif %}{% if let Some(ms) = d.duration_ms %} · {{ ms }} ms{% endif %}{% if let Some(n) = d.next_attempt %} · the next one is {{ n }}{% endif %}.
+          {% endif %}
         </p>
         {% if let Some(e) = d.error %}<p class="flash flash-error mono small">{{ e }}</p>{% endif %}
         <h4>Payload</h4>

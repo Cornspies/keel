@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use askama::Template;
 use axum::Form;
 use axum::extract::multipart::{Field, MultipartError};
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
 use bytes::Bytes;
@@ -16,6 +16,7 @@ use keel_git::Oid;
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::render::human_size;
 use crate::repo::{RepoView, encode_path, load, with_git};
 use crate::session::{SignedIn, still_signed_in};
@@ -60,6 +61,13 @@ struct Spot {
     suggested_branch: String,
 }
 
+impl Spot {
+    /// The branch that the page's tabs lead to, if there are any yet.
+    fn default_rev(&self) -> &str {
+        if self.tip.is_some() { &self.branch } else { "" }
+    }
+}
+
 async fn writer(state: &AppState, user: &User, owner: &str, name: &str) -> AppResult<(Repo, Access)> {
     let (repo, access) = load(state, Some(user), owner, name).await?;
     if access < Access::Write {
@@ -100,6 +108,9 @@ async fn spot(state: &AppState, repo: &Repo, user: &User, rest: String) -> AppRe
         Ok((branch, tip, path, is_link, suggested))
     })
     .await?;
+    if !has_real_name(&path) {
+        return Err(AppError::BadRequest(format!("The name of {path} isn't in UTF-8, so this takes git.")));
+    }
     Ok(Spot {
         protected: !state.core.may_update_branch(repo.id, &branch, false, false).await?,
         branch,
@@ -212,8 +223,10 @@ fn tree_page(branch: &str, dir: &str) -> String {
     if dir.is_empty() { base } else { format!("{base}/{}", encode_path(dir)) }
 }
 
-fn tree_url(repo: &Repo, branch: &str, dir: &str) -> String {
-    format!("/{}/{}/{}", repo.owner, repo.name, tree_page(branch, dir))
+/// The page of the folder `s`: an empty repository has only the one.
+fn tree_url(repo: &Repo, s: &Spot) -> String {
+    let base = format!("/{}/{}", repo.owner, repo.name);
+    if s.tip.is_some() { format!("{base}/{}", tree_page(&s.branch, &s.path)) } else { base }
 }
 
 // ---------------------------------------------------------------------------
@@ -247,27 +260,18 @@ pub async fn edit_form(
     let tip = s.tip.ok_or(AppError::NotFound)?;
     let path = s.path.clone();
     // A file too large to edit isn't read to find that out.
-    let blob = with_git(&state, &repo, move |g| {
+    let found = with_git(&state, &repo, move |g| {
         let file = g.blob_info(tip, &path)?.ok_or(AppError::NotFound)?;
-        Ok(if file.size <= MAX_EDIT { Some(g.read_blob(file.id)?) } else { None })
+        if file.size > MAX_EDIT {
+            return Ok(Err(format!("it's bigger than {}", human_size(MAX_EDIT))));
+        }
+        Ok(text_to_edit(&g.read_blob(file.id)?).map(|(text, crlf)| (text.to_owned(), crlf)).map_err(str::to_owned))
     })
     .await?;
-    let text = match blob.map(|b| (String::from_utf8(b.data), b.binary)) {
-        Some((Ok(t), false)) if keel_core::parse_pointer(t.as_bytes()).is_none() => t,
-        _ => {
-            return Err(AppError::BadRequest(format!(
-                "{} can't be edited in the browser: it's binary, stored with Git LFS or bigger than {}.",
-                s.path,
-                human_size(MAX_EDIT)
-            )));
-        }
-    };
-    let Some(crlf) = mostly_crlf(&text) else {
-        return Err(AppError::BadRequest(format!("{} can't be edited in the browser, which would change its line endings.", s.path)));
-    };
+    let (text, crlf) = found.map_err(|why| AppError::BadRequest(format!("{} can't be edited in the browser: {why}.", s.path)))?;
     let commit = CommitBox::new(&s, format!("Update {}", file_name(&s.path)));
     html(EditFilePage {
-        repo: RepoView::new(&state, &repo, access, Some(&user), "code", &s.branch).await?,
+        repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
         page: Page::new(&state, Some(user), format!("Editing {} · {}/{}", s.path, repo.owner, repo.name)),
         editing: true,
         action: format!("/{}/{}/edit/{}/{}", repo.owner, repo.name, encode_path(&s.branch), encode_path(&s.path)),
@@ -278,6 +282,29 @@ pub async fn edit_form(
         commit,
         error: None,
     })
+}
+
+/// The text of a file that can be edited in the browser, and whether its lines
+/// end with `\r\n`; or why it can't be, as part of a sentence.
+pub(crate) fn text_to_edit(blob: &keel_git::Blob) -> Result<(&str, bool), &'static str> {
+    if blob.data.len() > MAX_EDIT {
+        return Err("it's too large");
+    }
+    if blob.binary {
+        return Err("it's a binary file");
+    }
+    if keel_core::parse_pointer(&blob.data).is_some() {
+        return Err("it's stored with Git LFS");
+    }
+    let text = std::str::from_utf8(&blob.data).map_err(|_| "its text isn't in UTF-8, and would be changed")?;
+    let crlf = mostly_crlf(text).ok_or("its line endings would be changed")?;
+    Ok((text, crlf))
+}
+
+/// Whether what's shown as `path` is called that. What isn't UTF-8 in a name
+/// is shown as `\u{FFFD}`, and a file written there would be another one.
+pub(crate) fn has_real_name(path: &str) -> bool {
+    !path.contains('\u{FFFD}')
 }
 
 /// Whether most lines end with `\r\n`. Browsers have one kind of line ending
@@ -335,7 +362,7 @@ pub async fn save(
         Err(keel_core::Error::Invalid(msg)) => {
             let commit = CommitBox::new(&s, format!("Update {}", file_name(&s.path))).keep(&f.commit);
             html(EditFilePage {
-                repo: RepoView::new(&state, &repo, access, Some(&user), "code", &s.branch).await?,
+                repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
                 page: Page::new(&state, Some(user), format!("Editing {} · {}/{}", s.path, repo.owner, repo.name)),
                 editing: true,
                 action: format!("/{}/{}/edit/{}/{}", repo.owner, repo.name, encode_path(&s.branch), encode_path(&s.path)),
@@ -372,11 +399,11 @@ pub async fn new_form(
     folder(&state, &repo, &s).await?;
     let commit = CommitBox::new(&s, "Create new file".into());
     html(EditFilePage {
-        repo: RepoView::new(&state, &repo, access, Some(&user), "code", &s.branch).await?,
+        repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
         page: Page::new(&state, Some(user), format!("New file · {}/{}", repo.owner, repo.name)),
         editing: false,
         action: format!("/{}/{}/new/{}", repo.owner, repo.name, encode_path(&join(&s.branch, &s.path))),
-        cancel_url: tree_url(&repo, &s.branch, &s.path),
+        cancel_url: tree_url(&repo, &s),
         path: if s.path.is_empty() { String::new() } else { format!("{}/", s.path) },
         text: String::new(),
         crlf: false,
@@ -409,11 +436,11 @@ pub async fn create(
         Err(keel_core::Error::Invalid(msg)) => {
             let commit = CommitBox::new(&s, "Create new file".into()).keep(&f.commit);
             html(EditFilePage {
-                repo: RepoView::new(&state, &repo, access, Some(&user), "code", &s.branch).await?,
+                repo: RepoView::new(&state, &repo, access, Some(&user), "code", s.default_rev()).await?,
                 page: Page::new(&state, Some(user), format!("New file · {}/{}", repo.owner, repo.name)),
                 editing: false,
                 action: format!("/{}/{}/new/{}", repo.owner, repo.name, encode_path(&join(&s.branch, &s.path))),
-                cancel_url: tree_url(&repo, &s.branch, &s.path),
+                cancel_url: tree_url(&repo, &s),
                 path: f.path,
                 text: f.text,
                 crlf: false,
@@ -458,7 +485,7 @@ pub async fn delete_form(
 
 async fn delete_page(state: &AppState, user: User, repo: &Repo, access: Access, s: &Spot, commit: CommitBox, error: Option<String>) -> AppResult {
     html(DeleteFilePage {
-        repo: RepoView::new(state, repo, access, Some(&user), "code", &s.branch).await?,
+        repo: RepoView::new(state, repo, access, Some(&user), "code", s.default_rev()).await?,
         page: Page::new(state, Some(user), format!("Delete {} · {}/{}", s.path, repo.owner, repo.name)),
         action: format!("/{}/{}/delete/{}/{}", repo.owner, repo.name, encode_path(&s.branch), encode_path(&s.path)),
         cancel_url: format!("/{}/{}/blob/{}/{}", repo.owner, repo.name, encode_path(&s.branch), encode_path(&s.path)),
@@ -506,19 +533,30 @@ struct UploadPage {
     action: String,
     cancel_url: String,
     dir: String,
-    max_file: String,
+    /// What fits, for people, and for the script.
+    limits: String,
+    max_files: usize,
+    max_file: usize,
+    max_total: usize,
     commit: CommitBox,
     error: Option<String>,
 }
 
 async fn upload_page(state: &AppState, user: User, repo: &Repo, access: Access, s: &Spot, commit: CommitBox, error: Option<String>) -> AppResult {
     html(UploadPage {
-        repo: RepoView::new(state, repo, access, Some(&user), "code", &s.branch).await?,
+        repo: RepoView::new(state, repo, access, Some(&user), "code", s.default_rev()).await?,
         page: Page::new(state, Some(user), format!("Upload files · {}/{}", repo.owner, repo.name)),
         action: format!("/{}/{}/upload/{}", repo.owner, repo.name, encode_path(&join(&s.branch, &s.path))),
-        cancel_url: tree_url(repo, &s.branch, &s.path),
+        cancel_url: tree_url(repo, s),
         dir: s.path.clone(),
-        max_file: human_size(MAX_UPLOAD_FILE),
+        limits: format!(
+            "Up to {MAX_UPLOAD_FILES} files at a time, with at most {} each and {} in all.",
+            human_size(MAX_UPLOAD_FILE),
+            human_size(MAX_UPLOAD)
+        ),
+        max_files: MAX_UPLOAD_FILES,
+        max_file: MAX_UPLOAD_FILE,
+        max_total: MAX_UPLOAD,
         commit,
         error,
     })
@@ -544,8 +582,9 @@ struct Received {
 }
 
 /// Fields that an upload's form can have, and how long those are that aren't
-/// files.
-const MAX_FORM_FIELDS: usize = 128;
+/// files. With more than [`MAX_UPLOAD_FILES`] files, the browser gets an
+/// answer up to here.
+const MAX_FORM_FIELDS: usize = 10_000;
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
 
 /// Reads an upload's form: the files (for folder `dir`) and the commit
@@ -723,7 +762,7 @@ mod tests {
         assert_eq!(page.to(), "/ada/x/wiki/Large");
 
         // Lines end as most did.
-        let files: [(&str, &[u8]); 3] = [("dos", b"a\r\nb\nc\r\nd\r\n"), ("unix", b"a\nb\r\nc\n"), ("old", b"a\rb\r")];
+        let files: [(&str, &[u8]); 2] = [("dos", b"a\r\nb\nc\r\nd\r\n"), ("unix", b"a\nb\r\nc\n")];
         let who = keel_git::Identity::new("Ada", "ada@example.com");
         let tip = git(&path, &["rev-parse", "main"], "").parse().ok();
         let changes = files.map(|(name, content)| (name, Some(content)));
@@ -739,8 +778,103 @@ mod tests {
             assert_eq!(browser.post(&edit, &form).await.status, 303);
             assert_eq!(text(name), saved, "{name}");
         }
-        let page = browser.get("/ada/x/edit/main/old").await;
-        page.has(&["old can&#39;t be edited in the browser, which would change its line endings."]);
-        assert_eq!(page.status, 400);
+    }
+
+    /// The page says what fits, and so does the answer to more than that.
+    #[tokio::test]
+    async fn uploads_over_the_limits() {
+        let site = Site::start("uploads", |_| {}).await;
+        let core = &site.state.core;
+        let repo = core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        let limits = "Up to 100 files at a time, with at most 25.0 MiB each and 100.0 MiB in all.";
+        let upload = "/ada/x/upload/main";
+        browser.get(upload).await.has(&[limits, "data-max-files=\"100\" data-max-file=\"26214400\" data-max-total=\"104857600\""]);
+        let names: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), name.as_bytes())).collect();
+        for n in [101, 300] {
+            let page = browser.upload_all(upload, "files", &files[..n]).await;
+            page.has(&["flash-error\">Upload at most 100 files at a time.", limits]);
+        }
+        assert_eq!(browser.upload_all(upload, "files", &files[..100]).await.to(), "/ada/x/tree/main");
+        let there = git(&core.repo_path(&repo), &["ls-tree", "--name-only", "main"], "");
+        assert_eq!(there.lines().count(), 100);
+    }
+
+    /// Nothing leads to branches that an empty repository doesn't have.
+    #[tokio::test]
+    async fn empty_repositories() {
+        let site = Site::start("empty-repo", |_| {}).await;
+        site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        for page in ["/ada/x/new/main", "/ada/x/upload/main"] {
+            let page = browser.get(page).await;
+            page.has(&["href=\"/ada/x\" data-cancel>Cancel</a>", "href=\"/ada/x/commits\""]);
+            assert!(!page.text.contains("/ada/x/tree/") && !page.text.contains("/ada/x/commits/"));
+        }
+        browser.post("/ada/x/new/main", &[("path", "a"), ("text", "a")]).await;
+        browser.get("/ada/x/new/main/dir").await.has(&["href=\"/ada/x/tree/main/dir\" data-cancel>Cancel</a>", "href=\"/ada/x/commits/main\""]);
+    }
+
+    /// What can't be edited in the browser says why, and has no pencil.
+    #[tokio::test]
+    async fn files_for_git() {
+        let site = Site::start("files-for-git", |_| {}).await;
+        let core = &site.state.core;
+        let repo = core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n", "a".repeat(64));
+        let large = "a\n".repeat(MAX_EDIT / 2 + 1);
+        let files: [(&str, &[u8]); 6] = [
+            ("text", b"gr\xc3\xbcn\n"),
+            ("latin", b"gr\xfcn\n"),
+            ("binary", b"a\0b"),
+            ("old", b"a\rb\r"),
+            ("lfs", pointer.as_bytes()),
+            ("large", large.as_bytes()),
+        ];
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        let changes = files.map(|(name, content)| (name, Some(content)));
+        keel_git::GitRepo::open(&path).unwrap().commit_files("main", None, &changes, "files", &who).unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        for (name, why) in [
+            ("text", ""),
+            ("latin", "its text isn&#39;t in UTF-8, and would be changed"),
+            ("binary", "it&#39;s a binary file"),
+            ("old", "its line endings would be changed"),
+            ("lfs", "it&#39;s stored with Git LFS"),
+            ("large", "it&#39;s bigger than 1.0 MiB"),
+        ] {
+            let edit = format!("/ada/x/edit/main/{name}");
+            let page = browser.get(&format!("/ada/x/blob/main/{name}")).await;
+            assert_eq!(page.text.contains(&edit), why.is_empty(), "{name}");
+            page.has(&[&format!("/ada/x/delete/main/{name}")]);
+            let page = browser.get(&edit).await;
+            assert_eq!(page.status, if why.is_empty() { 200 } else { 400 }, "{name}");
+            if !why.is_empty() {
+                page.has(&[&format!("{name} can&#39;t be edited in the browser: {why}.")]);
+            }
+        }
+
+        // Files whose names aren't UTF-8 are there, but not to be changed.
+        let blob = git(&path, &["hash-object", "-w", "--stdin"], "hello\n");
+        let folder = git(&path, &["mktree"], &format!("100644 blob {blob}\t\"gr\\374n\"\n"));
+        let top = git(&path, &["mktree"], &format!("040000 tree {folder}\t\"\\374ber\"\n"));
+        let commit = git(&path, &["commit-tree", "-m", "names", &top], "");
+        git(&path, &["update-ref", "refs/heads/main", &commit], "");
+        let (dir, file) = ("%EF%BF%BDber", "%EF%BF%BDber/gr%EF%BF%BDn");
+        browser.get("/ada/x").await.has(&[&format!("/ada/x/tree/main/{dir}")]);
+        let page = browser.get(&format!("/ada/x/tree/main/{dir}")).await;
+        page.has(&[&format!("/ada/x/blob/main/{file}")]);
+        assert!(!page.text.contains("/ada/x/new/main"));
+        let page = browser.get(&format!("/ada/x/blob/main/{file}")).await;
+        page.has(&["hello", "names"]);
+        assert!(!page.text.contains("/ada/x/edit/") && !page.text.contains("/ada/x/delete/"));
+        assert_eq!(browser.get(&format!("/ada/x/raw/main/{file}")).await.text, "hello\n");
+        for page in ["edit", "delete", "new"] {
+            let page = browser.get(&format!("/ada/x/{page}/main/{file}")).await;
+            page.has(&["The name of \u{FFFD}ber/gr\u{FFFD}n isn&#39;t in UTF-8, so this takes git."]);
+            assert_eq!(page.status, 400);
+        }
     }
 }

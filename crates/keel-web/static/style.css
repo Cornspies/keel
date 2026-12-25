@@ -590,7 +590,8 @@ a.label:hover { text-decoration: none; background: color-mix(in srgb, var(--lc) 
 .labels .label { margin: 0; }
 .label-list .card-row { justify-content: flex-start; }
 .label-list .label { min-width: 0; }
-.label-desc { flex: 1; min-width: 0; }
+.label-about { flex: 1; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
+.label-about a + a { margin-left: 8px; }
 .new-label summary { cursor: pointer; list-style: none; }
 .new-label summary::before { content: "+"; font-weight: 700; margin-right: 2px; }
 .new-label summary::-webkit-details-marker { display: none; }
@@ -654,7 +655,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
   position: absolute; left: -11px; top: 1px; width: 20px; height: 18px; z-index: 1;
   display: flex; align-items: center; justify-content: center;
   font: 700 14px/1 var(--sans); color: var(--bg); background: var(--link); border-radius: 4px;
-  opacity: 0; transition: opacity 0.1s;
+  opacity: 0; transition: opacity 0.1s; -webkit-user-select: none; user-select: none;
 }
 .add-comment:hover { text-decoration: none; transform: scale(1.1); }
 .reviewable tr:hover .add-comment, .add-comment:focus { opacity: 1; }
@@ -944,7 +945,12 @@ button.reaction:hover, .reaction-add:hover { background: var(--bg-hover); }
 .issue-search input[type=search] { font-family: var(--mono); font-size: 13px; }
 .search-help .dropdown-menu p { margin: 0 0 8px; padding: 0 2px; }
 .issue-repo { font-weight: 600; }
-@media (max-width: 700px) { .topnav .nav-wide { display: none; } }
+/* In the account menu instead where the bar has no room for them. */
+.topnav .nav-narrow { display: none; }
+@media (max-width: 700px) {
+  .topnav .nav-wide { display: none; }
+  .topnav .nav-narrow { display: block; }
+}
 
 /* Avatars and pins */
 .avatar { border-radius: 50%; vertical-align: middle; background: var(--bg-subtle); object-fit: cover; }

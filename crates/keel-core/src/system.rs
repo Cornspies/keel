@@ -144,7 +144,7 @@ fn unescape_mount(s: &str) -> String {
 }
 
 /// Free and total bytes of the filesystem `path` is on.
-fn disk_space(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

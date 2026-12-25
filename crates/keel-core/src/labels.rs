@@ -216,17 +216,19 @@ impl Core {
         Ok(())
     }
 
-    /// How many open issues and pull requests carry each label, by label id.
-    pub async fn label_counts(&self, repo_id: i64) -> Result<HashMap<i64, i64>> {
-        let rows: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT il.label_id, COUNT(*) FROM issue_labels il
+    /// How many open issues and how many open pull requests carry each
+    /// label, by label id.
+    pub async fn label_counts(&self, repo_id: i64) -> Result<HashMap<i64, (i64, i64)>> {
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT il.label_id, COUNT(*) FILTER (WHERE NOT i.is_pull), COUNT(*) FILTER (WHERE i.is_pull)
+             FROM issue_labels il
              JOIN labels l ON l.id = il.label_id JOIN issues i ON i.id = il.issue_id
              WHERE l.repo_id = ?1 AND i.state = 'open' GROUP BY il.label_id",
         )
         .bind(repo_id)
         .fetch_all(&self.db)
         .await?;
-        Ok(rows.into_iter().collect())
+        Ok(rows.into_iter().map(|(id, issues, pulls)| (id, (issues, pulls))).collect())
     }
 
     /// Labels of each of `issues`, by issue id, sorted by name.
@@ -444,7 +446,7 @@ mod tests {
         core.set_issue_labels(&issue, &ada, &[bug.id, perf.id, foreign]).await.unwrap();
         let names = |m: HashMap<i64, Vec<Label>>| m[&issue.id].iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(core.labels_of(&[issue.id]).await.unwrap()), ["bug", "performance"]);
-        assert_eq!(core.label_counts(repo.id).await.unwrap()[&bug.id], 1);
+        assert_eq!(core.label_counts(repo.id).await.unwrap()[&bug.id], (1, 0));
         core.set_issue_labels(&issue, &ada, &[perf.id]).await.unwrap();
         assert_eq!(names(core.labels_of(&[issue.id]).await.unwrap()), ["performance"]);
         core.delete_label(repo.id, perf.id).await.unwrap();

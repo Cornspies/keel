@@ -35,6 +35,8 @@
             <div class="menu-title">Signed in as <strong>{{ user.username }}</strong></div>
             <a href="/{{ user.username }}">Your profile</a>
             <a href="/{{ user.username }}?tab=stars">Your stars</a>
+            <a href="/issues" class="nav-narrow">Issues</a>
+            <a href="/pulls" class="nav-narrow">Pull requests</a>
             <a href="/settings">Settings</a>
             <form method="post" action="/logout" class="menu-form"><button class="menu-item">Sign out</button></form>
           </div>

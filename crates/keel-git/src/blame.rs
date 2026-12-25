@@ -74,7 +74,7 @@ impl GitRepo {
         }
         cmd.arg(commit.to_string())
             .arg("--")
-            .arg(path);
+            .arg(self.real_path(commit, path)?);
         let out = match crate::run_bounded(&mut cmd, timeout, MAX_OUTPUT + 1, 64 << 10) {
             Err(Error::TimedOut) => return Ok(None),
             out => out?,

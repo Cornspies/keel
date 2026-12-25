@@ -98,3 +98,43 @@ pub async fn create(State(state): State<AppState>, SignedIn(user): SignedIn, For
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use keel_core::{ImportOptions, import_source};
+
+    use crate::tests::Site;
+
+    /// The front page follows an import; the others don't throw away what
+    /// somebody is writing there.
+    #[tokio::test]
+    async fn only_the_front_page_reloads() {
+        let site = Site::start("importing", |c| c.webhook_allow_private = true).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let source = import_source("http://127.0.0.1:9/team/tool").unwrap();
+        let options = ImportOptions { issues: true, releases: true, wiki: true };
+        let repo = core.create_import(&ada, &ada, "tool", "", false, &source, "", options).await.unwrap();
+        let mut browser = site.signed_in("ada", 0).await;
+        let mut reloads = async |page: &str| {
+            let page = browser.get(page).await;
+            page.has(&["Importing from <a href=\"http://127.0.0.1:9/team/tool\""]);
+            let reloads = page.text.contains("data-refresh=\"5\"");
+            assert_eq!(reloads, page.text.contains("This page reloads by itself."));
+            reloads
+        };
+        // Before the code has arrived, and after.
+        for _ in 0..2 {
+            assert!(reloads("/ada/tool").await);
+            for page in ["issues/new", "issues", "settings", "wiki/_new", "branches"] {
+                assert!(!reloads(&format!("/ada/tool/{page}")).await, "{page}");
+            }
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            let git = keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap();
+            git.commit_files("main", git.resolve_rev("main"), &[("dir/a", Some(b"a"))], "x", &who).unwrap();
+        }
+        assert!(!reloads("/ada/tool/blob/main/dir/a").await && !reloads("/ada/tool/tree/main/dir").await);
+        core.finish_import(repo.id, None).await.unwrap();
+        assert!(!browser.get("/ada/tool").await.text.contains("Importing from"));
+    }
+}

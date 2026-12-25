@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use bytes::Bytes;
 use keel_core::{OrgRole, Repo, User};
@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::pages::{ProfileQuery, RepoCard, RepoFilter};
 use crate::session::SignedIn;
 use crate::{AppError, AppState, Page};
@@ -315,7 +316,7 @@ async fn overview(state: &AppState, org: &User, viewer: Option<&User>, page: &mu
         let mut popular: Vec<Repo> = repos.iter().filter(|r| !r.is_archived() && r.forked_from.is_none()).cloned().collect();
         popular.sort_by(|a, b| b.stars.cmp(&a.stars).then(b.updated_at.cmp(&a.updated_at)));
         popular.truncate(POPULAR);
-        page.showcase = crate::profile::showcase(state, &popular).await?;
+        page.showcase = crate::profile::showcase(state, &popular).await;
     }
 
     let mut topics: HashMap<&str, usize> = HashMap::new();
@@ -329,7 +330,7 @@ async fn overview(state: &AppState, org: &User, viewer: Option<&User>, page: &mu
     repos.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
     repos.retain(|r| r.forked_from.is_none());
     repos.truncate(LANGUAGE_SAMPLE);
-    let sample = crate::profile::showcase(state, &repos).await?;
+    let sample = crate::profile::showcase(state, &repos).await;
     let mut languages: HashMap<&'static str, (&'static str, usize)> = HashMap::new();
     for (name, color) in sample.iter().filter_map(|c| c.language) {
         languages.entry(name).or_insert((color, 0)).1 += 1;

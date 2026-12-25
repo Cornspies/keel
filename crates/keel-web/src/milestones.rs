@@ -2,12 +2,13 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Milestone, Repo, User, parse_due_date};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::issues::{issue_url, load_issue};
 use crate::render::{date, relative_time};
 use crate::repo::{RepoView, load};
@@ -26,8 +27,9 @@ pub(crate) struct MilestoneView {
     /// "Due by 2026-11-01", "Overdue by …", "Closed 3 days ago" or empty.
     pub due: String,
     pub overdue: bool,
-    pub open_items: i64,
-    pub closed_items: i64,
+    /// How many open and how many closed ones are in it.
+    pub issues: (i64, i64),
+    pub pulls: (i64, i64),
     pub progress: i64,
     /// The issues and pull requests in it.
     pub issues_url: String,
@@ -35,7 +37,8 @@ pub(crate) struct MilestoneView {
 }
 
 impl MilestoneView {
-    pub(crate) fn new(repo: &Repo, m: &Milestone, description: Listed) -> Self {
+    /// `pulls` is how many open and closed pull requests are in it.
+    pub(crate) fn new(repo: &Repo, m: &Milestone, pulls: (i64, i64), description: Listed) -> Self {
         let now = crate::now();
         let due = match (m.is_open(), m.due_on, m.closed_at) {
             (false, _, Some(closed)) => format!("Closed {}", relative_time(closed)),
@@ -50,8 +53,8 @@ impl MilestoneView {
             is_open: m.is_open(),
             overdue: m.is_overdue(now),
             due,
-            open_items: m.open_items,
-            closed_items: m.closed_items,
+            issues: ((m.open_items - pulls.0).max(0), (m.closed_items - pulls.1).max(0)),
+            pulls,
             progress: m.progress(),
             issues_url: milestone_url(repo, &m.title, false),
             pulls_url: milestone_url(repo, &m.title, true),
@@ -111,13 +114,15 @@ pub async fn index(
     let more = milestones.len() as i64 > PER_PAGE;
     milestones.truncate(PER_PAGE as usize);
     let (open_count, closed_count) = state.core.milestone_counts(repo.id).await?;
+    let pulls = state.core.milestone_pulls(&milestones.iter().map(|m| m.id).collect::<Vec<_>>()).await?;
+    let pulls = |m: &Milestone| pulls.get(&m.id).copied().unwrap_or_default();
     let descriptions = milestones.iter().map(|m| (m.id, m.description.clone())).collect();
     let descriptions = Renderer::new(&state, &repo).await?.list(&state, descriptions).await?;
     let url = |page: i64| format!("/{}/{}/milestones?state={}&page={page}", repo.owner, repo.name, if show_open { "open" } else { "closed" });
     html(ListPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "milestones", "").await?,
         page: Page::new(&state, viewer, format!("Milestones · {}/{}", repo.owner, repo.name)),
-        milestones: milestones.iter().zip(descriptions).map(|(m, description)| MilestoneView::new(&repo, m, description)).collect(),
+        milestones: milestones.iter().zip(descriptions).map(|(m, description)| MilestoneView::new(&repo, m, pulls(m), description)).collect(),
         show_open,
         open_count,
         closed_count,
@@ -312,4 +317,54 @@ pub async fn set_issue_milestone(
         state.core.set_issue_milestone(&issue, &user, f.milestone.trim().parse().ok()).await?;
     }
     Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::{Site, git};
+
+    /// Issues and pull requests are counted apart, as each number leads to a
+    /// list of one or the other.
+    #[tokio::test]
+    async fn numbers_lead_to_what_they_count() {
+        let site = Site::start("counted-apart", |_| {}).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        let open = || keel_git::GitRepo::open(&path).unwrap();
+        let first = open().commit_files("main", None, &[("a", Some(b"a"))], "first", &who).unwrap();
+        git(&path, &["branch", "topic", "main"], "");
+        open().commit_files("topic", Some(first), &[("b", Some(b"b"))], "second", &who).unwrap();
+        let pull = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        let v1 = core.save_milestone(repo.id, None, "v1", "", None).await.unwrap();
+        let label = async |name: &str| core.label_by_name(repo.id, name).await.unwrap().unwrap().id;
+        core.set_issue_milestone(&pull, &ada, Some(v1)).await.unwrap();
+        core.set_issue_labels(&pull, &ada, &[label("bug").await, label("question").await]).await.unwrap();
+        for title in ["One", "Two", "Three"] {
+            let issue = core.create_issue(repo.id, &ada, title, "").await.unwrap();
+            core.set_issue_milestone(&issue, &ada, Some(v1)).await.unwrap();
+            core.set_issue_labels(&issue, &ada, &[label("bug").await]).await.unwrap();
+            if title == "Three" {
+                core.set_issue_open(&issue, &ada, false).await.unwrap();
+            }
+        }
+
+        let mut browser = site.browser();
+        let page = browser.get("/ada/x/milestones").await;
+        let link = |kind: &str, state: &str, n: i64| format!("/ada/x/{kind}?milestone=v1&amp;state={state}\">{n} {state}</a>");
+        page.has(&["<strong>25%</strong> complete", &link("issues", "open", 2), &link("issues", "closed", 1)]);
+        page.has(&[&link("pulls", "open", 1), &link("pulls", "closed", 0)]);
+        let page = browser.get("/ada/x/labels").await;
+        page.has(&["/ada/x/issues?label=bug\">2 open issues</a>", "/ada/x/pulls?label=bug\">1 open pull request</a>"]);
+        page.has(&["/ada/x/pulls?label=question\">1 open pull request</a>"]);
+        assert_eq!((page.text.matches(" open issue").count(), page.text.matches(" open pull request").count()), (1, 2));
+        browser.get("/ada/x/pulls?milestone=v1&state=open").await.has(&["Topic"]);
+        browser.get("/ada/x/pulls?label=question").await.has(&["Topic"]);
+
+        // Nor do open and closed ones include merged ones.
+        let page = browser.get("/ada/x/pulls?q=is%3Amerged+author%3Aada").await;
+        page.has(&["href=\"/ada/x/pulls?q=is%3Aopen+author%3Aada\"", "href=\"/ada/x/pulls?q=is%3Aclosed+author%3Aada\""]);
+    }
 }

@@ -2,13 +2,14 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{AccessToken, GpgKey, SshKey, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::render::{date, relative_time};
 use crate::session::{self, SignedIn, confirmed};
 use crate::{AppState, Page};
@@ -66,7 +67,7 @@ pub struct NoticeQuery {
 pub async fn account(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
-    axum::extract::Query(q): axum::extract::Query<NoticeQuery>,
+    Query(q): Query<NoticeQuery>,
 ) -> AppResult {
     let notice = match q.saved.as_deref() {
         Some("email") => Some("Your email address was updated."),
@@ -179,7 +180,7 @@ struct NotificationsPage {
 pub async fn notifications(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
-    axum::extract::Query(q): axum::extract::Query<NoticeQuery>,
+    Query(q): Query<NoticeQuery>,
 ) -> AppResult {
     html(NotificationsPage {
         setting: user.email_notifications.clone(),

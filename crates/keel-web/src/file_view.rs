@@ -2,11 +2,12 @@
 //! the left, and the bar above the code (Preview, Code or Blame; raw, copy,
 //! download, edit and delete).
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use keel_git::{EntryKind, GitRepo, Oid, TreeEntry};
 
+use crate::extract::Path;
 use crate::render::{escape, file_name};
 use crate::repo::{encode_path, join, load, with_git};
 use crate::session::Viewer;

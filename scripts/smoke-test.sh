@@ -445,6 +445,9 @@ check "bob, whom she refused, can't reopen it" is "$(post "$T/bob" /ada/engine/i
 check "nor is it offered" bash -c "! curl -s -b '$T/bob' '$B/ada/engine/pull/$FPR' | grep -q 'value=\"reopen\"'"
 check "ada can" is "$(post "$T/ada" /ada/engine/issues/$FPR/comments action=reopen)" 303
 check "the fork's commits are fetchable from the base" git -C "$T/c1" fetch -q origin "refs/pull/$FPR/head"
+THEIRS=$(git -C "$T/fork" rev-parse HEAD)
+check "their pages there say where they come from" contains "$(curl -s "$B/ada/engine/commit/$THEIRS")" "This commit comes from pull request <a href=\"/ada/engine/pull/$FPR\">"
+check "not in the fork" bash -c "! curl -s '$B/bob/engine/commit/$THEIRS' | grep -q 'comes from pull request'"
 EVE_ID=$(curl -s "$B/api/v1/users/eve" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
 post "$T/bob" /bob/secret/collaborators username=eve role=read >/dev/null
 check "someone who reads a private fork" is "$(status -b "$T/eve" "$B/bob/secret")" 200
@@ -576,6 +579,7 @@ check "redeliver" is "$(post "$T/ada" "/ada/engine/settings/hooks/$HOOK/deliveri
 redelivered() { for _ in $(seq 1 50); do [ "$(ls "$T"/hooks/*.json | wc -l)" -gt "$BEFORE" ] && return 0; sleep 0.1; done; return 1; }
 check "redelivery arrives" redelivered
 check "invalid URLs are rejected" contains "$(curl -s -b "$T/ada" -H "$O" -d "url=ftp://x&which=push" "$B/ada/engine/settings/hooks")" "start with http"
+check "another server doesn't get the secret unasked" contains "$(posted "$T/ada" "/ada/engine/settings/hooks/$HOOK" "url=http://localhost:$HOOK_PORT/hook" which=all active=on)" "enter the secret again, or remove it"
 check "org owners add organization webhooks" is "$(post "$T/ada" /org/acme/settings/hooks "url=http://127.0.0.1:$HOOK_PORT/org" which=push active=on)" 303
 check "members can't" is "$(status -b "$T/eve" "$B/org/acme/settings/hooks")" 403
 git -C "$W" push -q -f "http://ada:password-ada@127.0.0.1:$HTTP_PORT/acme/tool.git" main
@@ -832,6 +836,10 @@ check "commits are paged with Link headers" contains "$(curl -s -D - -o /dev/nul
 check "JSON without a content type is fine" is "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $RW" -d '{"body":"No header"}' "$API/repos/ada/engine/issues/$AI/comments")" 201
 check "invalid JSON is explained" contains "$(api "$RW" POST "/repos/ada/engine/issues/$AI/comments" -d '{"body":')" "Invalid JSON"
 check "unknown endpoints are JSON 404s" contains "$(curl -s "$API/nope")" '"message"'
+check "words for numbers too" is "$(curl -s "$API/repos/ada/engine/issues/one" | field '["message"]')" "Not Found"
+check "and methods that there aren't" is "$(api "$RW" DELETE /repos/ada/engine/branches | field '["message"]')" "Method Not Allowed"
+check "reviews are listed" is "$(curl -s "$API/repos/ada/engine/pulls/$FPR/reviews" | python3 -c 'import json,sys; print(*[r["state"] for r in json.load(sys.stdin)])')" "CHANGES_REQUESTED APPROVED"
+check "and comments on lines" is "$(curl -s "$API/repos/ada/engine/pulls/$FPR/comments" | field '[0]["path"]')" bob.txt
 git -C "$W" checkout -q -b api-change main~1 2>/dev/null || git -C "$W" checkout -q -b api-change
 git -C "$W" fetch -q "$ADA_HTTP" main && git -C "$W" reset -q --hard FETCH_HEAD
 echo "api" >"$W/api.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Add api.txt"
@@ -1226,6 +1234,7 @@ check "metrics count requests by route" contains "$METRICS" 'keel_http_requests_
 check "and git over SSH" contains "$METRICS" 'keel_git_operations_total{service="upload-pack",transport="ssh"}'
 check "and mirror runs" contains "$METRICS" 'keel_mirror_runs_total{kind="push",outcome="ok"}'
 check "and stored LFS files" contains "$METRICS" "keel_lfs_files "
+check "and room on the disk" contains "$METRICS" "keel_disk_free_bytes [1-9]"
 check "it won't overwrite" bash -c "! '$BIN' backup --data-dir '$T/data' '$T/backup' 2>/dev/null"
 
 echo "== downloads, releases and activity"
@@ -1261,6 +1270,10 @@ ASSET=$(api "$RW" GET "/repos/ada/engine/releases/$API_REL" | field '["assets"][
 SREL=$(curl -s -o /dev/null -w '%{redirect_url}' -b "$T/ada" -H "$O" -d tag=s1 -d target=main -d action=draft "$B/ada/secret/releases" | grep -o 'releases/[0-9]*/edit' | grep -o '[0-9]*')
 check "other repositories' release files can't be deleted" is "$(post "$T/ada" "/ada/secret/releases/$SREL/assets/$ASSET/delete" x=1)" 404
 check "so the file is still there" is "$(curl -s "$B/ada/engine/releases/download/v1.1/notes.txt")" "release notes"
+SREL=$(api "$RW" POST /repos/ada/secret/releases -d '{"tag_name":"s2","name":"Quiet"}' | field '["id"]')
+check "files of private releases" is "$(api_status "$RW" POST "/repos/ada/secret/releases/$SREL/assets?name=quiet.txt" --data-binary "for few")" 201
+check "need access" is "$(status "$B/ada/secret/releases/download/s2/quiet.txt")" 404
+check "for which a token is enough" is "$(curl -s -H "Authorization: Bearer $RW" "$B/ada/secret/releases/download/s2/quiet.txt")" "for few"
 check "the tab counts releases" contains "$(curl -s "$B/ada/engine")" 'Releases <span class="count">2</span>'
 HOME_FEED=$(curl -s -b "$T/ada" "$B/")
 check "the home page shows activity" contains "$HOME_FEED" "released"
@@ -1491,7 +1504,7 @@ api = {
     "milestones": [{"title": "v2", "description": "", "state": "open", "due_on": None, "created_at": t}],
     "pulls": [{"number": 2, "title": "Faster start", "body": "Speeds it up", "state": "closed", "user": user("octo"),
                "created_at": t, "updated_at": t, "closed_at": t, "merged_at": t, "merge_commit_sha": sha,
-               "base": {"ref": "main"}, "head": {"ref": "fast", "sha": sha}, "labels": [{"name": "perf"}]}],
+               "base": {"ref": "main", "repo": {"id": 1}}, "head": {"ref": "fast", "sha": sha, "repo": {"id": 1}}, "labels": [{"name": "perf"}]}],
     "issues": [{"number": 1, "title": "Crash on start", "body": "It crashes", "state": "open", "user": user("octo"),
                 "created_at": t, "updated_at": t, "labels": [{"name": "bug"}], "milestone": {"title": "v2"}, "pull_request": None}],
     "issues/comments": [{"issue_url": f"{web}/octo/engine/issues/1", "body": "Same here", "user": user("hubot"), "created_at": t}],
@@ -1572,6 +1585,19 @@ check "new issues continue the numbering" is "$(curl -s -o /dev/null -w '%{redir
 check "nobody was notified" bash -c "! curl -s -b '$T/ada' '$B/notifications' | grep -q 'Crash on start'"
 check "imports with the API" is "$(api_status "$RW" POST /repos/migrate -d "{\"clone_addr\":\"http://127.0.0.1:$GITEA_PORT/octo/engine\",\"repo_name\":\"imported2\",\"issues\":false,\"releases\":false,\"wiki\":false}")" 201
 kill "$GITEA_PID" 2>/dev/null
+check "from another keel" is "$(post "$T/ada" /new/import "url=$B/ada/engine" name=moved issues=on releases=on wiki=on)" 303
+moved() { for _ in $(seq 1 300); do s=$(curl -s "$API/repos/ada/moved/import" | field '["status"]' 2>/dev/null); [ "$s" = done ] || [ "$s" = failed ] && break; sleep 0.1; done; curl -s -H "Authorization: Bearer $RW" "$API/repos/ada/moved/import"; }
+check "it all arrives" is "$(moved | field '["status"]')" done
+check "without problems" is "$(moved | field '["error"]')" None
+total() { curl -s "$API/search/issues?q=repo:ada/$1+$2" | field '["total_count"]'; } # total <repository> <is:issue|is:pr>
+check "as many issues" is "$(total moved is:issue)" "$(total engine is:issue)"
+check "and pull requests" is "$(total moved is:pr)" "$(total engine is:pr)"
+MPULL=$(curl -s "$B/ada/moved/pull/$FPR")
+check "with reviews" contains "$MPULL" ">ada@127.0.0.1:$HTTP_PORT</a> approved these changes"
+check "and comments on lines" contains "$MPULL" "Why bob?"
+check "those from forks say so" contains "$MPULL" "unknown:topic"
+check "and their commits are there" is "$(git ls-remote "$B/ada/moved.git" "refs/pull/$FPR/head" | cut -f1)" "$(git ls-remote "$B/ada/engine.git" "refs/pull/$FPR/head" | cut -f1)"
+check "with files of releases" is "$(curl -s "$B/ada/moved/releases/download/v1.1/notes.txt")" "release notes"
 
 echo "== drafts and auto-merge"
 check "create a repository for it" is "$(post "$T/ada" /new name=flow)" 303
@@ -1740,6 +1766,7 @@ check "settings still open" is "$(status -b "$T/ada" "$B/ada/linear/settings")" 
 check "out of the way on Explore" bash -c "! curl -s '$B/explore?q=linear' | grep -q 'href=\"/ada/linear\"'"
 check "unless asked for" contains "$(curl -s "$B/explore?q=linear&archived=1")" 'href="/ada/linear"'
 check "the API says so" is "$(curl -s "$API/repos/ada/linear" | field '["archived"]')" True
+check "its deploy keys can still be managed" is "$(api_status "$KEYTOK" POST /repos/ada/linear/keys -d "{\"title\":\"late\",\"key\":\"$(cat "$T/deploy2.pub")\"}")" 201
 check "unarchive with the API" is "$(api "$RW" PATCH /repos/ada/linear -d '{"archived":false}' | field '["archived"]')" False
 check "writable again" git -C "$LW" push -q "$LIN" HEAD:refs/heads/late
 check "and of that" is "$(queued repository.unarchived)" 1
@@ -1797,7 +1824,7 @@ echo "== pages"
 for p in / /ada /acme /ada/engine /ada/engine/tree/main/src /ada/engine/blob/main/src/main.rs /ada/engine/blame/main/src/main.rs \
     /ada/engine/commits/main /ada/engine/branches /ada/engine/issues /ada/engine/issues/new \
     /ada/engine/settings /ada/engine/pulls "/ada/engine/pulls?state=closed" /ada/engine/compare/main...conflict \
-    /notifications "/notifications?all=1" /ada/engine/settings/hooks /org/acme/settings/hooks /settings/notifications /ada/engine/labels /ada/engine/forks "/ada/engine/compare/main...bob/engine:main" "/ada/engine/pull/$FPR/files?comment=file-0-n1" \
+    /notifications "/notifications?all=1" /ada/engine/settings/hooks /org/acme/settings/hooks /settings/notifications /ghost /ada/engine/labels /ada/engine/forks "/ada/engine/compare/main...bob/engine:main" "/ada/engine/pull/$FPR/files?comment=file-0-n1" \
     "/search?q=engine" "/ada/engine/search?q=engine" \
     /admin /admin/users /admin/repos /admin/system /ada/engine/milestones /ada/engine/milestones/new "/ada/engine/milestones/$MS/edit" /ada/engine/settings/branches \
     /ada/engine/releases /ada/engine/releases/new "/ada/engine/releases/$REL/edit" /settings/security /org/acme/settings /settings/account /settings/keys /settings/tokens \

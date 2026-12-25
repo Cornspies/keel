@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version, header};
 use axum::response::IntoResponse;
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use futures_util::{Stream, StreamExt};
 use keel_git::{ArchiveFormat, Oid, archive_command};
 
 use crate::error::AppResult;
+use crate::extract::Path;
 use crate::git_output::{Ended, Job, Running};
 use crate::repo::{load, with_git};
 use crate::session::Viewer;

@@ -1,10 +1,11 @@
 //! Contributor and commit activity graphs, drawn as SVG on the server.
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use keel_core::{DAY, RepoActivity};
 
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::render::escape;
 use crate::repo::{RepoView, load};
 use crate::session::Viewer;
@@ -17,7 +18,7 @@ const WIDTH: f64 = 720.0;
 /// For the small day-of-the-week chart, so its labels stay readable.
 const NARROW: f64 = 300.0;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 fn today() -> i64 {
     crate::now().div_euclid(DAY)
@@ -297,7 +298,7 @@ pub async fn commit_activity(
         .map(|(i, n)| format!("{} in {}", plural(*n, "commit", "commits"), buckets.describe(i)));
     let week_tip = |i: usize, n: i64| format!("{} in {}", plural(n, "commit", "commits"), buckets.describe(i));
     let day_tip = |i: usize, n: i64| format!("{} on {}s", plural(n, "commit", "commits"), WEEKDAYS[i]);
-    let day_labels: Vec<(usize, String)> = WEEKDAYS.iter().enumerate().map(|(i, d)| (i, (*d).to_owned())).collect();
+    let day_labels: Vec<(usize, String)> = WEEKDAYS.iter().enumerate().map(|(i, d)| (i, d[..3].to_owned())).collect();
     html(CommitActivityPage {
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "insights", "").await?,
         page: Page::new(&state, viewer, format!("Commit activity · {}/{}", repo.owner, repo.name)),

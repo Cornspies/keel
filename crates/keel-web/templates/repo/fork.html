@@ -23,7 +23,7 @@
         <span class="prefix">{{ owner }}</span><input type="hidden" name="owner" value="{{ owner }}">
         {% endif %}
         <span class="prefix">/</span>
-        <input name="name" value="{{ name }}" maxlength="100" pattern="[A-Za-z0-9._\-]+" required>
+        <input name="name" value="{{ name }}" aria-label="Repository name" maxlength="100" pattern="[A-Za-z0-9._\-]+" required>
       </span>
     </label>
     {% if repo.is_private %}<p class="hint">Forks of private repositories are private.</p>{% endif %}

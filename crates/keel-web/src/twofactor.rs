@@ -3,7 +3,7 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use base64::Engine;
@@ -11,6 +11,7 @@ use keel_core::{OtherAccess, SecondStep, User, totp_uri};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Query;
 use crate::session::{SignedIn, confirmed, cookie, cookie_name, login_url, safe_next, site_cookie};
 use crate::{AppState, Page, session};
 

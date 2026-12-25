@@ -1,0 +1,1 @@
+{% if let Some(n) = only_in_pull %}<p class="flash">This commit comes from pull request <a href="/{{ repo.owner }}/{{ repo.name }}/pull/{{ n }}">#{{ n }}</a> and isn’t on any branch or tag of this repository.</p>{% endif %}

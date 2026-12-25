@@ -8,7 +8,13 @@
 
 use std::collections::HashMap;
 
+use crate::references::mentions;
 use crate::{Core, Issue, Result, User, now};
+
+/// How many days notifications are kept after the last news: read ones, and
+/// unread ones.
+const KEEP_READ: i64 = 180;
+const KEEP_UNREAD: i64 = 365;
 
 /// SQL condition: the notification's user `n.user_id` can (still) read
 /// repository `r`, as [`Core::access`] decides. Removed collaborators and
@@ -51,51 +57,6 @@ pub struct Subscription {
     /// `watching`, `subscribed`
     /// (explicitly), `unsubscribed` (explicitly) or `none`.
     pub reason: &'static str,
-}
-
-/// Most people one comment notifies by mentioning them (the first ones):
-/// otherwise a single comment could notify, and email, every account.
-const MAX_MENTIONS: usize = 50;
-
-/// Usernames mentioned as `@name` in Markdown, outside code: the first
-/// [`MAX_MENTIONS`] of them.
-pub fn mentions(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut fenced = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced || line.starts_with("    ") || line.starts_with('\t') {
-            continue;
-        }
-        let mut in_code = false;
-        let mut prev: Option<char> = None;
-        for (i, c) in line.char_indices() {
-            if c == '`' {
-                in_code = !in_code;
-            } else if c == '@'
-                && !in_code
-                && !prev.is_some_and(|p| p.is_alphanumeric() || "_.-/`".contains(p))
-            {
-                let name: String = line[i + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
-                    .collect();
-                let name = name.trim_end_matches('.');
-                if !name.is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                    out.push(name.to_owned());
-                    if out.len() == MAX_MENTIONS {
-                        return out;
-                    }
-                }
-            }
-            prev = Some(c);
-        }
-    }
-    out
 }
 
 impl Core {
@@ -204,9 +165,13 @@ impl Core {
             for id in ids("SELECT user_id FROM review_requests WHERE issue_id = ?1 AND ?2 = ?2").await? {
                 recipients.entry(id).or_insert("review_requested");
             }
-            for name in mentions(text) {
-                if let Some(user) = self.user_by_name(&name).await? {
-                    recipients.entry(user.id).or_insert("mentioned");
+            if text.contains('@') {
+                let text = text.to_owned();
+                let names = tokio::task::spawn_blocking(move || mentions(&text)).await.map_err(anyhow::Error::from)?;
+                for name in names {
+                    if let Some(user) = self.user_by_name(&name).await? {
+                        recipients.entry(user.id).or_insert("mentioned");
+                    }
                 }
             }
             if let Some(author) = issue.author_id {
@@ -364,14 +329,33 @@ impl Core {
         Ok(())
     }
 
-    /// Forgets read notifications older than `days`.
-    pub(crate) async fn prune_notifications(&self, days: i64) -> Result<()> {
+    /// Forgets the notifications of issues that nothing has happened to for a
+    /// long time.
+    pub(crate) async fn prune_notifications(&self) -> Result<()> {
+        let days_ago = |days: i64| now() - days * 86_400;
         self.in_parts(
             "DELETE FROM notifications
              WHERE id IN (SELECT id FROM notifications WHERE unread = 0 AND updated_at < ?1 LIMIT ?2)",
-            now() - days * 86_400,
+            days_ago(KEEP_READ),
         )
         .await?;
+        // Finding these means looking at all, which mustn't keep others from
+        // writing.
+        let unread: Vec<(i64,)> = sqlx::query_as("SELECT id FROM notifications WHERE unread = 1 AND updated_at < ?1")
+            .bind(days_ago(KEEP_UNREAD))
+            .fetch_all(&self.db)
+            .await?;
+        for some in unread.chunks(1000) {
+            let ids: Vec<i64> = some.iter().map(|(id,)| *id).collect();
+            sqlx::query("DELETE FROM notifications WHERE updated_at < ?1 AND id IN (SELECT value FROM json_each(?2))")
+                .bind(days_ago(KEEP_UNREAD))
+                .bind(serde_json::to_string(&ids).map_err(anyhow::Error::from)?)
+                .execute(&self.db)
+                .await?;
+        }
+        if !unread.is_empty() {
+            self.unread_cache.invalidate_all();
+        }
         Ok(())
     }
 }
@@ -379,17 +363,6 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_mentions() {
-        assert_eq!(mentions("cc @ada and @Bob."), ["ada", "Bob"]);
-        assert_eq!(mentions("mail me@example.com or `@code` @ada @ada"), ["ada"]);
-        assert_eq!(mentions("```\n@fenced\n```\n    @indented\n@after"), ["after"]);
-        // One comment can't notify everyone.
-        let everyone: String = (0..200).map(|i| format!("@user{i} ")).collect();
-        let found = mentions(&everyone);
-        assert_eq!((found.len(), found[49].as_str()), (MAX_MENTIONS, "user49"));
-    }
 
     #[tokio::test]
     async fn who_hears_about_what() {
@@ -455,5 +428,26 @@ mod tests {
         core.mark_issue_read(dan.id, issue.id).await.unwrap();
         assert_eq!(core.unread_notifications(dan.id).await.unwrap(), 0);
         assert_eq!(core.notifications(dan.id, false, 0, 50).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn old_ones_are_forgotten() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        for title in ["read", "read lately", "unread for long", "unread for a year"] {
+            core.create_issue(repo.id, &bob, title, "@ada").await.unwrap();
+        }
+        for (number, unread, days) in [(1, false, KEEP_READ + 1), (2, false, KEEP_READ - 1), (3, true, KEEP_UNREAD - 1), (4, true, KEEP_UNREAD + 1)] {
+            let sql = "UPDATE notifications SET unread = ?2, updated_at = ?3
+                       WHERE issue_id = (SELECT id FROM issues WHERE number = ?1)";
+            sqlx::query(sql).bind(number).bind(unread).bind(now() - days * 86_400).execute(&core.db).await.unwrap();
+        }
+        assert_eq!(core.unread_notifications(ada.id).await.unwrap(), 2);
+        core.prune_notifications().await.unwrap();
+        let left = core.notifications(ada.id, false, 0, 10).await.unwrap();
+        assert_eq!(left.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["read lately", "unread for long"]);
+        assert_eq!(core.unread_notifications(ada.id).await.unwrap(), 1);
     }
 }

@@ -212,11 +212,29 @@ impl Look {
 const FONTS: [(FontStyle, char); 3] = [(FontStyle::BOLD, 'b'), (FontStyle::ITALIC, 'i'), (FontStyle::UNDERLINE, 'u')];
 const FONT_CSS: [(char, &str); 3] = [('b', "font-weight: bold"), ('i', "font-style: italic"), ('u', "text-decoration: underline")];
 
+/// One Half Light is pale, its comments most of all: the same hues, but dark
+/// enough to be read, also on the tints of changed lines. What's invalid is
+/// white there, on a red that keel doesn't send.
+const LIGHT_TUNED: [(&str, &str); 10] = [
+    ("#a0a1a7", "#6b6c74"),
+    ("#e45649", "#cf2e1f"),
+    ("#0184bc", "#0174a6"),
+    ("#c18401", "#926401"),
+    ("#50a14f", "#3d7a3c"),
+    ("#98c379", "#517735"),
+    ("#e06c75", "#ce2b38"),
+    ("#e5c07b", "#8e661c"),
+    ("#0997b3", "#07778d"),
+    ("#fafafa", "#ce2b38"),
+];
 /// One Half Dark, tuned to the dark theme's indigo: cooler keywords,
-/// functions and comments, a softer orange for numbers.
-fn indigo(color: &str) -> &str {
-    const SWAPS: [(&str, &str); 4] = [("#c678dd", "#c39bf0"), ("#61afef", "#7fa8ff"), ("#d19a66", "#e0a46e"), ("#5c6370", "#5f6680")];
-    SWAPS.iter().find(|(from, _)| *from == color).map_or(color, |(_, to)| to)
+/// functions and comments (which are lighter too), a softer orange for
+/// numbers.
+const DARK_TUNED: [(&str, &str); 4] = [("#c678dd", "#c39bf0"), ("#61afef", "#7fa8ff"), ("#d19a66", "#e0a46e"), ("#5c6370", "#838aa3")];
+
+fn tuned(color: Color, changes: &[(&str, &str)]) -> String {
+    let color = hex(color);
+    changes.iter().find(|(from, _)| *from == color).map_or(color, |(_, to)| (*to).to_owned())
 }
 
 fn hex(c: Color) -> String {
@@ -229,14 +247,14 @@ fn hex(c: Color) -> String {
 pub fn highlight_css() -> String {
     let mut light = String::new();
     for (n, color) in LIGHT.colors.iter().enumerate() {
-        light.push_str(&format!(".hl{n} {{ color: {}; }}\n", hex(*color)));
+        light.push_str(&format!(".hl{n} {{ color: {}; }}\n", tuned(*color, &LIGHT_TUNED)));
     }
     for (letter, style) in FONT_CSS {
         light.push_str(&format!(".hl{letter} {{ {style}; }}\n"));
     }
     let mut dark: Vec<(String, String)> = Vec::new();
     for (n, color) in DARK.colors.iter().enumerate() {
-        dark.push((format!(".hd{n}"), format!("color: {}", indigo(&hex(*color)))));
+        dark.push((format!(".hd{n}"), format!("color: {}", tuned(*color, &DARK_TUNED))));
     }
     for (letter, style) in FONT_CSS {
         dark.push((format!(".hd{letter}"), style.to_owned()));
@@ -511,6 +529,16 @@ pub fn relative_time(ts: i64) -> String {
     }
 }
 
+/// "in 3 hours", "in a moment".
+pub fn time_until(ts: i64) -> String {
+    let plural = |n: i64, unit: &str| if n == 1 { format!("in 1 {unit}") } else { format!("in {n} {unit}s") };
+    match ts - crate::now() {
+        d if d < 60 => "in a moment".into(),
+        d if d < 3600 => plural(d / 60, "minute"),
+        d => plural(d / 3600, "hour"),
+    }
+}
+
 /// A number for people: `13,791`. (Templates have it as a reference.)
 pub fn number(n: impl std::borrow::Borrow<usize>) -> String {
     let digits = n.borrow().to_string();
@@ -568,11 +596,42 @@ mod tests {
         assert!(css.contains("@media (prefers-color-scheme: dark) {\n:root:not([data-theme=\"light\"]) .hd0 { color: #"), "{css}");
         // The dark theme's code colours are tuned to its indigo.
         let dark = &css[css.find("@media").unwrap()..];
-        assert!(dark.contains("#c39bf0") && dark.contains("#5f6680"), "{dark}");
-        assert!(!dark.contains("#c678dd") && css.contains(".hl0 { color: #") && css.contains("#a626a4"), "light keeps One Half Light");
+        assert!(dark.contains("#c39bf0") && !dark.contains("#c678dd"), "{dark}");
+        assert!(css.contains(".hl0 { color: #") && css.contains("#a626a4"), "light keeps One Half Light");
         // A class for every colour either theme uses, and no others.
         assert_eq!(css.matches("\n.hl").count() + 1, LIGHT.colors.len() + 3);
         assert!(LIGHT.colors.len() > 5 && DARK.colors.len() > 5);
+    }
+
+    /// Code can be read, on the page and on the tints of changed lines: the
+    /// usual measure is a contrast of 4.5 to 1.
+    #[test]
+    fn code_has_enough_contrast() {
+        fn luminance(color: &str) -> f64 {
+            let part = |at: usize| {
+                let v = f64::from(u8::from_str_radix(&color[at..at + 2], 16).unwrap()) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5)
+        }
+        let contrast = |a: &str, b: &str| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        let css = highlight_css();
+        for (theme, class, grounds) in [
+            ("light", ".hl", ["#ffffff", "#e6ffec", "#ffebe9"]),
+            // The tints as they are on the dark page.
+            ("dark", ":root[data-theme=\"dark\"] .hd", ["#10131c", "#152822", "#331d23"]),
+        ] {
+            let colors: Vec<&str> = css.lines().filter(|l| l.starts_with(class)).filter_map(|l| Some(&l.split_once("color: ")?.1[..7])).collect();
+            assert!(colors.len() > 5, "{colors:?}");
+            for color in colors {
+                for ground in grounds {
+                    assert!(contrast(color, ground) >= 4.5, "{theme}: {color} on {ground}: {:.2}", contrast(color, ground));
+                }
+            }
+        }
     }
 
     #[test]

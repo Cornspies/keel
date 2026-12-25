@@ -5,8 +5,8 @@
   <h2>Upload files <span class="muted">to</span> <span class="mono">{% if dir.is_empty() %}/{% else %}{{ dir }}/{% endif %}</span> <span class="muted">in</span> <span class="branch">{{ commit.branch }}</span></h2>
   {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
   <form method="post" action="{{ action }}" class="form" enctype="multipart/form-data">
-    <label>Files <span class="hint">Max {{ max_file }} per file; overwrites matching names.</span>
-      <input type="file" name="files" multiple required></label>
+    <label>Files <span class="hint">{{ limits }} Files with the same names are replaced.</span>
+      <input type="file" name="files" multiple required data-limits="{{ limits }}" data-max-files="{{ max_files }}" data-max-file="{{ max_file }}" data-max-total="{{ max_total }}"></label>
     {% include "repo/commit_box.html" %}
     <div class="row-actions">
       <button class="btn btn-primary">Commit changes</button>

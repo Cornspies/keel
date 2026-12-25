@@ -104,6 +104,20 @@ impl Core {
         .await?)
     }
 
+    /// How many open and how many closed pull requests are in each of these
+    /// milestones that has any, by its id.
+    pub async fn milestone_pulls(&self, milestones: &[i64]) -> Result<HashMap<i64, (i64, i64)>> {
+        let ids = serde_json::to_string(milestones).map_err(anyhow::Error::from)?;
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT milestone_id, COUNT(*) FILTER (WHERE state = 'open'), COUNT(*) FILTER (WHERE state != 'open')
+             FROM issues WHERE milestone_id IN (SELECT value FROM json_each(?1)) AND is_pull GROUP BY milestone_id",
+        )
+        .bind(ids)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(rows.into_iter().map(|(id, open, closed)| (id, (open, closed))).collect())
+    }
+
     /// Ids and titles of the open milestones, in the same order.
     pub async fn open_milestones(&self, repo_id: i64) -> Result<Vec<(i64, String)>> {
         Ok(sqlx::query_as(

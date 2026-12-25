@@ -2,11 +2,12 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Query;
 use crate::session::{Viewer, login_url};
 use crate::{AppState, Page};
 
@@ -20,7 +21,7 @@ struct MessagePage {
     link: (String, String),
 }
 
-fn message(state: &AppState, viewer: Option<keel_core::User>, heading: &str, text: &str, link: (&str, &str)) -> AppResult {
+pub(crate) fn message(state: &AppState, viewer: Option<keel_core::User>, heading: &str, text: &str, link: (&str, &str)) -> AppResult {
     html(MessagePage {
         page: Page::new(state, viewer, heading),
         heading: heading.into(),

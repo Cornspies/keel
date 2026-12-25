@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 
 use askama::Template;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use keel_core::{Access, IssueQuery, Repo, StateFilter, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Query;
 use crate::issues::IssueRow;
 use crate::repo::RepoView;
 use crate::session::Viewer;
@@ -17,12 +18,12 @@ use crate::{AppState, Page};
 
 const PER_PAGE: i64 = 25;
 
-/// `q` with its open/closed qualifiers replaced by `state`.
+/// What searches say about the state.
+const STATES: [&str; 6] = ["is:open", "is:closed", "state:open", "state:closed", "is:merged", "is:unmerged"];
+
+/// `q` with what it says about the state replaced by `state`.
 fn with_state(q: &str, state: Option<&str>) -> String {
-    let mut parts: Vec<&str> = q
-        .split_whitespace()
-        .filter(|t| !matches!(t.to_ascii_lowercase().as_str(), "is:open" | "is:closed" | "state:open" | "state:closed"))
-        .collect();
+    let mut parts: Vec<&str> = q.split_whitespace().filter(|t| !STATES.contains(&t.to_ascii_lowercase().as_str())).collect();
     if let Some(s) = state {
         parts.insert(0, s);
     }
@@ -200,6 +201,7 @@ mod tests {
     fn state_tabs() {
         assert_eq!(with_state("is:open label:bug crash", Some("is:closed")), "is:closed label:bug crash");
         assert_eq!(with_state("state:closed author:ada", None), "author:ada");
+        assert_eq!(with_state("Is:Merged author:ada", Some("is:open")), "is:open author:ada");
         assert_eq!(search_url("/issues", "is:open x", Some(2)), "/issues?q=is%3Aopen+x&page=2");
     }
 }

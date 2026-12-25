@@ -2,11 +2,12 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::pages::{RepoCard, possible_owners};
 use crate::repo::{RepoView, load};
 use crate::session::{SignedIn, Viewer};

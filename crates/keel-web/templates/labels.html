@@ -27,8 +27,13 @@
   {% for row in labels %}{% let l = row.label %}{% let f = row.form %}
   <li class="card-row">
     <a class="label label-{{ l.color }}" href="{{ l.url }}">{{ l.name }}</a>
-    <span class="muted small label-desc">{{ l.description }}</span>
-    <a class="muted small nowrap" href="{{ l.url }}">{{ row.open }} open</a>
+    <div class="muted small label-about">
+      <span>{{ l.description }}</span>
+      <span>
+        {% if row.issues > 0 %}<a class="muted nowrap" href="{{ l.url }}">{{ row.issues }} open issue{% if row.issues != 1 %}s{% endif %}</a>{% endif %}
+        {% if row.pulls > 0 %}<a class="muted nowrap" href="{{ row.pulls_url }}">{{ row.pulls }} open pull request{% if row.pulls != 1 %}s{% endif %}</a>{% endif %}
+      </span>
+    </div>
     {% if can_edit %}
     <details class="dropdown dropdown-right label-edit"{% if f.error.is_some() %} open{% endif %}>
       <summary class="btn btn-small">Edit</summary>

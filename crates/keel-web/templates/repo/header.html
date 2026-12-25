@@ -54,7 +54,7 @@
   {% endif %}
   {% if let Some(i) = repo.import %}
   {% if i.running %}
-  <p class="flash small import-note" data-refresh="5">Importing from <a href="{{ i.url }}" rel="nofollow noopener noreferrer">{{ i.url }}</a>…{% if !i.progress.is_empty() %} {{ i.progress }}.{% endif %} This page reloads by itself.</p>
+  <p class="flash small import-note"{% if repo.is_front %} data-refresh="5"{% endif %}>Importing from <a href="{{ i.url }}" rel="nofollow noopener noreferrer">{{ i.url }}</a>…{% if !i.progress.is_empty() %} {{ i.progress }}.{% endif %}{% if repo.is_front %} This page reloads by itself.{% endif %}</p>
   {% else if let Some(e) = i.error %}
   <p class="flash flash-error small import-note">{% if e.starts_with("Imported") %}{{ e }}{% else %}Importing from <a href="{{ i.url }}" rel="nofollow noopener noreferrer">{{ i.service }}</a> failed: {{ e }}{% endif %}</p>
   {% endif %}

@@ -2,14 +2,15 @@
 //! log.
 
 use askama::Template;
-use axum::extract::{Path, RawForm, State};
+use axum::extract::{RawForm, State};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Delivery, HookOwner, Repo, User, WEBHOOK_EVENTS, Webhook};
 
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::labels::form_values;
-use crate::render::{datetime, relative_time};
+use crate::render::{datetime, relative_time, time_until};
 use crate::repo::RepoView;
 use crate::session::SignedIn;
 use crate::{AppError, AppState, Page};
@@ -57,7 +58,7 @@ impl DeliveryView {
             payload,
             response_body: d.response_body.unwrap_or_default(),
             error: d.error,
-            next_attempt: (d.status == "pending" && d.attempts > 0).then(|| relative_time(d.next_attempt_at)),
+            next_attempt: (d.status == "pending" && d.attempts > 0).then(|| time_until(d.next_attempt_at)),
             status: d.status,
         }
     }
@@ -258,11 +259,15 @@ async fn load_hook(state: &AppState, scope: &Scope, id: i64) -> AppResult<Webhoo
     state.core.webhook(scope.owner(), id).await?.ok_or(AppError::NotFound)
 }
 
-/// The page of a webhook; if a change to it was refused, with the reason and
-/// what the form said.
-async fn hook_page(state: &AppState, user: User, scope: &Scope, hook: Webhook, refused: Option<(String, HookForm)>) -> AppResult {
-    let as_it_is = || HookForm { url: hook.url.clone(), events: hook.event_list(), active: hook.active, ..HookForm::empty() };
-    let (error, form) = refused.map_or_else(|| (None, as_it_is()), |(why, form)| (Some(why), form));
+/// The page of a webhook; if something was refused, with the reason, and if
+/// that was a change to it, with what the form said.
+async fn hook_page(state: &AppState, user: User, scope: &Scope, hook: Webhook, error: Option<String>, form: Option<HookForm>) -> AppResult {
+    let form = form.unwrap_or_else(|| HookForm {
+        url: hook.url.clone(),
+        events: hook.event_list(),
+        active: hook.active,
+        ..HookForm::empty()
+    });
     let deliveries = state.core.deliveries(hook.id, 30).await?.into_iter().map(DeliveryView::new).collect();
     html(HookPage {
         repo: scope.view(state, &user).await?,
@@ -281,7 +286,7 @@ async fn hook_page(state: &AppState, user: User, scope: &Scope, hook: Webhook, r
 
 async fn show(state: AppState, user: User, scope: Scope, id: i64) -> AppResult {
     let hook = load_hook(&state, &scope, id).await?;
-    hook_page(&state, user, &scope, hook, None).await
+    hook_page(&state, user, &scope, hook, None, None).await
 }
 
 async fn update(state: AppState, user: User, scope: Scope, id: i64, body: &[u8]) -> AppResult {
@@ -295,7 +300,7 @@ async fn update(state: AppState, user: User, scope: Scope, id: i64, body: &[u8])
     };
     match state.core.update_webhook(&hook, &f.url, secret, &f.events, f.active).await {
         Ok(()) => Ok(Redirect::to(&format!("{}/{}", scope.base(), hook.id)).into_response()),
-        Err(keel_core::Error::Invalid(msg)) => hook_page(&state, user, &scope, hook, Some((msg, f))).await,
+        Err(keel_core::Error::Invalid(msg)) => hook_page(&state, user, &scope, hook, Some(msg), Some(f)).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -306,17 +311,28 @@ async fn delete(state: AppState, scope: Scope, id: i64) -> AppResult {
     Ok(Redirect::to(&scope.base()).into_response())
 }
 
-async fn test(state: AppState, scope: Scope, id: i64) -> AppResult {
+async fn test(state: AppState, user: User, scope: Scope, id: i64) -> AppResult {
     let hook = load_hook(&state, &scope, id).await?;
-    state.core.ping_webhook(&hook).await?;
-    Ok(Redirect::to(&format!("{}/{}#deliveries", scope.base(), hook.id)).into_response())
+    let queued = state.core.ping_webhook(&hook).await;
+    queued_or_not(state, user, scope, hook, queued).await
 }
 
-async fn redeliver(state: AppState, scope: Scope, id: i64, delivery: i64) -> AppResult {
+async fn redeliver(state: AppState, user: User, scope: Scope, id: i64, delivery: i64) -> AppResult {
     let hook = load_hook(&state, &scope, id).await?;
     let d = state.core.delivery(hook.id, delivery).await?.ok_or(AppError::NotFound)?;
-    state.core.redeliver(&d).await?;
-    Ok(Redirect::to(&format!("{}/{}#deliveries", scope.base(), hook.id)).into_response())
+    let queued = state.core.redeliver(&d).await;
+    queued_or_not(state, user, scope, hook, queued).await
+}
+
+/// Shows the delivery that somebody asked for, or why there's none.
+async fn queued_or_not(state: AppState, user: User, scope: Scope, hook: Webhook, queued: keel_core::Result<()>) -> AppResult {
+    match queued {
+        Ok(()) => Ok(Redirect::to(&format!("{}/{}#deliveries", scope.base(), hook.id)).into_response()),
+        Err(keel_core::Error::Invalid(why) | keel_core::Error::Conflict(why)) => {
+            hook_page(&state, user, &scope, hook, Some(why), None).await
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +373,7 @@ pub async fn repo_delete(State(s): State<AppState>, SignedIn(u): SignedIn, Path(
 
 pub async fn repo_test(State(s): State<AppState>, SignedIn(u): SignedIn, Path((o, n, id)): RepoHookPath) -> AppResult {
     let scope = repo_scope(&s, &u, &o, &n).await?;
-    test(s, scope, id).await
+    test(s, u, scope, id).await
 }
 
 pub async fn repo_redeliver(
@@ -366,7 +382,7 @@ pub async fn repo_redeliver(
     Path((o, n, id, d)): Path<(String, String, i64, i64)>,
 ) -> AppResult {
     let scope = repo_scope(&s, &u, &o, &n).await?;
-    redeliver(s, scope, id, d).await
+    redeliver(s, u, scope, id, d).await
 }
 
 pub async fn org_index(State(s): State<AppState>, SignedIn(u): SignedIn, Path(org): Path<String>) -> AppResult {
@@ -400,7 +416,7 @@ pub async fn org_delete(State(s): State<AppState>, SignedIn(u): SignedIn, Path((
 
 pub async fn org_test(State(s): State<AppState>, SignedIn(u): SignedIn, Path((org, id)): Path<(String, i64)>) -> AppResult {
     let scope = org_scope(&s, &u, &org).await?;
-    test(s, scope, id).await
+    test(s, u, scope, id).await
 }
 
 pub async fn org_redeliver(
@@ -409,5 +425,5 @@ pub async fn org_redeliver(
     Path((org, id, d)): Path<(String, i64, i64)>,
 ) -> AppResult {
     let scope = org_scope(&s, &u, &org).await?;
-    redeliver(s, scope, id, d).await
+    redeliver(s, u, scope, id, d).await
 }

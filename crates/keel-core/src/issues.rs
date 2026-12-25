@@ -559,22 +559,23 @@ impl Core {
             .await?)
     }
 
-    /// `limit` comments from `offset` on, oldest first: no events, reviews
-    /// or comments on lines.
-    pub async fn plain_comments(&self, issue_id: i64, offset: i64, limit: i64) -> Result<Vec<Comment>> {
+    /// `limit` comments of these [kinds](Comment::kind) from `offset` on,
+    /// oldest first. Replies have the `hunk` of the comment that started the
+    /// thread.
+    pub async fn comments_of(&self, issue_id: i64, kinds: &[&str], offset: i64, limit: i64) -> Result<Vec<Comment>> {
         Ok(sqlx::query_as(concat!(
-            comment_select!("c.hunk"),
-            "WHERE c.issue_id = ?1 AND c.kind = 'comment' ORDER BY c.id LIMIT ?3 OFFSET ?2"
+            comment_select!("COALESCE(c.hunk, (SELECT first.hunk FROM comments first WHERE first.id = c.reply_to))"),
+            "WHERE c.issue_id = ?1 AND c.kind IN (SELECT value FROM json_each(?4)) ORDER BY c.id LIMIT ?3 OFFSET ?2"
         ))
         .bind(issue_id)
         .bind(offset)
         .bind(limit)
+        .bind(serde_json::to_string(kinds).map_err(anyhow::Error::from)?)
         .fetch_all(&self.db)
         .await?)
     }
 
-    /// One comment; if it's a reply, with the `hunk` of the comment that
-    /// started the thread.
+    /// One comment, like [`comments_of`](Self::comments_of).
     pub async fn comment(&self, issue_id: i64, comment_id: i64) -> Result<Option<Comment>> {
         Ok(sqlx::query_as(concat!(
             comment_select!("COALESCE(c.hunk, (SELECT first.hunk FROM comments first WHERE first.id = c.reply_to))"),
@@ -650,9 +651,11 @@ impl Core {
         // While it was closed, nobody looked for new commits.
         if open && issue.is_pull
             && let Some(pull) = self.pull(issue.id).await?
-            && let Some(head_repo) = pull.head_repo_id
         {
-            self.sync_branch_soon(head_repo, pull.head_ref);
+            match pull.head_repo_id {
+                Some(head_repo) => self.sync_branch_soon(head_repo, pull.head_ref),
+                None => self.sync_branch_soon(issue.repo_id, pull.base_ref),
+            }
         }
         self.move_cards_of(issue.id, open, Some(actor.id)).await
     }
@@ -677,13 +680,13 @@ impl Core {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-        unchanged(seen, &digest(&[&old_title, &old_body]))?;
         // What isn't different isn't touched.
         let title = title.map(one_line).filter(|title| *title != old_title);
         let body = body.map(str::trim_end).filter(|body| !same_text(&old_body, body));
         if title.is_none() && body.is_none() {
             return Ok(());
         }
+        unchanged(seen, &digest(&[&old_title, &old_body]))?;
         sqlx::query(
             "UPDATE issues SET title = COALESCE(?2, title), updated_at = ?4, body = COALESCE(?3, body),
                 edited_by = IIF(?3 IS NULL, edited_by, ?5), edited_at = IIF(?3 IS NULL, edited_at, ?4) WHERE id = ?1",
@@ -730,10 +733,10 @@ impl Core {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)?;
-        unchanged(seen, &digest(&[&old]))?;
         if same_text(&old, body) {
             return Ok(());
         }
+        unchanged(seen, &digest(&[&old]))?;
         sqlx::query("UPDATE comments SET body = ?2, updated_at = ?3, edited_by = ?4 WHERE id = ?1")
             .bind(comment.id)
             .bind(body)
@@ -968,6 +971,8 @@ mod tests {
                 let refused = core.edit_issue(&seen, &bob, Some(title), Some(body), Some(&seen.digest())).await;
                 assert!(matches!(refused, Err(Error::Conflict(_))));
             }
+            // It says that already.
+            core.edit_issue(&seen, &bob, Some("Crash"), Some("Since v2"), Some(&seen.digest())).await.unwrap();
             let now = core.issue(repo.id, issue.number).await.unwrap().unwrap();
             assert_eq!((now.title.as_str(), now.body.as_str()), ("Crash", "Since v2"));
             core.edit_issue(&now, &bob, Some("Crash"), Some("Since v2, always"), Some(&now.digest())).await.unwrap();
@@ -977,6 +982,7 @@ mod tests {
             let seen = core.comment(issue.id, id).await.unwrap().unwrap();
             core.edit_comment(&seen, &bob, "Me too", Some(&seen.digest())).await.unwrap();
             assert!(matches!(core.edit_comment(&seen, &ada, "No", Some(&seen.digest())).await, Err(Error::Conflict(_))));
+            core.edit_comment(&seen, &ada, "Me too", Some(&seen.digest())).await.unwrap();
             core.edit_comment(&seen, &ada, "No", None).await.unwrap();
             core.delete_comment(&seen, &ada).await.unwrap();
             assert!(matches!(core.edit_comment(&seen, &bob, "Yes", None).await, Err(Error::NotFound)));

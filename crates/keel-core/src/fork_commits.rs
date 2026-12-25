@@ -133,7 +133,7 @@ impl Core {
     /// `deadline`, or without one until they are copied or can't be.
     pub(crate) async fn pull_tips_by(&self, issue: &Issue, pull: &PullRequest, deadline: Option<Instant>) -> Result<PullTips> {
         let mut tips = self.known_tips(issue, pull).await?;
-        if !pull.is_cross_repo(issue) {
+        if !pull.is_cross_repo(issue) || pull.left_behind(issue) {
             return Ok(tips);
         }
         // Again if there were more commits when it was over.

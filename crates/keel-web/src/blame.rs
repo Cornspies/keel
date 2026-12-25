@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_git::{Blame, Oid};
 use tokio::sync::Semaphore;
 
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::kept::Kept;
 use crate::render::{datetime, relative_time};
 use crate::repo::{Crumb, MAX_DISPLAY_BYTES, RefNames, RepoView, count_lines, crumbs, encode_path, highlighted, load, with_git};

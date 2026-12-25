@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Multipart, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect};
 use futures_util::StreamExt;
@@ -14,6 +14,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::render::{datetime, human_size, relative_time};
 use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::{SignedIn, Viewer, still_signed_in};
@@ -178,6 +179,10 @@ pub async fn download(
     method: axum::http::Method,
     headers: HeaderMap,
 ) -> AppResult {
+    let viewer = match viewer {
+        Some(viewer) => Some(viewer),
+        None => crate::api::Caller::known(&headers, &state).await,
+    };
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let (tag, file) = rest.rsplit_once('/').ok_or(AppError::NotFound)?;
     let release = state

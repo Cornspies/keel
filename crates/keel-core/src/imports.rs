@@ -150,6 +150,10 @@ pub struct ImportedMilestone {
 pub struct ImportedPull {
     pub base_ref: String,
     pub head_ref: String,
+    /// `head_ref` is in another repository on the source, such as a fork
+    /// (or it's not known to be in this one). That it's called like a branch
+    /// here means nothing then.
+    pub from_fork: bool,
     pub head_commit: Option<String>,
     pub merge_commit: Option<String>,
     pub merged_at: Option<i64>,
@@ -248,6 +252,10 @@ fn milestone_title(title: &str) -> String {
 
 /// The nearest of keel's label colors to an `rrggbb` color.
 pub fn label_color(hex: &str) -> &'static str {
+    // Another keel says it like this.
+    if let Some(name) = crate::LABEL_COLORS.iter().find(|name| **name == hex) {
+        return name;
+    }
     let hex = hex.trim_start_matches('#');
     let Ok(v) = u32::from_str_radix(hex, 16) else { return "gray" };
     if hex.len() != 6 {
@@ -559,7 +567,7 @@ impl Core {
             .bind(id)
             .bind(first(250, &p.base_ref))
             .bind(first(250, &p.head_ref))
-            .bind(repo_id)
+            .bind((!p.from_fork).then_some(repo_id))
             .bind(p.head_commit.as_deref().and_then(commit_id))
             .bind(p.merge_commit.as_deref().and_then(commit_id))
             .bind(p.merged_at)
@@ -680,6 +688,9 @@ mod tests {
         assert_eq!(label_color("0e8a16"), "green");
         assert_eq!(label_color("d876e3"), "pink");
         assert_eq!(label_color("nonsense"), "gray");
+        for name in crate::LABEL_COLORS {
+            assert_eq!(label_color(name), *name);
+        }
     }
 
     #[tokio::test]
@@ -763,6 +774,72 @@ mod tests {
             let odd = ImportedRelease { tag: tag.into(), ..release.clone() };
             assert!(core.import_release(repo.id, &odd).await.unwrap().is_none(), "{tag}");
         }
+    }
+
+    /// The branch of an imported pull request can be in a fork that's not
+    /// here. That there's one of the same name here means nothing.
+    #[tokio::test]
+    async fn from_a_fork_there() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        work.push(&core, &repo, "main");
+        let main = work.tip();
+        work.branch("theirs", "main");
+        let theirs = work.commit("b", "1");
+        let path = core.repo_path(&repo);
+        work.git(&["push", "-q", path.to_str().unwrap(), "theirs:refs/heads/tmp"]);
+        let there = keel_git::GitRepo::open(&path).unwrap();
+        for number in [1, 2] {
+            there.update_ref(&crate::pull_ref(number), Some(theirs), None).unwrap();
+        }
+        there.update_ref("refs/heads/tmp", None, None).unwrap();
+        let pull = |number: i64, state: &str| ImportedIssue {
+            number,
+            title: "From a fork".into(),
+            body: String::new(),
+            author: "https://github.com/octocat".into(),
+            state: state.into(),
+            created_at: 100,
+            updated_at: 200,
+            closed_at: None,
+            labels: Vec::new(),
+            milestone: None,
+            pull: Some(ImportedPull {
+                base_ref: "main".into(),
+                head_ref: "main".into(),
+                from_fork: true,
+                head_commit: Some(theirs.to_string()),
+                merge_commit: None,
+                merged_at: None,
+                draft: false,
+            }),
+        };
+        core.import_issue(repo.id, &pull(1, "open")).await.unwrap();
+        core.import_issue(repo.id, &pull(2, "closed")).await.unwrap();
+        core.finish_imported_pulls(repo.id).await.unwrap();
+
+        // Commits of `main` aren't theirs.
+        work.git(&["checkout", "-q", "main"]);
+        let more = work.commit("c", "1");
+        work.push(&core, &repo, "main");
+        core.after_push(repo.id, Some(ada.id), vec![keel_git::RefChange::branch("main", Some(main), Some(more))]).await.unwrap();
+        core.finish().await;
+        let issue = core.issue(repo.id, 1).await.unwrap().unwrap();
+        let first = core.pull(issue.id).await.unwrap().unwrap();
+        assert_eq!((issue.state.as_str(), first.head_commit, first.base_commit), ("open", Some(theirs.to_string()), Some(main.to_string())));
+        assert_eq!(core.comments(issue.id).await.unwrap().len(), 0, "nothing happened to it");
+        assert!(core.head_to_delete(&issue, &core.pull(issue.id).await.unwrap().unwrap(), &ada).await.unwrap().is_none());
+        let merged = core.merge_pull(&repo, &issue, &ada, keel_git::MergeStyle::Merge, true, None).await.unwrap();
+        assert!(there.is_ancestor(theirs, merged).unwrap() && there.branch_tip("main") == Some(merged));
+        assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().state, "merged");
+
+        // When a closed one is opened again, it's looked at.
+        let closed = core.issue(repo.id, 2).await.unwrap().unwrap();
+        core.set_issue_open(&closed, &ada, true).await.unwrap();
+        core.finish().await;
+        assert_eq!(core.issue(repo.id, 2).await.unwrap().unwrap().state, "merged");
     }
 
     /// What another server sends has the limits of what people enter here.

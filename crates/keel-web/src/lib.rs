@@ -13,6 +13,7 @@ mod confirm;
 mod edit;
 mod error;
 mod explore;
+mod extract;
 mod file_view;
 mod feed;
 mod forks;
@@ -56,6 +57,7 @@ mod statuses;
 mod stored;
 mod texts;
 mod theme;
+mod track;
 mod turns;
 mod twofactor;
 mod unsaved;
@@ -139,6 +141,9 @@ pub struct Inner {
     /// Branch and tag names in the order they're listed, by a hash of what
     /// tells whether they changed (see `repo::ref_names`).
     ref_names: Cache<[u8; 32], Arc<keel_git::RefNames>>,
+    /// The commits that are only in pull requests, with the number of one,
+    /// likewise (see `repo::only_in_pull`).
+    pull_commits: Cache<[u8; 32], Arc<HashMap<Oid, i64>>>,
     /// Directories whose last commits are being computed in full, with
     /// the result once it's there (see `lastcommit`).
     last_commit_jobs: std::sync::Mutex<HashMap<(Oid, String), lastcommit::Job>>,
@@ -231,6 +236,10 @@ impl AppState {
                     let bytes: usize = v.branches.iter().chain(&v.tags).map(|n| n.len() + 24).sum();
                     (bytes + 64).min(u32::MAX as usize) as u32
                 })
+                .build(),
+            pull_commits: Cache::builder()
+                .max_capacity(mib(16))
+                .weigher(|_, v: &Arc<HashMap<Oid, i64>>| (v.capacity() * 32 + 64).min(u32::MAX as usize) as u32)
                 .build(),
             last_commit_jobs: std::sync::Mutex::default(),
             last_commit_slots: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)))),
@@ -566,7 +575,7 @@ pub fn router(state: AppState) -> Router {
 
     web.merge(git)
         .merge(api)
-        .layer(middleware::from_fn_with_state(state.clone(), track))
+        .layer(middleware::from_fn_with_state(state.clone(), track::track))
         .with_state(state)
         .layer(TraceLayer::new_for_http())
 }
@@ -668,20 +677,6 @@ impl Predicate for Text {
 fn is_text(content_type: &str) -> bool {
     let kind = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     kind.starts_with("text/") || kind.ends_with("json") || kind.ends_with("xml") || kind.ends_with("javascript")
-}
-
-/// Counts requests and their durations, by route pattern.
-async fn track(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let started = std::time::Instant::now();
-    let method = req.method().clone();
-    let route = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or("unmatched", |p| p.as_str())
-        .to_owned();
-    let res = next.run(req).await;
-    state.core.metrics().http_request(method.as_str(), &route, res.status().as_u16(), started.elapsed().as_secs_f64());
-    res
 }
 
 /// Whether the request carries the configured metrics token
@@ -1034,8 +1029,17 @@ pub(crate) mod tests {
 
         /// Sends a form with a file, in its field `file`.
         pub(crate) async fn upload(&mut self, path: &str, name: &str, content: &[u8]) -> Answer {
-            let head = format!("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n");
-            let body = [head.as_bytes(), content, b"\r\n--x--\r\n"].concat();
+            self.upload_all(path, "file", &[(name, content)]).await
+        }
+
+        /// Sends a form with files, all in the same `field`.
+        pub(crate) async fn upload_all(&mut self, path: &str, field: &str, files: &[(&str, &[u8])]) -> Answer {
+            let mut body = Vec::new();
+            for (name, content) in files {
+                let head = format!("--x\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\n\r\n");
+                body.extend_from_slice(&[head.as_bytes(), content, b"\r\n"].concat());
+            }
+            body.extend_from_slice(b"--x--\r\n");
             let req = self.client.post(format!("{}{path}", self.base_url)).header(header::ORIGIN, &self.base_url);
             self.send(req.header(header::CONTENT_TYPE, "multipart/form-data; boundary=x").body(body)).await
         }

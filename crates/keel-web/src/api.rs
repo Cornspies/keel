@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, State};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -100,10 +100,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/repos/{owner}/{repo}/issues/{number}/comments", get(comments).post(create_comment))
         .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull))
-        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", post(review))
+        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/comments", get(line_comments))
+        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", get(reviews).post(review))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews/{id}/dismissals", put(dismiss_review))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/merge", put(merge))
         .route("/api/v1/{*rest}", get(not_found).post(not_found).patch(not_found).put(not_found).delete(not_found))
+        .method_not_allowed_fallback(|| async { error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed") })
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +186,19 @@ impl<T: serde::de::DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> 
     }
 }
 
+/// axum's `Path`, with errors as JSON. If there's a word where a number
+/// goes, there's no such thing.
+pub struct Path<T>(T);
+
+impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Path<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let crate::extract::Path(found) = crate::extract::Path::from_request_parts(parts, state).await?;
+        Ok(Self(found))
+    }
+}
+
 /// `Query`, with errors as JSON.
 pub struct Q<T>(T);
 
@@ -246,6 +261,12 @@ impl Caller {
 
     fn user(&self) -> ApiResult<&User> {
         self.user.as_ref().ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Requires authentication"))
+    }
+
+    /// Whose token the request has, if it has one that's good: for files
+    /// that the API gives the addresses of.
+    pub(crate) async fn known(headers: &axum::http::HeaderMap, state: &AppState) -> Option<User> {
+        Self::of(headers, state).await.ok()?.user
     }
 
     /// The user, if their token may make changes.
@@ -496,14 +517,6 @@ async fn admin_of(state: &AppState, caller: &Caller, owner: &str, name: &str) ->
     Ok(repo)
 }
 
-async fn admin_of_writable(state: &AppState, caller: &Caller, owner: &str, name: &str) -> ApiResult<Repo> {
-    let repo = admin_of(state, caller, owner, name).await?;
-    if repo.is_archived() {
-        return Err(error(StatusCode::FORBIDDEN, "This repository is archived, so it’s read-only"));
-    }
-    Ok(repo)
-}
-
 async fn deploy_keys(
     State(state): State<AppState>,
     caller: Caller,
@@ -539,7 +552,7 @@ async fn add_deploy_key(
     Path((owner, name)): Path<(String, String)>,
     Body(body): Body<NewDeployKey>,
 ) -> ApiResult {
-    let repo = admin_of_writable(&state, &caller, &owner, &name).await?;
+    let repo = admin_of(&state, &caller, &owner, &name).await?;
     let user = caller.key_manager()?;
     let key = state.core.add_deploy_key(&repo, user, &body.title, &body.key, body.read_only == Some(false)).await?;
     Ok((StatusCode::CREATED, Json(deploy_key_value(&state, &repo, &key))).into_response())
@@ -550,7 +563,7 @@ async fn delete_deploy_key(
     caller: Caller,
     Path((owner, name, id)): Path<(String, String, i64)>,
 ) -> ApiResult<StatusCode> {
-    let repo = admin_of_writable(&state, &caller, &owner, &name).await?;
+    let repo = admin_of(&state, &caller, &owner, &name).await?;
     caller.key_manager()?;
     state.core.delete_deploy_key(repo.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -815,6 +828,7 @@ async fn migrate(State(state): State<AppState>, caller: Caller, Body(body): Body
     let r = tokio::spawn(async move {
         let r = core.create_import(&owner, &actor, &name, &body.description, body.private, &source, &body.auth_token, options).await?;
         core.set_watching(actor.id, r.id, true).await?;
+        core.repo_created_event(&r, &actor).await?;
         Ok::<_, keel_core::Error>(r)
     })
     .await
@@ -1750,19 +1764,36 @@ async fn comments(
 ) -> ApiResult {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_issue(&state, &r, number).await?;
-    let list = state.core.plain_comments(i.id, paging.offset(), paging.per_page() + 1).await?;
-    let (list, more) = whole_page(list, &paging);
+    list_comments(&state, &r, &i, &["comment"], &paging, &uri).await
+}
+
+/// Those on lines of a pull request's changes.
+async fn line_comments(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    Q(paging): Q<Paging>,
+    OriginalUri(uri): OriginalUri,
+) -> ApiResult {
+    let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
+    let i = find_pull(&state, &r, number).await?;
+    list_comments(&state, &r, &i, &["inline"], &paging, &uri).await
+}
+
+async fn list_comments(state: &AppState, r: &Repo, i: &Issue, kinds: &[&str], paging: &Paging, uri: &axum::http::Uri) -> ApiResult {
+    let list = state.core.comments_of(i.id, kinds, paging.offset(), paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, paging);
     let ids: Vec<i64> = list.iter().map(|c| c.id).collect();
     let reactions = state.core.comment_reactions_json(i.id, &ids).await?;
     let mut items = Vec::with_capacity(list.len());
     for c in &list {
-        let mut v = state.core.comment_json(&r, &i, c);
+        let mut v = state.core.comment_json(r, i, c);
         if let Some(rx) = reactions.get(&c.id) {
             v["reactions"] = rx.clone();
         }
         items.push(v);
     }
-    Ok(paged(&state, &uri, &paging, items, more))
+    Ok(paged(state, uri, paging, items, more))
 }
 
 #[derive(Deserialize)]
@@ -2109,17 +2140,39 @@ async fn review(
     Ok((StatusCode::CREATED, review_json(&state, &r, &i, id).await?).into_response())
 }
 
+/// The approvals of a pull request and the changes that were requested, the
+/// oldest first.
+async fn reviews(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    Q(paging): Q<Paging>,
+    OriginalUri(uri): OriginalUri,
+) -> ApiResult {
+    let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
+    let i = find_pull(&state, &r, number).await?;
+    let kinds = ["approved", "changes_requested"];
+    let list = state.core.comments_of(i.id, &kinds, paging.offset(), paging.per_page() + 1).await?;
+    let (list, more) = whole_page(list, &paging);
+    Ok(paged(&state, &uri, &paging, list.iter().map(|c| review_value(&state, &r, &i, c)).collect(), more))
+}
+
 async fn review_json(state: &AppState, r: &Repo, i: &Issue, id: i64) -> ApiResult<Json<Value>> {
     let c = state.core.comment(i.id, id).await?.ok_or_else(not_found_error)?;
-    let state_name = match c.kind.as_str() {
+    Ok(Json(review_value(state, r, i, &c)))
+}
+
+fn review_value(state: &AppState, r: &Repo, i: &Issue, c: &keel_core::Comment) -> Value {
+    let mut v = state.core.comment_json(r, i, c);
+    v["state"] = json!(match c.kind.as_str() {
         _ if c.dismissed_at.is_some() => "DISMISSED",
         "approved" => "APPROVED",
         "changes_requested" => "CHANGES_REQUESTED",
         _ => "COMMENTED",
-    };
-    let mut v = state.core.comment_json(r, i, &c);
-    v["state"] = json!(state_name);
-    Ok(Json(v))
+    });
+    v["commit_id"] = json!(c.commit_id);
+    v["submitted_at"] = v["created_at"].clone();
+    v
 }
 
 /// Takes a review's verdict back.

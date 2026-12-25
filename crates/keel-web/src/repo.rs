@@ -6,7 +6,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Form;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use keel_core::{Access, GitPipes, GitProcess, Repo, RepoChange, User};
@@ -17,8 +17,9 @@ use tokio_util::io::ReaderStream;
 use crate::changes::{self, DiffView};
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::lastcommit;
-use crate::render::{self, datetime, human_size, relative_time};
+use crate::render::{self, datetime, human_size, relative_time, time_until};
 use crate::session::{SignedIn, Viewer};
 use crate::texts::Renderer;
 use crate::{AppError, AppState, Page};
@@ -208,6 +209,8 @@ pub(crate) struct RepoView {
     pub projects_tab: bool,
     /// An import that's running, or ended recently with problems.
     pub import: Option<ImportView>,
+    /// This is the front page, which follows an import.
+    pub is_front: bool,
     /// The front page's sidebar shows the description and topics, so the
     /// header leaves them out.
     pub about_in_side: bool,
@@ -304,6 +307,7 @@ impl RepoView {
             ssh_url: cfg.ssh_clone_url(&repo.owner, &repo.name),
             tab,
             default_rev: encode_path(default_rev),
+            is_front: false,
             about_in_side: false,
         })
     }
@@ -475,6 +479,27 @@ pub(crate) fn ref_names(state: &AppState, g: &GitRepo) -> AppResult<Arc<keel_git
     Ok(names)
 }
 
+/// How many commits of pull requests are looked through, and how long that
+/// may take: a page waits for it, once whenever a branch, tag or pull request
+/// changed.
+const MAX_PULL_COMMITS: usize = 100_000;
+const PULL_COMMITS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The pull request that `commit` comes from, if it isn't on any branch or
+/// tag. Anyone can open one, and then its commits and files have addresses
+/// in the repository it's for, as if they were the project's own.
+fn only_in_pull(state: &AppState, g: &GitRepo, commit: Oid) -> AppResult<Option<i64>> {
+    // Everyone who asks meanwhile waits for the same list.
+    let found = state.pull_commits.get_with(g.pulls_version()?, || {
+        let found = g.only_in_pulls(MAX_PULL_COMMITS, PULL_COMMITS_WAIT);
+        Arc::new(found.unwrap_or_else(|e| {
+            tracing::warn!("listing the commits of pull requests: {e}");
+            HashMap::new()
+        }))
+    });
+    Ok(found.get(&commit).copied())
+}
+
 // ---------------------------------------------------------------------------
 // Tree (and repository home)
 // ---------------------------------------------------------------------------
@@ -564,6 +589,7 @@ struct TreePage {
     side: Option<crate::repo_side::RepoSide>,
     /// In a folder: the file tree beside it (HTML), as beside files.
     tree: String,
+    only_in_pull: Option<i64>,
 }
 
 #[derive(Template)]
@@ -577,8 +603,10 @@ struct EmptyPage {
 
 async fn empty_page(state: &AppState, repo: &Repo, access: Access, viewer: Option<User>, tab: &'static str) -> AppResult {
     let head = with_git(state, repo, |g| Ok(g.head_branch().unwrap_or_else(|| "main".into()))).await?;
+    let mut view = RepoView::new(state, repo, access, viewer.as_ref(), tab, "").await?;
+    view.is_front = tab == "code";
     html(EmptyPage {
-        repo: RepoView::new(state, repo, access, viewer.as_ref(), tab, "").await?,
+        repo: view,
         page: Page::new(state, viewer, format!("{}/{}", repo.owner, repo.name)),
         head: encode_path(&head),
     })
@@ -605,6 +633,7 @@ enum TreeData {
         /// At the top of the tree: which licenses there are, and their files.
         licenses: Vec<(Option<&'static str>, String)>,
         tree: String,
+        only_in_pull: Option<i64>,
     },
 }
 
@@ -708,6 +737,7 @@ async fn render_tree(
             crate::file_view::tree_html(g, &link_base, &resolved.rev, resolved.commit, &format!("{}/", resolved.path))?
         };
         Ok(TreeData::Dir {
+            only_in_pull: if resolved.by_id() { only_in_pull(&st, g, resolved.commit)? } else { None },
             tree,
             licenses: crate::repo_side::licenses(licenses),
             refs: RefNames::load(&st, g, &link_base, "tree", &resolved.rev)?,
@@ -730,10 +760,9 @@ async fn render_tree(
             encode_path(&r.path)
         ))
         .into_response()),
-        TreeData::Dir { resolved, default_branch, entries, total, latest, submodules, readme, refs, licenses, tree } => {
+        TreeData::Dir { resolved, default_branch, entries, total, latest, submodules, readme, refs, licenses, tree, only_in_pull } => {
             // Old commits are what crawlers look at.
-            let by_id = resolved.commit.to_string().starts_with(&resolved.rev);
-            let (last, more) = lastcommit::for_page(&state, &repo, resolved.commit, &resolved.path, !by_id).await;
+            let (last, more) = lastcommit::for_page(&state, &repo, resolved.commit, &resolved.path, !resolved.by_id()).await;
             let rev_url = encode_path(&resolved.rev);
             let shown = skipped + entries.len();
             let dir_url = join(&rev_url, &encode_path(&resolved.path));
@@ -789,17 +818,18 @@ async fn render_tree(
             }
             let mut view = RepoView::new(&state, &repo, access, viewer.as_ref(), "code", &default_branch).await?;
             let side = if resolved.path.is_empty() {
-                view.about_in_side = true;
+                (view.is_front, view.about_in_side) = (true, true);
                 let has_readme = readme.is_some();
                 Some(crate::repo_side::load(&state, &repo, &view, &resolved.rev, resolved.commit, has_readme, licenses).await?)
             } else {
                 None
             };
-            let here = (view.can_write && view.mirror.is_none() && refs.on_branch)
+            let here = (view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::has_real_name(&resolved.path))
                 .then(|| format!("{rev_url}{}", if resolved.path.is_empty() { String::new() } else { format!("/{}", encode_path(&resolved.path)) }));
             html(TreePage {
                 side,
                 tree,
+                only_in_pull,
                 dir_url: dir_url.trim_end_matches('/').to_owned(),
                 part: (previous_url.is_some() || next_url.is_some()).then(|| format!("{}–{shown} of {total}", skipped + 1)),
                 previous_url,
@@ -921,6 +951,7 @@ struct BlobPage {
     bar: crate::file_view::FileBar,
     /// The file tree beside it (HTML).
     tree: String,
+    only_in_pull: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -981,11 +1012,14 @@ pub async fn blob(
         let image = IMAGE_EXTENSIONS.contains(&ext.as_str());
         let tree = crate::file_view::tree_html(g, &link_base, &r.rev, r.commit, &r.path)?;
         let refs = RefNames::load(&st, g, &link_base, "tree", &r.rev)?;
-        Ok(Ok((r, filename, blob, g.default_branch()?.unwrap_or_default(), size, line_count, content, is_markdown, latest, refs, lfs, image, tree)))
+        let only_in_pull = if r.by_id() { only_in_pull(&st, g, r.commit)? } else { None };
+        let edits = blob.as_ref().is_some_and(|blob| crate::edit::text_to_edit(blob).is_ok());
+        let default_branch = g.default_branch()?.unwrap_or_default();
+        Ok(Ok((r, filename, blob, default_branch, size, line_count, content, is_markdown, latest, refs, lfs, image, tree, only_in_pull, edits)))
     })
     .await?;
 
-    let (r, filename, blob, default_branch, size, line_count, mut content, is_markdown, latest, refs, lfs, image, tree) = match result {
+    let (r, filename, blob, default_branch, size, line_count, mut content, is_markdown, latest, refs, lfs, image, tree, only_in_pull, edits) = match result {
         Ok(v) => v,
         Err(r) => {
             return Ok(Redirect::to(&format!("{base}/tree/{}/{}", encode_path(&r.rev), encode_path(&r.path)))
@@ -1025,8 +1059,8 @@ pub async fn blob(
     }
     let locked_by = state.core.lfs_locks(repo.id, Some(&r.path), None, 0, 1).await?.into_iter().next().map(|l| l.owner);
     let view = RepoView::new(&state, &repo, access, viewer.as_ref(), "code", &default_branch).await?;
-    let changeable = view.can_write && view.mirror.is_none() && refs.on_branch;
-    let editable = changeable && size <= 1024 * 1024 && matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
+    let changeable = view.can_write && view.mirror.is_none() && refs.on_branch && crate::edit::has_real_name(&r.path);
+    let editable = changeable && edits && matches!(content, BlobContent::Lines(_) | BlobContent::Rendered(_));
     let mut latest = latest.as_ref().map(|c| CommitView::new(&base, c));
     if let Some(c) = latest.as_mut() {
         link_authors(&state, &format!("{base}/commits/{rev_url}/{path_url}"), &mut [c]).await?;
@@ -1046,6 +1080,7 @@ pub async fn blob(
     html(BlobPage {
         bar,
         tree,
+        only_in_pull,
         repo: view,
         page: Page::new(&state, viewer, format!("{} at {} · {}/{}", r.path, r.rev, repo.owner, repo.name)),
         crumbs: crumbs(&base, &r.rev, &r.path),
@@ -1346,6 +1381,7 @@ struct CommitPage<'a> {
     parents: Vec<(String, String)>,
     diff: Option<DiffView<'a>>,
     checks: Vec<crate::statuses::CheckView>,
+    only_in_pull: Option<i64>,
 }
 
 pub async fn commit(
@@ -1356,9 +1392,10 @@ pub async fn commit(
 ) -> AppResult {
     let (repo, access) = load(&state, viewer.as_ref(), &owner, &name).await?;
     let base = format!("/{}/{}", repo.owner, repo.name);
-    let (detail, default_branch) = with_git(&state, &repo, move |g| {
+    let st = state.clone();
+    let (detail, default_branch, only_in_pull) = with_git(&state, &repo, move |g| {
         let id = g.resolve_rev(&sha).ok_or(AppError::NotFound)?;
-        Ok((g.commit_detail(id)?, g.default_branch()?.unwrap_or_default()))
+        Ok((g.commit_detail(id)?, g.default_branch()?.unwrap_or_default(), only_in_pull(&st, g, id)?))
     })
     .await?;
     let (since, id) = (detail.parents.first().map_or(&[][..], std::slice::from_ref), detail.commit.id);
@@ -1378,6 +1415,7 @@ pub async fn commit(
     let (author, committer) = (&detail.commit.author, &detail.committer);
     html(CommitPage {
         checks,
+        only_in_pull,
         repo: RepoView::new(&state, &repo, access, viewer.as_ref(), "commits", &default_branch).await?,
         page: Page::new(&state, viewer, format!("{} · {}/{}", detail.commit.summary, repo.owner, repo.name)),
         body: detail.body(),
@@ -1655,7 +1693,7 @@ async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: 
             .into_iter()
             .map(|m| PushMirrorView {
                 status: match (m.pending, m.pushed_at) {
-                    (true, _) if m.attempts > 0 => format!("retrying {}", relative_time_future(m.next_attempt_at)),
+                    (true, _) if m.attempts > 0 => format!("retrying {}", time_until(m.next_attempt_at)),
                     (true, _) => "pushing soon".into(),
                     (false, Some(t)) => format!("pushed {}", relative_time(t)),
                     (false, None) => "not pushed yet".into(),
@@ -1875,14 +1913,6 @@ pub async fn sync_mirror(
 }
 
 /// "in 5 minutes", for retries.
-fn relative_time_future(ts: i64) -> String {
-    match ts - crate::now() {
-        d if d < 60 => "in a moment".into(),
-        d if d < 3600 => format!("in {} minutes", d / 60),
-        d => format!("in {} hours", d / 3600),
-    }
-}
-
 #[derive(Clone, Default, Deserialize)]
 pub struct PushMirrorForm {
     url: String,
@@ -2019,6 +2049,46 @@ mod tests {
 
     fn x() -> Path<(String, String)> {
         Path(("ada".into(), "x".into()))
+    }
+
+    /// Files that come from somebody's pull request don't look like the
+    /// project's own.
+    #[tokio::test]
+    async fn commits_of_pull_requests() {
+        let site = Site::start("pull-commits", |_| {}).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let repo = core.create_repo(&ada, "tool", "", false).await.unwrap();
+        let who = keel_git::Identity::new("Bob", "bob@example.com");
+        let open = |repo: &Repo| GitRepo::open(&core.repo_path(repo)).unwrap();
+        let first = open(&repo).commit_files("main", None, &[("a", Some(b"a"))], "first", &who).unwrap();
+        let fork = core.fork_repo(&repo, &bob, "tool").await.unwrap();
+        let theirs = open(&fork).commit_files("main", Some(first), &[("dir/install.sh", Some(b"true\n"))], "second", &who).unwrap();
+        let mut browser = site.browser();
+        let mut shown = async |page: &str| {
+            let page = browser.get(page).await;
+            assert_eq!(page.status, 200);
+            let shown = page.text.contains("This commit comes from pull request");
+            assert_eq!(shown, page.text.contains(r#"<a href="/ada/tool/pull/1">#1</a> and isn’t on any branch"#));
+            shown
+        };
+        let pages = |id: &str| [format!("commit/{id}"), format!("tree/{id}"), format!("tree/{id}/dir"), format!("blob/{id}/dir/install.sh")].map(|page| format!("/ada/tool/{page}"));
+        assert!(!shown(&format!("/ada/tool/commit/{first}")).await);
+
+        core.create_pull(&repo, &bob, "Typo", "", "main", &fork, "main", false).await.unwrap();
+        for id in [theirs.to_string(), theirs.to_string()[..10].to_owned(), theirs.to_string().to_uppercase()] {
+            for page in pages(&id) {
+                assert!(shown(&page).await, "{page}");
+            }
+        }
+        let theirs_there = format!("/bob/tool/commit/{theirs}");
+        for page in [&format!("/ada/tool/commit/{first}"), &format!("/ada/tool/tree/{first}"), "/ada/tool", "/ada/tool/tree/main", &theirs_there] {
+            assert!(!shown(page).await, "{page}");
+        }
+        git(&core.repo_path(&repo), &["update-ref", "refs/tags/v1", &theirs.to_string()], "");
+        for page in pages(&theirs.to_string()) {
+            assert!(!shown(&page).await, "{page}");
+        }
     }
 
     /// What's typed into a form stays there when it's refused.

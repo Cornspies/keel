@@ -4,6 +4,8 @@
 //! one moves its cards to the board's done column, reopening it back to the
 //! first column. Changes show in the issues' timelines and go to webhooks.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
@@ -313,6 +315,17 @@ impl Core {
         .bind(MAX_PROJECTS)
         .fetch_all(&self.db)
         .await?)
+    }
+
+    /// The numbers of all projects there are.
+    pub async fn project_numbers(&self, owner: ProjectOwner) -> Result<HashSet<i64>> {
+        let (repo, org) = owner.ids();
+        let numbers: Vec<i64> = sqlx::query_scalar("SELECT number FROM projects WHERE repo_id = ?1 OR owner_id = ?2")
+            .bind(repo)
+            .bind(org)
+            .fetch_all(&self.db)
+            .await?;
+        Ok(numbers.into_iter().collect())
     }
 
     /// Open and closed project counts.
@@ -689,17 +702,15 @@ impl Core {
         if !(1..=MAX_NOTE).contains(&note.chars().count()) {
             return invalid(format!("Notes need 1 to {MAX_NOTE} characters."));
         }
-        let Some(old) = before.note else { return Ok(()) };
+        let Some(old) = before.note.filter(|old| old != note) else { return Ok(()) };
         unchanged(seen, &digest(&[&old]))?;
         sqlx::query("UPDATE project_cards SET note = ?2 WHERE id = ?1 AND note IS NOT NULL")
             .bind(card_id)
             .bind(note)
             .execute(&self.db)
             .await?;
-        if old != note {
-            let card = self.card_row(project, card_id).await?;
-            self.changed(project, Change::Card(&card, CardChange::Edited(old)), Some(user.id)).await;
-        }
+        let card = self.card_row(project, card_id).await?;
+        self.changed(project, Change::Card(&card, CardChange::Edited(old)), Some(user.id)).await;
         Ok(())
     }
 

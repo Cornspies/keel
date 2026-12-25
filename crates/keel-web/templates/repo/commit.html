@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 {% include "repo/header.html" %}
+{% include "repo/only_in_pull.html" %}
 <div class="box commit-head">
   <h2 class="commit-title">{{ commit.summary }}</h2>
   {% if !body.is_empty() %}<pre class="commit-body">{{ body }}</pre>{% endif %}

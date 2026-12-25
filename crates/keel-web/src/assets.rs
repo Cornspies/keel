@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::OnceLock;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use crate::extract::Path;
 use crate::{AppError, AppState};
 
 const STYLE: &str = include_str!("../static/style.css");

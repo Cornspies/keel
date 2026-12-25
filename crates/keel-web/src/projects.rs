@@ -7,13 +7,14 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, Project, ProjectCard, ProjectOwner, Repo, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html, why};
+use crate::extract::{Path, Query};
 use crate::issues::{issue_url, load_issue};
 use crate::labels::LabelView;
 use crate::render::relative_time;

@@ -226,6 +226,10 @@ impl GitRepo {
         who: &Identity<'_>,
         edit: impl FnOnce(&[u8], Oid) -> Result<Vec<u8>>,
     ) -> Result<Oid> {
+        // It would become another file, called what this one is shown as.
+        if path.contains('\u{FFFD}') {
+            return Err(Error::Refused(format!("the name of {path} isn't UTF-8")));
+        }
         let parent = self.repo.find_commit(tip)?;
         let file = self.item_at(parent.tree_id(), path)?.filter(|item| item.is_file());
         let Some(file) = file else { return Err(Error::Other(format!("{path} is not a file"))) };

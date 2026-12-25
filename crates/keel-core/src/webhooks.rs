@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use sha2::{Digest, Sha256};
 
 use crate::secrets::Purpose;
-use crate::{Core, Error, Result, invalid, now};
+use crate::{Core, Error, Result, conflict, invalid, now};
 
 /// Events a hook can subscribe to, with what they cover.
 pub const WEBHOOK_EVENTS: &[(&str, &str)] = &[
@@ -36,8 +36,11 @@ pub const WEBHOOK_EVENTS: &[(&str, &str)] = &[
 const RETRY_DELAYS: &[i64] = &[30, 120, 600, 3600];
 /// Deliveries kept per hook for the log.
 const KEEP_DELIVERIES: i64 = 100;
-/// Maximum pending deliveries buffered per hook before dropping new ones.
+/// Most deliveries that wait for one hook. What comes on top isn't sent.
 const MAX_PENDING_DELIVERIES: i64 = 500;
+/// Why a delivery wasn't sent, or not again.
+const TOO_MANY_WAITED: &str = "Too many deliveries were waiting for this webhook already.";
+const SWITCHED_OFF: &str = "The webhook was switched off.";
 /// Maximum webhooks allowed per repository or organization.
 const MAX_WEBHOOKS: i64 = 20;
 /// How long a claimed delivery is reserved for its attempt.
@@ -119,6 +122,7 @@ pub struct Delivery {
     pub next_attempt_at: i64,
     pub response_status: Option<i64>,
     pub response_body: Option<String>,
+    /// Why there was no answer, or no attempt.
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
     pub created_at: i64,
@@ -249,6 +253,14 @@ fn origin_tuple(url: &str) -> Option<(String, String, u16)> {
     let host = parsed.host_str()?.to_ascii_lowercase();
     let port = parsed.port_or_known_default()?;
     Some((parsed.scheme().to_owned(), host, port))
+}
+
+/// Whether two addresses lead to the same server, or the `new` one there by
+/// https instead of http.
+fn same_server(old: &str, new: &str) -> bool {
+    let (Some(old), Some(new)) = (origin_tuple(old), origin_tuple(new)) else { return false };
+    let secured = ((old.0.as_str(), old.2), (new.0.as_str(), new.2)) == (("http", 80), ("https", 443));
+    old == new || (secured && old.1 == new.1)
 }
 
 /// Checks a hook URL as far as possible without resolving it (delivery
@@ -449,8 +461,11 @@ impl Core {
         Ok(hook)
     }
 
-    /// Updates a hook; `secret` = `None` keeps the current one unless the
-    /// URL's origin changed or downgraded from HTTPS to HTTP.
+    /// Changes a hook. Without a `secret` it keeps the one that it has. If
+    /// its address leads to another server from now on, that has to be given
+    /// again, or removed (with an empty one): signed with it, deliveries say
+    /// something about it. What waits for a hook that's switched off isn't
+    /// sent any more.
     pub async fn update_webhook(
         &self,
         hook: &Webhook,
@@ -461,25 +476,29 @@ impl Core {
     ) -> Result<()> {
         let canonical = validate_url(url, &self.config.outbound())?;
         let events = validate_events(events)?;
-        let origin_changed = match (origin_tuple(&hook.url), origin_tuple(&canonical)) {
-            (Some(old), Some(new)) => old != new,
-            _ => true,
-        };
-        let effective_secret = match secret {
-            Some(s) => Some(s),
-            None if origin_changed => Some(""),
-            None => None,
-        };
+        if secret.is_none() && !hook.secret.is_empty() && !same_server(&hook.url, &canonical) {
+            return invalid("That address leads to another server, so enter the secret again, or remove it.");
+        }
+        let secret = secret.map(|s| self.seal(Purpose::Webhook, s.trim())).transpose()?;
+        let mut tx = self.write_tx().await?;
         sqlx::query(
             "UPDATE webhooks SET url = ?2, secret = COALESCE(?3, secret), events = ?4, active = ?5 WHERE id = ?1",
         )
         .bind(hook.id)
         .bind(&canonical)
-        .bind(effective_secret.map(|s| self.seal(Purpose::Webhook, s.trim())).transpose()?)
+        .bind(secret)
         .bind(events)
         .bind(active)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?;
+        if !active {
+            sqlx::query("UPDATE webhook_deliveries SET status = 'failed', error = ?2 WHERE hook_id = ?1 AND status = 'pending'")
+                .bind(hook.id)
+                .bind(SWITCHED_OFF)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -498,6 +517,7 @@ impl Core {
 
     /// Queues a `ping` to check that a hook is reachable (rate-limited).
     pub async fn ping_webhook(&self, hook: &Webhook) -> Result<()> {
+        self.ensure_room(hook.id).await?;
         self.check_throttle(0, hook.id)?;
         self.enqueue_ping(hook).await
     }
@@ -546,21 +566,35 @@ impl Core {
         Ok(())
     }
 
-    async fn insert_delivery(&self, hook_id: i64, event: &str, action: &str, payload: &str) -> Result<()> {
+    /// Whether as many deliveries wait for a hook as may.
+    async fn is_queue_full(&self, hook_id: i64) -> Result<bool> {
         let (pending,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM webhook_deliveries WHERE hook_id = ?1 AND status = 'pending'",
         )
         .bind(hook_id)
         .fetch_one(&self.db)
         .await?;
-        if pending >= MAX_PENDING_DELIVERIES {
-            tracing::warn!(hook = hook_id, "dropping webhook delivery: pending queue full");
-            return Ok(());
+        Ok(pending >= MAX_PENDING_DELIVERIES)
+    }
+
+    /// For deliveries that somebody asks for.
+    async fn ensure_room(&self, hook_id: i64) -> Result<()> {
+        if self.is_queue_full(hook_id).await? {
+            return conflict(format!(
+                "{MAX_PENDING_DELIVERIES} deliveries are waiting for this webhook already. Try again once its server answers."
+            ));
         }
+        Ok(())
+    }
+
+    /// Queues a delivery. If too many wait already, it's only written down,
+    /// so that people see that it's missing and can have it sent later.
+    async fn insert_delivery(&self, hook_id: i64, event: &str, action: &str, payload: &str) -> Result<()> {
+        let missed = self.is_queue_full(hook_id).await?;
         let now = now();
         sqlx::query(
-            "INSERT INTO webhook_deliveries (hook_id, guid, event, action, payload, next_attempt_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO webhook_deliveries (hook_id, guid, event, action, payload, next_attempt_at, created_at, status, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
         )
         .bind(hook_id)
         .bind(new_guid())
@@ -568,6 +602,8 @@ impl Core {
         .bind(action)
         .bind(payload)
         .bind(now)
+        .bind(if missed { "failed" } else { "pending" })
+        .bind(missed.then_some(TOO_MANY_WAITED))
         .execute(&self.db)
         .await?;
         // Keep the log bounded (but never drop what's still queued).
@@ -610,6 +646,7 @@ impl Core {
     /// Queues a delivery again, as a new delivery with the same payload
     /// (rate-limited).
     pub async fn redeliver(&self, delivery: &Delivery) -> Result<()> {
+        self.ensure_room(delivery.hook_id).await?;
         self.check_throttle(1, delivery.id)?;
         self.insert_delivery(delivery.hook_id, &delivery.event, &delivery.action, &delivery.payload).await
     }
@@ -667,7 +704,8 @@ impl Core {
         Ok(due)
     }
 
-    /// Records an attempt; failures are retried later until they run out.
+    /// Records an attempt. What failed is tried again later, a few times,
+    /// unless the hook is switched off.
     pub async fn finish_delivery(&self, delivery: &Delivery, attempt: &Attempt) -> Result<()> {
         let attempts = delivery.attempts + 1;
         let ok = attempt.succeeded();
@@ -680,8 +718,9 @@ impl Core {
         let now = now();
         let body: String = attempt.body.chars().take(4096).collect();
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = ?2, attempts = ?3, next_attempt_at = ?4, response_status = ?5,
-                response_body = ?6, error = ?7, duration_ms = ?8, delivered_at = ?9
+            "UPDATE webhook_deliveries SET attempts = ?3, next_attempt_at = ?4, response_status = ?5,
+                response_body = ?6, error = ?7, duration_ms = ?8, delivered_at = ?9,
+                status = IIF(?2 = 'pending' AND NOT (SELECT active FROM webhooks WHERE id = hook_id), 'failed', ?2)
              WHERE id = ?1",
         )
         .bind(delivery.id)
@@ -806,6 +845,62 @@ mod tests {
         assert_eq!(core.next_delivery_due().await.unwrap(), None);
     }
 
+    /// What waits for a webhook that's switched off isn't sent any more.
+    #[tokio::test]
+    async fn switching_off() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let (url, events) = ("https://ci.example.com/hook", ["push".to_owned()]);
+        let hook = core.create_webhook(HookOwner::Repo(repo.id), url, "", &events, true).await.unwrap();
+        core.enqueue_webhooks(repo.id, "push", "", &serde_json::json!({"n": 1})).await.unwrap();
+        let under_way = core.claim_deliveries(1).await.unwrap().remove(0).0;
+        core.update_webhook(&hook, url, None, &events, false).await.unwrap();
+        assert!(core.claim_deliveries(10).await.unwrap().is_empty());
+        assert_eq!(core.next_delivery_due().await.unwrap(), None);
+        let all = core.deliveries(hook.id, 10).await.unwrap();
+        assert!(all.iter().all(|d| (d.status.as_str(), d.error.as_deref()) == ("failed", Some(SWITCHED_OFF))), "{all:?}");
+
+        // One that was being sent isn't tried again, nor are those that
+        // somebody asks for.
+        let failed = Attempt { status: Some(500), body: String::new(), error: None, duration_ms: 3 };
+        core.finish_delivery(&under_way, &failed).await.unwrap();
+        let hook = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
+        core.ping_webhook(&hook).await.unwrap();
+        let (ping, _) = core.claim_deliveries(10).await.unwrap().remove(0);
+        core.finish_delivery(&ping, &failed).await.unwrap();
+        for id in [under_way.id, ping.id] {
+            let d = core.delivery(hook.id, id).await.unwrap().unwrap();
+            assert_eq!((d.status.as_str(), d.attempts, d.response_status, d.error), ("failed", 1, Some(500), None));
+        }
+    }
+
+    /// What isn't sent because too much is waiting can be seen, and sent
+    /// later.
+    #[tokio::test]
+    async fn more_than_can_wait() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let events = ["push".to_owned()];
+        let hook = core.create_webhook(HookOwner::Repo(repo.id), "https://ci.example.com", "", &events, true).await.unwrap();
+        for n in 1..MAX_PENDING_DELIVERIES + 2 {
+            core.enqueue_webhooks(repo.id, "push", "", &serde_json::json!({ "n": n })).await.unwrap();
+        }
+        let last = core.deliveries(hook.id, 3).await.unwrap();
+        let said: Vec<_> = last.iter().map(|d| (d.status.as_str(), d.error.as_deref())).collect();
+        assert_eq!(said, [("failed", Some(TOO_MANY_WAITED)), ("failed", Some(TOO_MANY_WAITED)), ("pending", None)]);
+        for refused in [core.redeliver(&last[0]).await, core.ping_webhook(&hook).await] {
+            assert!(matches!(refused, Err(Error::Conflict(why)) if why.contains("500 deliveries")));
+        }
+        let ok = Attempt { status: Some(200), body: String::new(), error: None, duration_ms: 3 };
+        let (first, _) = core.claim_deliveries(1).await.unwrap().remove(0);
+        core.finish_delivery(&first, &ok).await.unwrap();
+        core.redeliver(&last[0]).await.unwrap();
+        let again = core.deliveries(hook.id, 1).await.unwrap().remove(0);
+        assert_eq!((again.status.as_str(), &again.payload), ("pending", &last[0].payload));
+    }
+
     #[tokio::test]
     async fn organization_hooks() {
         let (core, _dir) = Core::for_tests().await;
@@ -857,12 +952,23 @@ mod tests {
         assert_eq!(kept.secret, "topsecret");
         assert_eq!(kept.url, "https://ci.example.com/v2");
 
-        // Scheme downgrade or host change with secret = None clears the secret.
-        core.update_webhook(&kept, "http://ci.example.com/v2", None, &["push".into()], true)
-            .await
-            .unwrap();
+        // It has to be given again, or removed, for another server, and for
+        // sending it in the clear.
+        let events = ["push".to_owned()];
+        for elsewhere in ["http://ci.example.com/v2", "https://ci.example.com:8443/v2", "https://ci.example.org/v2"] {
+            let refused = core.update_webhook(&kept, elsewhere, None, &events, true).await;
+            assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("secret")), "{elsewhere}");
+        }
+        core.update_webhook(&kept, "http://ci.example.com/v2", Some("other"), &events, true).await.unwrap();
+        let kept = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
+        assert_eq!((kept.url.as_str(), kept.secret.as_str()), ("http://ci.example.com/v2", "other"));
+        core.update_webhook(&kept, "https://ci.example.com/v3", None, &events, true).await.unwrap();
+        let kept = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
+        assert_eq!((kept.url.as_str(), kept.secret.as_str()), ("https://ci.example.com/v3", "other"));
+        core.update_webhook(&kept, "http://ci.example.com/v2", Some(""), &events, true).await.unwrap();
         let cleared = core.webhook(HookOwner::Repo(repo.id), hook.id).await.unwrap().unwrap();
         assert_eq!(cleared.secret, "");
+        core.update_webhook(&cleared, "http://ci.example.com/v2", None, &events, true).await.unwrap();
 
         let summary = core.webhooks_summary(HookOwner::Repo(repo.id)).await.unwrap();
         assert_eq!(summary.len(), 1);

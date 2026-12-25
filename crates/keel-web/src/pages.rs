@@ -2,13 +2,14 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Repo, User};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::render::{date, relative_time};
 use crate::session::{self, SignedIn, Viewer, clear_cookie, known_from, next_or_back, safe_next, token_from};
 use crate::{AppError, AppState, Page};
@@ -535,7 +536,7 @@ impl RepoFilter {
             format!("/{owner}?{}", query.append_pair("page", &n.to_string()).finish())
         };
         Ok((
-            crate::profile::cards_with_languages(state, &shown, crate::orgs::LANGUAGE_SAMPLE).await?,
+            crate::profile::cards_with_languages(state, &shown, crate::orgs::LANGUAGE_SAMPLE).await,
             (page_no > 1).then(|| url(page_no - 1)),
             more.then(|| url(page_no + 1)),
         ))
@@ -548,6 +549,11 @@ pub async fn user(
     Path(owner): Path<String>,
     Query(q): Query<ProfileQuery>,
 ) -> AppResult {
+    // Nobody can have that name: it stands for all accounts that were deleted.
+    if owner == "ghost" {
+        let text = "Accounts that were deleted are called “ghost” wherever something they wrote or did is still shown.";
+        return crate::password::message(&state, viewer, "Deleted accounts", text, ("/", "Home page"));
+    }
     let user = state.core.user_by_name(&owner).await?.ok_or(AppError::NotFound)?;
     if user.username != owner {
         return Ok(Redirect::permanent(&format!("/{}", user.username)).into_response());
@@ -608,7 +614,7 @@ pub async fn user(
                 popular.retain(|r| !r.is_archived() && r.forked_from.is_none());
                 popular.sort_by(|a, b| b.stars.cmp(&a.stars).then(b.updated_at.cmp(&a.updated_at)));
                 popular.truncate(POPULAR);
-                page.showcase = crate::profile::showcase(&state, &popular).await?;
+                page.showcase = crate::profile::showcase(&state, &popular).await;
             }
             let counts = state.core.contributions(user.id, viewer.as_ref()).await?;
             (page.calendar, page.contributions) = crate::calendar::calendar(&counts, keel_core::day_of(crate::now()));
@@ -665,6 +671,25 @@ mod tests {
         assert_eq!(names(query("", "forks", "")), ["Engine-fork"]);
         let odd = RepoFilter::from_query(&query(" ", "nonsense", "nonsense"));
         assert!(!odd.narrowed() && odd.kind == "all" && odd.sort == "updated");
+    }
+
+    /// Who can see a private repository depends on its owner, which people in
+    /// an organization choose. The name has a label of its own next to that.
+    #[tokio::test]
+    async fn new_repositories_of_organizations() {
+        let site = crate::tests::Site::start("new-repos", |_| ()).await;
+        let mut browser = site.signed_in("bob", 0).await;
+        browser.get("/new").await.has(&["Only you and people you add can see it.</span>"]);
+        site.state.core.create_org(&site.user("bob").await, "acme").await.unwrap();
+        browser.get("/new").await.has(&["Only you and people you add can see it; in an organization, all of its members.</span>"]);
+        let repo = site.state.core.create_repo(&site.user("ada").await, "x", "", false).await.unwrap();
+        for page in ["/new", "/new/import", &format!("/{}/{}/fork", repo.owner, repo.name)] {
+            browser.get(page).await.has(&["<select name=\"owner\" aria-label=\"Owner\"", "aria-label=\"Repository name\""]);
+        }
+        // Links to deleted accounts say what that is.
+        let page = browser.get("/ghost").await;
+        assert_eq!(page.status, 200);
+        page.has(&["Accounts that were deleted are called “ghost”"]);
     }
 
     /// Profiles and organizations show their repositories in pages, which

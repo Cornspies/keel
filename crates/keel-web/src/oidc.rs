@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
@@ -26,6 +26,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppResult, html};
+use crate::extract::Query;
 use crate::session::{SignedIn, Viewer, confirm, confirmed, cookie, cookie_name, login_url, next_or_back, shortened, site_cookie};
 use crate::{AppState, Page};
 

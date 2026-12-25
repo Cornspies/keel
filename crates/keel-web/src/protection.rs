@@ -1,11 +1,12 @@
 //! Branch protection settings.
 
 use askama::Template;
-use axum::extract::{Path, RawForm, State};
+use axum::extract::{RawForm, State};
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{Access, BranchRule, Repo, User};
 
 use crate::error::{AppResult, html};
+use crate::extract::Path;
 use crate::labels::form_values;
 use crate::repo::RepoView;
 use crate::session::SignedIn;

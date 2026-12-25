@@ -5,6 +5,7 @@
 {% if !tree.is_empty() %}<div class="code-view">{% include "repo/file_tree.html" %}{% endif %}
 <div class="{% if side.is_some() %}repo-home{% endif %}{% if !tree.is_empty() %}code-main{% endif %}">
 <div class="repo-main">
+{% include "repo/only_in_pull.html" %}
 <div class="toolbar">
   {% include "repo/refswitch.html" %}
   {% if path.is_empty() %}

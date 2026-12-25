@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use askama::Template;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use keel_core::{Repo, RepoEvent};
 use keel_git::{FileRef, GitRepo, MAX_FILES, Oid};
 use keel_search::{FileDoc, MAX_CANDIDATES, MIN_QUERY_CHARS, SearchIndex};
@@ -18,6 +18,8 @@ use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
+use crate::markdown::is_markdown;
 use crate::render::code_into;
 use crate::repo::{RepoView, choices, encode_path, load, ref_names, with_git};
 use crate::session::Viewer;
@@ -267,6 +269,9 @@ pub(crate) struct FileResult {
     pub repo_url: String,
     pub path: String,
     pub url: String,
+    /// The page with its lines, which isn't the first one for files that are
+    /// shown formatted.
+    pub lines_url: String,
     pub lines: Vec<LineMatch>,
     pub more: usize,
 }
@@ -508,11 +513,12 @@ fn scan(
         if total == 0 && matcher.find(&path).is_empty() {
             continue; // all trigrams present, but no match
         }
-        let anchor = lines.first().map(|l| format!("#L{}", l.number)).unwrap_or_default();
+        let url = format!("{}/blob/{}/{}", t.base, t.rev, encode_path(&path));
         out.push(FileResult {
             repo: t.repo.clone(),
             repo_url: t.base.clone(),
-            url: format!("{}/blob/{}/{}{anchor}", t.base, t.rev, encode_path(&path)),
+            lines_url: if is_markdown(&path) { format!("{url}?plain=1") } else { url.clone() },
+            url,
             more: total.saturating_sub(lines.len()),
             path,
             lines,
@@ -1040,6 +1046,25 @@ mod tests {
         let git = GitRepo::open(&state.core.repo_path(repo)).unwrap();
         let who = keel_git::Identity::new("Ada", "ada@example.com");
         git.commit_files("main", git.resolve_rev("main"), &changes, "change", &who).unwrap()
+    }
+
+    /// A line's number leads to that line, also in files that are shown
+    /// formatted at first.
+    #[tokio::test]
+    async fn results_lead_to_their_lines() {
+        let site = crate::tests::Site::start("search-lines", |_| {}).await;
+        let ada = site.user("ada").await;
+        let repo = site.state.core.create_repo(&ada, "x", "", false).await.unwrap();
+        let files = [("a b.txt", "1\nneedle\n3\n4\n5\nneedle\n"), ("README.md", "# Title\n\nneedle\n")];
+        commit(&site.state, &repo, &files.map(|(path, text)| (path.to_owned(), Some(text.to_owned()))));
+        index_repo(&site.state, site.state.search.as_ref().unwrap(), repo.id).await.unwrap();
+        let mut browser = site.browser();
+        for page in ["/ada/x/search?q=needle", "/search?q=needle"] {
+            let page = browser.get(page).await;
+            page.has(&["a%20b.txt#L2\">2</a>", "a%20b.txt#L6\">6</a>", "README.md?plain=1#L3\">3</a>"]);
+            page.has(&["/blob/main/a%20b.txt\"", "/blob/main/README.md\""]);
+        }
+        browser.get("/ada/x/blob/main/README.md?plain=1").await.has(&["id=\"L3\""]);
     }
 
     /// More files have the parts of what's looked for than a search looks

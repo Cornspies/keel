@@ -28,7 +28,9 @@
     </div>
     <div class="milestone-side">
       <progress max="100" value="{{ m.progress }}" aria-label="{{ m.progress }}% complete">{{ m.progress }}%</progress>
-      <div class="small muted"><strong>{{ m.progress }}%</strong> complete · <a class="muted" href="{{ m.issues_url }}&amp;state=open">{{ m.open_items }} open</a> · <a class="muted" href="{{ m.issues_url }}&amp;state=closed">{{ m.closed_items }} closed</a> · <a class="muted" href="{{ m.pulls_url }}">pull requests</a></div>
+      <div class="small muted"><strong>{{ m.progress }}%</strong> complete</div>
+      <div class="small muted">Issues: <a class="muted" href="{{ m.issues_url }}&amp;state=open">{{ m.issues.0 }} open</a> · <a class="muted" href="{{ m.issues_url }}&amp;state=closed">{{ m.issues.1 }} closed</a></div>
+      <div class="small muted">Pull requests: <a class="muted" href="{{ m.pulls_url }}&amp;state=open">{{ m.pulls.0 }} open</a> · <a class="muted" href="{{ m.pulls_url }}&amp;state=closed">{{ m.pulls.1 }} closed</a></div>
       {% if can_edit %}
       <div class="row-actions">
         <a class="btn btn-small" href="/{{ repo.owner }}/{{ repo.name }}/milestones/{{ m.id }}/edit">Edit</a>

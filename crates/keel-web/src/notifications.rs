@@ -2,15 +2,16 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
+use crate::extract::{Path, Query};
 use crate::issues::{issue_url, load_issue};
 use crate::render::{datetime, relative_time};
 use crate::repo::load;
-use crate::session::SignedIn;
+use crate::session::{SignedIn, referring_page};
 use crate::{AppState, Page};
 
 const PER_PAGE: i64 = 50;
@@ -63,6 +64,12 @@ pub struct InboxQuery {
 pub async fn inbox(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<InboxQuery>) -> AppResult {
     let show_all = q.all.is_some();
     let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
+    let unread = state.core.unread_notifications(user.id).await?;
+    let last = (unread - 1).max(0) / PER_PAGE + 1;
+    if !show_all && page_no > last {
+        // The last one on the page was read.
+        return Ok(Redirect::to(&format!("/notifications?page={last}")).into_response());
+    }
     let mut rows = state
         .core
         .notifications(user.id, !show_all, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1)
@@ -93,7 +100,6 @@ pub async fn inbox(State(state): State<AppState>, SignedIn(user): SignedIn, Quer
             }
         })
         .collect();
-    let unread = state.core.unread_notifications(user.id).await?;
     html(InboxPage {
         page: Page::new(&state, Some(user), "Notifications"),
         items,
@@ -110,10 +116,17 @@ pub async fn mark_all_read(State(state): State<AppState>, SignedIn(user): Signed
     Ok(Redirect::to("/notifications").into_response())
 }
 
-pub async fn mark_read(State(state): State<AppState>, SignedIn(user): SignedIn, Path(id): Path<i64>) -> AppResult {
+pub async fn mark_read(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+) -> AppResult {
     state.core.mark_notification_read(user.id, id).await?;
     state.refresh_unread(user.id).await?;
-    Ok(Redirect::to("/notifications").into_response())
+    // On with the page that they're working through.
+    let page = referring_page(&state, &headers).filter(|page| page.split('?').next() == Some("/notifications"));
+    Ok(Redirect::to(page.unwrap_or("/notifications")).into_response())
 }
 
 #[derive(Deserialize)]
@@ -153,4 +166,42 @@ pub async fn subscribe(
         return Ok(crate::stars::toggled(on, 0));
     }
     Ok(Redirect::to(&issue_url(&repo, &issue)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PER_PAGE;
+    use crate::tests::Site;
+
+    /// Whoever goes through the list stays where they are.
+    #[tokio::test]
+    async fn done_stays_on_the_page() {
+        let site = Site::start("inbox", |_| {}).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        core.set_watching(bob.id, repo.id, true).await.unwrap();
+        for i in 0..PER_PAGE + 2 {
+            core.create_issue(repo.id, &ada, &format!("Issue {i}"), "").await.unwrap();
+        }
+        let mut browser = site.signed_in("bob", 0).await;
+        let mut ids: Vec<i64> = core.notifications(bob.id, true, 0, 100).await.unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(ids.len() as i64, PER_PAGE + 2);
+        let mut done = async |on: &str| {
+            browser.on = on.into();
+            let answer = browser.post(&format!("/notifications/{}/read", ids.pop().unwrap()), &[]).await;
+            let to = answer.to().to_owned();
+            (browser.get(&to).await, to)
+        };
+        let (page, to) = done("/notifications?all=1&page=2").await;
+        assert_eq!((page.status, to.as_str()), (200, "/notifications?all=1&page=2"));
+        let (page, to) = done("/notifications?page=2").await;
+        // That was the last one there.
+        assert_eq!((page.to(), to.as_str()), ("/notifications?page=1", "/notifications?page=2"));
+        for elsewhere in ["/ada/x", "/notifications/elsewhere", "https://example.com/notifications?page=2"] {
+            assert_eq!(done(elsewhere).await.1, "/notifications", "{elsewhere}");
+        }
+        assert_eq!(core.unread_notifications(bob.id).await.unwrap(), PER_PAGE - 3);
+        assert_eq!(browser.get("/notifications?page=100000").await.to(), "/notifications?page=1");
+    }
 }

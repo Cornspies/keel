@@ -32,6 +32,8 @@ const MAX_ANSWER: usize = 32 << 20;
 const MAX_ANSWERS: u64 = 2 << 30;
 /// Most bytes of texts that one import stores.
 const MAX_TEXTS: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
+/// The list of the comments on all issues and pull requests.
+const COMMENTS: &str = "/issues/comments";
 /// What each issue, comment or release counts as besides its text.
 const EACH: usize = 200;
 
@@ -79,6 +81,8 @@ struct Pages<T> {
     /// How many pages and items have been read.
     pages: u64,
     items: u64,
+    /// There's no such list.
+    missing: bool,
     of: PhantomData<fn() -> T>,
 }
 
@@ -129,6 +133,8 @@ impl Api<'_> {
                 return Err(Trouble::All(format!("{service}'s rate limit was reached; try again later{hint}.")));
             }
             404 | 410 => return Err(Trouble::NotThere),
+            // A keel before 0.28 takes "comments" for the number of an issue.
+            400 if name == COMMENTS => return Err(Trouble::NotThere),
             _ => return Err(Trouble::This(format!("{service} answered {status} for {name}."))),
         }
         let (link, total) = (header("link"), header("x-total-count").and_then(|n| n.parse().ok()));
@@ -166,6 +172,7 @@ impl Api<'_> {
             address,
             pages: 0,
             items: 0,
+            missing: false,
             of: PhantomData,
         }
     }
@@ -283,6 +290,25 @@ struct Branch {
     name: String,
     #[serde(deserialize_with = "text")]
     sha: String,
+    /// The repository it's in, unless that's gone.
+    repo: Option<Place>,
+    /// Gitea's other way to say it. Less than 1 if it's gone.
+    #[serde(deserialize_with = "number")]
+    repo_id: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Place {
+    #[serde(deserialize_with = "number")]
+    id: Option<i64>,
+}
+
+impl Branch {
+    /// The id of the repository it's in, if that's known.
+    fn place(&self) -> Option<i64> {
+        self.repo.as_ref().and_then(|repo| repo.id).or(self.repo_id).filter(|id| *id > 0)
+    }
 }
 
 /// An issue or a pull request.
@@ -306,6 +332,9 @@ struct Conversation {
     closed_at: Option<i64>,
     labels: List<Named, 100>,
     milestone: Option<Titled>,
+    /// How many there are.
+    #[serde(deserialize_with = "number")]
+    comments: Option<i64>,
     /// In the list of issues: it's a pull request.
     pull_request: Option<IsPull>,
     // In the list of pull requests.
@@ -450,6 +479,7 @@ impl Conversation {
             let elsewhere = self.pull_request.unwrap_or_default();
             let merged_at = self.merged_at.or(elsewhere.merged_at);
             ImportedPull {
+                from_fork: base.place().is_none() || head.place() != base.place(),
                 base_ref: base.name,
                 head_ref: head.name,
                 head_commit: some(head.sha),
@@ -495,8 +525,8 @@ impl Remark {
         })
     }
 
-    /// A comment on a line of a pull request's diff (GitHub), as a comment
-    /// quoting the line.
+    /// A comment on a line of a pull request's diff (GitHub or keel), as a
+    /// comment quoting the line.
     fn into_line_comment(mut self, web: &str) -> Option<ImportedComment> {
         let hunk: Vec<&str> = self.diff_hunk.lines().collect();
         let quoted = hunk[hunk.len().saturating_sub(4)..].join("\n");
@@ -781,7 +811,10 @@ impl<'a> Importing<'a> {
         }
         match self.api.next(list).await {
             Ok(items) => Ok(items),
-            Err(Trouble::NotThere) => Ok(None),
+            Err(Trouble::NotThere) => {
+                list.missing = true;
+                Ok(None)
+            }
             Err(Trouble::This(why)) => {
                 self.problems.note(why);
                 Ok(None)
@@ -853,12 +886,14 @@ impl<'a> Importing<'a> {
             }
             Err(Trouble::This(why) | Trouble::All(why)) => return Err(Stopped(why)),
         }
-        let mut pulls = Vec::new();
+        let (mut pulls, mut commented) = (Vec::new(), Vec::new());
         if self.import.with_issues {
             self.labels_and_milestones().await?;
-            pulls = self.issues().await?;
+            (pulls, commented) = self.issues().await?;
             self.progress("Comments".into()).await?;
-            self.comments("/issues/comments", comments, Remark::into_comment).await?;
+            if self.comments(COMMENTS, comments, Remark::into_comment).await? {
+                commented.clear();
+            }
             if self.api.service == ImportService::GitHub {
                 self.comments("/pulls/comments", comments, Remark::into_line_comment).await?;
             }
@@ -882,8 +917,21 @@ impl<'a> Importing<'a> {
                 published.put(releases).await?;
             }
         }
-        // Last, as each pull request takes a request, and there may not be
-        // as many left.
+        // Last, as each of them takes a request, and there may not be as
+        // many left.
+        for (n, number) in commented.iter().enumerate() {
+            if n % 20 == 0 {
+                self.progress(format!("Comments: {n} of {} issues and pull requests", commented.len())).await?;
+            }
+            let about = |mut comment: Remark, web: &str| {
+                comment.issue_url = number.to_string();
+                if comment.path.is_empty() { comment.into_comment(web) } else { comment.into_line_comment(web) }
+            };
+            self.comments(&format!("/issues/{number}/comments"), comments, about).await?;
+            if pulls.binary_search(number).is_ok() {
+                self.comments(&format!("/pulls/{number}/comments"), comments, about).await?;
+            }
+        }
         for (n, number) in pulls.iter().enumerate() {
             if n % 20 == 0 {
                 self.progress(format!("Reviews: {n} of {} pull requests", pulls.len())).await?;
@@ -915,8 +963,8 @@ impl<'a> Importing<'a> {
     }
 
     /// Imports pull requests, then issues. Returns the numbers of the pull
-    /// requests.
-    async fn issues(&mut self) -> Result<Vec<i64>, Stopped> {
+    /// requests, in order, and of what may have comments.
+    async fn issues(&mut self) -> Result<(Vec<i64>, Vec<i64>), Stopped> {
         self.progress("Pull requests".into()).await?;
         // The oldest first, so that new ones don't move the others from one
         // page to the next meanwhile.
@@ -924,11 +972,12 @@ impl<'a> Importing<'a> {
             ImportService::GitHub => ("/pulls?state=all&sort=created&direction=asc", "/issues?state=all&sort=created&direction=asc"),
             ImportService::Gitea => ("/pulls?state=all&sort=oldest", "/issues?state=all&type=issues"),
         };
-        let mut pulls = HashSet::new();
+        let (mut pulls, mut commented) = (HashSet::new(), Vec::new());
         for (path, are_pulls) in [(oldest_pulls, true), (oldest_issues, false)] {
             let mut list = self.api.pages::<Conversation>(path);
             while let Some(page) = self.next(&mut list).await? {
                 for item in page {
+                    let has_comments = item.comments != Some(0);
                     let Some(issue) = item.into_issue(are_pulls, &self.web) else { continue };
                     // GitHub's list of issues has the pull requests, too.
                     if !are_pulls && pulls.contains(&issue.number) {
@@ -939,6 +988,9 @@ impl<'a> Importing<'a> {
                     if issue.pull.is_some() {
                         pulls.insert(issue.number);
                     }
+                    if has_comments {
+                        commented.push(issue.number);
+                    }
                 }
                 let what = if are_pulls { "Pull requests" } else { "Issues" };
                 self.progress(format!("{what}: {}", list.items)).await?;
@@ -946,16 +998,17 @@ impl<'a> Importing<'a> {
         }
         let mut pulls: Vec<i64> = pulls.into_iter().collect();
         pulls.sort_unstable();
-        Ok(pulls)
+        Ok((pulls, commented))
     }
 
-    /// Puts the comments in the list at `path` aside.
+    /// Puts the comments in the list at `path` aside. Returns whether there
+    /// is such a list.
     async fn comments(
         &mut self,
         path: &str,
         aside: &mut Aside<ImportedComment>,
         convert: impl Fn(Remark, &str) -> Option<ImportedComment>,
-    ) -> Result<(), Stopped> {
+    ) -> Result<bool, Stopped> {
         let mut list = self.api.pages::<Remark>(path);
         while let Some(page) = self.next(&mut list).await? {
             let comments: Vec<_> =
@@ -965,7 +1018,7 @@ impl<'a> Importing<'a> {
             }
             aside.put(comments).await?;
         }
-        Ok(())
+        Ok(!list.missing)
     }
 
     /// Stores comments in the order they were written in, which is how

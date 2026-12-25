@@ -212,6 +212,33 @@ impl GitRepo {
     /// Like [`item_at`](Self::item_at), with the size of the folders that
     /// lead there, as far as there are any.
     pub(crate) fn way(&self, root: Oid, path: &str) -> Result<(Option<Item>, usize)> {
+        self.follow(root, path, |folder, name| folder.get_name_bytes(name.as_bytes()).map(|e| Item::of(&e)))
+    }
+
+    /// What's shown as `path`, and the path that git has for it: what isn't
+    /// UTF-8 in a name is shown as `\u{FFFD}`, also in links. Only to read
+    /// it, as several names can look the same.
+    pub(crate) fn shown_at(&self, root: Oid, path: &str) -> Result<Option<(Item, Vec<u8>)>> {
+        let mut real = Vec::new();
+        let (item, _) = self.follow(root, path, |folder, name| {
+            let mut entry = folder.get_name_bytes(name.as_bytes());
+            if entry.is_none() && name.contains('\u{FFFD}') {
+                entry = folder.iter().find(|e| String::from_utf8_lossy(e.name_bytes()) == name);
+            }
+            let entry = entry?;
+            if !real.is_empty() {
+                real.push(b'/');
+            }
+            real.extend_from_slice(entry.name_bytes());
+            Some(Item::of(&entry))
+        })?;
+        Ok(item.map(|item| (item, real)))
+    }
+
+    /// Goes from the folder `root` to `path`: `next` finds the names on the
+    /// way in their folders. Returns what's there, and the size of the
+    /// folders.
+    fn follow(&self, root: Oid, path: &str, mut next: impl FnMut(&Folder<'_>, &str) -> Option<Item>) -> Result<(Option<Item>, usize)> {
         let (mut at, mut size) = (Item::folder(root), 0);
         if path.is_empty() {
             return Ok((Some(at), size));
@@ -229,8 +256,10 @@ impl GitRepo {
             if size > MAX_WAY {
                 return Err(too_large());
             }
-            let Some(entry) = folder.get_name_bytes(name.as_bytes()) else { return Ok((None, size)) };
-            at = Item::of(&entry);
+            match next(&folder, name) {
+                Some(item) => at = item,
+                None => return Ok((None, size)),
+            }
         }
         Ok((Some(at), size))
     }

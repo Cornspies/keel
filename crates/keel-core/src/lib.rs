@@ -55,6 +55,7 @@ mod pulls;
 mod pushes;
 mod quotas;
 mod reactions;
+mod references;
 mod secrets;
 mod releases;
 mod repos;
@@ -103,7 +104,7 @@ pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
 pub use metrics::Metrics;
 pub use mail::Mail;
 pub use names::{validate_email, validate_repo_name, validate_username};
-pub use notifications::{Notification, Subscription, mentions};
+pub use notifications::{Notification, Subscription};
 pub use milestones::{Milestone, parse_due_date};
 pub use mirrors::{MIRROR_INTERVALS, Mirror, MirrorRemote, PushMirror, SYNCED_BUT};
 pub use quotas::{Reservation, file_bytes};
@@ -116,7 +117,8 @@ pub use events::Event;
 pub use system::StorageUsage;
 pub use profiles::{MAX_BIO, Profile, day_of};
 pub use releases::{Release, ReleaseAction, ReleaseAsset};
-pub use pulls::{PullRequest, private_into_public, pull_ref, related};
+pub use pulls::{PullRequest, pull_ref, related};
+pub use references::{MARKDOWN, with_links};
 pub use repos::{
     ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, IssuesFound, MAX_PINS, MAX_TOPICS, Repo, RepoChange,
     RepoHeaderStats, Stargazer, StateFilter, Transferred, parse_topics,
@@ -621,7 +623,7 @@ impl Core {
                 if let Err(e) = core.delete_expired_sessions().await {
                     tracing::warn!("pruning expired sessions: {e}");
                 }
-                if let Err(e) = core.prune_notifications(180).await {
+                if let Err(e) = core.prune_notifications().await {
                     tracing::warn!("pruning notifications: {e}");
                 }
                 if let Err(e) = core.prune_mail().await {
