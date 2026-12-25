@@ -407,8 +407,11 @@ impl Core {
         Ok(bytes.max(0) as u64)
     }
 
-    /// Records how much space a repository and its wiki take on disk.
+    /// Records how much space a repository and its wiki take on disk, one
+    /// at a time: what's recorded last mustn't have been measured before
+    /// something came that the others saw.
     pub(crate) async fn measure_repo(&self, repo_id: i64) -> Result<()> {
+        let _turn = self.measuring.of(repo_id).lock_owned().await;
         let paths = [self.config.repo_path(repo_id), self.wiki_path(repo_id)];
         let bytes = tokio::task::spawn_blocking(move || paths.iter().map(|p| dir_size(p)).sum::<u64>())
             .await
@@ -578,6 +581,27 @@ mod tests {
         }
         assert_eq!(core.storage_used(bob.id).await.unwrap(), before + (blocks + 3) * 4096);
         assert_eq!(core.repo_storage(repo.id, true).await.unwrap(), core.repo_storage(repo.id, false).await.unwrap() + 3 * 4096);
+    }
+
+    /// So what's recorded last was measured last, too.
+    #[tokio::test]
+    async fn measured_one_at_a_time() {
+        let (core, _dir) = limited(1 << 20, 10).await;
+        let (_, repo) = bob(&core).await;
+        let path = core.config.repo_path(repo.id);
+        // Somebody measures it, and then something comes.
+        let turn = core.measuring.of(repo.id).lock_owned().await;
+        let next = tokio::spawn({
+            let core = core.clone();
+            async move { core.measure_repo(repo.id).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(path.join("objects/new"), vec![b'x'; 9000]).unwrap();
+        drop(turn);
+        next.await.unwrap().unwrap();
+        let (recorded,): (i64,) =
+            sqlx::query_as("SELECT disk_bytes FROM repositories WHERE id = ?1").bind(repo.id).fetch_one(&core.db).await.unwrap();
+        assert_eq!(recorded as u64, dir_size(&path) + dir_size(&core.wiki_path(repo.id)));
     }
 
     #[tokio::test]

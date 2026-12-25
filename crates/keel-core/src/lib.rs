@@ -246,6 +246,8 @@ pub struct Core {
     pull_bases: moka::sync::Cache<(i64, String), keel_git::Oid>,
     /// Held for an account by whoever goes through many pull requests.
     many_pulls: Arc<per_id::PerId<tokio::sync::Mutex<()>>>,
+    /// Held for a repository by whoever measures it.
+    measuring: Arc<per_id::PerId<tokio::sync::Mutex<()>>>,
     /// See [`fork_commits`].
     fork_copies: Arc<fork_commits::ForkCopies>,
     contributions: Arc<profiles::Contributions>,
@@ -496,6 +498,7 @@ impl Core {
                 .max_capacity(4 * 1024 * 1024)
                 .build(),
             many_pulls: Arc::default(),
+            measuring: Arc::default(),
             fork_copies: Arc::default(),
             contributions: Arc::default(),
             counts: Arc::default(),
