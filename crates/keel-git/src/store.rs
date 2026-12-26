@@ -323,6 +323,24 @@ fn remove_leftovers(path: &Path) -> usize {
     removed
 }
 
+/// Whether `path`, from a repository's folder on, is something that git or
+/// keel is still writing there: what a fetch or a copy brings before it's
+/// accepted, the packs that repacking makes, and scratch repositories. Once
+/// it's complete it gets another name, or it's removed.
+///
+/// Not what a push brings. If that's stopped, git leaves it there for
+/// [`clean_up`], a day later: many could fill the disk without anybody
+/// noticing.
+pub fn is_unfinished(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().take(4).map(|part| part.to_string_lossy()).collect();
+    match parts.iter().map(|part| part.as_ref()).collect::<Vec<&str>>()[..] {
+        [name] => name == crate::mirror::INCOMING || name.starts_with(crate::incoming::UNIQUE_PREFIX),
+        ["objects", name] => name.starts_with("tmp_") && !name.starts_with(PUSHED_PREFIX),
+        ["objects", "pack", name] => name.starts_with("tmp_") || name.starts_with(".tmp-"),
+        _ => false,
+    }
+}
+
 /// Removes what git left in the repository at `path` when it was cut off,
 /// for repositories that nothing changes, or can change: lock files in the
 /// way of it, and files that only take space. Returns how many there were.
@@ -572,12 +590,16 @@ pub fn deleting_unused_since(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path.join(UNWANTED)).ok()?.modified().ok()
 }
 
+/// The folder in `objects` that git puts into what a push brings, until it's
+/// accepted, begins with this.
+const PUSHED_PREFIX: &str = "tmp_objdir-";
+
 /// Whether a push is still under way that began before `asked`: what it
 /// wrote first is as old as what's to be deleted, and nothing refers to it
 /// yet.
 fn arriving_since_before(path: &Path, asked: SystemTime) -> bool {
     std::fs::read_dir(path.join("objects")).into_iter().flatten().flatten().any(|entry| {
-        entry.file_name().to_string_lossy().starts_with("tmp_objdir-")
+        entry.file_name().to_string_lossy().starts_with(PUSHED_PREFIX)
             && entry.metadata().and_then(|m| m.created().or(m.modified())).is_ok_and(|began| began < asked)
     })
 }
@@ -1125,11 +1147,11 @@ mod tests {
             ("a file", &|g, why| g.commit_file_edit("main", main, "b/c.txt", why, &who, |_, _| Ok(b"edited\n".to_vec()))),
             ("a new name", &|g, why| g.commit_files("main", Some(main), &moved, why, &who)),
             ("a first commit", &|g, why| g.commit_files("start", None, &files[..1], why, &who)),
-            ("a merge", &|g, why| g.merge("main", main, topic, crate::MergeStyle::Merge, why, &who)),
-            ("a squash", &|g, why| g.merge("main", main, topic, crate::MergeStyle::Squash, why, &who)),
+            ("a merge", &|g, why| g.merge_into("main", main, topic, crate::MergeStyle::Merge, why, &who)),
+            ("a squash", &|g, why| g.merge_into("main", main, topic, crate::MergeStyle::Squash, why, &who)),
             // Its message stays, so it's by somebody else.
             ("a rebase", &|g, why| {
-                g.merge("main", main, topic, crate::MergeStyle::Rebase, "", &crate::Identity::new(why, "bob@example.com"))
+                g.merge_into("main", main, topic, crate::MergeStyle::Rebase, "", &crate::Identity::new(why, "bob@example.com"))
             }),
         ];
         for aside in [false, true] {

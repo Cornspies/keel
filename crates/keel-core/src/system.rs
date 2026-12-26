@@ -88,10 +88,18 @@ fn measure(data_dir: &Path) -> StorageUsage {
 /// Space the files under `path` take on disk. Symbolic links aren't
 /// followed, and hard-linked files already in `seen` aren't counted again.
 pub(crate) fn disk_usage(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
+    disk_usage_without(path, seen, &|_| false)
+}
+
+/// [`disk_usage`] without the files and folders that `leave_out` names.
+pub(crate) fn disk_usage_without(path: &Path, seen: &mut HashSet<(u64, u64)>, leave_out: &dyn Fn(&Path) -> bool) -> u64 {
+    if leave_out(path) {
+        return 0;
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
     if meta.is_dir() {
         return std::fs::read_dir(path)
-            .map(|entries| entries.flatten().map(|e| disk_usage(&e.path(), seen)).sum())
+            .map(|entries| entries.flatten().map(|e| disk_usage_without(&e.path(), seen, leave_out)).sum())
             .unwrap_or(0);
     }
     #[cfg(unix)]

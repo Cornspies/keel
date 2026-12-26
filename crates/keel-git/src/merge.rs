@@ -401,11 +401,14 @@ impl GitRepo {
     /// How much space the objects take that the ref `name` needs, but no
     /// branch and no tag does.
     pub fn bytes_only_in(&self, name: &str) -> Result<u64> {
-        if self.ref_tip(name).is_none() {
-            return Ok(0);
-        }
+        self.ref_tip(name).map_or(Ok(0), |tip| self.bytes_only_for(tip))
+    }
+
+    /// [`bytes_only_in`](Self::bytes_only_in) for the commit `tip`, which no
+    /// ref has to be at.
+    pub fn bytes_only_for(&self, tip: Oid) -> Result<u64> {
         let mut cmd = self.command();
-        cmd.args(["rev-list", "--objects", "--disk-usage", name, "--not", "--branches", "--tags"]);
+        cmd.args(["rev-list", "--objects", "--disk-usage", &tip.to_string(), "--not", "--branches", "--tags"]);
         run(&mut cmd)?.parse().map_err(|_| Error::Other("git rev-list printed no size".into()))
     }
 
@@ -608,24 +611,14 @@ impl GitRepo {
         }
     }
 
-    /// Merges `head` into branch `base_branch`, which must still point at
-    /// `base` (or it's [`Error::Moved`]). Returns the new tip of the base
-    /// branch, or [`Error::Refused`] if git would refuse a file the merge
-    /// makes. If nothing changes, a squash or rebase makes no commits, and
-    /// that's `base`.
-    pub fn merge(
-        &self,
-        base_branch: &str,
-        base: Oid,
-        head: Oid,
-        style: MergeStyle,
-        message: &str,
-        who: &Identity<'_>,
-    ) -> Result<Oid> {
+    /// Merges `head` into `base`. Returns where the branch that `base` is
+    /// the tip of has to be moved to (this writes no refs), or
+    /// [`Error::Refused`] if git would refuse a file the merge makes. If
+    /// nothing changes, a squash or rebase makes no commits, and that's
+    /// `base`.
+    pub fn merge(&self, base: Oid, head: Oid, style: MergeStyle, message: &str, who: &Identity<'_>) -> Result<Oid> {
         if style == MergeStyle::Rebase {
-            let tip = self.rebase(base, head, who)?;
-            self.update_ref(&format!("refs/heads/{base_branch}"), Some(tip), Some(base))?;
-            return Ok(tip);
+            return self.rebase(base, head, who);
         }
         let tree = match self.merged(base, head)? {
             Mergeability::Clean(tree) => tree,
@@ -646,9 +639,15 @@ impl GitRepo {
         let sig = git2::Signature::now(who.name, who.email)?;
         // As `git commit -m` writes it.
         let message = format!("{}\n", message.trim_end_matches('\n'));
-        let commit = self.create_commit(&sig, &sig, &message, tree, &parents.iter().collect::<Vec<_>>(), who)?;
-        self.update_ref(&format!("refs/heads/{base_branch}"), Some(commit), Some(base))?;
-        Ok(commit)
+        self.create_commit(&sig, &sig, &message, tree, &parents.iter().collect::<Vec<_>>(), who)
+    }
+
+    /// Merges `head` into `branch`, which is at `base`.
+    #[cfg(test)]
+    pub(crate) fn merge_into(&self, branch: &str, base: Oid, head: Oid, style: MergeStyle, message: &str, who: &Identity<'_>) -> Result<Oid> {
+        let tip = self.merge(base, head, style, message, who)?;
+        self.update_ref(&format!("refs/heads/{branch}"), Some(tip), Some(base))?;
+        Ok(tip)
     }
 
     /// Replays the commits on `head` that aren't on `base` on top of
@@ -894,14 +893,14 @@ mod tests {
         let who = Identity::new("Ada", "ada@example.com");
         // Stale expectation: refused, branch unchanged.
         for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
-            assert!(matches!(repo.merge("main", base, feature, style, "m", &who), Err(Error::Moved)), "{style:?}");
+            assert!(matches!(repo.merge_into("main", base, feature, style, "m", &who), Err(Error::Moved)), "{style:?}");
         }
         assert_eq!(repo.branch_tip("main"), Some(main));
         for (name, old) in [("refs/heads/main", base), ("refs/heads/main", Oid::ZERO_SHA1), ("refs/heads/gone", base)] {
             assert!(matches!(repo.update_ref(name, Some(feature), Some(old)), Err(Error::Moved)), "{name}");
         }
 
-        let merged = repo.merge("main", main, feature, MergeStyle::Merge, "Merge feature", &who).unwrap();
+        let merged = repo.merge_into("main", main, feature, MergeStyle::Merge, "Merge feature", &who).unwrap();
         assert_eq!(repo.branch_tip("main"), Some(merged));
         assert!(repo.is_ancestor(feature, merged).unwrap());
         let detail = repo.commit_detail(merged).unwrap();
@@ -912,12 +911,12 @@ mod tests {
 
         // Squash: one parent, same content.
         repo.update_ref("refs/heads/main", Some(main), None).unwrap();
-        let squashed = repo.merge("main", main, feature, MergeStyle::Squash, "Feature (#1)", &who).unwrap();
+        let squashed = repo.merge_into("main", main, feature, MergeStyle::Squash, "Feature (#1)", &who).unwrap();
         assert_eq!(repo.commit_detail(squashed).unwrap().parents, [main]);
         assert_eq!(s.git(&["show", "main:new.txt"]), "x");
         // Again: nothing changes, so there's no commit.
         for style in [MergeStyle::Squash, MergeStyle::Rebase] {
-            assert_eq!(repo.merge("main", squashed, feature, style, "Feature (#1)", &who).unwrap(), squashed, "{style:?}");
+            assert_eq!(repo.merge_into("main", squashed, feature, style, "Feature (#1)", &who).unwrap(), squashed, "{style:?}");
         }
         assert_eq!(repo.branch_tip("main"), Some(squashed));
     }
@@ -1013,7 +1012,7 @@ mod tests {
         s.write("b", "2");
         let head = s.commit("adds b");
         let who = Identity::new("Ada", "ada@example.com").for_author(Some(&found.authors[0]));
-        repo.merge("main", base, head, MergeStyle::Squash, "All (#1)", &who).unwrap();
+        repo.merge_into("main", base, head, MergeStyle::Squash, "All (#1)", &who).unwrap();
         assert_eq!(s.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"]), "Zoë \"Z\" <zoe@example.com>|Ada <ada@example.com>");
         assert_eq!(s.git(&["log", "-1", "--format=%at", "main"]), s.git(&["log", "-1", "--format=%ct", "main"]));
         s.git(&["fsck", "--strict"]);
@@ -1052,7 +1051,7 @@ mod tests {
         let many = repo.repo.commit(None, &who, &who, "many", &files, &[&repo.repo.find_commit(head).unwrap()]).unwrap();
         repo.update_ref("refs/heads/target", Some(head), None).unwrap();
         let who = Identity::new("Ada", "ada@example.com");
-        let merged = repo.merge("target", head, many, MergeStyle::Squash, "Many files", &who).unwrap();
+        let merged = repo.merge_into("target", head, many, MergeStyle::Squash, "Many files", &who).unwrap();
         assert_eq!(of(merged), files.id());
     }
 
@@ -1062,7 +1061,7 @@ mod tests {
         let main = repo.branch_tip("main").unwrap();
         let feature = repo.branch_tip("feature").unwrap();
         let who = Identity::new("Bob", "bob@example.com");
-        let tip = repo.merge("main", main, feature, MergeStyle::Rebase, "", &who).unwrap();
+        let tip = repo.merge_into("main", main, feature, MergeStyle::Rebase, "", &who).unwrap();
         assert_eq!(repo.branch_tip("main"), Some(tip));
         // Linear: the two feature commits on top of main, authors kept.
         let log = s.git(&["log", "--format=%s|%an|%cn|%P", "main"]);
@@ -1175,12 +1174,12 @@ mod tests {
             let why = format!("git refuses {name} (gitmodulesName: disallowed submodule name: ../../.git/modules/evil)");
             let refused = [(url, MergeStyle::Merge), (url, MergeStyle::Squash), (url, MergeStyle::Rebase), (detour, MergeStyle::Rebase)];
             for (head, style) in refused {
-                let err = repo.merge("main", main, head, style, "m", &who).expect_err(&format!("{name:?} {style:?}"));
+                let err = repo.merge_into("main", main, head, style, "m", &who).expect_err(&format!("{name:?} {style:?}"));
                 assert!(matches!(&err, Error::Refused(w) if *w == why), "{name:?} {style:?}: {err}");
                 assert_eq!(repo.branch_tip("main"), Some(main), "{name:?} {style:?}");
             }
             // The detour's end result keeps main's `.gitmodules`.
-            repo.merge("main", main, detour, MergeStyle::Squash, "Detour", &who).unwrap();
+            repo.merge_into("main", main, detour, MergeStyle::Squash, "Detour", &who).unwrap();
             assert_eq!(s.git(&["show", "main:a.txt"]), "detour");
             // Scratch repositories go in the objects folder, and are gone.
             let objects = std::fs::read_dir(s.dir.path().join(".git/objects")).unwrap();
@@ -1205,7 +1204,7 @@ mod tests {
         let feature = repo.branch_tip("feature").unwrap();
         for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
             repo.update_ref("refs/heads/main", Some(main), None).unwrap();
-            repo.merge("main", main, feature, style, "m", &who).unwrap();
+            repo.merge_into("main", main, feature, style, "m", &who).unwrap();
             let merged = modules("https://example.org/a", "https://example.org/b");
             assert_eq!(s.git(&["show", "main:.gitmodules"]), merged.trim_end(), "{style:?}");
         }
@@ -1234,7 +1233,7 @@ mod tests {
             let head = repo.branch_tip(branch).unwrap();
             for style in [MergeStyle::Merge, MergeStyle::Squash, MergeStyle::Rebase] {
                 repo.update_ref("refs/heads/main", Some(main), None).unwrap();
-                repo.merge("main", main, head, style, "m", &who).unwrap_or_else(|e| panic!("{branch} {style:?}: {e}"));
+                repo.merge_into("main", main, head, style, "m", &who).unwrap_or_else(|e| panic!("{branch} {style:?}: {e}"));
                 assert_eq!(s.git(&["show", &format!("main:{file}")]), text.trim_end(), "{branch} {style:?}");
             }
         }
@@ -1250,7 +1249,7 @@ mod tests {
         let feature = repo.branch_tip("feature").unwrap();
         assert_eq!(repo.mergeability(main, feature).unwrap(), Mergeability::Conflicts(Conflicts { files: vec!["a.txt".into()], more: 0 }));
         let who = Identity::new("Ada", "ada@example.com");
-        assert!(repo.merge("main", main, feature, MergeStyle::Merge, "m", &who).is_err());
+        assert!(repo.merge_into("main", main, feature, MergeStyle::Merge, "m", &who).is_err());
 
         // Files are called what they're called.
         let names = ["a b\"c", "line\nbreak", "ä\t.txt"];
@@ -1332,7 +1331,7 @@ mod tests {
         assert_eq!(walk_dir(&s.dir.path().join(".git")), stored, "looking at it adds nothing");
         // And that is what merging does.
         let who = Identity::new("Ada", "ada@example.com");
-        let merged = repo.merge("main", main, head, MergeStyle::Merge, "m", &who).unwrap();
+        let merged = repo.merge_into("main", main, head, MergeStyle::Merge, "m", &who).unwrap();
         let done = repo.diff_range(Some(main), merged, 10, 100).unwrap();
         assert_eq!(done.files.iter().map(|f| f.path()).collect::<Vec<_>>(), files);
         assert_eq!(done.files[1].hunks[0].lines.len(), shown.files[1].hunks[0].lines.len());
@@ -1386,7 +1385,7 @@ mod tests {
             assert_eq!(repo.merge_bases(main, topic).unwrap().len(), 2, "{what}");
             let found = repo.mergeability(main, topic).unwrap();
             assert_eq!(found, Mergeability::Conflicts(Conflicts { files: vec!["f".into()], more: 0 }), "{what}");
-            let merged = repo.merge("main", main, topic, MergeStyle::Merge, "m", &who);
+            let merged = repo.merge_into("main", main, topic, MergeStyle::Merge, "m", &who);
             assert!(matches!(merged, Err(Error::Conflicts)), "{what}: {merged:?}");
         }
         // Both came to the same: nobody has to do it again, and what's shown
@@ -1627,7 +1626,7 @@ mod tests {
         assert_eq!(repo.mergeability(main, pages).unwrap(), Mergeability::Unrelated);
         let who = Identity::new("Ada", "ada@example.com");
         for style in [MergeStyle::Merge, MergeStyle::Squash] {
-            let err = repo.merge("main", main, pages, style, "m", &who).unwrap_err().to_string();
+            let err = repo.merge_into("main", main, pages, style, "m", &who).unwrap_err().to_string();
             assert!(err.contains("no commit in common"), "{err}");
         }
         assert!(repo.has_commit(main) && !repo.has_commit(Oid::from_str(&"12".repeat(20)).unwrap()));

@@ -166,6 +166,11 @@ pub enum Error {
 
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
+        if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()) {
+            // Should it ever be a mistake here, that's how to find out.
+            tracing::warn!("refused, as something that it needs isn't there any more: {e}");
+            return Self::Conflict("Something that this needs was deleted at the same moment. Reload and try again.".into());
+        }
         Self::Internal(e.into())
     }
 }

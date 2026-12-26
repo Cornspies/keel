@@ -416,7 +416,7 @@ impl Core {
     pub(crate) async fn measure_repo(&self, repo_id: i64) -> Result<()> {
         let _turn = self.measuring.of(repo_id).lock_owned().await;
         let paths = [self.config.repo_path(repo_id), self.wiki_path(repo_id)];
-        let bytes = tokio::task::spawn_blocking(move || paths.iter().map(|p| dir_size(p)).sum::<u64>())
+        let bytes = tokio::task::spawn_blocking(move || paths.iter().map(|p| repo_size(p)).sum::<u64>())
             .await
             .map_err(anyhow::Error::from)?;
         sqlx::query("UPDATE repositories SET disk_bytes = ?2 WHERE id = ?1")
@@ -426,30 +426,34 @@ impl Core {
             .await?;
         Ok(())
     }
-
-    /// Measures repositories that weren't yet (made before quotas existed).
-    pub async fn measure_repos(&self) -> Result<usize> {
-        let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM repositories WHERE disk_bytes = 0")
-            .fetch_all(&self.db)
-            .await?;
-        for (id,) in &ids {
-            self.measure_repo(*id).await?;
-        }
-        Ok(ids.len())
-    }
 }
 
-/// The space the files under `path` take (0 if it doesn't exist), as the
-/// System page counts it. A fork's objects shared with its original count
-/// for both: each account pays for what it stores.
-pub(crate) fn dir_size(path: &Path) -> u64 {
-    crate::system::disk_usage(path, &mut std::collections::HashSet::new())
+/// The space that the repository at `path` takes (0 if it doesn't exist), as
+/// the System page counts it. A fork's objects shared with its original
+/// count for both: each account pays for what it stores. What's still
+/// arriving doesn't count: it can be refused yet, and somebody else may
+/// have to pay for it, whose storage has room held for it.
+pub(crate) fn repo_size(path: &Path) -> u64 {
+    let unfinished = |inner: &Path| inner.strip_prefix(path).is_ok_and(keel_git::is_unfinished);
+    crate::system::disk_usage_without(path, &mut std::collections::HashSet::new(), &unfinished)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Config, Repo};
+
+    /// As if what the account `owner_id` stores were being added up, until
+    /// it's dropped.
+    pub(crate) async fn adding_up(core: &Core, owner_id: i64) -> impl Sized + use<> {
+        let counting = {
+            let mut accounts = core.storage.accounts();
+            let account = accounts.entry(owner_id).or_default();
+            account.counted = None;
+            account.counting.clone()
+        };
+        counting.lock_owned().await
+    }
 
     async fn limited(quota: u64, max_repos: u64) -> (Core, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -604,7 +608,51 @@ mod tests {
         next.await.unwrap().unwrap();
         let (recorded,): (i64,) =
             sqlx::query_as("SELECT disk_bytes FROM repositories WHERE id = ?1").bind(repo.id).fetch_one(&core.db).await.unwrap();
-        assert_eq!(recorded as u64, dir_size(&path) + dir_size(&core.wiki_path(repo.id)));
+        assert_eq!(recorded as u64, repo_size(&path) + repo_size(&core.wiki_path(repo.id)));
+    }
+
+    /// keel was stopped after something came, and before that was measured.
+    #[tokio::test]
+    async fn measured_when_it_starts() {
+        let (core, _dir) = limited(1 << 20, 10).await;
+        let (_, repo) = bob(&core).await;
+        sqlx::query("UPDATE repositories SET disk_bytes = 7").execute(&core.db).await.unwrap();
+        core.tidy_repos().await.unwrap();
+        let (recorded,): (i64,) = sqlx::query_as("SELECT disk_bytes FROM repositories").fetch_one(&core.db).await.unwrap();
+        assert_eq!(recorded as u64, repo_size(&core.repo_path(&repo)));
+    }
+
+    /// It has room held for it, maybe in somebody else's storage, and can be
+    /// refused.
+    #[tokio::test]
+    async fn what_is_still_arriving_isnt_measured() {
+        let (core, _dir) = limited(1 << 20, 10).await;
+        let (_, repo) = bob(&core).await;
+        let path = core.config.repo_path(repo.id);
+        let before = repo_size(&path);
+        let put = |name: &str| {
+            let file = path.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, vec![b'x'; 100_000]).unwrap();
+        };
+        for name in [
+            "incoming.git/objects/pack/pack-1.pack",
+            "incoming-abc/objects/pack/tmp_pack_abc",
+            "objects/tmp_object_git2_abc",
+            "objects/pack/tmp_pack_abc",
+            "objects/pack/.tmp-1-pack-1.pack",
+        ] {
+            put(name);
+            assert_eq!(repo_size(&path), before, "{name}");
+        }
+        // A push that's stopped leaves its own there, for whoever pushed.
+        let pushed = "objects/tmp_objdir-incoming-abc/pack/tmp_pack_abc";
+        let arrived = [pushed, "objects/pack/pack-1.pack", "objects/pack/pack-1.idx", "objects/ab/c", "incoming"];
+        for (n, name) in arrived.into_iter().enumerate() {
+            put(name);
+            let bytes = repo_size(&path);
+            assert!(bytes >= before + (n as u64 + 1) * 100_000, "{name}: {before} {bytes}");
+        }
     }
 
     #[tokio::test]

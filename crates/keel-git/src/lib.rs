@@ -48,8 +48,8 @@ pub use refs::{MAX_REFS, RefNames};
 pub use signed::{MAX_SIGNATURE_BYTES, SignedCommit};
 pub use stats::CommitStamp;
 pub use store::{
-    Repacked, SETTLED, backup, clean_up, create_bare, delete_unused_soon, deleting_unused_since, fork, pack_refs_if_due, repack_if_due,
-    run_maintenance,
+    Repacked, SETTLED, backup, clean_up, create_bare, delete_unused_soon, deleting_unused_since, fork, is_unfinished,
+    pack_refs_if_due, repack_if_due, run_maintenance,
 };
 pub use transport::{Service, git_command};
 pub use trees::MAX_DEPTH;

@@ -197,18 +197,34 @@ impl Core {
         Ok(found.into_iter().map(|(oid, _)| oid).collect())
     }
 
-    /// Takes the objects `oids` from repository `repo_id` again, after
-    /// [`link_from`].
-    pub(crate) async fn unlink_lfs(&self, repo_id: i64, oids: &[String]) -> Result<()> {
+    /// Lets repository `to` read those of the objects `oids` that `from` has.
+    /// `false` if `from` is gone, and with it what only it had.
+    pub(crate) async fn link_lfs_from(&self, from: i64, to: i64, oids: &[String]) -> Result<bool> {
         if oids.is_empty() {
-            return Ok(());
+            return Ok(self.repo_by_id(from).await?.is_some());
         }
-        sqlx::query("DELETE FROM lfs_objects WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?2))")
-            .bind(repo_id)
-            .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
-            .execute(&self.db)
+        let mut tx = self.write_tx().await?;
+        let (there,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = ?1)")
+            .bind(from)
+            .fetch_one(&mut *tx)
             .await?;
-        Ok(())
+        if !there {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO lfs_objects (repo_id, oid, size, created_at)
+             SELECT ?2, oid, size, ?4 FROM lfs_objects
+             WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?3))
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     // -- Locks ----------------------------------------------------------------
@@ -513,27 +529,6 @@ impl Core {
         let (s,): (String,) = sqlx::query_as("SELECT value FROM site_settings WHERE key = 'token_secret'").fetch_one(db).await?;
         Ok(s)
     }
-}
-
-/// Lets repository `to` read those of the objects `oids` that `from` has.
-/// Returns the ids of the ones it couldn't read before.
-pub(crate) async fn link_from(conn: &mut sqlx::SqliteConnection, from: i64, to: i64, oids: &[String]) -> Result<Vec<String>> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let linked: Vec<(String,)> = sqlx::query_as(
-        "INSERT INTO lfs_objects (repo_id, oid, size, created_at)
-         SELECT ?2, oid, size, ?4 FROM lfs_objects
-         WHERE repo_id = ?1 AND oid IN (SELECT value FROM json_each(?3))
-         ON CONFLICT DO NOTHING RETURNING oid",
-    )
-    .bind(from)
-    .bind(to)
-    .bind(serde_json::to_string(oids).map_err(anyhow::Error::from)?)
-    .bind(now())
-    .fetch_all(conn)
-    .await?;
-    Ok(linked.into_iter().map(|(oid,)| oid).collect())
 }
 
 /// The objects stored in one of the top folders (`<aa>`), and those of its

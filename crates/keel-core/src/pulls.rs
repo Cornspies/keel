@@ -8,7 +8,7 @@ use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange, Squashed};
 
 use crate::activity::{Activity, IssueAction};
 use crate::auto_merge::{Stopped, still_waits, stop_waiting};
-use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, touch};
+use crate::issues::{ARCHIVED, ensure_takes_new, ensure_unarchived, insert_comment, insert_issue, touch};
 use crate::reviews::Verdict;
 use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now, one_line};
 
@@ -64,6 +64,12 @@ impl PullRequest {
         ids.filter_map(|id| Oid::from_str(id).ok().filter(|_| !id.is_empty())).collect()
     }
 
+    /// The newest commit that was written down: what it stays at once it's
+    /// merged or closed.
+    pub fn head(&self) -> Option<Oid> {
+        Oid::from_str(self.head_commit.as_deref()?).ok()
+    }
+
     /// Whether the base branch, which has all commits up to `head` now, got
     /// them from this pull request: if it was at that commit before, when
     /// the base branch didn't have all of them. One whose branch is reset
@@ -109,6 +115,14 @@ impl PullRequest {
 /// Where a pull request's head commit is kept.
 pub fn pull_ref(number: i64) -> String {
     format!("refs/pull/{number}/head")
+}
+
+/// Moves the ref `name` from `old` to `new`. `false` if it's elsewhere by now.
+fn move_ref(g: &GitRepo, name: &str, new: Oid, old: Oid) -> keel_git::Result<bool> {
+    match g.update_ref(name, Some(new), Some(old)) {
+        Err(keel_git::Error::Moved) => Ok(false),
+        moved => moved.map(|()| true),
+    }
 }
 
 /// How merge bases are stored; see [`PullRequest::merge_bases`]. If there are
@@ -159,8 +173,10 @@ pub(crate) struct PullSync {
     pushed: Mutex<Pushed>,
     /// Held from when a pull request is merged in git until that's written
     /// down, and by whoever finds that one was merged: it would be taken for
-    /// a merge by somebody else. Also while one gets another base branch, or
-    /// is deleted. Whoever holds it waits for no other lock.
+    /// a merge by somebody else. Also while one gets another base branch, is
+    /// deleted, or while other commits are kept for it. Whoever holds it
+    /// waits for no other lock, except for what an account stores to be added
+    /// up.
     pub(crate) merging: tokio::sync::Mutex<()>,
 }
 
@@ -373,7 +389,7 @@ impl Core {
             return Err(Error::NotFound);
         }
         // All that can speak against it, before anything is copied.
-        ensure_unarchived(&self.db, repo.id).await?;
+        ensure_takes_new(&self.db, repo.id).await?;
         if let Some(why) = self.why_no_pull(repo, head_repo, head_ref, Some(author)).await? {
             return invalid(why);
         }
@@ -400,8 +416,13 @@ impl Core {
         ensure_mergeable(base_ref, head_ref, &bases, head)?;
 
         let copied = if in_fork {
-            let _turn = self.fork_copies.turn_to_open(author.id).await?;
-            match self.copy_from_fork(head_repo.id, repo.id, Some(author.id), head, None).await {
+            // It lasts until it's open, so that sending the same twice copies
+            // them once.
+            let turn = self.fork_copies.turn_to_open(author.id).await?;
+            if let Some(n) = self.open_pull_between(repo.id, base_ref, head_repo.id, head_ref).await? {
+                return invalid(already_open(n));
+            }
+            match self.copy_from_fork(head_repo.id, repo.id, Some(author.id), head, None, turn).await {
                 Err(Error::Invalid(why)) => return invalid(format!("The commits of {head_ref} can’t be copied: {why}.")),
                 copied => Some(copied?),
             }
@@ -409,7 +430,7 @@ impl Core {
             None
         };
         let mut tx = self.write_tx().await?;
-        // Another request for the same can have been faster.
+        // Somebody else can have been faster.
         if let Some(n) = open_pull(&mut *tx, repo.id, base_ref, head_repo.id, head_ref).await? {
             return invalid(already_open(n));
         }
@@ -427,24 +448,28 @@ impl Core {
         .bind(draft)
         .execute(&mut *tx)
         .await?;
-        if let Some((bytes, _)) = copied {
-            self.count_copy(&mut *tx, issue_id, bytes).await?;
+        if let Some(copied) = &copied {
+            self.count_copy(&mut *tx, issue_id, copied).await?;
         }
+        // An import that was cut off can have left the commits of another one
+        // with this number.
+        let left = self.git(repo.id, move |g| Ok(g.ref_tip(&pull_ref(number)))).await?;
         tx.commit().await?;
 
         // It's open now: what fails from here on is made up for by the next
         // push, or when somebody looks at it.
-        self.keep_commits(repo.id, number, None, head).await;
-        if let Some((_, room)) = copied {
-            room.stored();
-            self.copied_into(repo.id);
+        if let Some(copied) = copied {
+            copied.counted();
         }
+        // Unless a push has brought newer ones since.
+        self.keep_commits(repo.id, number, left, head).await;
         let issue = self.issue(repo.id, number).await?.ok_or(Error::NotFound)?;
         self.record(Activity::Issue { issue_id: issue.id, actor: Some(author.id), action: IssueAction::Opened })
             .await;
-        // Pushes that came meanwhile didn't know about it.
-        let head_moved = self.branch_tip(head_repo.id, head_ref).await? != Some(head);
-        if head_moved || self.branch_tip(repo.id, base_ref).await? != Some(base) {
+        // Pushes that came meanwhile didn't know about it. The fork can be
+        // gone, too.
+        let is_at = async |id: i64, branch: &str, tip: Oid| self.branch_tip(id, branch).await.is_ok_and(|now| now == Some(tip));
+        if !(is_at(head_repo.id, head_ref, head).await && is_at(repo.id, base_ref, base).await) {
             self.sync_pull_soon(&issue, base_ref, head_repo.id);
         }
         Ok(issue)
@@ -460,9 +485,7 @@ impl Core {
     /// is turned off.
     pub async fn set_base(&self, repo: &Repo, issue: &Issue, user: &User, base_ref: &str) -> Result<()> {
         let pull = self.pull(issue.id).await?.ok_or(Error::NotFound)?;
-        if !issue.is_author(user) && self.access(repo, Some(user)).await? < Access::Write {
-            return invalid("Only the author and people with write access can do that.");
-        }
+        self.ensure_author_or_writer(repo, issue, user).await?;
         if pull.base_ref == base_ref {
             return Ok(());
         }
@@ -475,7 +498,7 @@ impl Core {
         let Some(head) = tips.head else {
             return invalid("The branch of this pull request no longer exists.");
         };
-        let (name, known) = (base_ref.to_owned(), pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()));
+        let (name, known) = (base_ref.to_owned(), pull.head());
         let found = self.git(repo.id, move |g| {
             let Some(base) = g.branch_tip(&name) else { return Ok(None) };
             let bases = g.merge_bases(base, head)?;
@@ -493,6 +516,8 @@ impl Core {
         // somebody finds that it was merged: both are about one base branch.
         let sync = self.pull_sync.of(repo.id);
         let turn = sync.turn_to_merge().await?;
+        let (repo, user) = &self.as_of_now(repo, user).await?;
+        self.ensure_author_or_writer(repo, issue, user).await?;
         let mut approvals = self.review_states(repo, issue).await?;
         approvals.retain(|review| review.counts && review.verdict == Verdict::Approved);
         let mut tx = self.write_tx().await?;
@@ -551,6 +576,48 @@ impl Core {
             self.sync_pull_soon(issue, base_ref, pull.head_repo_id.unwrap_or(repo.id));
         }
         Ok(())
+    }
+
+    /// `repo` and `user` for whoever waited for their turn, as they are now:
+    /// meanwhile, the repository can have been archived or given away, and
+    /// the account disabled.
+    pub(crate) async fn as_of_now(&self, repo: &Repo, user: &User) -> Result<(Repo, User)> {
+        let repo = self.repo_by_id(repo.id).await?.ok_or(Error::NotFound)?;
+        if repo.is_archived() {
+            return invalid(ARCHIVED);
+        }
+        match self.user_by_id(user.id).await? {
+            // An access token can have fewer rights than its account.
+            Some(mut now) if !now.disabled => {
+                now.is_admin &= user.is_admin;
+                Ok((repo, now))
+            }
+            _ => invalid("This account is disabled."),
+        }
+    }
+
+    /// An error unless `user` is the author of `issue`, or has write access.
+    pub(crate) async fn ensure_author_or_writer(&self, repo: &Repo, issue: &Issue, user: &User) -> Result<()> {
+        if !issue.is_author(user) && self.access(repo, Some(user)).await? < Access::Write {
+            return invalid("Only the author and people with write access can do that.");
+        }
+        Ok(())
+    }
+
+    /// An error unless `user` may merge pull requests into `repo`.
+    pub(crate) async fn ensure_may_merge(&self, repo: &Repo, user: &User) -> Result<()> {
+        if self.access(repo, Some(user)).await? < Access::Write {
+            return invalid("Only people with write access can merge.");
+        }
+        Ok(())
+    }
+
+    /// [`ensure_may_merge`](Self::ensure_may_merge) with both
+    /// [`as_of_now`](Self::as_of_now), which it returns.
+    async fn still_may_merge(&self, repo: &Repo, user: &User) -> Result<(Repo, User)> {
+        let (repo, user) = self.as_of_now(repo, user).await?;
+        self.ensure_may_merge(&repo, &user).await?;
+        Ok((repo, user))
     }
 
     /// The number of the open pull request for these branches, if any.
@@ -668,7 +735,7 @@ impl Core {
     /// before it; if they aren't known, those recorded last are kept. With a
     /// merge commit also if somebody closed it meanwhile, as it's in the
     /// branch by now.
-    async fn mark_merged(
+    pub(crate) async fn mark_merged(
         &self,
         issue: &Issue,
         actor: Option<i64>,
@@ -923,8 +990,16 @@ impl Core {
         };
         if let Some(head) = tips.head {
             // Those of a fork are kept since they were copied.
-            if kept != Some(head) && !pull.is_cross_repo(&issue) && !self.keep_commits(repo_id, number, kept, head).await {
-                return Ok(false);
+            if kept != Some(head) && !pull.is_cross_repo(&issue) {
+                // If it's merged meanwhile, what was merged is kept.
+                let sync = self.pull_sync.of(repo_id);
+                let _turn = sync.merging.lock().await;
+                if open().await?.is_none() {
+                    return Ok(true);
+                }
+                if !self.keep_commits(repo_id, number, kept, head).await {
+                    return Ok(false);
+                }
             }
             // The base's branch can have the same name as the fork's.
             let pusher = if pull.head_repo_id == Some(pushed_to) { pushed.by(&pull.head_ref) } else { None };
@@ -938,7 +1013,10 @@ impl Core {
                 let sync = self.pull_sync.of(repo_id);
                 let _turn = sync.merging.lock().await;
                 let Some((issue, now)) = open().await? else { return Ok(true) };
-                if now.base_ref != pull.base_ref {
+                // Newer commits of a fork may have been copied while this
+                // waited.
+                let copied = pull.is_cross_repo(&issue) && self.known_tips(&issue, &now).await?.head != Some(head);
+                if copied || now.base_ref != pull.base_ref {
                     return Ok(false);
                 }
                 // The fork can have a branch of the same name.
@@ -970,10 +1048,7 @@ impl Core {
     /// Keeps commit `head` of a pull request, whatever becomes of its
     /// branch, instead of `kept`. `false` if there's something else by now.
     async fn keep_commits(&self, repo_id: i64, number: i64, kept: Option<Oid>, head: Oid) -> bool {
-        let set = move |g: &GitRepo| match g.update_ref(&pull_ref(number), Some(head), Some(kept.unwrap_or(Oid::ZERO_SHA1))) {
-            Err(keel_git::Error::Moved) => Ok(false),
-            set => set.map(|()| true),
-        };
+        let set = move |g: &GitRepo| move_ref(g, &pull_ref(number), head, kept.unwrap_or(Oid::ZERO_SHA1));
         self.git(repo_id, set).await.unwrap_or_else(|e| {
             tracing::warn!(repo = repo_id, "keeping the commits of pull request #{number}: {e}");
             true
@@ -1023,7 +1098,7 @@ impl Core {
             return Ok(true);
         }
         // Before 0.28 only the ref said where it was.
-        let before = pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()).or(kept);
+        let before = pull.head().or(kept);
         let kind = match before.filter(|b| *b != head) {
             None => None,
             Some(before) => {
@@ -1163,6 +1238,8 @@ pub(crate) fn other_base(base_ref: &str) -> String {
     format!("The base branch was changed to {base_ref} since you loaded this pull request.")
 }
 
+/// Also if the fork is gone that it was in, with its large files.
+pub(crate) const NO_BRANCH: &str = "A branch is missing.";
 const NEW_COMMITS: &str = "New commits were pushed to this pull request. Reload and try again.";
 
 /// An error unless the pull request `issue` is open.
@@ -1252,9 +1329,7 @@ impl Core {
     }
 
     pub(crate) async fn merge_as(&self, repo: &Repo, issue: &Issue, user: &User, how: Merging<'_>) -> Result<Oid> {
-        if self.access(repo, Some(user)).await? < Access::Write {
-            return invalid("Only people with write access can merge.");
-        }
+        self.ensure_may_merge(repo, user).await?;
         ensure_open(issue)?;
         if self.is_mirror(repo.id).await? {
             return invalid("This repository is a mirror and can't be changed here.");
@@ -1265,7 +1340,7 @@ impl Core {
             return conflict(behind.message());
         }
         let Some(head) = tips.head else {
-            return invalid("A branch is missing.");
+            return invalid(NO_BRANCH);
         };
         if how.seen.head.is_some_and(|expected| expected != head.to_string()) {
             return conflict(NEW_COMMITS);
@@ -1309,6 +1384,7 @@ impl Core {
     /// have changed it before.
     async fn merge_now(&self, repo: &Repo, number: i64, user: &User, how: &Merging<'_>, head: Oid) -> Result<MergedPull> {
         let style = how.style;
+        let (repo, user) = &self.still_may_merge(repo, user).await?;
         let issue = self.issue(repo.id, number).await?.ok_or(Error::NotFound)?;
         ensure_open(&issue)?;
         let pull = self.pull(issue.id).await?.ok_or(Error::NotFound)?;
@@ -1326,8 +1402,9 @@ impl Core {
             return invalid("This pull request is still a draft.");
         }
         let tips = self.known_tips(&issue, &pull).await?;
-        let Some(base) = tips.base else {
-            return invalid("A branch is missing.");
+        // The fork of an imported one never was here, and isn't needed.
+        let Some(base) = tips.base.filter(|_| pull.head_repo_id.is_some() || pull.left_behind(&issue)) else {
+            return invalid(NO_BRANCH);
         };
         if tips.head != Some(head) {
             return conflict(NEW_COMMITS);
@@ -1376,39 +1453,45 @@ impl Core {
             // Each commit keeps its own.
             MergeStyle::Rebase => (String::new(), None),
         };
-        // First, so that nothing that goes wrong can leave the branch with
-        // commits whose large files the repository can't read.
-        let (linked, room) = match pull.head_repo_id {
-            Some(fork) if fork != repo.id => self.take_over(fork, repo, &issue, base, head).await.map(|(l, r)| (l, Some(r)))?,
-            _ => (Vec::new(), None),
+        // Those of a fork become the repository's own.
+        let fork = pull.head_repo_id.filter(|id| *id != repo.id);
+        let (files, room) = match fork {
+            Some(fork) => self.room_for(fork, repo, &issue, base, head).await.map(|(files, room)| (files, Some(room)))?,
+            None => (Vec::new(), None),
         };
-        let base_ref = pull.base_ref.clone();
         let (name, email, signer) = (user.username.clone(), self.commit_email(user), self.signer());
-        let merged = self
-            .git(repo.id, move |g| {
-                let who = Identity::new(&name, &email).signed_by(&*signer).for_author(author.as_deref());
-                Ok(match g.merge(&base_ref, base, head, style, &message, &who) {
-                    Err(keel_git::Error::Rebase(why)) => invalid(format!("Couldn’t rebase: {why}. Merge or squash it instead.")),
-                    // E.g. a `.gitmodules` git would refuse in a push.
-                    Err(keel_git::Error::Refused(why)) => invalid(format!("Can't merge: {why}.")),
-                    Err(keel_git::Error::Conflicts) => {
-                        conflict(format!("There are conflicts with {base_ref}, which have to be resolved first."))
-                    }
-                    Err(keel_git::Error::Moved) => {
-                        conflict(format!("Somebody pushed to {base_ref} at the same moment. Reload and try again."))
-                    }
-                    merged => merged.map_err(Error::from),
-                })
-            })
-            .await
-            .flatten();
-        let tip = match merged {
-            Ok(tip) => tip,
-            Err(e) => {
-                self.unlink_lfs(repo.id, &linked).await?;
-                return Err(e);
+        let merged = self.git(repo.id, move |g| {
+            let who = Identity::new(&name, &email).signed_by(&*signer).for_author(author.as_deref());
+            Ok(g.merge(base, head, style, &message, &who))
+        });
+        let tip = match merged.await? {
+            Err(keel_git::Error::Rebase(why)) => return invalid(format!("Couldn’t rebase: {why}. Merge or squash it instead.")),
+            // E.g. a `.gitmodules` git would refuse in a push.
+            Err(keel_git::Error::Refused(why)) => return invalid(format!("Can't merge: {why}.")),
+            Err(keel_git::Error::Conflicts) => {
+                return conflict(format!("There are conflicts with {}, which have to be resolved first.", pull.base_ref));
             }
+            merged => merged?,
         };
+        // That can have taken a while.
+        self.still_may_merge(repo, user).await?;
+        let moved = || conflict(format!("Somebody pushed to {} at the same moment. Reload and try again.", pull.base_ref));
+        if self.branch_tip(repo.id, &pull.base_ref).await? != Some(base) {
+            return moved();
+        }
+        // First, so that nothing that goes wrong can leave the branch with
+        // commits whose large files the repository can't read. If somebody
+        // else is faster now, it can still read them: whoever pushes the same
+        // ones may have been told that it has them.
+        if let Some(fork) = fork
+            && !self.link_lfs_from(fork, repo.id, &files).await?
+        {
+            return invalid(NO_BRANCH);
+        }
+        let branch = format!("refs/heads/{}", pull.base_ref);
+        if !self.git(repo.id, move |g| move_ref(g, &branch, tip, base)).await? {
+            return moved();
+        }
         // It's merged: whatever fails now must not say otherwise, or the
         // next try would merge it once more.
         if let Err(e) = self.git(repo.id, move |g| g.update_ref(&pull_ref(number), Some(head), None)).await {
@@ -1424,11 +1507,11 @@ impl Core {
     }
 
     /// Before the commits of a pull request from `fork` are merged, those of
-    /// `head` that `base` doesn't have: lets the repository read the large
-    /// files they point to, and makes sure that its owner has room for all of
-    /// it, as it counts towards their storage from then on. Returns the ids
-    /// of the large files that the repository didn't have, and that room.
-    async fn take_over(&self, fork: i64, repo: &Repo, issue: &Issue, base: Oid, head: Oid) -> Result<(Vec<String>, Reservation)> {
+    /// `head` that `base` doesn't have: makes sure that the repository's
+    /// owner has room for them and for the large files that they point to, as
+    /// all of it counts towards their storage from then on. Returns the ids
+    /// of these files, and that room.
+    async fn room_for(&self, fork: i64, repo: &Repo, issue: &Issue, base: Oid, head: Oid) -> Result<(Vec<String>, Reservation)> {
         let files = self.lfs_files_between(fork, repo.id, base, head).await?;
         let owner = self.owner_of(repo.id).await?;
         // What the owner opened counts already.
@@ -1440,10 +1523,7 @@ impl Core {
                 .await?;
         let bytes = copied.max(0) as u64 + self.lfs_files_new_to(owner, fork, &files).await?;
         let room = self.reserve_storage(owner, bytes.max(1)).await?;
-        let mut tx = self.write_tx().await?;
-        let linked = crate::lfs::link_from(&mut tx, fork, repo.id, &files).await?;
-        tx.commit().await?;
-        Ok((linked, room))
+        Ok((files, room))
     }
 
     /// Deletes the head branch of a merged pull request, if `user` may do
@@ -1613,6 +1693,14 @@ pub(crate) mod tests {
         let merged = |by: Oid, pull: &PullRequest| PullRequest { merge_commit: Some(by.to_string()), ..pull.clone() };
         assert_eq!(was(&merged(merge, &something)).await, [merge, began, base]);
         assert_eq!(was(&merged(gone, &nothing)).await, []);
+
+        // Until it's known, the API doesn't say that it ended where its
+        // branch was later.
+        for (beginning, says) in [(None, head), (Some(""), base)] {
+            let set = sqlx::query("UPDATE pull_requests SET base_commit = ?1, head_commit = ?2").bind(beginning).bind(base.to_string());
+            set.execute(&core.db).await.unwrap();
+            assert_eq!(core.pull_json(&repo, &issue, None).await.unwrap()["head"]["sha"], says.to_string(), "{beginning:?}");
+        }
 
         // Without its commits, nobody can say.
         core.git(repo.id, |g| g.update_ref(&pull_ref(1), None, None)).await.unwrap();
@@ -1948,18 +2036,52 @@ pub(crate) mod tests {
             }
             found
         };
-        // If it can't be merged, it can't read them either.
+        // If it can't be merged, it can't read them either. Not even while
+        // that's found out: whoever pushes them just then has to send them.
         work.git(&["checkout", "-q", "main"]);
         work.commit("a", "another");
         work.push(&core, &repo, "main");
-        let e = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap_err();
+        let never_readable = async {
+            loop {
+                assert_eq!(readable().await, [false, false, false]);
+            }
+        };
+        let e = tokio::select! {
+            merged = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None) => merged.unwrap_err(),
+            () = never_readable => unreachable!(),
+        };
         assert!(matches!(e, Error::Conflict(_)), "{e:?}");
         assert_eq!(readable().await, [false, false, false]);
         // The older version can be checked out from the history, so it's
-        // needed as well.
+        // needed as well. If somebody else pushes to the branch at the last
+        // moment, they may have been told that it has them already.
         work.git(&["checkout", "-q", "big"]);
         work.git(&["merge", "-q", "-s", "ours", "main"]);
         work.push(&core, &fork, "big");
+        core.pull_tips(&issue, &core.pull(issue.id).await.unwrap().unwrap()).await.unwrap();
+        let commits = || {
+            let list = ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"];
+            let out = std::process::Command::new("git").arg("--git-dir").arg(core.repo_path(&repo)).args(list).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().lines().filter(|kind| *kind == "commit").count()
+        };
+        let before = commits();
+        let nothing_is_written = core.write_tx().await.unwrap();
+        let merging = {
+            let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+            tokio::spawn(async move { core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await })
+        };
+        while commits() == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        work.git(&["checkout", "-q", "main"]);
+        let faster = work.commit("b", "faster");
+        work.push(&core, &repo, "main");
+        drop(nothing_is_written);
+        let e = merging.await.unwrap().unwrap_err();
+        assert!(matches!(&e, Error::Conflict(m) if m.starts_with("Somebody pushed to main")), "{e:?}");
+        assert_eq!(core.git(repo.id, |g| Ok(g.branch_tip("main"))).await.unwrap(), Some(faster));
+        assert_eq!(readable().await, [true, true, false]);
         core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap();
         assert_eq!(readable().await, [true, true, false]);
     }
@@ -2050,6 +2172,47 @@ pub(crate) mod tests {
         assert_eq!(pull.merge_commit, Some(work.tip().to_string()));
         let kinds: Vec<_> = core.comments(issue.id).await.unwrap().into_iter().map(|c| c.kind).collect();
         assert_eq!(kinds, ["merged"]);
+    }
+
+    /// Somebody pushes to it while it's merged: that comes too late.
+    #[tokio::test]
+    async fn pushed_to_while_merging() {
+        let (core, _dir, work, ada, repo) = with_branches(&["merged", "closed"]).await;
+        for (number, name) in [(1, "merged"), (2, "closed")] {
+            let issue = core.create_pull(&repo, &ada, name, "", "main", &repo, name, false).await.unwrap();
+            work.git(&["checkout", "-q", name]);
+            let head = work.tip();
+            let sync = core.pull_sync.of(repo.id);
+            let turn = sync.merging.lock().await;
+            let newer = work.commit(name, "2");
+            work.push(&core, &repo, name);
+            let pass = {
+                let (core, id) = (core.clone(), repo.id);
+                tokio::spawn(async move { core.sync_pulls(id, None).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!pass.is_finished());
+            if name == "merged" {
+                core.mark_merged(&issue, Some(ada.id), &[], head, Some(head)).await.unwrap();
+            } else {
+                core.set_issue_open(&issue, &ada, false).await.unwrap();
+            }
+            drop(turn);
+            pass.await.unwrap().unwrap();
+            assert_eq!(state(&core, &repo, number).await.0, name);
+            assert_eq!(pull_head(&core, &repo, number).await, Some(head), "{name}");
+            // Before 0.28, it could be moved.
+            core.git(repo.id, move |g| g.update_ref(&pull_ref(number), Some(newer), None)).await.unwrap();
+            let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+            assert_eq!(core.pull_json(&repo, &issue, None).await.unwrap()["head"]["sha"], head.to_string(), "{name}");
+        }
+        // Open again, it has what was pushed.
+        let issue = core.issue(repo.id, 2).await.unwrap().unwrap();
+        core.set_issue_open(&issue, &ada, true).await.unwrap();
+        core.finish().await;
+        assert_eq!(pull_head(&core, &repo, 2).await, Some(work.tip()));
+        let issue = core.issue(repo.id, 2).await.unwrap().unwrap();
+        assert_eq!(core.pull_json(&repo, &issue, None).await.unwrap()["head"]["sha"], work.tip().to_string());
     }
 
     #[tokio::test]
@@ -3503,33 +3666,116 @@ pub(crate) mod tests {
         assert_eq!(entries(&core, &issue).await, ["base_changed", "base_changed", "merged"]);
     }
 
+    /// Nobody merges one, changes its base or deletes it who may not any more
+    /// when it's their turn.
+    #[tokio::test]
+    async fn removed_while_waiting() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        // Bob administers the server, but not with the access token used here.
+        core.set_site_admin(&bob, true).await.unwrap();
+        let team = core.create_org(&eve, "team").await.unwrap();
+        let work = Work::new();
+        for name in ["one", "two", "next"] {
+            work.branch(name, "main");
+            work.commit(name, "1");
+        }
+        for (what, why) in [
+            ("removed", ["Only people with write access", "Only the author and people", "Only administrators"]),
+            ("disabled", ["This account is disabled"; 3]),
+            ("archived", [ARCHIVED; 3]),
+            ("moved", ["Only people with write access", "Only the author and people", "Only administrators"]),
+        ] {
+            core.set_org_member(&team, "bob", crate::OrgRole::Owner).await.unwrap();
+            let repo = core.create_repo(&team, what, "", false).await.unwrap();
+            for name in ["main", "one", "two", "next"] {
+                work.push(&core, &repo, name);
+            }
+            let open = core.create_pull(&repo, &eve, "One", "", "main", &repo, "one", false).await.unwrap();
+            let closed = core.create_pull(&repo, &eve, "Two", "", "main", &repo, "two", false).await.unwrap();
+            core.set_issue_open(&closed, &eve, false).await.unwrap();
+            let sync = core.pull_sync.of(repo.id);
+            let turn = sync.merging.lock().await;
+            let start = |which: usize| {
+                let (core, repo, bob) = (core.clone(), repo.clone(), bob.clone());
+                let issue = if which == 2 { closed.clone() } else { open.clone() };
+                tokio::spawn(async move {
+                    match which {
+                        0 => core.merge_pull(&repo, &issue, &bob, MergeStyle::Merge, false, None).await.map(|_| ()),
+                        1 => core.set_base(&repo, &issue, &bob, "next").await,
+                        _ => core.delete_pull(&repo, &issue, &bob).await,
+                    }
+                })
+            };
+            let all = [start(0), start(1), start(2)];
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(all.iter().all(|waiting| !waiting.is_finished()));
+            match what {
+                "removed" => core.remove_org_member(&team, bob.id).await.unwrap(),
+                "disabled" => core.set_disabled(&ada, &bob, true).await.unwrap(),
+                "archived" => core.set_archived(repo.id, true, Some(eve.id)).await.unwrap(),
+                _ => drop(core.transfer_repo(&repo, &eve, &eve).await.unwrap()),
+            }
+            drop(turn);
+            for (waiting, why) in all.into_iter().zip(why) {
+                let refused = waiting.await.unwrap();
+                assert!(matches!(&refused, Err(Error::Invalid(m)) if m.starts_with(why)), "{what}: {refused:?}");
+            }
+            let main = core.git(repo.id, |g| Ok(g.branch_tip("main"))).await.unwrap().unwrap();
+            assert_eq!(main.to_string(), work.git(&["rev-parse", "main"]), "{what}");
+            let (one, two) = (state(&core, &repo, 1).await, state(&core, &repo, 2).await);
+            assert_eq!((one.0.as_str(), one.1.base_ref.as_str(), two.0.as_str()), ("open", "main", "closed"), "{what}");
+            core.set_disabled(&ada, &bob, false).await.unwrap();
+        }
+    }
+
     /// While it's changed, its own branch is pushed to, or the new base.
     #[tokio::test]
     async fn another_base_while_pushing() {
         let (core, _dir, work, ada, repo) = with_branches(&["feature", "next"]).await;
         let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
         let sync = core.pull_sync.of(repo.id);
+        let change = || {
+            let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+            tokio::spawn(async move { core.set_base(&repo, &issue, &ada, "next").await })
+        };
+        // Its new commits are written down first.
+        let turn = sync.merging.lock().await;
+        let changing = change();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE pull_requests SET head_commit = 'newer'").execute(&core.db).await.unwrap();
+        drop(turn);
+        let refused = changing.await.unwrap();
+        assert!(matches!(&refused, Err(Error::Conflict(m)) if m.contains("at the same moment")), "{refused:?}");
+        core.sync_pulls(repo.id, None).await.unwrap();
+        // Or afterwards.
         for (branch, args, becomes) in [
-            ("feature", ["commit", "-q", "--allow-empty", "-mmore"], ("open", "main")),
-            ("next", ["merge", "-q", "--no-ff", "feature"], ("merged", "next")),
+            ("feature", ["commit", "-q", "--allow-empty", "-mmore"], "open"),
+            ("next", ["merge", "-q", "--no-ff", "feature"], "merged"),
         ] {
+            core.set_base(&repo, &issue, &ada, "main").await.unwrap();
             let turn = sync.merging.lock().await;
-            let changing = {
-                let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
-                tokio::spawn(async move { core.set_base(&repo, &issue, &ada, "next").await })
-            };
+            let changing = change();
             tokio::time::sleep(Duration::from_millis(300)).await;
             work.git(&["checkout", "-q", branch]);
             let start = work.tip();
             work.git(&args);
             work.push(&core, &repo, branch);
-            core.sync_branches(repo.id, Some(ada.id), &[RefChange::branch(branch, Some(start), Some(work.tip()))]).await.unwrap();
+            let push = RefChange::branch(branch, Some(start), Some(work.tip()));
+            let pushed = {
+                let (core, id, by) = (core.clone(), repo.id, ada.id);
+                tokio::spawn(async move { core.sync_branches(id, Some(by), &[push]).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
             drop(turn);
-            let done = changing.await.unwrap();
-            assert!(matches!((&done, becomes.0), (Err(Error::Conflict(_)), "open") | (Ok(()), "merged")), "{branch}: {done:?}");
+            changing.await.unwrap().unwrap();
+            pushed.await.unwrap().unwrap();
             core.finish().await;
             let (state, pull) = state(&core, &repo, 1).await;
-            assert_eq!((state.as_str(), pull.base_ref.as_str()), becomes);
+            assert_eq!((state.as_str(), pull.base_ref.as_str()), (becomes, "next"));
+            assert_eq!(pull.head_commit, Some(work.git(&["rev-parse", "feature"])));
         }
     }
 

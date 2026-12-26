@@ -407,6 +407,7 @@ impl Core {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.unread_cache.invalidate_all();
         self.remove_avatar_file(org.id).await
     }
 

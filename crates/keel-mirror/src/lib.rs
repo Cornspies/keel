@@ -233,7 +233,10 @@ impl Job {
         let recorded = match self {
             Self::Pull(repo_id) => core.finish_mirror_sync(repo_id, None, error).await,
             Self::Push(id, _) => core.finish_push(id, error).await,
-            Self::Import(repo_id) => core.finish_import(repo_id, error.as_deref()).await,
+            Self::Import(repo_id) => {
+                core.finish_import(repo_id, error.as_deref()).await;
+                Ok(())
+            }
         };
         if let Err(e) = recorded {
             tracing::warn!("{self:?}: {e}");

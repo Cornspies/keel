@@ -48,7 +48,7 @@ macro_rules! working_invitations {
               LEFT JOIN repositories r ON r.id = n.repo_id
               JOIN users o ON o.id = COALESCE(r.owner_id, n.org_id)
               JOIN users b ON b.id = n.inviter_id
-              WHERE n.withdrawn = 0 AND n.since > unixepoch() - 30 * 86400 AND ",
+              WHERE n.withdrawn = 0 AND n.since > unixepoch() - 30 * 86400 AND n.user_id != o.id AND ",
             $crate::invitations::may_add!()
         )
     };
@@ -524,14 +524,33 @@ mod tests {
         // Deleted: the repository, the organization, whoever sent it.
         core.add_collaborator(&tool, &eve, "bob", Access::Read).await.unwrap();
         core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
+        let bell = async || core.inbox_counts(bob.id).await.unwrap().1;
+        assert_eq!(bell().await, 2);
         core.delete_repo(&core.repo_by_id(tool.id).await.unwrap().unwrap()).await.unwrap();
+        assert_eq!(bell().await, 1);
         core.delete_org(&acme).await.unwrap();
+        assert_eq!(bell().await, 0);
         assert!(waiting(&core, &bob).await.is_empty());
         assert_eq!(rows().await, 2, "they still count");
         core.delete_user(&root, &eve).await.unwrap();
         assert_eq!(rows().await, 1);
         core.delete_user(&root, &bob).await.unwrap();
         assert_eq!(rows().await, 0);
+    }
+
+    #[tokio::test]
+    async fn not_to_ones_own() {
+        let (core, _dir) = Core::for_tests().await;
+        let [_root, ada, bob, eve] = people(&core, ["sysop", "ada", "bob", "eve"]).await;
+        let acme = core.create_org(&ada, "acme").await.unwrap();
+        let tool = core.create_repo(&acme, "tool", "", false).await.unwrap();
+        core.set_collaborator(&tool, "eve", Access::Admin).await.unwrap();
+        core.add_collaborator(&tool, &eve, "bob", Access::Write).await.unwrap();
+        core.set_org_member(&acme, "bob", OrgRole::Owner).await.unwrap();
+        assert_eq!(waiting(&core, &bob).await, ["acme/tool write"]);
+        core.transfer_repo(&tool, &bob, &bob).await.unwrap();
+        assert!(waiting(&core, &bob).await.is_empty());
+        assert!(core.invitations_to(Place::Repo(tool.id)).await.unwrap().is_empty());
     }
 
     #[tokio::test]

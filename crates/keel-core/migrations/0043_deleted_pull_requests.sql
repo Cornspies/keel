@@ -11,6 +11,9 @@
 -- repository's owner until they're gone.)
 CREATE TABLE deleted_pulls (
     repo_id     INTEGER NOT NULL REFERENCES repositories (id) ON DELETE CASCADE,
+    -- Negative for commits that no pull request has: it couldn't be opened
+    -- after all when they were copied, or others took their place. It's here
+    -- until they're gone, only for what they count.
     number      INTEGER NOT NULL,
     deleted_at  INTEGER NOT NULL,
     -- The newest of its commits, until that's gone and nothing is left to

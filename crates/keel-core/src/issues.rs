@@ -331,6 +331,26 @@ pub(crate) async fn ensure_unarchived<'c>(db: impl sqlx::SqliteExecutor<'c>, rep
     if archived.is_some_and(|(a,)| a) { invalid(ARCHIVED) } else { Ok(()) }
 }
 
+/// Refuses new issues and pull requests in an archived repository, and while
+/// another server's are imported into it, which bring their numbers.
+pub(crate) async fn ensure_takes_new<'c>(db: impl sqlx::SqliteExecutor<'c>, repo_id: i64) -> Result<()> {
+    let found: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT archived_at IS NOT NULL, EXISTS (
+            SELECT 1 FROM imports WHERE repo_id = ?1 AND with_issues AND status IN ('queued', 'running'))
+         FROM repositories WHERE id = ?1",
+    )
+    .bind(repo_id)
+    .fetch_optional(db)
+    .await?;
+    match found {
+        Some((true, _)) => invalid(ARCHIVED),
+        Some((_, true)) => invalid(
+            "Issues and pull requests are being imported into this repository. You can open new ones once that’s done.",
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// [`ensure_unarchived`] for the repository of an issue. Not found if it was
 /// deleted meanwhile.
 pub(crate) async fn ensure_issue_unarchived<'c>(db: impl sqlx::SqliteExecutor<'c>, issue_id: i64) -> Result<()> {
@@ -355,7 +375,7 @@ pub(crate) async fn insert_issue(
     is_pull: bool,
 ) -> Result<(i64, i64)> {
     validate_issue(Some(title), Some(body))?;
-    ensure_unarchived(&mut *conn, repo_id).await?;
+    ensure_takes_new(&mut *conn, repo_id).await?;
     let now = now();
     Ok(sqlx::query_as(
         "INSERT INTO issues (repo_id, number, author_id, title, body, is_pull, created_at, updated_at)

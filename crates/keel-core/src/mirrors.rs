@@ -1298,7 +1298,9 @@ mod tests {
             .unwrap();
         // Bob has room for all of it but a byte: something else is on its
         // way.
-        core.measure_repos().await.unwrap();
+        for id in [mirror.id, imported.id] {
+            core.measure_repo(id).await.unwrap();
+        }
         core.count_again();
         let room = core.storage_room(bob.id, u64::MAX).await.unwrap().unwrap();
         let other = core.reserve_storage(bob.id, room - (fetched - 1)).await.unwrap();

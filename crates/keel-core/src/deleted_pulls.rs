@@ -5,7 +5,9 @@
 //!
 //! What remains is a row in `deleted_pulls`, with the number. Until git has
 //! deleted the commits, they count towards the same storage as before (see
-//! `fork_commits`).
+//! `fork_commits`). Commits that no pull request has after they were copied,
+//! as it couldn't be opened after all or others took their place, count like
+//! those of one that was deleted then, without a number.
 
 use keel_git::{GitRepo, Oid};
 use sqlx::SqliteConnection;
@@ -109,6 +111,28 @@ fn are_over(repo_id: i64, g: &GitRepo, left: &[Leftover]) -> Vec<i64> {
     over
 }
 
+/// See [`Core::count_left_behind`].
+pub(crate) async fn leave_behind<'c>(
+    db: impl sqlx::SqliteExecutor<'c>,
+    repo_id: i64,
+    user_id: i64,
+    head: Oid,
+    bytes: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO deleted_pulls (repo_id, number, deleted_at, head_commit, user_id, bytes)
+         SELECT ?1, MIN(COALESCE(MIN(number), 0), 0) - 1, ?2, ?3, ?4, ?5 FROM deleted_pulls WHERE repo_id = ?1",
+    )
+    .bind(repo_id)
+    .bind(now())
+    .bind(head.to_string())
+    .bind(user_id)
+    .bind(bytes)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 impl Core {
     /// Whether `user` may delete `issue`: a closed pull request that wasn't
     /// merged. Administrators of the repository may, and its author if it
@@ -147,6 +171,7 @@ impl Core {
             // until that's written down.
             let sync = self.pull_sync.of(repo.id);
             let _turn = sync.turn_to_merge().await?;
+            let (repo, user) = &self.as_of_now(repo, user).await?;
             let admin = self.access(repo, Some(user)).await? >= Access::Admin;
             let kept = self.git(repo.id, move |g| Ok(g.ref_tip(&pull_ref(number)))).await?;
             let mut tx = self.write_tx().await?;
@@ -205,10 +230,23 @@ impl Core {
         self.email_notification(&author, repo, issue, "author", Some(user), "deleted", &issue.body).await
     }
 
+    /// Counts `bytes` of commits up to `head`, which were copied into
+    /// `repo_id` for a pull request that hasn't got them after all, towards
+    /// the storage of whoever opened it or tried to, until git has deleted
+    /// them. This only logs if that fails, as something else did before.
+    pub(crate) async fn count_left_behind(&self, repo_id: i64, user_id: i64, head: Oid, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Err(e) = leave_behind(&self.db, repo_id, user_id, head, bytes.min(i64::MAX as u64) as i64).await {
+            tracing::warn!(repo = repo_id, "counting commits that were copied for nothing: {e}");
+        }
+    }
+
     /// Whether there was a pull request with this number that was deleted.
     pub async fn pull_deleted(&self, repo_id: i64, number: i64) -> Result<bool> {
         let (deleted,): (bool,) =
-            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM deleted_pulls WHERE repo_id = ?1 AND number = ?2)")
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM deleted_pulls WHERE repo_id = ?1 AND number = ?2 AND number > 0)")
                 .bind(repo_id)
                 .bind(number)
                 .fetch_one(&self.db)
@@ -241,6 +279,11 @@ impl Core {
         .bind(serde_json::to_string(&over).map_err(anyhow::Error::from)?)
         .execute(&self.db)
         .await?;
+        // Nobody knows of these.
+        sqlx::query("DELETE FROM deleted_pulls WHERE repo_id = ?1 AND number < 0 AND head_commit IS NULL")
+            .bind(repo_id)
+            .execute(&self.db)
+            .await?;
         Ok(())
     }
 }
@@ -501,6 +544,14 @@ mod tests {
         work.push(&core, &repo, "one:main");
         finish(0).await;
         assert_eq!(left(&core, &repo, two.number).await, (None, None, 0));
+        // Of those that couldn't be opened, nothing remains.
+        for bytes in [0, 5, 7] {
+            core.count_left_behind(repo.id, eve.id, work.tip(), bytes).await;
+        }
+        assert_eq!((left(&core, &repo, -1).await.2, left(&core, &repo, -2).await.2), (5, 7));
+        finish(LEFTOVERS_KEPT + 1).await;
+        let numbers: Vec<(i64,)> = sqlx::query_as("SELECT number FROM deleted_pulls ORDER BY number").fetch_all(&core.db).await.unwrap();
+        assert_eq!(numbers, [(one.number,), (two.number,)]);
     }
 
     #[tokio::test]

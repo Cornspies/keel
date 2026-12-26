@@ -471,7 +471,7 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
     let kept = with_git(state, repo, move |g| Ok(g.ref_tip(&pull_ref(number)))).await?;
     let head = match &tips {
         Some(tips) => tips.head.or(kept),
-        None => pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()).or(kept),
+        None => pull.head().or(kept),
     };
     let bases = match (base, head) {
         (Some(base), Some(head)) => changes::merge_bases(state, source, base, head).await?,

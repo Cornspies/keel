@@ -238,7 +238,7 @@ fn fetch_refs(
 }
 
 /// The quarantine a fetch uses (see [`Incoming`]).
-const INCOMING: &str = "incoming.git";
+pub(crate) const INCOMING: &str = "incoming.git";
 
 /// Why keel doesn't fetch from a web server that isn't a git server but has
 /// a repository's files ("dumb HTTP", in git's words): git doesn't check

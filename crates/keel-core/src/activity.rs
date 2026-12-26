@@ -730,7 +730,11 @@ impl Core {
         };
         for (issue, v) in issues.iter().zip(&mut json) {
             let Some(pull) = pulls.remove(&issue.id) else { continue };
-            let (base_sha, head_sha) = tips.get(&issue.id).copied().unwrap_or_default();
+            let (base_sha, kept) = tips.get(&issue.id).copied().unwrap_or_default();
+            // Older imports wrote down where its branch was by then, which is
+            // put right by whoever finds out where it began.
+            let recorded = pull.head();
+            let head_sha = if issue.is_open() || pull.base_commit.is_none() { kept.or(recorded) } else { recorded.or(kept) };
             let head_repo = pull.head_repo_id.and_then(|id| heads.get(&id)?.as_ref());
             let PullRequest { base_commit, merge_commit, merged_at, merged_by, .. } = &pull;
             v["merged"] = json!(issue.state == "merged");

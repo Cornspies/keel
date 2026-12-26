@@ -411,15 +411,6 @@ async fn serve(args: ServeArgs) -> anyhow::Result<Core> {
         .await
         .context("opening the data directory")?;
 
-    if core.config.quota_bytes.is_some() {
-        // Repositories from before quotas existed haven't been measured.
-        let core = core.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.measure_repos().await {
-                tracing::warn!("measuring disk usage failed: {e}");
-            }
-        });
-    }
     core.start_maintenance();
     keel_hooks::start(core.clone());
     keel_mail::start(core.clone()).context("setting up email")?;

@@ -7,7 +7,7 @@ use keel_git::MergeStyle;
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
-use crate::pulls::{Merging, PullRequest, Seen, ensure_open, other_base};
+use crate::pulls::{Merging, NO_BRANCH, PullRequest, Seen, ensure_open, other_base};
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
 /// Merging the pull requests of a repository automatically.
@@ -58,9 +58,7 @@ impl Core {
         if !issue.is_pull {
             return Err(Error::NotFound);
         }
-        if !issue.is_author(user) && self.access(repo, Some(user)).await? < Access::Write {
-            return invalid("Only the author and people with write access can do that.");
-        }
+        self.ensure_author_or_writer(repo, issue, user).await?;
         ensure_open(issue)?;
         let mut tx = self.write_tx().await?;
         let changed = sqlx::query("UPDATE pull_requests SET is_draft = ?2 WHERE issue_id = ?1 AND is_draft != ?2")
@@ -98,9 +96,7 @@ impl Core {
         seen: impl Into<Seen<'_>>,
     ) -> Result<()> {
         let seen = seen.into();
-        if self.access(repo, Some(user)).await? < Access::Write {
-            return invalid("Only people with write access can merge.");
-        }
+        self.ensure_may_merge(repo, user).await?;
         ensure_open(issue)?;
         if self.is_mirror(repo.id).await? {
             return invalid("This repository is a mirror and can't be changed here.");
@@ -117,7 +113,7 @@ impl Core {
             return conflict(behind.message());
         }
         let (Some(_), Some(head)) = (tips.base, tips.head) else {
-            return invalid("A branch is missing.");
+            return invalid(NO_BRANCH);
         };
         let head_str = head.to_string();
         if let Some(expected) = seen.head
@@ -271,7 +267,8 @@ impl Core {
     /// Merges pull request `number` as the user `by`, who turned auto-merge
     /// on, if nothing speaks against it any more.
     async fn try_auto_merge(&self, repo_id: i64, number: i64, by: i64) -> Result<()> {
-        let Some(repo) = self.repo_by_id(repo_id).await? else { return Ok(()) };
+        // In an archived one it waits until that's over.
+        let Some(repo) = self.repo_by_id(repo_id).await?.filter(|repo| !repo.is_archived()) else { return Ok(()) };
         let Some(issue) = self.issue(repo_id, number).await? else { return Ok(()) };
         let Some(user) = self.user_by_id(by).await? else { return Ok(()) };
         let Some(pull) = self.pull(issue.id).await? else { return Ok(()) };
@@ -671,6 +668,10 @@ mod tests {
         sqlx::query("DELETE FROM branch_protections").execute(&core.db).await.unwrap();
         core.auto_merge_soon_in(Some(bob.id));
         assert_eq!(state(&core, &six).await, waits, "it's in none of bob's");
+        core.set_archived(repo.id, true, None).await.unwrap();
+        core.try_auto_merge(repo.id, six.number, ada.id).await.unwrap();
+        assert_eq!(state(&core, &six).await, waits, "it's archived");
+        core.set_archived(repo.id, false, None).await.unwrap();
         core.auto_merge_soon_in(None);
         assert_eq!(state(&core, &six).await, merged);
     }

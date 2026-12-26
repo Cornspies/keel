@@ -678,9 +678,7 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Aside<T> {
 /// Runs the import into `repo_id`, recording how it went.
 pub(crate) async fn run(core: &Core, client: &reqwest::Client, repo_id: i64) {
     let error = import(core, client, repo_id, Clock::start()).await;
-    if let Err(e) = core.finish_import(repo_id, error.as_deref()).await {
-        tracing::warn!(repo = repo_id, "recording an import: {e}");
-    }
+    core.finish_import(repo_id, error.as_deref()).await;
 }
 
 /// Imports what was asked for. Returns what went wrong, if something did.

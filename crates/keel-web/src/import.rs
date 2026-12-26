@@ -134,7 +134,7 @@ mod tests {
             git.commit_files("main", git.resolve_rev("main"), &[("dir/a", Some(b"a"))], "x", &who).unwrap();
         }
         assert!(!reloads("/ada/tool/blob/main/dir/a").await && !reloads("/ada/tool/tree/main/dir").await);
-        core.finish_import(repo.id, None).await.unwrap();
+        core.finish_import(repo.id, None).await;
         assert!(!browser.get("/ada/tool").await.text.contains("Importing from"));
     }
 }

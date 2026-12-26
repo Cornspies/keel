@@ -238,7 +238,7 @@ impl Core {
                     let pointers = keel_git::GitRepo::open(&target)?.lfs_pointers_in_objects()?;
                     lfs_oids.extend(pointers.into_iter().map(|(oid, _)| oid));
                 }
-                Ok((lfs_oids, crate::quotas::dir_size(&target)))
+                Ok((lfs_oids, crate::quotas::repo_size(&target)))
             })();
             (staging, made)
         })
@@ -541,14 +541,15 @@ impl Core {
         Ok(())
     }
 
-    /// Updates the pull requests of all repositories, for pushes that keel
-    /// was stopped after, and [packs](Self::pack_repos) them. Meant to run
-    /// in the background after starting.
+    /// Updates the pull requests of all repositories and measures them, for
+    /// pushes that keel was stopped after, and [packs](Self::pack_repos)
+    /// them. Meant to run in the background after starting.
     pub(crate) async fn tidy_repos(&self) -> Result<()> {
         for id in self.all_repo_ids().await? {
             if let Err(e) = self.sync_pulls(id, None).await {
                 tracing::warn!(repo = id, "updating pull requests failed: {e}");
             }
+            self.count_arrived(id, None).await;
         }
         self.pack_repos().await
     }

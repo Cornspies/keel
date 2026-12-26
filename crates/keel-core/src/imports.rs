@@ -9,6 +9,7 @@
 //! their profile on the source is kept with what they wrote.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +214,9 @@ pub struct ImportedRelease {
 const MAX_TEXT: usize = 256 * 1024;
 /// And the description of a milestone, as for those made here.
 const MAX_DESCRIPTION: usize = 10_000;
+
+/// How long after the end of an import couldn't be recorded it's tried again.
+const RECORD_AGAIN: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(30) };
 
 /// `text` with at most `max` bytes, and a note if that's not all of it.
 fn cut(text: &str, max: usize) -> String {
@@ -434,8 +438,21 @@ impl Core {
         }
     }
 
-    /// Records how the import ended, forgetting its token.
-    pub async fn finish_import(&self, repo_id: i64, error: Option<&str>) -> Result<()> {
+    /// Records how the import ended, forgetting its token. Nobody can open
+    /// issues there before that, so if it can't be done (an import can fill
+    /// the disk), it's tried again until it works.
+    pub async fn finish_import(&self, repo_id: i64, error: Option<&str>) {
+        while let Err(e) = self.record_end(repo_id, error).await {
+            tracing::warn!(repo = repo_id, "recording how an import ended: {e}");
+            tokio::time::sleep(RECORD_AGAIN).await;
+        }
+        if let Some(e) = error {
+            tracing::info!(repo = repo_id, "import failed: {e}");
+        }
+        self.remove_files_if_gone(repo_id).await;
+    }
+
+    async fn record_end(&self, repo_id: i64, error: Option<&str>) -> Result<()> {
         sqlx::query(
             "UPDATE imports SET status = ?2, error = ?3, progress = '', token = '', finished_at = ?4 WHERE repo_id = ?1",
         )
@@ -446,10 +463,6 @@ impl Core {
         .execute(&self.db)
         .await?;
         sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1").bind(repo_id).bind(now()).execute(&self.db).await?;
-        if let Some(e) = error {
-            tracing::info!(repo = repo_id, "import failed: {e}");
-        }
-        self.remove_files_if_gone(repo_id).await;
         Ok(())
     }
 
@@ -747,6 +760,63 @@ mod tests {
         }
     }
 
+    /// While others are imported with their numbers, nobody opens new ones.
+    #[tokio::test]
+    async fn numbers_stay_free() {
+        use crate::fork_commits::tests::{forked, has};
+        let (core, _dir, work, [_, _, eve], repo, fork) = forked(50 << 20).await;
+        work.branch("topic", "main");
+        let head = work.commit("b", "1");
+        work.push(&core, &fork, "topic");
+        for (status, with_issues, waits) in
+            [("queued", true, true), ("running", true, true), ("running", false, false), ("done", true, false), ("failed", true, false)]
+        {
+            sqlx::query(
+                "INSERT OR REPLACE INTO imports (repo_id, service, url, api_url, with_issues, status, created_at)
+                 VALUES (?1, 'gitea', '', '', ?2, ?3, 0)",
+            )
+            .bind(repo.id)
+            .bind(with_issues)
+            .bind(status)
+            .execute(&core.db)
+            .await
+            .unwrap();
+            let opened = [
+                core.create_issue(repo.id, &eve, "Mine", "").await,
+                core.create_pull(&repo, &eve, "Mine", "", "main", &fork, "topic", false).await,
+            ];
+            for opened in opened {
+                let refused = matches!(&opened, Err(crate::Error::Invalid(m)) if m.contains("being imported"));
+                assert_eq!(refused, waits, "{status}: {opened:?}");
+            }
+            assert_eq!(has(&core, &repo, head).await, !waits, "nothing was copied");
+        }
+    }
+
+    #[tokio::test]
+    async fn ends_that_cannot_be_recorded_at_once() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        for sql in [
+            "INSERT INTO imports (repo_id, service, url, api_url, with_issues, status, created_at)
+             VALUES (1, 'gitea', '', '', 1, 'running', 0)",
+            "CREATE TRIGGER full BEFORE UPDATE ON imports BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        ] {
+            sqlx::query(sql).execute(&core.db).await.unwrap();
+        }
+        let ending = {
+            let core = core.clone();
+            tokio::spawn(async move { core.finish_import(repo.id, None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(core.create_issue(repo.id, &ada, "One", "").await.is_err());
+        sqlx::query("DROP TRIGGER full").execute(&core.db).await.unwrap();
+        ending.await.unwrap();
+        assert_eq!(core.import(repo.id).await.unwrap().unwrap().status, "done");
+        core.create_issue(repo.id, &ada, "One", "").await.unwrap();
+    }
+
     #[tokio::test]
     async fn importing_data() {
         let (core, _dir) = Core::for_tests().await;
@@ -830,7 +900,7 @@ mod tests {
         }
         // It's among the repositories that were changed last.
         sqlx::query("UPDATE repositories SET updated_at = 1").execute(&core.db).await.unwrap();
-        core.finish_import(repo.id, None).await.unwrap();
+        core.finish_import(repo.id, None).await;
         assert!(core.repo_by_id(repo.id).await.unwrap().unwrap().updated_at > 1);
     }
 
