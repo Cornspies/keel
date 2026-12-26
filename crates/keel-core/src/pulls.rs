@@ -9,6 +9,7 @@ use keel_git::{GitRepo, Identity, MergeStyle, Oid, RefChange, Squashed};
 use crate::activity::{Activity, IssueAction};
 use crate::auto_merge::{Stopped, still_waits, stop_waiting};
 use crate::issues::{ARCHIVED, ensure_unarchived, insert_comment, insert_issue, touch};
+use crate::reviews::Verdict;
 use crate::{Access, Core, Error, Issue, Repo, Reservation, Result, User, conflict, invalid, now, one_line};
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -145,8 +146,17 @@ pub(crate) struct PullSync {
     pushed: Mutex<Pushed>,
     /// Held from when a pull request is merged in git until that's written
     /// down, and by whoever finds that one was merged: it would be taken for
-    /// a merge by somebody else. Whoever holds it waits for no other lock.
+    /// a merge by somebody else. Also while one gets another base branch.
+    /// Whoever holds it waits for no other lock.
     pub(crate) merging: tokio::sync::Mutex<()>,
+}
+
+impl PullSync {
+    /// Holds [`merging`](Self::merging), unless that takes long.
+    pub(crate) async fn turn_to_merge(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let turn = tokio::time::timeout(MERGE_WAITS, self.merging.lock()).await;
+        turn.map_err(|_| Error::Busy("Other pull requests are being merged here. Try again in a minute.".into()))
+    }
 }
 
 /// The branches that were pushed to.
@@ -358,9 +368,8 @@ impl Core {
         if !in_fork && base_ref == head_ref {
             return invalid("Choose two different branches.");
         }
-        let taken = |n: i64| format!("Pull request #{n} for these branches is already open.");
         if let Some(n) = self.open_pull_between(repo.id, base_ref, head_repo.id, head_ref).await? {
-            return invalid(taken(n));
+            return invalid(already_open(n));
         }
         let paths = (self.config.repo_path(repo.id), self.config.repo_path(head_repo.id));
         let names = (base_ref.to_owned(), head_ref.to_owned());
@@ -375,12 +384,7 @@ impl Core {
         let Some((base, head, bases)) = tips.await.map_err(anyhow::Error::from)?? else {
             return invalid("Both branches must exist.");
         };
-        if bases.is_empty() {
-            return invalid(format!("{base_ref} and {head_ref} have no commit in common, so they can’t be merged."));
-        }
-        if bases == [head] {
-            return invalid(format!("{base_ref} already contains all commits of {head_ref}."));
-        }
+        ensure_mergeable(base_ref, head_ref, &bases, head)?;
 
         let copied = if in_fork {
             let _turn = self.fork_copies.turn_to_open(author.id).await?;
@@ -394,7 +398,7 @@ impl Core {
         let mut tx = self.write_tx().await?;
         // Another request for the same can have been faster.
         if let Some(n) = open_pull(&mut *tx, repo.id, base_ref, head_repo.id, head_ref).await? {
-            return invalid(taken(n));
+            return invalid(already_open(n));
         }
         let (issue_id, number) = insert_issue(&mut tx, repo.id, author, title, body, true).await?;
         sqlx::query(
@@ -431,6 +435,109 @@ impl Core {
             self.sync_pull_soon(&issue, base_ref, head_repo.id);
         }
         Ok(issue)
+    }
+
+    /// From now on, an open pull request is to be merged into `base_ref`,
+    /// another branch of its repository. Its author and people with write
+    /// access may choose any that one could be opened for (see
+    /// [`create_pull`](Self::create_pull)).
+    /// What was approved was to get into the branch before: otherwise,
+    /// somebody could have a harmless change approved and then aim it at a
+    /// protected branch. So approvals don't count any more, and auto-merge
+    /// is turned off.
+    pub async fn set_base(&self, repo: &Repo, issue: &Issue, user: &User, base_ref: &str) -> Result<()> {
+        let pull = self.pull(issue.id).await?.ok_or(Error::NotFound)?;
+        if !issue.is_author(user) && self.access(repo, Some(user)).await? < Access::Write {
+            return invalid("Only the author and people with write access can do that.");
+        }
+        if pull.base_ref == base_ref {
+            return Ok(());
+        }
+        ensure_open(issue)?;
+        ensure_unarchived(&self.db, repo.id).await?;
+        if !pull.is_cross_repo(issue) && pull.head_ref == base_ref {
+            return invalid(format!("{base_ref} is this pull request’s own branch. Choose another one."));
+        }
+        let tips = self.pull_tips(issue, &pull).await?;
+        let Some(head) = tips.head else {
+            return invalid("The branch of this pull request no longer exists.");
+        };
+        let (name, known) = (base_ref.to_owned(), pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()));
+        let found = self.git(repo.id, move |g| {
+            let Some(base) = g.branch_tip(&name) else { return Ok(None) };
+            let bases = g.merge_bases(base, head)?;
+            // Those written down are always the ones of the commit that is:
+            // a push that isn't yet brings its own.
+            let recorded = known.filter(|known| *known != head).and_then(|known| g.merge_bases(base, known).ok());
+            Ok(Some((base, recorded.unwrap_or_else(|| bases.clone()), bases)))
+        });
+        let Some((base, recorded, bases)) = found.await? else {
+            return invalid("That branch doesn’t exist.");
+        };
+        ensure_mergeable(base_ref, &pull.head_ref, &bases, head)?;
+
+        // Not between merging it in git and writing that down, nor while
+        // somebody finds that it was merged: both are about one base branch.
+        let sync = self.pull_sync.of(repo.id);
+        let turn = sync.turn_to_merge().await?;
+        let mut approvals = self.review_states(repo, issue).await?;
+        approvals.retain(|review| review.counts && review.verdict == Verdict::Approved);
+        let mut tx = self.write_tx().await?;
+        // An imported one from a fork doesn't say which that was.
+        if let Some(head_repo) = pull.head_repo_id
+            && let Some(n) = open_pull(&mut *tx, repo.id, base_ref, head_repo, &pull.head_ref).await?
+        {
+            // If it's this one, the same was asked for twice, and done.
+            return if n == issue.number { Ok(()) } else { invalid(already_open(n)) };
+        }
+        let changed = sqlx::query(
+            "UPDATE pull_requests SET base_ref = ?2, base_commit = ?3
+             WHERE issue_id = ?1 AND base_ref = ?4 AND head_commit IS ?5
+               AND EXISTS (SELECT 1 FROM issues i WHERE i.id = issue_id AND i.state = 'open')",
+        )
+        .bind(issue.id)
+        .bind(base_ref)
+        .bind(base_commit(&recorded))
+        .bind(&pull.base_ref)
+        .bind(&pull.head_commit)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return conflict("This pull request changed at the same moment. Reload and try again.");
+        }
+        // Also older ones and those that don't count, or they'd look as if
+        // they did.
+        let dismissed: Vec<(i64,)> = sqlx::query_as(
+            "UPDATE comments SET dismissed_at = ?2
+             WHERE issue_id = ?1 AND kind = 'approved' AND dismissed_at IS NULL RETURNING id",
+        )
+        .bind(issue.id)
+        .bind(now())
+        .fetch_all(&mut *tx)
+        .await?;
+        let both = serde_json::json!({ "from": pull.base_ref, "to": base_ref }).to_string();
+        insert_comment(&mut tx, issue.id, Some(user.id), "base_changed", &both).await?;
+        let stopped = stop_waiting(&mut tx, issue.id, Some(user.id), "").await?;
+        tx.commit().await?;
+        drop(turn);
+
+        let record = async |action| self.record(Activity::Issue { issue_id: issue.id, actor: Some(user.id), action }).await;
+        let from = pull.base_ref.clone();
+        record(IssueAction::BaseChanged { from, to: base_ref.to_owned(), sha: tips.base }).await;
+        // These hear why: it's not what somebody set out to do.
+        let why = crate::activity::base_changed(&pull.base_ref, base_ref);
+        for review in approvals.iter().filter(|review| dismissed.contains(&(review.id,))) {
+            let why = why.clone();
+            self.record(Activity::ReviewDismissed { issue_id: issue.id, comment_id: review.id, actor: user.id, why }).await;
+        }
+        if let Some(stopped) = stopped {
+            record(IssueAction::AutoMergeDisabled(Stopped { why, ..stopped })).await;
+        }
+        // Pushes to that branch that came meanwhile didn't know about it.
+        if !matches!(self.branch_tip(repo.id, base_ref).await, Ok(tip) if tip == Some(base)) {
+            self.sync_pull_soon(issue, base_ref, pull.head_repo_id.unwrap_or(repo.id));
+        }
+        Ok(())
     }
 
     /// The number of the open pull request for these branches, if any.
@@ -551,7 +658,7 @@ impl Core {
 
     /// Brings one pull request into `base_ref` up to date in the background,
     /// with its branch in repository `head_repo_id`: pushes passed it by
-    /// before it was open.
+    /// before it was open, or into that branch.
     pub(crate) fn sync_pull_soon(&self, issue: &Issue, base_ref: &str, head_repo_id: i64) {
         let (core, repo_id, number, base_ref) = (self.clone(), issue.repo_id, issue.number, base_ref.to_owned());
         self.follow_up(async move {
@@ -742,7 +849,10 @@ impl Core {
                 // Somebody may be merging it here at the moment.
                 let sync = self.pull_sync.of(repo_id);
                 let _turn = sync.merging.lock().await;
-                let Some(issue) = self.issue(repo_id, number).await?.filter(Issue::is_open) else { return Ok(true) };
+                let Some((issue, now)) = open().await? else { return Ok(true) };
+                if now.base_ref != pull.base_ref {
+                    return Ok(false);
+                }
                 // The fork can have a branch of the same name.
                 let pushes = if pushed_to == repo_id { pushed.to(&pull.base_ref).to_vec() } else { Vec::new() };
                 let (push, before) = self
@@ -783,17 +893,19 @@ impl Core {
     }
 
     /// Records the `bases` of `head`, unless somebody else recorded another
-    /// head meanwhile, with its own.
+    /// head or base branch meanwhile, with its own.
     async fn record_bases(&self, issue: &Issue, pull: &PullRequest, head: Oid, bases: &[Oid]) -> Result<()> {
         let bases = base_commit(bases);
         if bases != pull.base_commit {
             sqlx::query(
                 "UPDATE pull_requests SET base_commit = ?2
-                 WHERE issue_id = ?1 AND merged_at IS NULL AND (head_commit = ?3 OR head_commit IS NULL)",
+                 WHERE issue_id = ?1 AND merged_at IS NULL AND (head_commit = ?3 OR head_commit IS NULL)
+                   AND base_ref = ?4",
             )
             .bind(issue.id)
             .bind(bases)
             .bind(head.to_string())
+            .bind(&pull.base_ref)
             .execute(&self.db)
             .await?;
         }
@@ -835,13 +947,15 @@ impl Core {
         let mut tx = self.write_tx().await?;
         let recorded = sqlx::query(
             "UPDATE pull_requests SET head_commit = ?2, base_commit = CASE WHEN ?4 THEN ?5 ELSE base_commit END
-             WHERE issue_id = ?1 AND head_commit IS ?3 AND head_commit IS NOT ?2 AND merged_at IS NULL",
+             WHERE issue_id = ?1 AND head_commit IS ?3 AND head_commit IS NOT ?2 AND merged_at IS NULL
+               AND base_ref = ?6",
         )
         .bind(issue.id)
         .bind(&new)
         .bind(&pull.head_commit)
         .bind(bases.is_some())
         .bind(bases.and_then(base_commit))
+        .bind(&pull.base_ref)
         .execute(&mut *tx)
         .await?;
         if recorded.rows_affected() == 0 && !known {
@@ -922,6 +1036,45 @@ async fn insert_push(conn: &mut sqlx::SqliteConnection, issue_id: i64, pusher: O
     Ok(())
 }
 
+fn already_open(number: i64) -> String {
+    format!("Pull request #{number} for these branches is already open.")
+}
+
+/// An error unless there's something to merge into `base_ref` from commit
+/// `head` of `head_ref`, with the merge bases `bases`.
+fn ensure_mergeable(base_ref: &str, head_ref: &str, bases: &[Oid], head: Oid) -> Result<()> {
+    if bases.is_empty() {
+        return invalid(format!("{base_ref} and {head_ref} have no commit in common, so they can’t be merged."));
+    }
+    if bases == [head] {
+        return invalid(format!("{base_ref} already contains all commits of {head_ref}."));
+    }
+    Ok(())
+}
+
+/// What somebody saw of a pull request that they merge or review: if it's
+/// something else by now, that's refused.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen<'a> {
+    /// Its newest commit.
+    pub head: Option<&'a str>,
+    /// The branch it's to be merged into. Without it, that's what it is when
+    /// they ask.
+    pub base: Option<&'a str>,
+}
+
+impl<'a> From<Option<&'a str>> for Seen<'a> {
+    fn from(head: Option<&'a str>) -> Self {
+        Self { head, base: None }
+    }
+}
+
+/// What whoever merges or reviews a pull request is told if it's to be
+/// merged into another branch by now, `base_ref`.
+pub(crate) fn other_base(base_ref: &str) -> String {
+    format!("The base branch was changed to {base_ref} since you loaded this pull request.")
+}
+
 const NEW_COMMITS: &str = "New commits were pushed to this pull request. Reload and try again.";
 
 /// An error unless the pull request `issue` is open.
@@ -974,8 +1127,8 @@ pub(crate) struct Merging<'a> {
     pub style: MergeStyle,
     /// Whether its branch is deleted afterwards.
     pub delete_branch: bool,
-    /// The commit it has to be at, if given.
-    pub head: Option<&'a str>,
+    /// How it has to be.
+    pub seen: Seen<'a>,
     /// Only if auto-merge, turned on by whoever merges it, is still on.
     pub auto: bool,
 }
@@ -994,10 +1147,10 @@ struct MergedPull {
 impl Core {
     /// Merges an open pull request as `user` (who needs write access), if
     /// the base branch's rules allow it, and optionally deletes the head
-    /// branch (see [`head_to_delete`](Self::head_to_delete)). When
-    /// `expected_head` is given, rejects with Conflict if new commits were
-    /// pushed meanwhile. Returns the merge commit, or where the base branch
-    /// is if it had all of it already.
+    /// branch (see [`head_to_delete`](Self::head_to_delete)). Rejects with
+    /// Conflict if it isn't as they have `seen` it any more. Returns the
+    /// merge commit, or where the base branch is if it had all of it
+    /// already.
     pub async fn merge_pull(
         &self,
         repo: &Repo,
@@ -1005,9 +1158,9 @@ impl Core {
         user: &User,
         style: MergeStyle,
         delete_branch: bool,
-        expected_head: Option<&str>,
+        seen: impl Into<Seen<'_>>,
     ) -> Result<Oid> {
-        self.merge_as(repo, issue, user, Merging { style, delete_branch, head: expected_head, auto: false }).await
+        self.merge_as(repo, issue, user, Merging { style, delete_branch, seen: seen.into(), auto: false }).await
     }
 
     pub(crate) async fn merge_as(&self, repo: &Repo, issue: &Issue, user: &User, how: Merging<'_>) -> Result<Oid> {
@@ -1026,15 +1179,15 @@ impl Core {
         let Some(head) = tips.head else {
             return invalid("A branch is missing.");
         };
-        if how.head.is_some_and(|expected| expected != head.to_string()) {
+        if how.seen.head.is_some_and(|expected| expected != head.to_string()) {
             return conflict(NEW_COMMITS);
         }
         let merged = {
             let sync = self.pull_sync.of(repo.id);
-            let Ok(_turn) = tokio::time::timeout(MERGE_WAITS, sync.merging.lock()).await else {
-                return Err(Error::Busy("Other pull requests are being merged here. Try again in a minute.".into()));
-            };
-            self.merge_now(repo, issue.number, user, &how, head).await?
+            let _turn = sync.turn_to_merge().await?;
+            // Into the branch they saw, or else what it was when they asked.
+            let seen = Seen { base: how.seen.base.or(Some(&pull.base_ref)), ..how.seen };
+            self.merge_now(repo, issue.number, user, &Merging { seen, ..how }, head).await?
         };
         let MergedPull { pull, base, tip, head, recorded } = merged;
         let mut changes = Vec::new();
@@ -1074,8 +1227,12 @@ impl Core {
         let waits = |pull: &PullRequest| {
             pull.auto_merge_by.as_ref() == Some(&user.username) && crate::parse_style(&pull.auto_merge_style) == Some(style)
         };
-        if how.auto && !waits(&pull) {
+        let same_base = how.seen.base.is_none_or(|base| base == pull.base_ref);
+        if how.auto && !(same_base && waits(&pull)) {
             return Err(Error::Busy("Auto-merge was turned off or changed at this moment.".into()));
+        }
+        if !same_base {
+            return conflict(other_base(&pull.base_ref));
         }
         if pull.is_draft {
             return invalid("This pull request is still a draft.");
@@ -2136,7 +2293,7 @@ pub(crate) mod tests {
         for branch in 2..names.len() {
             open(branch, branch % 2).await;
         }
-        let (mut merged, mut remembered) = (0, 0);
+        let (mut merged, mut remembered, mut switched) = (0, 0, 0);
         for round in 0..rounds {
             let by = if round % 2 == 0 { ada.id } else { bob.id };
             let together = below(4) > 0;
@@ -2180,11 +2337,24 @@ pub(crate) mod tests {
                 }
                 core.finish().await;
             }
+            // Or are for the other branch from now on.
+            if below(2) == 0 {
+                let (number, base) = (1 + below(names.len() - 2) as i64, below(2));
+                let mut said = Vec::new();
+                for repo in [&repo, &twin] {
+                    if let Some(issue) = core.issue(repo.id, number).await.unwrap() {
+                        said.push(core.set_base(repo, &issue, &ada, &names[base]).await.map_err(|e| e.to_string()));
+                    }
+                }
+                assert_eq!(said.first(), said.last());
+                switched += usize::from(said.first().is_some_and(|said| said.is_ok()));
+                core.finish().await;
+            }
             let (all, expected) = (as_they_are(&repo).await, as_they_are(&twin).await);
             merged = all.iter().filter(|pull| pull.1 == "merged").count();
             assert_eq!(all, expected, "round {round} with {moves:?}");
         }
-        assert!(merged > 3 && remembered > rounds, "{merged} {remembered}");
+        assert!(merged > 3 && remembered > rounds && switched > 3, "{merged} {remembered} {switched}");
     }
 
     /// Of those who bring a pull request up to date at the same time, nobody
@@ -2222,8 +2392,9 @@ pub(crate) mod tests {
     }
 
     /// While both of its branches are pushed to, a pull request is closed and
-    /// opened again, or another one opened: after that, it's up to date, and
-    /// nobody hears of an older commit after a newer one.
+    /// opened again, gets another base branch, or another one is opened: after
+    /// that, it's up to date, and nobody hears of an older commit after a newer
+    /// one.
     #[tokio::test(flavor = "multi_thread")]
     async fn everything_at_the_same_moment() {
         let (core, _dir, work, ada, repo) = with_branches(&[]).await;
@@ -2245,6 +2416,7 @@ pub(crate) mod tests {
         for repo in [&repo, &fork] {
             work.push(&core, repo, &format!("{keep}:refs/keep/all"));
         }
+        work.push(&core, &repo, &format!("{}:refs/heads/other", topic[2]));
         let below = Mutex::new(random(1));
         let below = |n: usize| below.lock().unwrap()(n);
         // Where they were. It has what `main` doesn't.
@@ -2274,11 +2446,21 @@ pub(crate) mod tests {
                 (core.create_pull(&repo, &ada, "x", "", "main", from, "topic", false).await.unwrap().number, since)
             };
             let (mut number, mut since) = open().await;
-            for round in 0..12 {
+            for round in 0..18 {
                 let pushes = async |to_main: bool| {
                     for _ in 0..2 {
                         tokio::time::sleep(Duration::from_millis(below(20) as u64)).await;
                         go(to_main, from).await;
+                    }
+                };
+                let aim = async |number: i64, base: &str| {
+                    // Once more if it changed at the same moment.
+                    loop {
+                        let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+                        match core.set_base(&repo, &issue, &ada, base).await {
+                            Err(Error::Conflict(_)) => {}
+                            done => break done.unwrap(),
+                        }
                     }
                 };
                 let opening = async {
@@ -2292,10 +2474,22 @@ pub(crate) mod tests {
                     }
                     open().await
                 };
-                (_, _, (number, since)) = tokio::join!(pushes(true), pushes(false), opening);
+                if round % 3 == 0 {
+                    // To a branch that isn't pushed to, or back from there.
+                    let (before, after) = if round % 2 == 0 { ("main", "other") } else { ("other", "main") };
+                    aim(number, before).await;
+                    let aiming = async {
+                        tokio::time::sleep(Duration::from_millis(below(30) as u64)).await;
+                        aim(number, after).await;
+                    };
+                    tokio::join!(pushes(true), pushes(false), aiming);
+                } else {
+                    (_, _, (number, since)) = tokio::join!(pushes(true), pushes(false), opening);
+                }
                 core.finish().await;
-                let [base, head] = [0, 1].map(|which| *pushed[which].lock().unwrap().last().unwrap());
+                let [main, head] = [0, 1].map(|which| *pushed[which].lock().unwrap().last().unwrap());
                 let (now, pull) = state(&core, &repo, number).await;
+                let base = if pull.base_ref == "other" { 2 } else { main };
                 let kept = pull_head(&core, &repo, number).await;
                 let when = format!("round {round} from {}", from.owner);
                 assert_eq!((now.as_str(), kept, pull.head_commit), ("open", Some(topic[head]), Some(topic[head].to_string())), "{when}");
@@ -2395,7 +2589,7 @@ pub(crate) mod tests {
         let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Rebase, false, None).await.unwrap_err();
         assert!(matches!(&err, Error::Invalid(m) if m.starts_with("Couldn’t rebase: ")), "{err:?}");
         let stale = "0".repeat(40);
-        let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, Some(&stale)).await.unwrap_err();
+        let err = core.merge_pull(&repo, &issue, &ada, MergeStyle::Merge, false, Some(stale.as_str())).await.unwrap_err();
         assert!(matches!(&err, Error::Conflict(m) if m == NEW_COMMITS), "{err:?}");
         // What isn't about the branches is no conflict: a file is in the
         // way of git's lock, say.
@@ -2860,7 +3054,7 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, Some(&head1)).await.unwrap();
+        core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, Some(head1.as_str())).await.unwrap();
         let pull = core.pull(issue.id).await.unwrap().unwrap();
         assert_eq!(pull.auto_merge_head.as_deref(), Some(head1.as_str()));
         // Not by whoever saw that it was on for other commits before.
@@ -2881,5 +3075,426 @@ pub(crate) mod tests {
         core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
         let pull = core.pull(issue.id).await.unwrap().unwrap();
         assert_eq!((pull.auto_merge_by, pull.auto_merge_head), (None, None));
+    }
+
+    /// The kinds of entries in a conversation.
+    async fn entries(core: &Core, issue: &Issue) -> Vec<String> {
+        core.comments(issue.id).await.unwrap().into_iter().map(|c| c.kind).collect()
+    }
+
+    /// Who may choose another base branch, which one, and what's written down.
+    #[tokio::test]
+    async fn another_base() {
+        let (core, _dir, work, ada, repo) = with_branches(&["next"]).await;
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        let [main, next] = ["main", "next"].map(|name| Some(work.git(&["rev-parse", name])));
+        work.branch("topic", "next");
+        let head = Some(work.commit("topic", "1").to_string());
+        for refs in ["topic", "topic:all", "main:release"] {
+            work.push(&core, &repo, refs);
+        }
+        work.git(&["checkout", "-q", "--orphan", "pages"]);
+        work.commit("index.html", "1");
+        work.push(&core, &repo, "pages");
+        let issue = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        core.create_pull(&repo, &ada, "Backport", "", "release", &repo, "topic", false).await.unwrap();
+        for (user, base, why) in [
+            (&eve, "next", "Only the author and people with write access can do that."),
+            (&ada, "topic", "topic is this pull request’s own branch. Choose another one."),
+            (&ada, "gone", "That branch doesn’t exist."),
+            (&ada, "", "That branch doesn’t exist."),
+            (&ada, "/next", "That branch doesn’t exist."),
+            (&bob, "pages", "pages and topic have no commit in common, so they can’t be merged."),
+            (&bob, "all", "all already contains all commits of topic."),
+            (&bob, "release", "Pull request #2 for these branches is already open."),
+        ] {
+            let refused = core.set_base(&repo, &issue, user, base).await.unwrap_err();
+            assert!(matches!(&refused, Error::Invalid(m) if m == why), "{base}: {refused:?}");
+        }
+        core.set_base(&repo, &issue, &bob, "main").await.unwrap();
+        assert!(entries(&core, &issue).await.is_empty(), "it was that one already");
+        let now = async || {
+            let (state, pull) = state(&core, &repo, 1).await;
+            (state, pull.base_ref, pull.base_commit, pull.head_commit)
+        };
+        assert_eq!(now().await, ("open".into(), "main".into(), main, head.clone()));
+        core.set_base(&repo, &issue, &ada, "next").await.unwrap();
+        assert_eq!(now().await, ("open".into(), "next".into(), next, head));
+        let entry = core.comments(issue.id).await.unwrap().pop().unwrap();
+        assert_eq!((entry.kind.as_str(), entry.author.as_deref()), ("base_changed", Some("ada")));
+        assert_eq!(entry.from_to(), Some(("main".into(), "next".into())));
+        // Another one for the branches it had can be opened now.
+        core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        assert_eq!(core.set_base(&repo, &issue, &ada, "main").await.unwrap_err().to_string(), "Pull request #3 for these branches is already open.");
+
+        // Not in an archived repository, nor once it's closed: also if that
+        // wasn't so yet when they asked.
+        core.set_archived(repo.id, true, None).await.unwrap();
+        assert_eq!(core.set_base(&repo, &issue, &ada, "pages").await.unwrap_err().to_string(), ARCHIVED);
+        core.set_archived(repo.id, false, None).await.unwrap();
+        core.create_pull(&repo, &ada, "Next", "", "main", &repo, "next", false).await.unwrap();
+        let issue = core.issue(repo.id, 4).await.unwrap().unwrap();
+        core.set_issue_open(&issue, &ada, false).await.unwrap();
+        let refused = core.set_base(&repo, &issue, &ada, "release").await.unwrap_err();
+        assert!(matches!(&refused, Error::Conflict(m) if m.contains("at the same moment")), "{refused:?}");
+        let issue = core.issue(repo.id, 4).await.unwrap().unwrap();
+        let refused = core.set_base(&repo, &issue, &ada, "release").await.unwrap_err();
+        assert!(matches!(&refused, Error::Invalid(m) if m == "This pull request is not open."), "{refused:?}");
+        assert_eq!(entries(&core, &issue).await, ["closed"]);
+        let bug = core.create_issue(repo.id, &ada, "Bug", "").await.unwrap();
+        assert!(matches!(core.set_base(&repo, &bug, &ada, "next").await, Err(Error::NotFound)));
+    }
+
+    /// What was approved, or to be merged on its own, was to get into the
+    /// branch before.
+    #[tokio::test]
+    async fn approved_for_another_base() {
+        let (core, _dir, work, ada, repo) = with_branches(&["next", "topic"]).await;
+        let mut people = Vec::new();
+        for (name, access) in [("bob", Access::Write), ("carol", Access::Write), ("eve", Access::Read)] {
+            people.push(core.register(name, &format!("{name}@example.com"), "password1").await.unwrap());
+            core.set_collaborator(&repo, name, access).await.unwrap();
+        }
+        let [bob, carol, eve] = <[User; 3]>::try_from(people).unwrap();
+        let issue = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        for (user, verdict) in [
+            (&eve, Verdict::Approved),
+            (&bob, Verdict::Approved),
+            (&bob, Verdict::Approved),
+            (&carol, Verdict::ChangesRequested),
+        ] {
+            core.add_review(&issue, user, verdict, "", None).await.unwrap();
+        }
+        // It waits, as nothing says that this passed.
+        let rule = crate::BranchRule {
+            id: 0,
+            pattern: "main".into(),
+            require_pull: false,
+            required_approvals: 0,
+            dismiss_stale: false,
+            allow_force_push: false,
+            required_checks: "ci".into(),
+            require_signed: false,
+        };
+        core.save_branch_rule(repo.id, &rule).await.unwrap();
+        core.enable_auto_merge(&repo, &issue, &carol, MergeStyle::Merge, false, None).await.unwrap();
+        core.finish().await;
+        let told = async || {
+            let mut told = Vec::new();
+            for user in [&ada, &bob, &carol, &eve] {
+                for news in core.notifications(user.id, true, 0, 10).await.unwrap() {
+                    told.push(format!("{}: {} {}", user.username, news.actor.unwrap(), news.activity));
+                }
+                core.mark_all_read(user.id).await.unwrap();
+            }
+            told
+        };
+        told().await;
+        let hook = core
+            .create_webhook(
+                crate::HookOwner::Repo(repo.id),
+                "https://ci.example.com/x",
+                "",
+                &["pull_request".into(), "pull_request_review".into()],
+                true,
+            )
+            .await
+            .unwrap();
+
+        core.set_base(&repo, &issue, &ada, "next").await.unwrap();
+        let all = core.comments(issue.id).await.unwrap();
+        assert_eq!(
+            all.iter().map(|c| (c.kind.as_str(), c.author.as_deref().unwrap(), c.dismissed_at.is_some())).collect::<Vec<_>>(),
+            [
+                ("approved", "eve", true),
+                ("approved", "bob", true),
+                ("approved", "bob", true),
+                ("changes_requested", "carol", false),
+                ("auto_merge_enabled", "carol", false),
+                ("base_changed", "ada", false),
+                ("auto_merge_disabled", "ada", false),
+            ]
+        );
+        assert_eq!(state(&core, &repo, 1).await.1.auto_merge_by, None);
+        let counts = async || {
+            let states = core.review_states(&repo, &issue).await.unwrap();
+            states.into_iter().map(|review| (review.by, review.verdict)).collect::<Vec<_>>()
+        };
+        assert_eq!(counts().await, [("carol".to_owned(), Verdict::ChangesRequested)]);
+        // Not eve, whose approval never counted.
+        assert_eq!(told().await, ["bob: ada dismissed your review", "carol: ada turned off auto-merge"]);
+        let sent: Vec<(String, serde_json::Value)> = core
+            .deliveries(hook.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|d| (format!("{} {}", d.event, d.action), serde_json::from_str(&d.payload).unwrap()))
+            .collect();
+        let events: Vec<&str> = sent.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(events[1..], ["pull_request edited", "pull_request_review dismissed", "pull_request auto_merge_disabled"], "after the ping");
+        let changes = serde_json::json!({ "base": { "ref": { "from": "main" }, "sha": { "from": work.git(&["rev-parse", "main"]) } } });
+        assert_eq!((&sent[1].1["changes"], &sent[1].1["pull_request"]["base"]["ref"]), (&changes, &"next".into()));
+        assert_eq!(sent[2].1["review"]["user"]["login"], "bob");
+
+        // They don't come back with the branch.
+        core.set_base(&repo, &issue, &bob, "main").await.unwrap();
+        assert_eq!(counts().await, [("carol".to_owned(), Verdict::ChangesRequested)]);
+        assert_eq!(told().await, ["ada: bob changed the base branch"]);
+        core.add_review(&issue, &bob, Verdict::Approved, "", None).await.unwrap();
+        assert_eq!(counts().await.len(), 2);
+
+        // Whoever approves while the change waits for its turn hears of it, too.
+        let sync = core.pull_sync.of(repo.id);
+        let turn = sync.merging.lock().await;
+        let changing = {
+            let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+            tokio::spawn(async move { core.set_base(&repo, &issue, &ada, "next").await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        core.add_review(&issue, &eve, Verdict::Approved, "", None).await.unwrap();
+        core.add_review(&issue, &carol, Verdict::Approved, "", None).await.unwrap();
+        told().await;
+        drop(turn);
+        changing.await.unwrap().unwrap();
+        assert!(counts().await.is_empty());
+        assert_eq!(told().await, ["bob: ada dismissed your review", "carol: ada dismissed your review"]);
+    }
+
+    /// While one is merged, or found to be, its base branch stays. Of those
+    /// who change it at the same time, one does.
+    #[tokio::test]
+    async fn another_base_while_merging() {
+        let (core, _dir, work, ada, repo) = with_branches(&["feature", "next", "release"]).await;
+        let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
+        let head = Oid::from_str(&work.git(&["rev-parse", "feature"])).unwrap();
+        let sync = core.pull_sync.of(repo.id);
+        let change = |to: &'static str| {
+            let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+            tokio::spawn(async move { core.set_base(&repo, &issue, &ada, to).await })
+        };
+        let turn = sync.merging.lock().await;
+        let (one, other) = (change("next"), change("release"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!one.is_finished() && !other.is_finished());
+        drop(turn);
+        let done = [one.await.unwrap(), other.await.unwrap()];
+        let now = state(&core, &repo, 1).await.1.base_ref;
+        for (done, to) in done.iter().zip(["next", "release"]) {
+            assert!(matches!((done, to == now), (Ok(()), true) | (Err(Error::Conflict(_)), false)), "{now}: {done:?}");
+        }
+        // Both want the same.
+        let turn = sync.merging.lock().await;
+        let (one, again) = (change("main"), change("main"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(turn);
+        one.await.unwrap().unwrap();
+        again.await.unwrap().unwrap();
+
+        let turn = sync.merging.lock().await;
+        let changing = change("next");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!changing.is_finished());
+        core.mark_merged(&issue, Some(ada.id), &[], head, Some(head)).await.unwrap();
+        drop(turn);
+        let refused = changing.await.unwrap().unwrap_err();
+        assert!(matches!(&refused, Error::Conflict(_)), "{refused:?}");
+        let (merged, pull) = state(&core, &repo, 1).await;
+        assert_eq!((merged.as_str(), pull.base_ref.as_str()), ("merged", "main"));
+        assert_eq!(entries(&core, &issue).await, ["base_changed", "base_changed", "merged"]);
+    }
+
+    /// While it's changed, its own branch is pushed to, or the new base.
+    #[tokio::test]
+    async fn another_base_while_pushing() {
+        let (core, _dir, work, ada, repo) = with_branches(&["feature", "next"]).await;
+        let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
+        let sync = core.pull_sync.of(repo.id);
+        for (branch, args, becomes) in [
+            ("feature", ["commit", "-q", "--allow-empty", "-mmore"], ("open", "main")),
+            ("next", ["merge", "-q", "--no-ff", "feature"], ("merged", "next")),
+        ] {
+            let turn = sync.merging.lock().await;
+            let changing = {
+                let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+                tokio::spawn(async move { core.set_base(&repo, &issue, &ada, "next").await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            work.git(&["checkout", "-q", branch]);
+            let start = work.tip();
+            work.git(&args);
+            work.push(&core, &repo, branch);
+            core.sync_branches(repo.id, Some(ada.id), &[RefChange::branch(branch, Some(start), Some(work.tip()))]).await.unwrap();
+            drop(turn);
+            let done = changing.await.unwrap();
+            assert!(matches!((&done, becomes.0), (Err(Error::Conflict(_)), "open") | (Ok(()), "merged")), "{branch}: {done:?}");
+            core.finish().await;
+            let (state, pull) = state(&core, &repo, 1).await;
+            assert_eq!((state.as_str(), pull.base_ref.as_str()), becomes);
+        }
+    }
+
+    /// Somebody finds that `main` has all of it, but it's for another branch
+    /// by now.
+    #[tokio::test]
+    async fn found_for_the_base_before() {
+        let (core, _dir, work, ada, repo) = with_branches(&["feature", "release"]).await;
+        let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
+        let sync = core.pull_sync.of(repo.id);
+        let turn = sync.merging.lock().await;
+        work.git(&["checkout", "-q", "main"]);
+        let start = work.tip();
+        work.git(&["merge", "-q", "--no-ff", "feature"]);
+        work.push(&core, &repo, "main");
+        let push = RefChange::branch("main", Some(start), Some(work.tip()));
+        let pass = {
+            let (core, id, by) = (core.clone(), repo.id, ada.id);
+            tokio::spawn(async move { core.sync_branches(id, Some(by), &[push]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!pass.is_finished());
+        sqlx::query("UPDATE pull_requests SET base_ref = 'release'").execute(&core.db).await.unwrap();
+        drop(turn);
+        pass.await.unwrap().unwrap();
+        let (now, pull) = state(&core, &repo, 1).await;
+        assert_eq!((now.as_str(), pull.base_ref.as_str(), pull.base_commit), ("open", "release", Some(start.to_string())));
+        // And those who write something down late.
+        let head = Oid::from_str(&work.git(&["rev-parse", "feature"])).unwrap();
+        let before = PullRequest { base_ref: "main".into(), base_commit: None, ..state(&core, &repo, 1).await.1 };
+        core.record_bases(&issue, &before, head, &[head]).await.unwrap();
+        assert_eq!(state(&core, &repo, 1).await.1.base_commit, Some(start.to_string()));
+        assert!(!core.record_head(&issue, &before, Some(head), work.tip(), Some(&[head]), None).await.unwrap());
+        assert_eq!(state(&core, &repo, 1).await.1.head_commit, Some(head.to_string()));
+    }
+
+    /// Nobody merges or approves it for a branch that they didn't see.
+    #[tokio::test]
+    async fn seen_with_another_base() {
+        let (core, _dir, _work, ada, repo) = with_branches(&["feature", "release"]).await;
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
+        let issue = core.create_pull(&repo, &ada, "Feature", "", "main", &repo, "feature", false).await.unwrap();
+        core.set_base(&repo, &issue, &ada, "release").await.unwrap();
+        let seen = |base| Seen { head: None, base: Some(base) };
+        for refused in [
+            core.merge_pull(&repo, &issue, &bob, MergeStyle::Merge, false, seen("main")).await.map(drop),
+            core.enable_auto_merge(&repo, &issue, &bob, MergeStyle::Merge, false, seen("main")).await,
+            core.add_review(&issue, &bob, Verdict::Approved, "Fine", seen("main")).await.map(drop),
+        ] {
+            let why = "The base branch was changed to release since you loaded this pull request.";
+            assert!(matches!(&refused, Err(Error::Conflict(m)) if m == why), "{refused:?}");
+        }
+        assert_eq!(entries(&core, &issue).await, ["base_changed"]);
+        // Auto-merge that was turned on again for the other one tries that
+        // next: these commits aren't at fault.
+        sqlx::query("UPDATE pull_requests SET auto_merge_by = ?1").bind(bob.id).execute(&core.db).await.unwrap();
+        let how = Merging { style: MergeStyle::Merge, delete_branch: false, seen: seen("main"), auto: true };
+        assert!(matches!(core.merge_as(&repo, &issue, &bob, how).await, Err(Error::Busy(_))));
+        // Nor does what was found about the one before turn it off.
+        let mut tx = core.write_tx().await.unwrap();
+        let now = core.pull(issue.id).await.unwrap().unwrap();
+        assert!(still_waits(&mut tx, &now).await.unwrap());
+        assert!(!still_waits(&mut tx, &PullRequest { base_ref: "main".into(), ..now }).await.unwrap());
+        drop(tx);
+
+        // It's changed while something is on its way that doesn't say which.
+        let other_one = "UPDATE pull_requests SET base_ref = CASE base_ref WHEN 'main' THEN 'release' ELSE 'main' END";
+        let start = |what: &'static str| {
+            let (core, repo, issue, bob) = (core.clone(), repo.clone(), issue.clone(), bob.clone());
+            tokio::spawn(async move {
+                match what {
+                    "approve" => core.add_review(&issue, &bob, Verdict::Approved, "", None).await.map(drop),
+                    "request changes" => core.add_review(&issue, &bob, Verdict::ChangesRequested, "", None).await.map(drop),
+                    "auto-merge" => core.enable_auto_merge(&repo, &issue, &bob, MergeStyle::Merge, false, None).await,
+                    _ => core.merge_pull(&repo, &issue, &bob, MergeStyle::Merge, false, None).await.map(drop),
+                }
+            })
+        };
+        for what in ["approve", "request changes", "auto-merge"] {
+            let mut writing = core.write_tx().await.unwrap();
+            let doing = start(what);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!doing.is_finished());
+            sqlx::query(other_one).execute(&mut *writing).await.unwrap();
+            writing.commit().await.unwrap();
+            let refused = doing.await.unwrap().unwrap_err();
+            assert!(matches!(&refused, Error::Conflict(m) if m.contains("base branch")), "{what}: {refused:?}");
+        }
+        let sync = core.pull_sync.of(repo.id);
+        let others = sync.merging.lock().await;
+        let merging = start("merge");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query(other_one).execute(&core.db).await.unwrap();
+        drop(others);
+        let refused = merging.await.unwrap().unwrap_err();
+        assert!(matches!(&refused, Error::Conflict(m) if *m == other_base("release")), "{refused:?}");
+        core.add_review(&issue, &bob, Verdict::Approved, "", seen("release")).await.unwrap();
+        core.merge_pull(&repo, &issue, &bob, MergeStyle::Merge, false, seen("release")).await.unwrap();
+    }
+
+    /// Those with a branch that's gone, or that came from elsewhere.
+    #[tokio::test]
+    async fn another_base_for_odd_ones() {
+        let (core, _dir, work, ada, repo) = with_branches(&["feature", "release", "old"]).await;
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let fork = core.fork_repo(&repo, &bob, "engine").await.unwrap();
+        let [main, release] = ["main", "release"].map(|name| Some(work.git(&["rev-parse", name])));
+        work.branch("topic", "main");
+        let topic = work.commit("topic", "1");
+        work.push(&core, &fork, "topic");
+        let set = async |number: i64, by: &User, to: &str| {
+            let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+            core.set_base(&repo, &issue, by, to).await.map_err(|e| e.to_string())
+        };
+        let commits = async |number: i64| {
+            let pull = state(&core, &repo, number).await.1;
+            (pull.head_commit, pull.base_commit)
+        };
+        core.create_pull(&repo, &ada, "Own", "", "old", &repo, "feature", false).await.unwrap();
+        let theirs = core.create_pull(&repo, &bob, "Theirs", "", "old", &fork, "topic", false).await.unwrap();
+
+        // The base branch was deleted.
+        core.git(repo.id, |g| g.update_ref("refs/heads/old", None, None)).await.unwrap();
+        let hook = crate::HookOwner::Repo(repo.id);
+        let hook = core.create_webhook(hook, "https://ci.example.com/x", "", &["pull_request".into()], true).await.unwrap();
+        set(1, &ada, "main").await.unwrap();
+        let sent = core.deliveries(hook.id, 1).await.unwrap().remove(0).payload;
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(sent["changes"], serde_json::json!({ "base": { "ref": { "from": "old" }, "sha": { "from": null } } }));
+        set(2, &bob, "main").await.unwrap();
+        // One with the same name as the one in the fork is another branch.
+        work.push(&core, &repo, "main:topic");
+        set(2, &bob, "topic").await.unwrap();
+
+        // The fork has newer commits, with all of `release`. Until the push
+        // is announced, everybody goes by the ones before.
+        work.git(&["merge", "-q", "--no-edit", "release"]);
+        let newer = work.tip();
+        work.push(&core, &fork, "topic");
+        set(2, &bob, "release").await.unwrap();
+        assert_eq!(commits(2).await, (Some(topic.to_string()), main));
+        core.sync_branches(fork.id, Some(bob.id), &[RefChange::branch("topic", Some(topic), Some(newer))]).await.unwrap();
+        assert_eq!(commits(2).await, (Some(newer.to_string()), release));
+        let last = core.comments(theirs.id).await.unwrap().pop().unwrap();
+        assert_eq!((last.kind.as_str(), last.author.as_deref()), ("pushed", Some("bob")));
+
+        // Its own branch is gone, or can't be read any more.
+        let gone = || Err("The branch of this pull request no longer exists.".to_owned());
+        core.git(repo.id, |g| g.update_ref("refs/heads/feature", None, None)).await.unwrap();
+        assert_eq!(set(1, &ada, "release").await, gone());
+        core.update_repo(fork.id, "", true).await.unwrap();
+        assert_eq!(set(2, &bob, "main").await, gone());
+        core.delete_repo(&fork).await.unwrap();
+        assert_eq!(set(2, &bob, "main").await, gone());
+        // Imported from a fork, its commits are all there is.
+        sqlx::query("UPDATE issues SET author_id = NULL, original_author = 'octo@github.com' WHERE id = ?1")
+            .bind(theirs.id)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        set(2, &ada, "main").await.unwrap();
+        assert_eq!(state(&core, &repo, 2).await.1.base_ref, "main");
     }
 }

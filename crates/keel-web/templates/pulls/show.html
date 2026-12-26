@@ -52,8 +52,11 @@
     <div class="merge-status">{{ pr.base_ref }} already contains these commits; this pull request will be marked as merged.</div>
   {% when MergeStatus::NothingToMerge %}
     <div class="merge-status"><strong>There’s nothing to merge.</strong> <span class="muted">{{ pr.base_ref }} already contains all commits of {{ pr.head_label }}.</span></div>
-  {% when MergeStatus::BranchMissing %}
-    <div class="merge-status merge-conflict">The <span class="branch">{{ pr.head_label }}</span> or <span class="branch">{{ pr.base_ref }}</span> branch no longer exists.</div>
+  {% when MergeStatus::HeadMissing %}
+    <div class="merge-status merge-conflict"><strong>The <span class="branch">{{ pr.head_label }}</span> branch no longer exists.</strong></div>
+  {% when MergeStatus::BaseMissing %}
+    <div class="merge-status merge-conflict"><strong>The <span class="branch">{{ pr.base_ref }}</span> branch no longer exists.</strong>
+      {% if conv.can_edit %}<span class="muted"><a href="{{ pr.url }}/base">Change the base branch</a> to merge this into another one.</span>{% endif %}</div>
   {% when MergeStatus::Unrelated %}
     <div class="merge-status merge-conflict"><strong>The branches have no commit in common.</strong> <span class="muted">So they can’t be merged.</span></div>
   {% when MergeStatus::Checking %}

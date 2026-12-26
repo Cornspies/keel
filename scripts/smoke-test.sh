@@ -1656,6 +1656,16 @@ echo four >"$FW/c.txt" && git -C "$FW" commit -qam four && git -C "$FW" push -q 
 check "new commits turn it off, which says why" eventually_contains "$B/ada/flow/pull/2" "Auto-merge was turned off. New commits were pushed."
 check "ada is told" eventually_contains_as "$T/ada" "$B/notifications" "Auto-merge was turned off"
 
+echo "== another base branch"
+git -C "$FW" push -q "$FLOW" FETCH_HEAD:refs/heads/next
+check "strangers can't choose one" is "$(status -b "$T/bob" "$B/ada/flow/pull/2/base")" 403
+check "ada can" is "$(post "$T/ada" /ada/flow/pull/2/base base=next)" 303
+check "the timeline shows it" contains "$(curl -s "$B/ada/flow/pull/2")" 'from <span class="branch">main</span> to <span class="branch">next</span>'
+check "whoever saw the old one can't merge" contains "$(curl -s -b "$T/ada" -H "$O" -d style=merge -d base=main "$B/ada/flow/pull/2/merge")" "The base branch was changed to next"
+check "nor with the API" is "$(api_status "$RW" PUT /repos/ada/flow/pulls/2/merge -d '{"base":"main"}')" 409
+check "which can change it, too" is "$(api "$RW" PATCH /repos/ada/flow/pulls/2 -d '{"base":"main"}' | field '["base"]["ref"]')" main
+git -C "$FW" push -q "$FLOW" :next
+
 echo "== repository templates"
 check "make flow a template" is "$(post "$T/ada" /ada/flow/settings description=Starter template=on)" 303
 check "people can use it" contains "$(curl -s -b "$T/bob" "$B/ada/flow")" "Use this template"
@@ -1850,7 +1860,7 @@ for p in / /ada /acme /ada/engine /ada/engine/tree/main/src /ada/engine/blob/mai
     /explore "/explore?sort=name&page=2" /ada/engine/stargazers "/ada?tab=stars" /ada/tracker/issues/new /ada/tracker/new/main/docs \
     /ada/tracker/upload/main /ada/tracker/edit/main/docs/README.md /ada/tracker/delete/main/docs/README.md \
     /issues /pulls "/pulls?q=is:pr" "/ada/engine/pulls?q=is:closed" /settings/profile /new/import /ada/imported /ada/imported/pulls?q=is:merged \
-    /ada/engine/graphs/contributors /ada/engine/graphs/commit-activity /ada/flow/pull/1 /ada/flow/pull/2 "/new?template=ada/flow" \
+    /ada/engine/graphs/contributors /ada/engine/graphs/commit-activity /ada/flow/pull/1 /ada/flow/pull/2 /ada/flow/pull/2/base "/new?template=ada/flow" \
     /ada/linear/projects /ada/linear/projects/new /ada/linear/projects/1 /ada/linear/projects/1/edit "/ada/linear/commits/signed" "/ada/linear/commit/$SIGNED" \
     /org/acme/projects /org/acme/projects/new /org/acme/projects/1 /org/acme/projects/1/edit "/org/acme/projects?state=closed" /signing-key.pub \
     /ada/engine/wiki /ada/engine/wiki/_pages /ada/engine/wiki/_new /ada/engine/wiki/Home/edit /ada/engine/wiki/Home/history /ada/engine/wiki/_Sidebar; do

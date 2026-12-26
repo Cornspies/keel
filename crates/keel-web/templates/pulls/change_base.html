@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+{% include "repo/header.html" %}
+<div class="narrow-left">
+  <h2>Change the base branch</h2>
+  <p><a href="{{ url }}">{{ title }}</a> <span class="muted">#{{ number }}</span> is to be merged into <span class="branch">{{ base_ref }}</span>.</p>
+  {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  <form method="post" action="{{ url }}/base" class="form">
+    <label><span>New base branch <span class="hint">any branch of this repository</span></span>
+      <input name="base" value="{{ typed }}" list="branches" class="mono" required autofocus autocapitalize="none" spellcheck="false">
+      <datalist id="branches">{% for b in branches %}<option value="{{ b }}">{% endfor %}</datalist>
+    </label>
+    <p class="hint">Approvals so far won’t count any more, and auto-merge is turned off. Requested changes stay.</p>
+    <div class="row-actions"><button class="btn btn-primary">Change base branch</button> <a class="btn" href="{{ url }}">Cancel</a></div>
+  </form>
+</div>
+{% endblock %}

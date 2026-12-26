@@ -7,7 +7,7 @@ use keel_git::MergeStyle;
 
 use crate::activity::{Activity, IssueAction};
 use crate::issues::insert_comment;
-use crate::pulls::{Merging, PullRequest, ensure_open};
+use crate::pulls::{Merging, PullRequest, Seen, ensure_open, other_base};
 use crate::{Access, Core, Error, Issue, Repo, Result, User, conflict, invalid};
 
 /// Merging the pull requests of a repository automatically.
@@ -28,7 +28,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(300);
 pub struct Stopped {
     /// Who had turned it on.
     pub by: i64,
-    /// Why keel turned it off, in a sentence or two. Empty if somebody did.
+    /// Why, in a sentence or two. Empty if somebody just turned it off.
     pub why: String,
 }
 
@@ -87,8 +87,7 @@ impl Core {
     /// Turns auto-merge on for an open pull request: once its base
     /// branch's rules are met it is merged as `user` (who needs write
     /// access), triggered right away in the background if already ready.
-    /// When `expected_head` is given, rejects with Conflict if new commits
-    /// were pushed meanwhile.
+    /// Rejects with Conflict if it isn't as they have `seen` it any more.
     pub async fn enable_auto_merge(
         &self,
         repo: &Repo,
@@ -96,8 +95,9 @@ impl Core {
         user: &User,
         style: MergeStyle,
         delete_branch: bool,
-        expected_head: Option<&str>,
+        seen: impl Into<Seen<'_>>,
     ) -> Result<()> {
+        let seen = seen.into();
         if self.access(repo, Some(user)).await? < Access::Write {
             return invalid("Only people with write access can merge.");
         }
@@ -106,6 +106,9 @@ impl Core {
             return invalid("This repository is a mirror and can't be changed here.");
         }
         let pull = self.pull(issue.id).await?.ok_or(Error::NotFound)?;
+        if seen.base.is_some_and(|base| base != pull.base_ref) {
+            return conflict(other_base(&pull.base_ref));
+        }
         if pull.is_draft {
             return invalid("Drafts can't be merged automatically; mark it ready for review first.");
         }
@@ -117,19 +120,19 @@ impl Core {
             return invalid("A branch is missing.");
         };
         let head_str = head.to_string();
-        if let Some(expected) = expected_head
+        if let Some(expected) = seen.head
             && expected != head_str
         {
             return conflict("New commits were pushed to this pull request. Reload and try again.");
         }
         let mut tx = self.write_tx().await?;
         let was_on = pull.auto_merge_by.is_some();
-        // Not if it was closed or became a draft meanwhile, which would
-        // have turned it off.
+        // Not if it was closed, became a draft or got another base branch
+        // meanwhile, which would have turned it off.
         let done = sqlx::query(
             "UPDATE pull_requests
              SET auto_merge_by = ?2, auto_merge_style = ?3, auto_merge_delete = ?4, auto_merge_head = ?5
-             WHERE issue_id = ?1 AND NOT is_draft
+             WHERE issue_id = ?1 AND NOT is_draft AND base_ref = ?6
                AND EXISTS (SELECT 1 FROM issues i WHERE i.id = issue_id AND i.state = 'open')",
         )
         .bind(issue.id)
@@ -137,10 +140,11 @@ impl Core {
         .bind(style_name(style))
         .bind(delete_branch)
         .bind(&head_str)
+        .bind(&pull.base_ref)
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
-            return conflict("Somebody closed this pull request or made it a draft. Reload and try again.");
+            return conflict("Somebody closed this pull request, made it a draft, or changed its base branch. Reload and try again.");
         }
         if !was_on {
             insert_comment(&mut tx, issue.id, Some(user.id), "auto_merge_enabled", "").await?;
@@ -293,7 +297,8 @@ impl Core {
             return Ok(());
         }
         let style = parse_style(&pull.auto_merge_style).unwrap_or(MergeStyle::Merge);
-        let how = Merging { style, delete_branch: pull.auto_merge_delete, head: Some(&head_str), auto: true };
+        let seen = Seen { head: Some(&head_str), base: Some(&pull.base_ref) };
+        let how = Merging { style, delete_branch: pull.auto_merge_delete, seen, auto: true };
         match self.merge_as(&repo, &issue, &user, how).await {
             Ok(_) => tracing::info!("auto-merged {}/{}#{number}", repo.owner, repo.name),
             Err(Error::Invalid(why)) => {
@@ -336,17 +341,19 @@ pub(crate) async fn clear_auto_merge(conn: &mut sqlx::SqliteConnection, issue_id
 }
 
 /// Whether auto-merge is still on as it was in `pull`: turned on by the same
-/// person for the same commits, to merge the same way. Somebody may have
-/// turned it off and on again since.
+/// person for the same commits, to merge the same way into the same branch.
+/// Somebody may have turned it off and on again since.
 pub(crate) async fn still_waits(conn: &mut sqlx::SqliteConnection, pull: &PullRequest) -> Result<bool> {
     let (same,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM pull_requests p JOIN users u ON u.id = p.auto_merge_by
-         WHERE p.issue_id = ?1 AND u.username = ?2 AND p.auto_merge_style = ?3 AND p.auto_merge_head IS ?4)",
+         WHERE p.issue_id = ?1 AND u.username = ?2 AND p.auto_merge_style = ?3 AND p.auto_merge_head IS ?4
+           AND p.base_ref = ?5)",
     )
     .bind(pull.issue_id)
     .bind(&pull.auto_merge_by)
     .bind(&pull.auto_merge_style)
     .bind(&pull.auto_merge_head)
+    .bind(&pull.base_ref)
     .fetch_one(conn)
     .await?;
     Ok(same)

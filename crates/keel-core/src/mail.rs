@@ -157,7 +157,9 @@ fn what_happened(who: Option<&str>, activity: &str, what: &str) -> String {
         "assigned you" => format!("{who} assigned you to {what}"),
         "requested your review" => format!("{who} asked you to review {what}"),
         "dismissed your review" => format!("{who} dismissed your review of {what}"),
-        "changed the title" | "changed your description" | "changed the title and your description" => format!("{who} {activity} of {what}"),
+        "changed the title" | "changed your description" | "changed the title and your description" | "changed the base branch" => {
+            format!("{who} {activity} of {what}")
+        }
         "changed your comment" | "deleted your comment" => format!("{who} {activity} on {what}"),
         "marked ready for review" => format!("{who} marked {what} as ready for review"),
         _ => format!("{who} {activity} {what}"),
@@ -1374,6 +1376,40 @@ mod tests {
         assert_eq!(mail.iter().map(|m| m.to_addr.as_str()).collect::<Vec<_>>(), ["bob@example.com"]);
         assert!(mail[0].body.contains("Thanks @bob"));
         assert!(mail[0].body.contains("because you were mentioned"), "the strongest reason");
+    }
+
+    /// Whose approval or auto-merge another base branch undoes hears why.
+    #[tokio::test]
+    async fn about_another_base_branch() {
+        let (core, _dir) = mail_core().await;
+        let [ada, bob] = verified(&core, ["ada", "bob"]).await;
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        core.set_collaborator(&repo, "bob", crate::Access::Write).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        work.push(&core, &repo, "main");
+        work.push(&core, &repo, "main:next");
+        work.branch("topic", "main");
+        work.commit("topic", "1");
+        work.push(&core, &repo, "topic");
+        let issue = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        core.add_review(&issue, &bob, crate::Verdict::Approved, "", None).await.unwrap();
+        core.finish().await;
+        // As if it waited for a check, say.
+        sqlx::query("UPDATE pull_requests SET auto_merge_by = ?1").bind(bob.id).execute(&core.db).await.unwrap();
+        core.claim_mail(10).await.unwrap();
+
+        let sent = async || core.claim_mail(10).await.unwrap().into_iter().map(|m| (m.to_addr, m.body)).collect::<Vec<_>>();
+        core.set_base(&repo, &issue, &ada, "next").await.unwrap();
+        let to_bob = sent().await;
+        assert_eq!(to_bob.len(), 2);
+        for (happened, (to, body)) in ["dismissed your review of", "turned off auto-merge for"].iter().zip(&to_bob) {
+            let begins = format!("ada {happened} pull request #1 in ada/engine: Topic\n\nThe base branch was changed from main to next.\n\n-- \n");
+            assert!(to == "bob@example.com" && body.starts_with(&begins), "{to}: {body}");
+        }
+        core.set_base(&repo, &issue, &bob, "main").await.unwrap();
+        let to_ada = sent().await;
+        let begins = "bob changed the base branch of pull request #1 in ada/engine: Topic\n\nThe base branch was changed from next to main.\n\n-- \n";
+        assert!(to_ada.len() == 1 && to_ada[0].0 == "ada@example.com" && to_ada[0].1.starts_with(begins), "{to_ada:?}");
     }
 
     #[tokio::test]

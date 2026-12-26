@@ -19,7 +19,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use keel_core::{
-    Access, BranchRule, Issue, IssueFilter, Repo, RepoChange, User, Verdict, Verification, json_time, label_json,
+    Access, BranchRule, Issue, IssueFilter, Repo, RepoChange, Seen, User, Verdict, Verification, json_time, label_json,
     looks_like_token, rule_for,
 };
 use keel_git::{CommitDetail, EntryKind, Oid};
@@ -99,7 +99,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/repos/{owner}/{repo}/issues/{number}", get(issue).patch(update_issue))
         .route("/api/v1/repos/{owner}/{repo}/issues/{number}/comments", get(comments).post(create_comment))
         .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
-        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull))
+        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull).patch(update_pull))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/comments", get(line_comments))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", get(reviews).post(review))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews/{id}/dismissals", put(dismiss_review))
@@ -1709,12 +1709,53 @@ async fn create_issue(
     Ok((StatusCode::CREATED, Json(state.core.issue_json(&r, &i).await?)).into_response())
 }
 
+/// What the author of an issue or pull request can change about it, and
+/// people with write access.
 #[derive(Deserialize)]
-pub struct IssueUpdate {
+struct Edits {
     title: Option<String>,
     body: Option<String>,
     /// `open` or `closed`.
     state: Option<String>,
+}
+
+impl Edits {
+    /// Whether it's to be open, if all of this can be done.
+    fn check(&self) -> ApiResult<Option<bool>> {
+        keel_core::validate_issue(self.title.as_deref(), self.body.as_deref())?;
+        match self.state.as_deref() {
+            None => Ok(None),
+            Some("open") => Ok(Some(true)),
+            Some("closed") => Ok(Some(false)),
+            Some(other) => Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown state “{other}”: use open or closed"))),
+        }
+    }
+
+    /// Opens or closes it first: only that can still be refused, as not
+    /// everybody can reopen a pull request.
+    async fn apply(&self, state: &AppState, i: &Issue, user: &User, open: Option<bool>) -> ApiResult<()> {
+        if let Some(open) = open {
+            state.core.set_issue_open(i, user, open).await?;
+        }
+        if self.title.is_some() || self.body.is_some() {
+            state.core.edit_issue(i, user, self.title.as_deref(), self.body.as_deref(), None).await?;
+        }
+        Ok(())
+    }
+}
+
+/// An error for those who can't change what's in [`Edits`].
+fn may_edit(i: &Issue, user: &User, access: Access) -> ApiResult<()> {
+    match i.is_author(user) || access >= Access::Write {
+        true => Ok(()),
+        false => Err(error(StatusCode::FORBIDDEN, "Only the author and people with write access can change this")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IssueUpdate {
+    #[serde(flatten)]
+    edits: Edits,
     #[serde(flatten)]
     triage: Triage,
 }
@@ -1728,30 +1769,14 @@ async fn update_issue(
     let user = caller.writer()?;
     let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_issue(&state, &r, number).await?;
-    let may_edit = i.is_author(user) || access >= Access::Write;
-    if (body.title.is_some() || body.body.is_some() || body.state.is_some()) && !may_edit {
-        return Err(error(StatusCode::FORBIDDEN, "Only the author and people with write access can change this"));
+    let edits = &body.edits;
+    if edits.title.is_some() || edits.body.is_some() || edits.state.is_some() {
+        may_edit(&i, user, access)?;
     }
     // All of it is checked first, so that a refusal means nothing changed.
-    let open = match body.state.as_deref() {
-        None => None,
-        Some("open") => Some(true),
-        Some("closed") => Some(false),
-        Some(other) => {
-            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown state “{other}”: use open or closed")));
-        }
-    };
-    let (title, text) = (body.title.as_deref(), body.body.as_deref());
-    keel_core::validate_issue(title, text)?;
+    let open = edits.check()?;
     let triage = body.triage.look_up(&state, &r, access).await?;
-    // Only this can still be refused: not everybody can reopen a pull
-    // request.
-    if let Some(open) = open {
-        state.core.set_issue_open(&i, user, open).await?;
-    }
-    if title.is_some() || text.is_some() {
-        state.core.edit_issue(&i, user, title, text, None).await?;
-    }
+    edits.apply(&state, &i, user, open).await?;
     triage.apply(&state, &r, &i, user).await?;
     let i = find_issue(&state, &r, number).await?;
     Ok(Json(if i.is_pull {
@@ -2064,13 +2089,17 @@ async fn pull(
     Path((owner, name, number)): Path<(String, String, i64)>,
 ) -> ApiResult<Json<Value>> {
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
-    let i = find_pull(&state, &r, number).await?;
-    let mut v = state.core.pull_json(&r, &i, caller.user.as_ref()).await?;
+    pull_value(&state, &caller, &r, number).await
+}
+
+async fn pull_value(state: &AppState, caller: &Caller, r: &Repo, number: i64) -> ApiResult<Json<Value>> {
+    let i = find_pull(state, r, number).await?;
+    let mut v = state.core.pull_json(r, &i, caller.user.as_ref()).await?;
     if i.is_open()
         && let Some(p) = state.core.pull(i.id).await?
     {
         let head = state.core.pull_tips(&i, &p).await?.head.map(|h| h.to_string());
-        let check = state.core.merge_check(&r, &i, &p, head.as_deref()).await?;
+        let check = state.core.merge_check(r, &i, &p, head.as_deref()).await?;
         // What `sha` and `commit_id` of a merge or review are compared with.
         if let Some(head) = &head {
             v["head"]["sha"] = json!(head);
@@ -2080,6 +2109,33 @@ async fn pull(
         v["merge_blocked_by"] = json!(check.blocked());
     }
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub struct PullUpdate {
+    #[serde(flatten)]
+    edits: Edits,
+    /// The branch to merge into.
+    base: Option<String>,
+}
+
+async fn update_pull(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    Body(body): Body<PullUpdate>,
+) -> ApiResult<Json<Value>> {
+    let user = caller.writer()?;
+    let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
+    let i = find_pull(&state, &r, number).await?;
+    may_edit(&i, user, access)?;
+    // As for issues: if something is refused, nothing changed.
+    let open = body.edits.check()?;
+    if let Some(base) = &body.base {
+        state.core.set_base(&r, &i, user, base).await?;
+    }
+    body.edits.apply(&state, &i, user, open).await?;
+    pull_value(&state, &caller, &r, number).await
 }
 
 #[derive(Deserialize)]
@@ -2119,6 +2175,8 @@ pub struct NewReview {
     body: String,
     /// Commit SHA the review was submitted against (rejected if the head moved).
     commit_id: Option<String>,
+    /// The base branch it was submitted for (rejected if it's another one).
+    base: Option<String>,
 }
 
 async fn review(
@@ -2130,11 +2188,10 @@ async fn review(
     let user = caller.writer()?;
     let (r, _) = find_repo(&state, &caller, &owner, &name).await?;
     let i = find_pull(&state, &r, number).await?;
+    let seen = Seen { head: body.commit_id.as_deref(), base: body.base.as_deref() };
     let id = match body.event.to_ascii_uppercase().as_str() {
-        "APPROVE" => state.core.add_review(&i, user, Verdict::Approved, &body.body, body.commit_id.as_deref()).await?,
-        "REQUEST_CHANGES" => {
-            state.core.add_review(&i, user, Verdict::ChangesRequested, &body.body, body.commit_id.as_deref()).await?
-        }
+        "APPROVE" => state.core.add_review(&i, user, Verdict::Approved, &body.body, seen).await?,
+        "REQUEST_CHANGES" => state.core.add_review(&i, user, Verdict::ChangesRequested, &body.body, seen).await?,
         "COMMENT" => state.core.add_comment(&i, user, &body.body).await?,
         other => {
             return Err(error(
@@ -2203,6 +2260,8 @@ pub struct MergeRequest {
     delete_branch: bool,
     /// SHA that pull request head must match to allow merge.
     sha: Option<String>,
+    /// The base branch it must have.
+    base: Option<String>,
 }
 
 async fn merge(
@@ -2225,7 +2284,8 @@ async fn merge(
     let Some(style) = keel_core::parse_style(method) else {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("Unknown merge_method “{method}”: use merge, squash or rebase")));
     };
-    match state.core.merge_pull(&r, &i, user, style, body.delete_branch, body.sha.as_deref()).await {
+    let seen = Seen { head: body.sha.as_deref(), base: body.base.as_deref() };
+    match state.core.merge_pull(&r, &i, user, style, body.delete_branch, seen).await {
         Ok(sha) => Ok(Json(json!({ "sha": sha.to_string(), "merged": true, "message": "Pull request merged" }))),
         // GitHub answers 405 for pull requests that can't be merged.
         Err(keel_core::Error::Invalid(msg)) => Err(error(StatusCode::METHOD_NOT_ALLOWED, msg)),
@@ -2508,5 +2568,70 @@ mod tests {
         assert_eq!(api(Method::PATCH, "/repos/ada/x/issues/1", &body).await.status, 200);
         let after = now().await;
         assert_eq!((after.0.as_str(), after.1.as_str(), after.2.as_str()), ("Fixed", "closed", "enhancement"));
+    }
+
+    /// The same for a pull request, whose base branch can be changed too.
+    #[tokio::test]
+    async fn changing_pull_requests() {
+        let site = crate::tests::Site::start("api-pulls", |_| {}).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        crate::repo::with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            let first = g.commit_files("main", None, &[("a.txt", Some(b"a\n"))], "first", &who)?;
+            for branch in ["topic", "next"] {
+                crate::tests::git(&path, &["branch", branch, "main"], "");
+                g.commit_files(branch, Some(first), &[(branch, Some(b"b\n"))], branch, &who)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        let (_, adas) = core.create_token(ada.id, "t", true, false, false, None).await.unwrap();
+        let (_, bobs) = core.create_token(bob.id, "t", true, false, false, None).await.unwrap();
+        let (_, reads) = core.create_token(ada.id, "r", false, false, false, None).await.unwrap();
+        let api = async |method, path: &str, token: &str, body: &Value| {
+            let answer = site.browser().api(method, &format!("/repos/ada/x/pulls/1{path}"), token, body).await;
+            (answer.status, serde_json::from_str::<Value>(&answer.text).unwrap())
+        };
+        let patch = async |token: &str, body: Value| api(Method::PATCH, "", token, &body).await;
+        for (token, body, status, why) in [
+            (&bobs, json!({ "base": "next" }), 403, "Only the author and people with write access can change this"),
+            (&reads, json!({ "base": "next" }), 403, "This access token is read-only"),
+            (&adas, json!({ "title": "Other", "state": "closed", "base": "gone" }), 422, "That branch doesn’t exist."),
+            (&adas, json!({ "title": " ", "base": "next" }), 422, "Titles are"),
+            (&adas, json!({ "state": "merged", "base": "next" }), 422, "Unknown state “merged”"),
+        ] {
+            let (got, answer) = patch(token, body).await;
+            assert!(got == status && answer["message"].as_str().unwrap().starts_with(why), "{got} {answer}");
+        }
+        let (_, before) = api(Method::GET, "", &adas, &json!({})).await;
+        assert_eq!((&before["title"], &before["state"], &before["base"]["ref"]), (&json!("Topic"), &json!("open"), &json!("main")));
+        let (status, now) = patch(&adas, json!({ "title": "Better", "base": "next" })).await;
+        assert_eq!((status, &now["title"], &now["base"]["ref"]), (200, &json!("Better"), &json!("next")));
+        assert_eq!(now, api(Method::GET, "", &adas, &json!({})).await.1);
+
+        // Whoever saw it with the one before hears of the change.
+        for (method, path, token, body) in [
+            (Method::POST, "/reviews", &bobs, json!({ "event": "APPROVE", "base": "main" })),
+            (Method::PUT, "/merge", &adas, json!({ "base": "main" })),
+        ] {
+            let (status, answer) = api(method, path, token, &body).await;
+            let why = "The base branch was changed to next since you loaded this pull request.";
+            assert_eq!((status, &answer["message"]), (409, &json!(why)));
+        }
+        // A closed one keeps its base branch; sending the same is no change.
+        let (status, now) = patch(&adas, json!({ "base": "next", "state": "closed" })).await;
+        assert_eq!((status, &now["state"]), (200, &json!("closed")));
+        assert_eq!(patch(&adas, json!({ "base": "main", "state": "open" })).await.0, 422);
+        assert_eq!(patch(&adas, json!({ "base": "next", "body": "More" })).await.0, 200);
+        assert_eq!(patch(&adas, json!({ "base": null, "state": "open" })).await.0, 200);
+        assert_eq!(api(Method::PUT, "/merge", &adas, &json!({ "base": "next" })).await.0, 200);
+        core.create_issue(repo.id, &ada, "Bug", "").await.unwrap();
+        let answer = site.browser().api(Method::PATCH, "/repos/ada/x/pulls/2", &adas, &json!({ "title": "x" })).await;
+        assert_eq!(answer.status, 404);
     }
 }

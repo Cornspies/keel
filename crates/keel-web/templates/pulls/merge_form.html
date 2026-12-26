@@ -1,5 +1,5 @@
 <form method="post" action="{{ pr.url }}/merge" class="form form-inline merge-form">
-  <input type="hidden" name="head" value="{{ head_sha }}">
+  <input type="hidden" name="head" value="{{ head_sha }}"><input type="hidden" name="base" value="{{ pr.base_ref }}">
   <select name="style" aria-label="Merge method">
     {% for (value, label) in MERGE_STYLES %}<option value="{{ value }}"{% if value == merge_style %} selected{% endif %}>{{ label }}</option>{% endfor %}
   </select>

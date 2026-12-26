@@ -291,15 +291,17 @@ pub(crate) struct TimelineItem {
     /// For board events: the column, and the one it moved from.
     pub column: String,
     pub from_column: String,
-    /// For `renamed`: the title before, and the one after.
-    pub titles: Option<(String, String)>,
+    /// For `renamed` and `base_changed`: the title or branch before, and the
+    /// one after.
+    pub from_to: Option<(String, String)>,
     /// For `comment_deleted`: whose comments, and how many.
     pub deleted: Option<(Person, i64)>,
     /// For reviews and new commits: the short id of the commit, and its page.
     pub commit: Option<(String, String)>,
     /// For reviews: there are newer commits since.
     pub outdated: bool,
-    /// For reviews: somebody took the verdict back.
+    /// For reviews: somebody took the verdict back, or it was about another
+    /// base branch.
     pub dismissed: bool,
     /// For reviews of open pull requests: it's not from somebody whose
     /// verdict counts.
@@ -469,7 +471,7 @@ pub(crate) async fn conversation(
         target_url: String::new(),
         column: String::new(),
         from_column: String::new(),
-        titles: None,
+        from_to: None,
         deleted: None,
         commit: None,
         outdated: false,
@@ -564,7 +566,7 @@ pub(crate) async fn conversation(
             reactions: reactions.view(Some(c.id)),
             column: text("column"),
             from_column: text("from"),
-            titles: c.titles(),
+            from_to: c.from_to(),
             deleted: c.deleted().map(|(of, count)| (whose(of), count)),
             target: if board.is_some() { text("project") } else { c.body },
             kind: c.kind,
@@ -1359,7 +1361,7 @@ async fn edit_page(
 
 /// Loads an issue or pull request whose title and description the user may
 /// edit.
-async fn own_issue(state: &AppState, user: &User, owner: &str, name: &str, number: i64) -> AppResult<(Repo, Access, Issue)> {
+pub(crate) async fn own_issue(state: &AppState, user: &User, owner: &str, name: &str, number: i64) -> AppResult<(Repo, Access, Issue)> {
     let (repo, access) = load(state, Some(user), owner, name).await?;
     let issue = load_issue(state, &repo, number).await?;
     if !(issue.is_author(user) || access >= Access::Write) {

@@ -104,8 +104,8 @@ pub struct Comment {
     /// `review_dismissed`, `milestoned`, `demilestoned` (the body is the
     /// label, user or milestone name), `ready_for_review`,
     /// `converted_to_draft`, `auto_merge_enabled`, `auto_merge_disabled`
-    /// (the body is why, if keel did it), `renamed` (see
-    /// [`Comment::titles`]) or `comment_deleted` (see
+    /// (the body is why, if keel did it), `renamed` or `base_changed` (see
+    /// [`Comment::from_to`]) or `comment_deleted` (see
     /// [`Comment::deleted`]).
     pub kind: String,
     pub body: String,
@@ -156,9 +156,11 @@ impl Comment {
         digest(&[&self.body])
     }
 
-    /// Of a changed title (`renamed`): the one before and the new one.
-    pub fn titles(&self) -> Option<(String, String)> {
-        let Renamed { from, to } = serde_json::from_str(&self.body).ok().filter(|_| self.kind == "renamed")?;
+    /// Of a changed title (`renamed`) or base branch (`base_changed`): the
+    /// one before and the new one.
+    pub fn from_to(&self) -> Option<(String, String)> {
+        let changed = matches!(self.kind.as_str(), "renamed" | "base_changed");
+        let Renamed { from, to } = serde_json::from_str(&self.body).ok().filter(|_| changed)?;
         Some((from, to))
     }
 
@@ -171,7 +173,7 @@ impl Comment {
     }
 }
 
-/// What the body of a `renamed` entry holds, as JSON.
+/// What the body of a `renamed` or `base_changed` entry holds, as JSON.
 #[derive(Serialize, Deserialize)]
 struct Renamed {
     from: String,
@@ -914,13 +916,13 @@ mod tests {
         for (title, entry) in [("It crashes", Some("It crashes")), ("It crashes!", Some("It crashes!")), ("Crash", None)] {
             core.edit_issue(&now().await, &ada, Some(title), Some("I love ada"), None).await.unwrap();
             let all = entries().await;
-            assert_eq!(all.last().map(|c| c.titles().unwrap()), entry.map(|to| ("Crash".into(), to.into())));
+            assert_eq!(all.last().map(|c| c.from_to().unwrap()), entry.map(|to| ("Crash".into(), to.into())));
             assert!(all.len() < 2 && all.iter().all(|c| c.author.as_deref() == Some("ada")));
             assert_eq!(told().await, Some(("changed the title".into(), "ada".into())));
         }
         core.edit_issue(&now().await, &ada, Some("Crash on start"), Some("I love ada"), None).await.unwrap();
         core.edit_issue(&now().await, &bob, Some("It crashes"), Some("On start"), None).await.unwrap();
-        let titles: Vec<_> = entries().await.iter().map(|c| c.titles().unwrap()).collect();
+        let titles: Vec<_> = entries().await.iter().map(|c| c.from_to().unwrap()).collect();
         assert_eq!(titles, [("Crash".into(), "Crash on start".into()), ("Crash on start".into(), "It crashes".into())]);
         let (_, payload) = sent().await;
         assert_eq!(payload["changes"], serde_json::json!({ "title": { "from": "Crash on start" }, "body": { "from": "I love ada" } }));

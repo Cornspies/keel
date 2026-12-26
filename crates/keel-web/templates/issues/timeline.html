@@ -26,7 +26,7 @@
   {% else if item.kind == "approved" || item.kind == "changes_requested" %}
   <div class="event event-{{ item.kind }}" id="comment-{{ item.id }}">
     <span class="state-dot state-{% if item.dismissed || item.outsider %}label{% else %}{{ item.kind }}{% endif %}" aria-hidden="true"></span>
-    {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.dismissed %} <span class="badge" title="This verdict was taken back and doesn’t count any more">Dismissed</span>{% else if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}{% if item.outsider %} <span class="small" title="Only reviews by people who can push to this repository count">· no write access</span>{% endif %}
+    {% let who = item.author %}{% include "issues/author.html" %} {% if item.kind == "approved" %}approved these changes{% else %}requested changes{% endif %}{% if let Some((short, url)) = item.commit %} at <a class="mono" href="{{ url }}">{{ short }}</a>{% endif %} <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>{% if item.dismissed %} <span class="badge" title="This verdict doesn’t count any more: it was taken back, or was for another base branch">Dismissed</span>{% else if item.outdated %} <span class="badge" title="There are newer commits since">Outdated</span>{% endif %}{% if item.outsider %} <span class="small" title="Only reviews by people who can push to this repository count">· no write access</span>{% endif %}
   </div>
   {% if !item.body.is_empty() %}<div class="box comment review-comment">
     {% if let Some(html) = item.body.html() %}<article class="markdown comment-body">{{ html|safe }}</article>
@@ -78,7 +78,13 @@
   {% else if item.kind == "renamed" %}
   <div class="event" id="event-{{ item.id }}">
     <span class="state-dot state-label" aria-hidden="true"></span>
-    {% let who = item.author %}{% include "issues/author.html" %} changed the title{% if let Some((from, to)) = item.titles %} from <strong>{{ from }}</strong> to <strong>{{ to }}</strong>{% endif %}
+    {% let who = item.author %}{% include "issues/author.html" %} changed the title{% if let Some((from, to)) = item.from_to %} from <strong>{{ from }}</strong> to <strong>{{ to }}</strong>{% endif %}
+    <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
+  </div>
+  {% else if item.kind == "base_changed" %}
+  <div class="event" id="event-{{ item.id }}">
+    <span class="state-dot state-label" aria-hidden="true"></span>
+    {% let who = item.author %}{% include "issues/author.html" %} changed the base branch{% if let Some((from, to)) = item.from_to %} from <span class="branch">{{ from }}</span> to <span class="branch">{{ to }}</span>{% endif %}
     <time class="muted" title="{{ item.when_full }}">{{ item.when }}</time>
   </div>
   {% else if item.kind == "comment_deleted" %}

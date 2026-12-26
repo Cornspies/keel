@@ -8,8 +8,8 @@ use axum::Form;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use keel_core::{
-    Access, Comment, CommentPart, Entry, Gap, InlineAnchor, Issue, PullRequest, PullTips, Repo, ReviewState, ThreadPlace, User, Verdict,
-    comment_parts, pull_ref,
+    Access, Comment, CommentPart, Entry, Gap, InlineAnchor, Issue, PullRequest, PullTips, Repo, ReviewState, Seen, ThreadPlace, User,
+    Verdict, comment_parts, pull_ref,
 };
 use keel_git::{CommitDiff, Conflicts, DiffLineKind, FileDiff, MergeStyle, Mergeability, Oid, Range};
 use serde::Deserialize;
@@ -20,7 +20,7 @@ use crate::extract::{Path, Query};
 use crate::kept::Source;
 use crate::issues::{
     AtQuery, Bodies, Body, Conversation, EditedView, ListQuery, NotSaved, Problem, Reactions, comment_url, conversation, conversation_head,
-    issue_url, list_page, load_issue,
+    issue_url, list_page, load_issue, own_issue,
 };
 use crate::render::{code, datetime, relative_time};
 use crate::repo::{CommitView, RepoView, choices, encode_path, load, ref_names, with_git};
@@ -370,7 +370,9 @@ pub(crate) enum MergeStatus {
     AlreadyMerged,
     /// The base has contained all of the branch's commits before.
     NothingToMerge,
-    BranchMissing,
+    /// Its own branch was deleted, or the base branch.
+    HeadMissing,
+    BaseMissing,
     /// The branches have no commit in common.
     Unrelated,
     /// It's being worked out, or waits for its turn.
@@ -755,9 +757,8 @@ async fn merge_checks(
 }
 
 async fn merge_status(state: &AppState, repo: &Repo, l: &Loaded, tips: &PullTips) -> AppResult<MergeStatus> {
-    let (Some(base), Some(head)) = (tips.base, tips.head) else {
-        return Ok(MergeStatus::BranchMissing);
-    };
+    let Some(head) = tips.head else { return Ok(MergeStatus::HeadMissing) };
+    let Some(base) = tips.base else { return Ok(MergeStatus::BaseMissing) };
     match &l.bases {
         None => return Ok(MergeStatus::Unknown),
         Some(bases) if bases.is_empty() => return Ok(MergeStatus::Unrelated),
@@ -823,8 +824,10 @@ pub(crate) struct InlineCtx {
     pub back: &'static str,
     /// What its address asks for already: the file, if it's about one.
     pub query: String,
-    /// The head commit the diff shows; comments are made against it.
+    /// The head commit the diff shows, and the base branch; comments are made
+    /// against these.
     pub head: String,
+    pub base: String,
     /// Signed in, so lines get a comment button.
     pub can_comment: bool,
     /// Row to show a new-comment form below (without JavaScript, or if it
@@ -1235,6 +1238,7 @@ async fn files_page(
             back,
             query,
             head: head.clone(),
+            base: pr.base_ref.clone(),
             can_comment: conv.can_comment,
             form_at: form.0,
             not_saved: form.1,
@@ -1261,8 +1265,10 @@ pub struct InlineForm {
     path: String,
     side: String,
     line: u32,
-    /// The head commit the commenter saw.
+    /// The head commit the commenter saw, and the base branch.
     head: String,
+    #[serde(default)]
+    base: Option<String>,
     body: String,
     /// See [`tab_of`].
     #[serde(default)]
@@ -1315,10 +1321,15 @@ pub async fn inline_comment(
         let q = FilesQuery { file: one_file.then(|| f.path.clone()), ..FilesQuery::default() };
         files_page(&state, Some(user), (&repo, access), &l, q, Some(Unsaved::Comment(NotSaved { why, text }, place))).await
     };
-    let Some(head) = l.head.filter(|head| head.to_string() == f.head) else {
-        place.blob_id = version_seen(&state, &repo, &l, &f.head, &f.path, new_side).await?.map(|id| id.to_string());
-        let why = "New commits were pushed while you were writing, so this wasn’t saved. Does it still fit? Then send it again.";
-        return refused(user, place, why.into(), f.body).await;
+    let same_base = f.base.as_ref().is_none_or(|base| *base == l.pull.base_ref);
+    let Some(head) = l.head.filter(|head| same_base && head.to_string() == f.head) else {
+        // The old lines were those of the base branch then.
+        if new_side || same_base {
+            place.blob_id = version_seen(&state, &repo, &l, &f.head, &f.path, new_side).await?.map(|id| id.to_string());
+        }
+        let what = if same_base { "New commits were pushed" } else { "The base branch was changed" };
+        let why = format!("{what} while you were writing, so this wasn’t saved. Does it still fit? Then send it again.");
+        return refused(user, place, why, f.body).await;
     };
     let one = if one_file { l.file(&state, &repo, &f.path).await? } else { None };
     let anchor = one.as_deref().or(l.diff.as_deref()).and_then(|diff| {
@@ -1376,8 +1387,11 @@ pub struct ReviewForm {
     body: String,
     /// `comment`, `approve` or `request_changes`.
     verdict: String,
+    /// What the reviewer saw.
     #[serde(default)]
     head: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
 }
 
 pub async fn review(
@@ -1388,8 +1402,9 @@ pub async fn review(
 ) -> AppResult {
     let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
+    let seen = Seen { head: f.head.as_deref(), base: f.base.as_deref() };
     let result = match Verdict::parse(&f.verdict) {
-        Some(verdict) => state.core.add_review(&issue, &user, verdict, &f.body, f.head.as_deref()).await,
+        Some(verdict) => state.core.add_review(&issue, &user, verdict, &f.body, seen).await,
         None => state.core.add_comment(&issue, &user, &f.body).await,
     };
     match result {
@@ -1431,6 +1446,14 @@ pub struct MergeForm {
     delete_branch: Option<String>,
     #[serde(default)]
     head: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+impl MergeForm {
+    fn seen(&self) -> Seen<'_> {
+        Seen { head: self.head.as_deref(), base: self.base.as_deref() }
+    }
 }
 
 pub async fn merge(
@@ -1445,8 +1468,88 @@ pub async fn merge(
     }
     let issue = load_issue(&state, &repo, number).await?;
     let style = keel_core::parse_style(&f.style).unwrap_or(MergeStyle::Merge);
-    let done = state.core.merge_pull(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await;
+    let done = state.core.merge_pull(&repo, &issue, &user, style, f.delete_branch.is_some(), f.seen()).await;
     answer(&state, user, &repo, access, number, done.map(|_| issue_url(&repo, &issue))).await
+}
+
+// ---------------------------------------------------------------------------
+// The base branch
+// ---------------------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "pulls/change_base.html")]
+struct BasePage {
+    page: Page,
+    repo: RepoView,
+    number: i64,
+    title: String,
+    url: String,
+    base_ref: String,
+    /// The newest branches, to choose from.
+    branches: Vec<String>,
+    /// What was typed, if that was refused, and why.
+    typed: String,
+    error: Option<String>,
+}
+
+/// The form for changing the base branch of a pull request. If that was
+/// refused: what was `typed`, and why.
+async fn base_page(
+    state: &AppState,
+    user: User,
+    (repo, access): (&Repo, Access),
+    issue: &Issue,
+    typed: Option<(String, keel_core::Error)>,
+) -> AppResult {
+    let pull = state.core.pull(issue.id).await?.ok_or(AppError::NotFound)?;
+    let (typed, refused) = typed.unzip();
+    let st = state.clone();
+    let mut branches = with_git(state, repo, move |g| {
+        Ok(choices(&ref_names(&st, g)?.branches, &g.default_branch()?.unwrap_or_default()))
+    })
+    .await?;
+    branches.retain(|b| *b != pull.base_ref && (pull.is_cross_repo(issue) || *b != pull.head_ref));
+    html(BasePage {
+        repo: RepoView::new(state, repo, access, Some(&user), "pulls", "").await?,
+        page: Page::new(state, Some(user), format!("Change the base branch · Pull request #{} · {}/{}", issue.number, repo.owner, repo.name)),
+        number: issue.number,
+        title: issue.title.clone(),
+        url: issue_url(repo, issue),
+        base_ref: pull.base_ref,
+        branches,
+        typed: typed.unwrap_or_default(),
+        error: refused.map(why).transpose()?,
+    })
+}
+
+pub async fn base_form(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+) -> AppResult {
+    let (repo, access, issue) = own_issue(&state, &user, &owner, &name, number).await?;
+    if !issue.is_open() {
+        return Ok(Redirect::to(&issue_url(&repo, &issue)).into_response());
+    }
+    base_page(&state, user, (&repo, access), &issue, None).await
+}
+
+#[derive(Deserialize)]
+pub struct BaseForm {
+    base: String,
+}
+
+pub async fn set_base(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    Form(f): Form<BaseForm>,
+) -> AppResult {
+    let (repo, access, issue) = own_issue(&state, &user, &owner, &name, number).await?;
+    match state.core.set_base(&repo, &issue, &user, f.base.trim()).await {
+        Ok(()) => Ok(Redirect::to(&issue_url(&repo, &issue)).into_response()),
+        Err(e) => base_page(&state, user, (&repo, access), &issue, Some((f.base, e))).await,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,7 +1589,7 @@ pub async fn auto_merge(
     let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
     let issue = load_issue(&state, &repo, number).await?;
     let style = keel_core::parse_style(&f.style).unwrap_or(MergeStyle::Merge);
-    let done = state.core.enable_auto_merge(&repo, &issue, &user, style, f.delete_branch.is_some(), f.head.as_deref()).await;
+    let done = state.core.enable_auto_merge(&repo, &issue, &user, style, f.delete_branch.is_some(), f.seen()).await;
     answer(&state, user, &repo, access, number, done.map(|()| issue_url(&repo, &issue))).await
 }
 
@@ -2057,5 +2160,78 @@ mod tests {
         core.change_repo(repo.id, change, None).await.unwrap();
         let page = ada.post(post, &[("body", "Too <late>"), ("action", "comment")]).await;
         page.has(&["Archived repository; closed to new comments.", "Too &#60;late&#62;</textarea>"]);
+    }
+
+    /// The base branch can be changed on a page of its own, and what was
+    /// begun before is only sent for the one it was about.
+    #[tokio::test]
+    async fn changing_the_base() {
+        let site = crate::tests::Site::start("another-base", |_| ()).await;
+        let core = &site.state.core;
+        let lines = |range: std::ops::RangeInclusive<i32>| range.map(|i| format!("line {i}\n")).collect::<String>();
+        let (repo, issue) = pull_with(&site, "x", &[("b.txt".into(), lines(1..=9)), ("a.txt".into(), "b\n".into())]).await;
+        crate::tests::git(&core.repo_path(&repo), &["branch", "next", "main"], "");
+        crate::tests::git(&core.repo_path(&repo), &["branch", "all", "topic"], "");
+        with_git(&site.state, &repo, |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("next", g.branch_tip("next"), &[("c.txt", Some(b"next\n"))], "third", &who)?)
+        })
+        .await
+        .unwrap();
+        let (mut ada, mut bob) = (site.signed_in("ada", 0).await, site.signed_in("bob", 0).await);
+        let (talk, files, form) = ("/ada/x/pull/1", "/ada/x/pull/1/files", "/ada/x/pull/1/base");
+        let link = "<a class=\"small\" href=\"/ada/x/pull/1/base\">Change base branch</a>";
+        for page in [talk, files, "/ada/x/pull/1/commits"] {
+            ada.get(page).await.has(&[link]);
+            assert!(!bob.get(page).await.text.contains(link));
+        }
+        // Each form says which one was seen: the one for merging, those for
+        // comments on lines (with and without JavaScript), and the review's.
+        let says = |page: &crate::tests::Answer, base: &str| page.text.matches(&format!("name=\"base\" value=\"{base}\"")).count();
+        assert_eq!(says(&ada.get(talk).await, "main"), 1);
+        assert_eq!(says(&bob.get(files).await, "main"), 2);
+        assert_eq!((bob.get(form).await.status, bob.post(form, &[("base", "next")]).await.status), (403, 403));
+        let page = ada.get(form).await;
+        page.has(&["<h2>Change the base branch</h2>", "is to be merged into <span class=\"branch\">main</span>", "<option value=\"next\">", "<option value=\"all\">"]);
+        assert!(!page.text.contains("<option value=\"main\">") && !page.text.contains("<option value=\"topic\">"), "{}", page.text);
+        for (to, why) in [("all", "all already contains all commits of topic."), ("<gone>", "That branch doesn’t exist."), ("topic", "own branch")] {
+            let page = ada.post(form, &[("base", to)]).await;
+            page.has(&["flash-error", why]);
+            assert_eq!(page.field("base"), to.replace('<', "&#60;").replace('>', "&#62;"));
+        }
+        let head = bob.get(files).await.field("head").to_owned();
+        assert_eq!(ada.post(form, &[("base", " next ")]).await.to(), talk);
+        ada.get(talk).await.has(&["changed the base branch from <span class=\"branch\">main</span> to <span class=\"branch\">next</span>", "name=\"base\" value=\"next\""]);
+
+        // What was begun before.
+        let page = ada.post("/ada/x/pull/1/merge", &[("style", "merge"), ("head", &head), ("base", "main")]).await;
+        page.has(&["flash-error", "The base branch was changed to next since you loaded this pull request."]);
+        let page = ada.post("/ada/x/pull/1/auto-merge", &[("style", "merge"), ("head", &head), ("base", "main")]).await;
+        page.has(&["flash-error", "The base branch was changed to next since you loaded this pull request."]);
+        let page = bob.post("/ada/x/pull/1/review", &[("verdict", "approve"), ("body", "Good"), ("head", &head), ("base", "main")]).await;
+        page.has(&["flash-error", "The base branch was changed to next since", "Good</textarea>", "value=\"approve\" checked", "name=\"base\" value=\"next\""]);
+        fn comment<'a>(path: &'a str, side: &'a str, line: &'a str, head: &'a str, base: &'a str) -> [(&'a str, &'a str); 7] {
+            [("path", path), ("side", side), ("line", line), ("head", head), ("base", base), ("body", "Is this right?"), ("back", "files")]
+        }
+        let post = "/ada/x/pull/1/comments";
+        let page = bob.post(post, &comment("b.txt", "new", "3", &head, "main")).await;
+        page.has(&["The base branch was changed while you were writing", "data-for=\"new:3:b.txt\"", "Is this right?</textarea>"]);
+        assert_eq!(says(&page, "next"), 3);
+        let page = bob.post(post, &comment("a.txt", "old", "1", &head, "main")).await;
+        page.has(&["The base branch was changed", "Your comment on line 1 of a.txt <textarea rows=\"6\" readonly>\nIs this right?</textarea>"]);
+        assert!(bob.post(post, &comment("b.txt", "new", "3", &head, "next")).await.to().contains("#comment-"));
+
+        // Without its base branch, the page says what can be done.
+        crate::tests::git(&core.repo_path(&repo), &["branch", "-D", "next"], "");
+        ada.get(talk).await.has(&["The <span class=\"branch\">next</span> branch no longer exists.", "<a href=\"/ada/x/pull/1/base\">Change the base branch</a>"]);
+        let page = bob.get(talk).await;
+        assert!(page.text.contains("no longer exists") && !page.text.contains("/pull/1/base"));
+        assert_eq!(ada.post(form, &[("base", "main")]).await.to(), talk);
+        // A closed one keeps its own.
+        let issue = core.issue(repo.id, issue.number).await.unwrap().unwrap();
+        core.set_issue_open(&issue, &site.user("ada").await, false).await.unwrap();
+        assert!(!ada.get(talk).await.text.contains(link));
+        assert_eq!(ada.get(form).await.to(), talk);
+        ada.post(form, &[("base", "all")]).await.has(&["This pull request is not open."]);
     }
 }

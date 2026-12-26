@@ -41,8 +41,9 @@ pub enum Activity {
     Comment { issue_id: i64, comment_id: i64 },
     /// A comment, as it was until then, was changed or deleted.
     CommentChanged { comment: Box<Comment>, actor: i64, change: CommentChange },
-    /// Somebody's review was dismissed.
-    ReviewDismissed { issue_id: i64, comment_id: i64, actor: i64 },
+    /// Somebody's review was dismissed, and why if that wasn't what `actor`
+    /// asked for.
+    ReviewDismissed { issue_id: i64, comment_id: i64, actor: i64, why: String },
     /// A commit status was set.
     Status { repo_id: i64, status: CommitStatus, actor: i64 },
     Release { release: Release, actor: i64, action: ReleaseAction },
@@ -57,6 +58,9 @@ pub enum IssueAction {
     /// With the title and the description there were before, if they
     /// changed.
     Edited { title: Option<String>, body: Option<String> },
+    /// A pull request is to be merged into another branch: from one that was
+    /// at `sha`, if it still existed.
+    BaseChanged { from: String, to: String, sha: Option<Oid> },
     Labeled(Label),
     Unlabeled(Label),
     Assigned(User),
@@ -86,6 +90,11 @@ fn now_and_before(now: &str, before: &str) -> String {
     format!("{now}\n\nBefore that, it was:\n\n{before}")
 }
 
+/// What people are told about another base branch.
+pub(crate) fn base_changed(from: &str, to: &str) -> String {
+    format!("The base branch was changed from {from} to {to}.")
+}
+
 /// A Unix time as an RFC 3339 string.
 pub fn time(t: i64) -> Value {
     time::OffsetDateTime::from_unix_timestamp(t)
@@ -109,8 +118,8 @@ impl Core {
             Activity::Issue { issue_id, actor, action } => self.record_issue(issue_id, actor, action).await,
             Activity::Comment { issue_id, comment_id } => self.record_comment(issue_id, comment_id).await,
             Activity::CommentChanged { comment, actor, change } => self.record_comment_change(*comment, actor, change).await,
-            Activity::ReviewDismissed { issue_id, comment_id, actor } => {
-                self.record_dismissal(issue_id, comment_id, actor).await
+            Activity::ReviewDismissed { issue_id, comment_id, actor, why } => {
+                self.record_dismissal(issue_id, comment_id, actor, &why).await
             }
             Activity::Status { repo_id, status, actor } => self.record_status(repo_id, status, actor).await,
             Activity::Release { release, actor, action } => self.record_release(release, actor, action).await,
@@ -145,6 +154,11 @@ impl Core {
                     _ => "changed the title and your description",
                 };
                 issue.author_id.filter(|_| actor.is_some()).map(|author| (activity, before.as_str(), Some((author, "author"))))
+            }
+            // Whoever opened it may not want it there.
+            IssueAction::BaseChanged { from, to, .. } => {
+                before = base_changed(from, to);
+                issue.author_id.map(|author| ("changed the base branch", before.as_str(), Some((author, "author"))))
             }
             IssueAction::Closed => Some(("closed", "", None)),
             IssueAction::Reopened => Some(("reopened", "", None)),
@@ -193,6 +207,10 @@ impl Core {
                     }
                 }
                 ("edited", Some(("changes", changes)))
+            }
+            IssueAction::BaseChanged { from, sha, .. } => {
+                let base = json!({ "ref": { "from": from }, "sha": { "from": sha.map(|s| s.to_string()) } });
+                ("edited", Some(("changes", json!({ "base": base }))))
             }
             IssueAction::Labeled(l) => ("labeled", Some(("label", label_json(l)))),
             IssueAction::Unlabeled(l) => ("unlabeled", Some(("label", label_json(l)))),
@@ -270,11 +288,11 @@ impl Core {
         }
     }
 
-    async fn record_dismissal(&self, issue_id: i64, comment_id: i64, actor: i64) -> Result<()> {
+    async fn record_dismissal(&self, issue_id: i64, comment_id: i64, actor: i64, why: &str) -> Result<()> {
         let Some((issue, repo)) = self.issue_by_id(issue_id).await? else { return Ok(()) };
         let Some(review) = self.comment(issue_id, comment_id).await? else { return Ok(()) };
         if let Some(reviewer) = review.author_id {
-            self.notify(&issue, Some(actor), "dismissed your review", "", Some((reviewer, "participating"))).await?;
+            self.notify(&issue, Some(actor), "dismissed your review", why, Some((reviewer, "participating"))).await?;
         }
         self.send_comment(&repo, &issue, &review, Some(actor), "dismissed", None).await
     }

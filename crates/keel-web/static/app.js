@@ -414,8 +414,9 @@ function restoreDrafts() {
       const add = table?.querySelector(`.add-comment[data-side="${side}"][data-line="${line}"]`);
       if (add) {
         openLineForm(add);
-      } else if (tab.get(key)?.head !== inlineTemplate.content.querySelector("[name=head]").value) {
-        // The line may have moved with new commits. The server finds it.
+      } else if (["head", "base"].some((name) => tab.get(key)?.[name] !== inlineTemplate.content.querySelector(`[name=${name}]`).value)) {
+        // The line may have moved with new commits, or be the same in other
+        // changes, for another base branch. The server finds it.
         const form = lineForm(side, line, path);
         form.prepend(Object.assign(document.createElement("p"), { className: "small", textContent: `Your comment on ${path}, line ${line}:` }));
         inlineTemplate.before(form);

@@ -4,6 +4,7 @@
   <input type="hidden" name="side" value="{{ l.side }}">
   <input type="hidden" name="line" value="{{ l.line }}">
   <input type="hidden" name="head" value="{{ ic.head }}">
+  <input type="hidden" name="base" value="{{ ic.base }}">
   <input type="hidden" name="back" value="{{ ic.back }}">
   <textarea name="body" rows="4" placeholder="Comment on this line. Markdown is supported." required autofocus>
 {% if let Some(n) = ic.not_saved %}{{ n.text }}{% endif %}</textarea>

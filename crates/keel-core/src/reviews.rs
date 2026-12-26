@@ -10,7 +10,7 @@ use crate::activity::{Activity, IssueAction};
 use crate::issues::{ensure_issue_unarchived, ensure_room, insert_comment, touch, validate_comment};
 use crate::labels::{Chosen, writers_and};
 use crate::protection::pinned_head;
-use crate::pulls::ensure_open;
+use crate::pulls::{Seen, ensure_open, other_base};
 use crate::{Access, Behind, Comment, Core, Error, Issue, Repo, Result, User, conflict, invalid, now};
 
 const MAX_REVIEWERS: usize = 10;
@@ -263,16 +263,17 @@ impl Core {
     }
 
     /// Approves or requests changes, with an optional comment. Authors
-    /// can't review their own pull requests. When `expected_head` is given,
-    /// rejects with Conflict if new commits were pushed in the meantime.
+    /// can't review their own pull requests. Rejects with Conflict if it isn't
+    /// as they have `seen` it any more.
     pub async fn add_review(
         &self,
         issue: &Issue,
         author: &User,
         verdict: Verdict,
         body: &str,
-        expected_head: Option<&str>,
+        seen: impl Into<Seen<'_>>,
     ) -> Result<i64> {
+        let seen = seen.into();
         if !issue.is_pull {
             return Err(Error::NotFound);
         }
@@ -285,9 +286,10 @@ impl Core {
         }
         // The commit reviewed (the branch's current tip, as shown to the
         // reviewer), so branch rules can disregard stale reviews.
-        let head = match self.pull(issue.id).await? {
+        let pull = self.pull(issue.id).await?;
+        let head = match &pull {
             Some(pull) => {
-                let tips = self.pull_tips(issue, &pull).await?;
+                let tips = self.pull_tips(issue, pull).await?;
                 // If they can't be copied, what's there is all that can be
                 // reviewed; it won't be merged without them either.
                 if let Some(copying @ Behind::Copying) = &tips.behind {
@@ -300,13 +302,24 @@ impl Core {
             }
             None => None,
         };
-        if let Some(expected) = expected_head
+        if let Some(expected) = seen.head
             && head.as_deref() != Some(expected)
         {
             return conflict("New commits were pushed since you loaded this pull request.");
         }
         let most = self.most_comments(issue, author).await?;
         let mut tx = self.write_tx().await?;
+        // An approval for one branch isn't one for the next.
+        let now: Option<(String,)> = sqlx::query_as("SELECT base_ref FROM pull_requests WHERE issue_id = ?1")
+            .bind(issue.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let base = seen.base.or(pull.as_ref().map(|pull| pull.base_ref.as_str()));
+        if let Some((now,)) = now
+            && base.is_some_and(|base| base != now)
+        {
+            return conflict(other_base(&now));
+        }
         // An approval without a word always has room.
         if !body.trim().is_empty() {
             ensure_room(&mut *tx, issue.id, most).await?;
@@ -383,7 +396,8 @@ impl Core {
         }
         insert_comment(&mut tx, issue.id, Some(actor.id), "review_dismissed", &review.by).await?;
         tx.commit().await?;
-        self.record(Activity::ReviewDismissed { issue_id: issue.id, comment_id: id, actor: actor.id }).await;
+        let why = String::new();
+        self.record(Activity::ReviewDismissed { issue_id: issue.id, comment_id: id, actor: actor.id, why }).await;
         self.auto_merge_soon(issue.repo_id);
         Ok(())
     }
