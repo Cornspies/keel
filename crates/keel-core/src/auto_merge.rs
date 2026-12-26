@@ -676,6 +676,54 @@ mod tests {
         assert_eq!(state(&core, &six).await, merged);
     }
 
+    /// Approvals begin to count once whoever gave them has accepted that
+    /// they may write.
+    #[tokio::test]
+    async fn merges_when_somebody_accepts() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        let guild = core.create_org(&ada, "guild").await.unwrap();
+        let repo = core.create_repo(&guild, "engine", "", false).await.unwrap();
+        core.save_branch_rule(repo.id, &rule(1, "")).await.unwrap();
+        let work = Work::new();
+        work.push(&core, &repo, "main");
+        let approved = async |name: &str, by: &User| {
+            let issue = open(&core, &work, &repo, &ada, name).await;
+            core.add_review(&issue, by, crate::Verdict::Approved, "", None).await.unwrap();
+            core.enable_auto_merge(&repo, &issue, &ada, MergeStyle::Merge, false, None).await.unwrap();
+            assert_eq!(state(&core, &issue).await.0, "open", "{name}");
+            issue
+        };
+        let accept = async |user: &User| {
+            let invitation = core.invitations_of(user.id, false, 0, 1).await.unwrap().remove(0);
+            core.accept_invitation(user.id, invitation.id, &invitation.role).await.unwrap();
+        };
+        let one = approved("one", &bob).await;
+        core.add_collaborator(&repo, &ada, "bob", Access::Write).await.unwrap();
+        assert_eq!(state(&core, &one).await.0, "open", "he's only invited");
+        accept(&bob).await;
+        assert_eq!(state(&core, &one).await.0, "merged");
+        let two = approved("two", &eve).await;
+        core.add_org_member(&guild, &ada, "eve", crate::OrgRole::Member).await.unwrap();
+        accept(&eve).await;
+        assert_eq!(state(&core, &two).await.0, "merged");
+        // Whoever is in has another role at once.
+        core.set_collaborator(&repo, "bob", Access::Read).await.unwrap();
+        let three = approved("three", &bob).await;
+        core.add_collaborator(&repo, &ada, "bob", Access::Write).await.unwrap();
+        assert_eq!(state(&core, &three).await.0, "merged");
+        // So has a site administrator. With a token that isn't for that, they
+        // had approved it like anybody else.
+        let sysop = core.register("sysop", "sysop@example.com", "password1").await.unwrap();
+        sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?1").bind(sysop.id).execute(&core.db).await.unwrap();
+        let four = approved("four", &sysop).await;
+        let sysop = core.user_by_id(sysop.id).await.unwrap().unwrap();
+        core.add_org_member(&guild, &sysop, "sysop", crate::OrgRole::Member).await.unwrap();
+        assert_eq!(state(&core, &four).await.0, "merged");
+    }
+
     /// Somebody can turn it off, or pick another way, while another pull
     /// request is merged.
     #[tokio::test]

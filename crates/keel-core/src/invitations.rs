@@ -490,6 +490,11 @@ mod tests {
         let tool = core.create_repo(&ada, "tool", "", true).await.unwrap();
         core.set_collaborator(&tool, "eve", Access::Admin).await.unwrap();
         core.set_org_member(&acme, "eve", OrgRole::Owner).await.unwrap();
+        // What they are elsewhere doesn't matter.
+        let other = core.create_repo(&ada, "other", "", true).await.unwrap();
+        for name in ["bob", "eve"] {
+            core.set_collaborator(&other, name, Access::Admin).await.unwrap();
+        }
         core.add_collaborator(&tool, &eve, "bob", Access::Admin).await.unwrap();
         core.add_org_member(&acme, &eve, "bob", OrgRole::Member).await.unwrap();
         let ids: Vec<i64> = core.invitations_of(bob.id, false, 0, 9).await.unwrap().iter().map(|i| i.id).collect();
@@ -580,6 +585,11 @@ mod tests {
         sqlx::query("UPDATE invitations SET since = since - ?1").bind(LASTS).execute(&core.db).await.unwrap();
         core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
         assert_eq!(waiting(&core, &bob).await, ["acme member"]);
+        // It's from whoever invited him last.
+        for by in [&root, &ada] {
+            core.add_org_member(&acme, by, "bob", OrgRole::Member).await.unwrap();
+            assert_eq!(core.invitations_to(Place::Org(acme.id)).await.unwrap()[0].inviter, by.username);
+        }
 
         // Deleting what somebody is invited to doesn't make room for more.
         for i in 1..TO_ONE_PERSON {
@@ -615,13 +625,15 @@ mod tests {
     #[tokio::test]
     async fn declining_all() {
         let (core, _dir) = Core::for_tests().await;
-        let [_, ada, bob, eve] = people(&core, ["sysop", "ada", "bob", "eve"]).await;
+        let [_, ada, eve, bob] = people(&core, ["sysop", "ada", "eve", "bob"]).await;
         let mut orgs = Vec::new();
         for name in ["one", "two", "three"] {
             let org = core.create_org(&ada, name).await.unwrap();
-            for user in [&bob, &eve] {
+            for user in [&eve, &bob] {
                 core.add_org_member(&org, &ada, &user.username, OrgRole::Member).await.unwrap();
             }
+            let invited: Vec<String> = core.invitations_to(Place::Org(org.id)).await.unwrap().into_iter().map(|i| i.username).collect();
+            assert_eq!(invited, ["bob", "eve"], "by name");
             orgs.push(org);
         }
         // Withdrawn before he saw it.
@@ -636,6 +648,91 @@ mod tests {
         core.accept_invitation(bob.id, second(true).await[0].id, "member").await.unwrap();
         core.add_org_member(&orgs[2], &ada, "bob", OrgRole::Member).await.unwrap();
         assert_eq!(waiting(&core, &bob).await, ["three member"]);
+        // Withdrawn while he looks at it: he has answered if it's sent again.
+        core.withdraw_invitation(Place::Org(orgs[2].id), last).await.unwrap();
+        core.decline_invitation(bob.id, last).await.unwrap();
+        core.add_org_member(&orgs[2], &ada, "bob", OrgRole::Member).await.unwrap();
+        assert!(waiting(&core, &bob).await.is_empty());
+    }
+
+    /// The number next to the bell is remembered for a while, but each of
+    /// these changes it.
+    #[tokio::test]
+    async fn number_next_to_the_bell() {
+        let (core, _dir) = Core::for_tests().await;
+        let [_, ada, bob] = people(&core, ["sysop", "ada", "bob"]).await;
+        let acme = core.create_org(&ada, "acme").await.unwrap();
+        let tool = core.create_repo(&ada, "tool", "", true).await.unwrap();
+        let shows = async |n: i64| assert_eq!(core.inbox_counts(bob.id).await.unwrap(), (0, n));
+        let newest = async || core.invitations_of(bob.id, false, 0, 1).await.unwrap()[0].id;
+        shows(0).await;
+        core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
+        shows(1).await;
+        core.withdraw_invitation(Place::Org(acme.id), newest().await).await.unwrap();
+        shows(0).await;
+        core.add_collaborator(&tool, &ada, "bob", Access::Read).await.unwrap();
+        shows(1).await;
+        core.accept_invitation(bob.id, newest().await, "read").await.unwrap();
+        shows(0).await;
+        core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
+        shows(1).await;
+        core.decline_all_invitations(bob.id).await.unwrap();
+        shows(0).await;
+    }
+
+    /// The last day is one like the others, for all that goes by it.
+    #[tokio::test]
+    async fn for_thirty_days() {
+        const HOUR: i64 = 3600;
+        let (core, _dir) = Core::for_tests().await;
+        let [_, ada, bob] = people(&core, ["sysop", "ada", "bob"]).await;
+        let mut orgs = Vec::new();
+        for name in ["one", "two", "three"] {
+            orgs.push(core.create_org(&ada, name).await.unwrap());
+        }
+        let invite = async |org: usize| core.add_org_member(&orgs[org], &ada, "bob", OrgRole::Member).await;
+        let all_since = async |secs: i64| sqlx::query("UPDATE invitations SET since = unixepoch() - ?1").bind(secs).execute(&core.db).await.unwrap();
+        let ages = async || {
+            let all = core.invitations_of(bob.id, true, 0, 9).await.unwrap();
+            all.iter().map(|i| (i.id, i.declined, (now() - i.since) / HOUR)).collect::<Vec<_>>()
+        };
+        for org in [0, 1] {
+            invite(org).await.unwrap();
+        }
+        let [(two, ..), (one, ..)] = ages().await[..] else { panic!() };
+        all_since(LASTS - HOUR).await;
+        core.prune_invitations().await.unwrap();
+        assert_eq!(waiting(&core, &bob).await, ["two member", "one member"]);
+        // Sent again, or declined, it works for another 30.
+        let hours = LASTS / HOUR - 1;
+        invite(1).await.unwrap();
+        assert_eq!(ages().await, [(two, false, 0), (one, false, hours)]);
+        all_since(LASTS - HOUR).await;
+        core.decline_invitation(bob.id, two).await.unwrap();
+        assert_eq!(ages().await, [(one, false, hours), (two, true, 0)], "those he declined come last");
+        core.accept_invitation(bob.id, one, "member").await.unwrap();
+        // Not again with all others.
+        all_since(LASTS - HOUR).await;
+        core.decline_all_invitations(bob.id).await.unwrap();
+        assert_eq!(ages().await, [(two, true, hours)]);
+
+        // So many count, and older ones don't, also before they're pruned.
+        let sent = async |count: i64, secs: i64| {
+            sqlx::query("DELETE FROM invitations").execute(&core.db).await.unwrap();
+            sqlx::query("WITH RECURSIVE i (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < ?2)
+                         INSERT INTO invitations (user_id, role, inviter_id, since) SELECT ?1, 'read', ?1, unixepoch() - ?3 FROM i")
+                .bind(ada.id)
+                .bind(count)
+                .bind(secs)
+                .execute(&core.db)
+                .await
+                .unwrap();
+        };
+        sent(TO_ANYBODY, LASTS + HOUR).await;
+        invite(1).await.unwrap();
+        sent(TO_ANYBODY - 1, LASTS - HOUR).await;
+        invite(1).await.unwrap();
+        assert!(invite(2).await.unwrap_err().to_string().starts_with("100 of your invitations"));
     }
 
     #[tokio::test]

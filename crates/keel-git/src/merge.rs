@@ -1432,8 +1432,6 @@ mod tests {
         assert!(matches!(repo.mergeability(main, staging), Err(Error::Refused(_))));
     }
 
-    /// Each way to bring a pull request's commits into a branch, seen from
-    /// afterwards: by the commit that did it, and by the branch as it is.
     #[test]
     fn what_it_was_merged_into() {
         let lines = "f e x\ne d\nd b c\nc a\n";
@@ -1450,6 +1448,8 @@ mod tests {
         assert_eq!((into.len(), into.last()), (MAX_MERGE_BASES + 1, Some(&&*format!("m{MAX_MERGE_BASES}"))));
     }
 
+    /// Each way to bring a pull request's commits into a branch, seen from
+    /// afterwards: by the commit that did it, and by the branch as it is.
     #[test]
     fn what_it_branched_off_from() {
         let s = Scratch::new();
@@ -1558,6 +1558,19 @@ mod tests {
         let merged = merge("main", "seven");
         let bases = off(head, &[merged]);
         assert!(bases.len() == 2 && bases.contains(&seven) && bases.contains(&main), "{bases:?}");
+
+        // A commit since claims to be older than its parent.
+        let tip = on("main", "main 13");
+        new("nine", "main");
+        let nine = on("nine", "nine 1");
+        let parent = merge("main", "nine");
+        new("ten", "main");
+        on("ten", "ten 1");
+        let (tree, who) = (s.git(&["rev-parse", "main^{tree}"]), "Ada <ada@example.com> 0 +0000");
+        s.write(".git/old", &format!("tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\nold\n"));
+        s.git(&["update-ref", "refs/heads/main", &s.git(&["hash-object", "-w", "-t", "commit", ".git/old"])]);
+        let later = merge("main", "ten");
+        assert_eq!(off(nine, &[later]), [tip]);
 
         // Whoever tells can be wrong, or tell something else.
         s.git(&["checkout", "-q", "--orphan", "elsewhere"]);

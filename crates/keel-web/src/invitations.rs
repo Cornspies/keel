@@ -129,8 +129,9 @@ mod tests {
         let to = |id: usize, answer: &str| format!("/notifications/invitations/{}/{answer}", ids[id]);
         // Somebody else's looks like one that doesn't work any more.
         let mut others = site.signed_in("ada", 0).await;
-        others.post(&to(0, "accept"), &[("role", "write")]).await.has(&["This invitation doesn’t work any more"]);
-        others.post(&to(0, "decline"), &[]).await.has(&["This invitation doesn’t work any more"]);
+        let gone = ["<h1>Notifications</h1>", "This invitation doesn’t work any more"];
+        others.post(&to(0, "accept"), &[("role", "write")]).await.has(&gone);
+        others.post(&to(0, "decline"), &[]).await.has(&gone);
         // Changed since he loaded the page.
         core.add_collaborator(&tool, &eve, "bob", Access::Admin).await.unwrap();
         his.post(&to(0, "accept"), &[("role", "write")]).await.has(&["was changed since", "with admin access", r#"name="role" value="admin""#]);
@@ -141,15 +142,18 @@ mod tests {
         assert_eq!(his.post(&to(1, "decline"), &[]).await.to(), "/notifications?all=1");
         let page = his.get("/notifications").await;
         page.has(&["All caught up"]);
-        assert!(!page.text.contains("acme") && !page.text.contains("unread-count"));
+        assert!(!page.text.contains("acme") && !page.text.contains("unread-count") && !page.text.contains("you declined"));
         // Below what else there is: strangers can't have theirs on top.
         core.create_issue(tool.id, &eve, "Look at this", "@bob").await.unwrap();
         let page = his.get("/notifications?all=1").await;
         page.has(&["Look at this", "You declined <time", &to(1, "accept")]);
         assert!(page.text.find("Look at this") < page.text.find("You declined <time"));
+        assert!(!page.text.contains(&to(1, "decline")) && page.text.matches("card-row unread").count() == 1);
         hers.get("/org/acme/settings").await.has(&["declined <time"]);
         assert_eq!(his.post(&to(1, "accept"), &[("role", "owner")]).await.to(), "/acme");
         assert_eq!(his.get("/org/acme/settings").await.status, 200);
+        // He's in now, so another role is his at once.
+        assert_eq!(hers.post("/org/acme/members", &[("username", "bob"), ("role", "member")]).await.to(), "/org/acme/settings");
         // Only with a form, and signed in.
         assert_eq!(his.get(&to(1, "accept")).await.status, 405);
         assert_eq!(site.browser().post(&to(1, "accept"), &[("role", "owner")]).await.status, 403);
@@ -161,14 +165,19 @@ mod tests {
         let site = Site::start("invited-often", |_| ()).await;
         let core = &site.state.core;
         let ada = site.user("ada").await;
+        let mut his = site.signed_in("bob", 0).await;
         for i in 0..12 {
+            if i == 10 {
+                assert!(!his.get("/notifications").await.text.contains("Decline all"));
+                assert_eq!(his.get("/notifications?page=2").await.to(), "/notifications?page=1");
+            }
             let repo = core.create_repo(&ada, &format!("r{i}"), "", false).await.unwrap();
             core.add_collaborator(&repo, &ada, "bob", Access::Read).await.unwrap();
         }
-        let mut his = site.signed_in("bob", 0).await;
         // The newest ones, and the others a page further.
         let page = his.get("/notifications").await;
         page.has(&[r#"Unread <span class="count">12</span>"#, r#"Invitations <span class="count">12</span>"#, "/r11<", "/r2<", "page=2"]);
+        page.has(&["</strong></a> with read access"]);
         assert!(!page.text.contains("/r1<"));
         his.get("/notifications?page=2").await.has(&["/r1<", "/r0<", r#"action="/notifications/invitations/decline""#]);
         assert_eq!(his.post("/notifications/invitations/decline", &[]).await.to(), "/notifications");
@@ -207,6 +216,8 @@ mod tests {
         let to_tool = core.invitations_to(Place::Repo(tool.id)).await.unwrap()[0].id;
         let mut hers = site.signed_in("eve", 9999).await;
         let mut his = site.signed_in("bob", 0).await;
+        his.get("/notifications").await.has(&["to be a member of", "Members can push to all of its repositories."]);
+        hers.get("/eve/tool/settings").await.has(&[r#"<strong>bob</strong></a> <span class="badge">read</span>"#]);
         for (settings, path, back, other) in [
             ("/org/acme/settings", format!("/org/acme/invitations/{to_acme}/withdraw"), "/org/acme/settings", to_tool),
             ("/eve/tool/settings", format!("/eve/tool/invitations/{to_tool}/withdraw"), "/eve/tool/settings#collaborators", to_acme),

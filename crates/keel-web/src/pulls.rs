@@ -2188,6 +2188,8 @@ pub(crate) mod tests {
         let page = bob.post("/ada/moving/pull/1/review", &review(&now, " ", "comment")).await;
         page.has(&["flash-error\">Write something first.", "value=\"comment\" checked>"]);
         assert_eq!(site.state.core.timeline(issue.id, None).await.unwrap().entries.len(), 2);
+        let page = site.signed_in("ada", 0).await.post("/ada/moving/pull/1/merge", &[("style", "merge"), ("head", &first)]).await;
+        page.has(&["flash-error", "New commits were pushed to this pull request."]);
 
         // A reply has no form to go back to.
         let to = bob.post(post, &comment("13", &now, "Hm")).await.to().rsplit('-').next().unwrap().to_owned();
@@ -2563,5 +2565,46 @@ pub(crate) mod tests {
         assert!(!ada.get(talk).await.text.contains(link));
         assert_eq!(ada.get(form).await.to(), talk);
         ada.post(form, &[("base", "all")]).await.has(&["This pull request is not open."]);
+    }
+
+    /// Names of branches can look like markup, and a fork's can be called
+    /// like one here.
+    #[tokio::test]
+    async fn branches_with_odd_names() {
+        let site = crate::tests::Site::start("odd-branches", |_| ()).await;
+        let core = &site.state.core;
+        let (odd, escaped) = ("a\"><odd>", "a&#34;&#62;&#60;odd&#62;");
+        let (repo, _) = pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        let bob = site.user("bob").await;
+        let fork = core.fork_repo(&repo, &bob, "x").await.unwrap();
+        crate::tests::git(&core.repo_path(&repo), &["branch", odd, "main"], "");
+        crate::tests::git(&core.repo_path(&fork), &["branch", odd, "topic"], "");
+        let issue = core.create_pull(&repo, &bob, "One", "", "main", &fork, odd, false).await.unwrap();
+        core.edit_issue(&issue, &bob, Some("An <odd> one"), None, None).await.unwrap();
+        // `~` stands for the name.
+        let shows = |page: crate::tests::Answer, parts: &[&str]| {
+            assert!(!page.text.contains("<odd>"), "{}", page.text);
+            parts.iter().for_each(|part| page.has(&[&part.replace('~', escaped)]));
+            page
+        };
+        let mut ada = site.signed_in("ada", 0).await;
+        let (talk, files, form) = ("/ada/x/pull/2", "/ada/x/pull/2/files", "/ada/x/pull/2/base");
+        shows(ada.get(form).await, &["An &#60;odd&#62; one</a>", "<option value=\"~\">"]);
+        shows(ada.post(form, &[("base", "topic")]).await, &["flash-error\">topic already contains all commits of ~."]);
+        assert_eq!(ada.post(form, &[("base", odd)]).await.to(), talk);
+        shows(ada.get(form).await, &["into <span class=\"branch\">~</span>"]);
+        shows(ada.get(talk).await, &["to <span class=\"branch\">~</span>", "name=\"base\" value=\"~\""]);
+        let head = shows(ada.get(files).await, &[]).field("head").to_owned();
+        let old = [("path", "b.txt"), ("side", "new"), ("line", "1"), ("head", &head), ("base", "main"), ("body", "Hm"), ("back", "files")];
+        let page = shows(ada.post("/ada/x/pull/2/comments", &old).await, &[]);
+        assert_eq!(page.text.matches(&format!("name=\"base\" value=\"{escaped}\"")).count(), 3);
+        // Without the one, and without both.
+        crate::tests::git(&core.repo_path(&repo), &["branch", "-D", odd], "");
+        shows(ada.get(talk).await, &["The <span class=\"branch\">~</span> branch no longer exists."]);
+        crate::tests::git(&core.repo_path(&fork), &["branch", "-D", odd], "");
+        shows(ada.get(talk).await, &["The <span class=\"branch\">bob:~</span> branch no longer exists."]);
+        crate::tests::git(&core.repo_path(&fork), &["branch", odd, "topic"], "");
+        assert_eq!(ada.post(form, &[("base", "main")]).await.to(), talk);
+        shows(ada.get(talk).await, &["from <span class=\"branch\">~</span> to <span class=\"branch\">main</span>"]);
     }
 }

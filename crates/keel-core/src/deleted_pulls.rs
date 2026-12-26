@@ -359,6 +359,7 @@ mod tests {
         // Each repository has its own.
         let other = core.create_repo(&ada, "other", "", false).await.unwrap();
         assert_eq!(core.create_issue(other.id, &ada, "First", "").await.unwrap().number, 1);
+        assert!(!core.pull_deleted(other.id, 3).await.unwrap() && core.import_issue(other.id, &imported(3)).await.unwrap());
         core.delete_repo(&repo).await.unwrap();
         let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM deleted_pulls").fetch_one(&core.db).await.unwrap();
         assert_eq!(rows, 0);
@@ -409,13 +410,29 @@ mod tests {
         refused(core.delete_pull(&repo, &issue, &eve).await, only);
         core.edit_comment(&hers, &eve, "Never mind", None).await.unwrap();
         core.delete_pull(&repo, &issue, &eve).await.unwrap();
-        // Verdicts without a word do, too.
-        for verdict in [crate::Verdict::Approved, crate::Verdict::ChangesRequested] {
-            let issue = core.create_pull(&repo, &eve, "Five", "", "main", &fork, "five", false).await.unwrap();
-            core.add_review(&issue, &carol, verdict, "", None).await.unwrap();
-            core.set_issue_open(&issue, &eve, false).await.unwrap();
-            refused(core.delete_pull(&repo, &issue, &eve).await, only);
+        // Verdicts without a word do, too, and what's on a line, or by
+        // somebody whose account is gone.
+        let issue = core.create_pull(&repo, &eve, "Five", "", "main", &fork, "five", false).await.unwrap();
+        let review = core.add_review(&issue, &carol, crate::Verdict::Approved, "", None).await.unwrap();
+        core.set_issue_open(&issue, &eve, false).await.unwrap();
+        refused(core.delete_pull(&repo, &issue, &eve).await, only);
+        let issue = core.issue(repo.id, issue.number).await.unwrap().unwrap();
+        for (kind, by, may) in [
+            ("changes_requested", Some(carol.id), false),
+            ("inline", Some(carol.id), false),
+            ("comment", None, false),
+            ("labeled", Some(carol.id), true),
+        ] {
+            let change = sqlx::query("UPDATE comments SET kind = ?2, author_id = ?3 WHERE id = ?1").bind(review).bind(kind).bind(by);
+            change.execute(&core.db).await.unwrap();
+            assert_eq!(core.may_delete_pull(&repo, &issue, &eve).await.unwrap(), may, "{kind}");
         }
+        // They hear that at once, and don't hold up merges.
+        let sync = core.pull_sync.of(repo.id);
+        let turn = sync.merging.lock().await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), core.delete_pull(&repo, &issue, &carol)).await;
+        refused(answer.unwrap(), only);
+        drop(turn);
         // Between branches of the repository the commits aren't hers.
         let issue = closed(&core, &repo, &carol, &repo, "two").await;
         refused(core.delete_pull(&repo, &issue, &carol).await, only);
@@ -577,6 +594,64 @@ mod tests {
         assert_eq!(left(&core, &repo, 1).await, (None, None, 0));
     }
 
+    /// Either the ref or the database can be without them.
+    #[tokio::test]
+    async fn which_commits_it_had() {
+        let (core, _dir, work, ada, repo) = with_branches(&["one", "two"]).await;
+        let had = async |number: i64| left(&core, &repo, number).await.0;
+        let one = closed(&core, &repo, &ada, &repo, "one").await;
+        sqlx::query("UPDATE pull_requests SET head_commit = NULL").execute(&core.db).await.unwrap();
+        core.delete_pull(&repo, &one, &ada).await.unwrap();
+        assert_eq!(had(1).await, Some(work.git(&["rev-parse", "one"])));
+        let two = closed(&core, &repo, &ada, &repo, "two").await;
+        core.git(repo.id, |g| g.update_ref(&pull_ref(2), None, None)).await.unwrap();
+        core.delete_pull(&repo, &two, &ada).await.unwrap();
+        assert_eq!(had(2).await, Some(work.git(&["rev-parse", "two"])));
+    }
+
+    /// Others have the same numbers.
+    #[tokio::test]
+    async fn each_repository_on_its_own() {
+        let (core, _dir, work, ada, repo) = with_branches(&[]).await;
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        let other = core.create_repo(&ada, "other", "", false).await.unwrap();
+        let mut had = Vec::new();
+        for repo in [&repo, &other] {
+            let head = work.commit("b", &repo.name).to_string();
+            work.push(&core, repo, "main");
+            sqlx::query("INSERT INTO deleted_pulls (repo_id, number, deleted_at, head_commit, user_id, bytes) VALUES (?1, 1, ?2, ?3, ?4, 100)")
+                .bind(repo.id)
+                .bind(now() - 3600)
+                .bind(&head)
+                .bind(eve.id)
+                .execute(&core.db)
+                .await
+                .unwrap();
+            had.push((Some(head), Some(eve.id), 100));
+        }
+        let finish = async || {
+            core.finish_deleted_pulls(repo.id).await.unwrap();
+            [left(&core, &repo, 1).await, left(&core, &other, 1).await]
+        };
+        assert_eq!(finish().await[..], had, "their commits are still there");
+        sqlx::query("UPDATE deleted_pulls SET bytes = 0 WHERE repo_id = ?1").bind(repo.id).execute(&core.db).await.unwrap();
+        had[0] = (None, None, 0);
+        for _ in 0..2 {
+            assert_eq!(finish().await[..], had);
+        }
+        // Without her account, they count for nobody.
+        let used = async || {
+            core.measure_repo(other.id).await.unwrap();
+            core.storage_used(ada.id).await.unwrap()
+        };
+        let before = used().await;
+        assert!(before > 100);
+        core.delete_user(&ada, &eve).await.unwrap();
+        had[1].1 = None;
+        assert_eq!(finish().await[..], had);
+        assert_eq!(used().await, before);
+    }
+
     #[tokio::test]
     async fn everything_goes_with_it() {
         let (core, _dir, work, [ada, bob, eve], repo, fork) = forked(50 << 20).await;
@@ -595,13 +670,20 @@ mod tests {
         for issue in [&before, &issue, &after] {
             core.add_issue_card(&project, column, issue, &bob).await.unwrap();
         }
+        let second = core.create_project(ProjectOwner::Repo(repo.id), &bob, "Later", "", true).await.unwrap();
+        let first_column = core.project_columns(second.id).await.unwrap()[0].id;
+        core.add_issue_card(&second, first_column, &issue, &bob).await.unwrap();
         core.set_issue_open(&issue, &bob, false).await.unwrap();
         core.mark_all_read(bob.id).await.unwrap();
         let unread = core.unread_notifications(ada.id).await.unwrap();
+        sqlx::query("UPDATE projects SET updated_at = 0").execute(&core.db).await.unwrap();
         core.delete_pull(&repo, &issue, &bob).await.unwrap();
         assert_eq!(core.unread_notifications(ada.id).await.unwrap(), unread - 1);
         let cards: Vec<_> = core.project_cards(project.id).await.unwrap().into_iter().map(|c| (c.issue_id, c.position)).collect();
         assert_eq!(cards, [(Some(before.id), 0), (Some(after.id), 1)]);
+        assert!(core.project_cards(second.id).await.unwrap().is_empty());
+        let boards = core.projects(ProjectOwner::Repo(repo.id), None, 0, 9).await.unwrap();
+        assert!(boards.len() == 2 && boards.iter().all(|board| board.updated_at > 0));
         let feed = core.feed(&ada, None, 100).await.unwrap();
         assert!(!feed.is_empty() && feed.iter().all(|event| event.issue_title.as_deref() != Some("One")));
         let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check").fetch_all(&core.db).await.unwrap();
@@ -651,6 +733,17 @@ mod tests {
         }
         core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
         assert_eq!(pull_head(&core, &repo, 1).await, None);
+        // A card can also go while it's about to be moved.
+        let card = core.add_note_card(&project, column, "Going", &ada).await.unwrap();
+        let mut writing = core.write_tx().await.unwrap();
+        let moving = tokio::spawn({
+            let (core, project, ada) = (core.clone(), project.clone(), ada.clone());
+            async move { core.move_card(&project, card, column, 0, &ada).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("DELETE FROM project_cards WHERE id = ?1").bind(card).execute(&mut *writing).await.unwrap();
+        writing.commit().await.unwrap();
+        assert!(matches!(moving.await.unwrap(), Err(Error::NotFound)));
     }
 
     /// Pages that show it as it was before look for new commits in the fork.

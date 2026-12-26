@@ -217,6 +217,8 @@ mod tests {
             core.create_issue(repo.id, &ada, &format!("Issue {i}"), "").await.unwrap();
         }
         let mut browser = site.signed_in("bob", 0).await;
+        browser.get("/notifications").await.has(&["Issue 2<", "page=2"]);
+        browser.get("/notifications?page=2").await.has(&["Issue 1<", "Issue 0<"]);
         let mut ids: Vec<i64> = core.notifications(bob.id, true, 0, 100).await.unwrap().iter().map(|n| n.issue_id).collect();
         assert_eq!(ids.len() as i64, PER_PAGE + 2);
         browser.get("/notifications").await.has(&[&format!("action=\"/notifications/issues/{}/read\"", ids[0])]);

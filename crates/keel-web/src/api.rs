@@ -2542,7 +2542,8 @@ mod tests {
     async fn deleting_pull_requests() {
         let site = crate::tests::Site::start("api-delete", |_| {}).await;
         let core = &site.state.core;
-        crate::pulls::tests::pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        let (repo, _) = crate::pulls::tests::pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        core.set_collaborator(&repo, "bob", Access::Write).await.unwrap();
         let mut tokens = Vec::new();
         for (name, write) in [("ada", true), ("ada", false), ("bob", true)] {
             tokens.push(core.create_token(site.user(name).await.id, "t", write, false, false, None).await.unwrap().1);
@@ -2561,6 +2562,33 @@ mod tests {
             assert_eq!((answer.status, answer.text.as_str()), (410.try_into().unwrap(), r#"{"message":"Pull request #1 was deleted."}"#));
         }
         assert_eq!(api(Method::GET, "/repos/ada/x/pulls/2", &tokens[2]).await.status, 404);
+    }
+
+    /// Somebody without write access can change their own, but nothing of
+    /// anybody else's, whatever they send.
+    #[tokio::test]
+    async fn changing_ones_own_issues() {
+        let site = crate::tests::Site::start("api-own", |_| {}).await;
+        let core = &site.state.core;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        for by in [&ada, &bob] {
+            core.create_issue(repo.id, by, "Crash", "It does.").await.unwrap();
+        }
+        let (_, token) = core.create_token(bob.id, "t", true, false, false, None).await.unwrap();
+        let now = async |number: i64| {
+            let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+            [issue.title, issue.body, issue.state]
+        };
+        let mut his = ["Crash", "It does.", "open"];
+        for (i, (field, value)) in [("title", "Fixed"), ("body", "It did."), ("state", "closed")].into_iter().enumerate() {
+            his[i] = value;
+            for (number, status) in [(1, 403), (2, 200)] {
+                let path = format!("/repos/ada/x/issues/{number}");
+                assert_eq!(site.browser().api(Method::PATCH, &path, &token, &json!({ field: value })).await.status, status, "{field}");
+            }
+            assert_eq!((now(1).await, now(2).await), (["Crash", "It does.", "open"].map(String::from), his.map(String::from)));
+        }
     }
 
     /// An answer that says no means that nothing happened.
@@ -2665,6 +2693,15 @@ mod tests {
             let why = "The base branch was changed to next since you loaded this pull request.";
             assert_eq!((status, &answer["message"]), (409, &json!(why)));
         }
+        // So does whoever saw other commits.
+        let other = &now["base"]["sha"];
+        for (method, path, token, body) in [
+            (Method::POST, "/reviews", &bobs, json!({ "event": "APPROVE", "commit_id": other })),
+            (Method::PUT, "/merge", &adas, json!({ "sha": other })),
+        ] {
+            let (status, answer) = api(method, path, token, &body).await;
+            assert!(status == 409 && answer["message"].as_str().unwrap().starts_with("New commits were pushed"), "{status} {answer}");
+        }
         // A closed one keeps its base branch; sending the same is no change.
         let (status, now) = patch(&adas, json!({ "base": "next", "state": "closed" })).await;
         assert_eq!((status, &now["state"]), (200, &json!("closed")));
@@ -2675,5 +2712,12 @@ mod tests {
         core.create_issue(repo.id, &ada, "Bug", "").await.unwrap();
         let answer = site.browser().api(Method::PATCH, "/repos/ada/x/pulls/2", &adas, &json!({ "title": "x" })).await;
         assert_eq!(answer.status, 404);
+        // What somebody else closed can't be reopened by its author, and
+        // then the rest of it doesn't change either.
+        let fork = core.fork_repo(&repo, &bob, "x").await.unwrap();
+        let his = core.create_pull(&repo, &bob, "His", "", "main", &fork, "topic", false).await.unwrap();
+        core.set_issue_open(&his, &ada, false).await.unwrap();
+        let answer = site.browser().api(Method::PATCH, "/repos/ada/x/pulls/3", &bobs, &json!({ "title": "Worse", "state": "open" })).await;
+        assert_eq!((answer.status, core.issue(repo.id, 3).await.unwrap().unwrap().title.as_str()), (422, "His"));
     }
 }

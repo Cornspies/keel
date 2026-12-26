@@ -1309,7 +1309,11 @@ mod tests {
             mail
         };
         let theirs = async |user: &User| core.invitations_of(user.id, true, 0, 1).await.unwrap()[0].id;
+        // Whether whoever sends it was told since the last time.
+        let told = async || tokio::time::timeout(std::time::Duration::ZERO, core.mail_wakeup().notified()).await.is_ok();
+        told().await;
         core.add_collaborator(&tool, &ada, "bob", Access::Write).await.unwrap();
+        assert!(told().await);
         // Strangers' invitations don't hold up what people wait for.
         core.request_password_reset("bob@example.com").await.unwrap();
         let first = core.claim_mail(1).await.unwrap().remove(0);
@@ -1329,11 +1333,14 @@ mod tests {
         assert!(sent().await.is_empty());
 
         // Not if it ended before it was sent, which isn't a failure.
+        told().await;
         core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
+        assert!(told().await);
         core.withdraw_invitation(Place::Org(acme.id), theirs(&bob).await).await.unwrap();
         core.add_org_member(&acme, &ada, "eve", OrgRole::Member).await.unwrap();
         core.decline_invitation(eve.id, theirs(&eve).await).await.unwrap();
-        assert!(sent().await.is_empty());
+        core.add_org_member(&acme, &ada, "sysop", OrgRole::Member).await.unwrap();
+        assert_eq!(sent().await.iter().map(|m| m.to_addr.as_str()).collect::<Vec<_>>(), ["sysop@example.com"]);
         core.add_org_member(&team, &ada, "bob", OrgRole::Member).await.unwrap();
         core.set_org_member(&team, "eve", OrgRole::Owner).await.unwrap();
         core.set_org_member(&team, "ada", OrgRole::Member).await.unwrap();
@@ -1498,6 +1505,35 @@ mod tests {
         assert_eq!(pending(&core).await, Vec::<String>::new());
     }
 
+    /// Only what's about it is dropped, and hasn't been sent yet.
+    #[tokio::test]
+    async fn mail_about_others() {
+        let (core, _dir) = mail_core().await;
+        let [ada, bob] = verified(&core, ["ada", "bob"]).await;
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let other = core.create_repo(&ada, "other", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        work.push(&core, &repo, "main");
+        work.commit("b", "1");
+        work.push(&core, &repo, "main:one");
+        let issue = core.create_pull(&repo, &ada, "One", "", "main", &repo, "one", false).await.unwrap();
+        core.set_issue_open(&issue, &ada, false).await.unwrap();
+        let mail = async |repo: &Repo, kind: &str, number: i64| {
+            let about = Issue { number, is_pull: kind == "pull", ..issue.clone() };
+            core.email_notification(&bob, repo, &about, "author", None, "closed", "").await.unwrap();
+        };
+        mail(&repo, "pull", 1).await;
+        sqlx::query("UPDATE mail_outbox SET status = 'sent'").execute(&core.db).await.unwrap();
+        for (repo, kind, number) in [(&repo, "pull", 1), (&repo, "pull", 11), (&repo, "pull", 12), (&repo, "issues", 1), (&other, "pull", 1)] {
+            mail(repo, kind, number).await;
+        }
+        core.delete_pull(&repo, &issue, &ada).await.unwrap();
+        let left: Vec<(String,)> = sqlx::query_as("SELECT status || ' ' || thread FROM mail_outbox ORDER BY id").fetch_all(&core.db).await.unwrap();
+        let left: Vec<&str> = left.iter().map(|(mail,)| mail.split('@').next().unwrap()).collect();
+        let others = ["pending <ada/engine/pull/11", "pending <ada/engine/pull/12", "pending <ada/engine/issues/1", "pending <ada/other/pull/1"];
+        assert_eq!((left[0], &left[1..]), ("sent <ada/engine/pull/1", &others[..]));
+    }
+
     #[tokio::test]
     async fn notification_emails_have_limits() {
         let (core, _dir) = mail_core().await;
@@ -1535,6 +1571,9 @@ mod tests {
         };
         // Those that Bob didn't get any more counted too.
         let left = i64::from(CAUSED_PER_HOUR - 2 * NOTIFIED_PER_HOUR - 1);
+        assert_eq!(waiting().await, left);
+        // Nor does she with invitations.
+        assert!(!core.add_collaborator(&repo, &eve, "u0", crate::Access::Read).await.unwrap());
         assert_eq!(waiting().await, left);
         // Others aren't affected, and an administrator can stop it.
         let other = core.create_issue(repo.id, &bob, "Stop", "@u0").await.unwrap();

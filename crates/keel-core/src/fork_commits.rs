@@ -555,6 +555,9 @@ pub(crate) mod tests {
         let work = Work::new();
         work.push(&core, &repo, "main");
         let fork = core.fork_repo(&repo, &eve, "engine").await.unwrap();
+        // What follows would look for pull requests from it, and have their
+        // new commits copied at some moment.
+        core.finish().await;
         for id in [repo.id, fork.id] {
             core.measure_repo(id).await.unwrap();
         }

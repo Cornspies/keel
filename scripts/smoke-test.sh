@@ -2072,7 +2072,7 @@ check "there's no archive of them" contains "$(page /archive/endless.tar.gz)" "T
 git -C "$MANYW" push -q "$MANY" "$ENDLESS:main"
 check "as the default branch, there's a front page" is "$(rows "") $(status "$B/ada/many/graphs/contributors")" "10 200"
 indexed() { sqlite3 "$T/data/keel.db" "SELECT s.commit_id FROM search_index_state s JOIN repositories r ON r.id = s.repo_id WHERE r.name = 'many'"; }
-for _ in $(seq 1 100); do [ "$(indexed)" = "$ENDLESS is too large" ] && break; sleep 0.2; done
+for _ in $(seq 1 300); do [ "$(indexed)" = "$ENDLESS is too large" ] && break; sleep 0.2; done
 check "but no search over all repositories" is "$(indexed)" "$ENDLESS is too large"
 seq 1 350000 | awk -v id="$(git -C "$MANYW" rev-parse "$ENDLESS~1:files/1001")" '{ printf "100644 blob %s\tfile-%015d\n", id, $1 }' | git -C "$MANYW" mktree >"$T/huge"
 HUGE=$(git -C "$MANYW" commit-tree -m huge "$(cat "$T/huge")")

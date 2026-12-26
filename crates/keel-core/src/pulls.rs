@@ -1855,6 +1855,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let fork = core.fork_repo(&repo, &bob, "engine").await.unwrap();
+        // Otherwise, what follows could be who finds the new commits.
+        core.finish().await;
         work.branch("topic", "main");
         work.commit("b", "1");
         work.push(&core, &fork, "topic");
@@ -3485,6 +3487,11 @@ pub(crate) mod tests {
         let entry = core.comments(issue.id).await.unwrap().pop().unwrap();
         assert_eq!((entry.kind.as_str(), entry.author.as_deref()), ("base_changed", Some("ada")));
         assert_eq!(entry.from_to(), Some(("main".into(), "next".into())));
+        // Before 0.28 nobody wrote down which commits it has.
+        sqlx::query("UPDATE pull_requests SET head_commit = NULL").execute(&core.db).await.unwrap();
+        for base in ["main", "next"] {
+            core.set_base(&repo, &issue, &ada, base).await.unwrap();
+        }
         // Another one for the branches it had can be opened now.
         core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
         assert_eq!(core.set_base(&repo, &issue, &ada, "main").await.unwrap_err().to_string(), "Pull request #3 for these branches is already open.");
@@ -3527,6 +3534,8 @@ pub(crate) mod tests {
         ] {
             core.add_review(&issue, user, verdict, "", None).await.unwrap();
         }
+        let other = core.create_pull(&repo, &ada, "Next", "", "main", &repo, "next", false).await.unwrap();
+        core.add_review(&other, &bob, Verdict::Approved, "", None).await.unwrap();
         // It waits, as nothing says that this passed.
         let rule = crate::BranchRule {
             id: 0,
@@ -3583,6 +3592,7 @@ pub(crate) mod tests {
             states.into_iter().map(|review| (review.by, review.verdict)).collect::<Vec<_>>()
         };
         assert_eq!(counts().await, [("carol".to_owned(), Verdict::ChangesRequested)]);
+        assert_eq!(core.review_states(&repo, &other).await.unwrap().len(), 1, "another one's approval stays");
         // Not eve, whose approval never counted.
         assert_eq!(told().await, ["bob: ada dismissed your review", "carol: ada turned off auto-merge"]);
         let sent: Vec<(String, serde_json::Value)> = core
@@ -3621,6 +3631,20 @@ pub(crate) mod tests {
         changing.await.unwrap().unwrap();
         assert!(counts().await.is_empty());
         assert_eq!(told().await, ["bob: ada dismissed your review", "carol: ada dismissed your review"]);
+
+        // Not twice, if somebody dismisses it before the change is written.
+        let id = core.add_review(&issue, &bob, Verdict::Approved, "", None).await.unwrap();
+        told().await;
+        let mut writing = core.write_tx().await.unwrap();
+        let changing = {
+            let (core, repo, issue, ada) = (core.clone(), repo.clone(), issue.clone(), ada.clone());
+            tokio::spawn(async move { core.set_base(&repo, &issue, &ada, "main").await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE comments SET dismissed_at = 1 WHERE id = ?1").bind(id).execute(&mut *writing).await.unwrap();
+        writing.commit().await.unwrap();
+        changing.await.unwrap().unwrap();
+        assert!(told().await.is_empty());
     }
 
     /// While one is merged, or found to be, its base branch stays. Of those
@@ -3728,6 +3752,33 @@ pub(crate) mod tests {
             let (one, two) = (state(&core, &repo, 1).await, state(&core, &repo, 2).await);
             assert_eq!((one.0.as_str(), one.1.base_ref.as_str(), two.0.as_str()), ("open", "main", "closed"), "{what}");
             core.set_disabled(&ada, &bob, false).await.unwrap();
+        }
+    }
+
+    /// While it's opened, the base is pushed to, or its own branch.
+    #[tokio::test]
+    async fn opened_while_pushing() {
+        let (core, _dir, work, ada, repo) = with_branches(&["feature", "next"]).await;
+        for (number, head, pushed, args, becomes) in [
+            (1, "feature", "main", ["merge", "-q", "--no-ff", "feature"], "merged"),
+            (2, "next", "next", ["commit", "-q", "--allow-empty", "-mmore"], "open"),
+        ] {
+            let tx = core.write_tx().await.unwrap();
+            let opening = {
+                let (core, repo, ada) = (core.clone(), repo.clone(), ada.clone());
+                tokio::spawn(async move { core.create_pull(&repo, &ada, head, "", "main", &repo, head, false).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            work.git(&["checkout", "-q", pushed]);
+            let start = work.tip();
+            work.git(&args);
+            work.push(&core, &repo, pushed);
+            core.sync_branches(repo.id, Some(ada.id), &[RefChange::branch(pushed, Some(start), Some(work.tip()))]).await.unwrap();
+            drop(tx);
+            opening.await.unwrap().unwrap();
+            core.finish().await;
+            let (state, pull) = state(&core, &repo, number).await;
+            assert_eq!((state.as_str(), pull.head_commit), (becomes, Some(work.git(&["rev-parse", head]))));
         }
     }
 
