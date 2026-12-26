@@ -18,7 +18,7 @@ CI is external: trigger builds via webhooks and report results with commit statu
 
 ## Quick start
 
-Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`; rebasing pull requests, and a second look at conflicts between branches that were merged in both directions, take `2.40+`) on `PATH` at runtime.
+Requires Rust `1.99.1+` to build and `git` `2.38+` (`merge-tree --write-tree`; rebasing pull requests, and a second look at conflicts between branches that were merged in both directions, take `2.40+`) on `PATH` at runtime. Keep git up to date, as it works on what people push: whoever can push can use the holes in 2.38.0 to 2.38.2 and 2.39.0.
 
 ```sh
 cargo build --release
@@ -118,6 +118,8 @@ scrape_configs:
 ```
 
 ## Reverse proxy (nginx)
+
+Use nginx 1.30.9, 1.31.11 or newer, or your distribution's package with all updates: strangers can crash older ones, or worse.
 
 keel ignores `X-Forwarded-For`, so enforce per-IP HTTP rate limits at your proxy:
 
