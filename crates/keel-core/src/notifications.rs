@@ -278,22 +278,33 @@ impl Core {
         Ok(sqlx::query_as(sql).bind(user_id).bind(limit).bind(offset).fetch_all(&self.db).await?)
     }
 
+    /// The first of [`inbox_counts`](Self::inbox_counts), for tests.
     pub async fn unread_notifications(&self, user_id: i64) -> Result<i64> {
+        Ok(self.inbox_counts(user_id).await?.0)
+    }
+
+    /// How many unread notifications somebody has, and how many invitations
+    /// wait for their answer. Both together are the number next to the bell.
+    pub async fn inbox_counts(&self, user_id: i64) -> Result<(i64, i64)> {
         if let Some(cached) = self.unread_cache.get(&user_id) {
             return Ok(cached);
         }
-        let (n,): (i64,) = sqlx::query_as(concat!(
-            "SELECT COUNT(*) FROM notifications n
-             JOIN issues i ON i.id = n.issue_id
-             JOIN repositories r ON r.id = i.repo_id
-             WHERE n.user_id = ?1 AND n.unread = 1 AND ",
+        let counts: (i64, i64) = sqlx::query_as(concat!(
+            "SELECT (SELECT COUNT(*) FROM notifications n
+                     JOIN issues i ON i.id = n.issue_id
+                     JOIN repositories r ON r.id = i.repo_id
+                     WHERE n.user_id = ?1 AND n.unread = 1 AND ",
             still_readable!(),
+            "),
+             (SELECT COUNT(*)",
+            crate::invitations::working_invitations!(),
+            " AND n.user_id = ?1 AND n.declined = 0)",
         ))
         .bind(user_id)
         .fetch_one(&self.db)
         .await?;
-        self.unread_cache.insert(user_id, n);
-        Ok(n)
+        self.unread_cache.insert(user_id, counts);
+        Ok(counts)
     }
 
     /// Marks the notification about an issue read (when it is viewed).

@@ -353,7 +353,7 @@ impl Core {
             return invalid(format!("{} owns {repos} repositories; delete those first.", user.username));
         }
         if sole_owner > 0 {
-            return invalid(format!("{} is the only owner of an organization; add another owner first.", user.username));
+            return invalid(format!("{} is the only owner of an organization; it needs another one first (you can add yourself).", user.username));
         }
         if self.other_admins_in(&mut *tx, user.id).await? == 0 {
             return invalid("The site needs at least one administrator.");

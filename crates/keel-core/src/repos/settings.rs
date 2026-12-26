@@ -308,7 +308,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::events::EventTarget;
-    use crate::{Access, HookOwner, ProjectOwner};
+    use crate::{Access, HookOwner, Place, ProjectOwner};
 
     #[tokio::test]
     async fn everything_or_nothing() {
@@ -383,6 +383,7 @@ mod tests {
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let bob = core.register("bob", "bob@example.com", "password1").await.unwrap();
         core.register("eve", "eve@example.com", "password1").await.unwrap();
+        core.register("dan", "dan@example.com", "password1").await.unwrap();
         let acme = core.create_org(&ada, "acme").await.unwrap();
         let initech = core.create_org(&ada, "initech").await.unwrap();
         core.set_org_member(&acme, "bob", OrgRole::Member).await.unwrap();
@@ -394,6 +395,7 @@ mod tests {
             core.create_webhook(HookOwner::Repo(repo.id), "https://93.184.216.34/h", "s", &["push".into()], true).await.unwrap();
             core.add_push_mirror(repo.id, "https://93.184.216.34/m", "u", "p").await.unwrap();
             core.set_collaborator(&repo, "eve", Access::Admin).await.unwrap();
+            core.add_collaborator(&repo, owner, "dan", Access::Admin).await.unwrap();
             repo
         };
         let there = async |repo: &Repo| {
@@ -402,6 +404,7 @@ mod tests {
                 core.webhooks(HookOwner::Repo(repo.id)).await.unwrap().len(),
                 core.push_mirrors(repo.id).await.unwrap().len(),
                 core.collaborators(repo.id).await.unwrap().len(),
+                core.invitations_to(Place::Repo(repo.id)).await.unwrap().len(),
             )
         };
         let password = async |repo: &Repo| {
@@ -413,13 +416,13 @@ mod tests {
         let tool = equipped(&bob, "AA").await;
         let moved = core.transfer_repo(&tool, &bob, &acme).await.unwrap();
         assert!(moved.alone);
-        assert_eq!((moved.repo.owner.as_str(), there(&tool).await), ("acme", (0, 0, 0, 0)));
+        assert_eq!((moved.repo.owner.as_str(), there(&tool).await), ("acme", (0, 0, 0, 0, 0)));
 
         // An owner can, and everything goes on working.
         let engine = equipped(&ada, "BB").await;
         let moved = core.transfer_repo(&engine, &ada, &acme).await.unwrap();
         assert!(!moved.alone && !moved.without_passwords);
-        assert_eq!((there(&engine).await, password(&engine).await.as_str()), ((1, 1, 1, 1), "p"));
+        assert_eq!((there(&engine).await, password(&engine).await.as_str()), ((1, 1, 1, 1, 1), "p"));
 
         // Names of an organization's boards don't go to the next one's
         // members. The repository's own boards come along.
@@ -438,6 +441,6 @@ mod tests {
         // An administrator who takes it doesn't get its owner's passwords.
         let moved = core.transfer_repo(&moved.repo, &root, &root).await.unwrap();
         assert!(!moved.alone && moved.without_passwords);
-        assert_eq!((there(&engine).await, password(&engine).await.as_str()), ((1, 1, 1, 1), ""));
+        assert_eq!((there(&engine).await, password(&engine).await.as_str()), ((1, 1, 1, 1, 0), ""), "ada can't invite there any more");
     }
 }

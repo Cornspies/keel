@@ -1416,7 +1416,7 @@ mod tests {
         // Files are named after them, or work goes by them for a while.
         for table in [
             "users", "repositories", "issues", "releases", "release_assets", "ssh_keys", "deploy_keys", "access_tokens",
-            "webhooks", "webhook_deliveries", "mail_outbox", "push_mirrors",
+            "webhooks", "webhook_deliveries", "mail_outbox", "push_mirrors", "invitations",
         ] {
             let (sql,): (String,) = sqlx::query_as("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1")
                 .bind(table)

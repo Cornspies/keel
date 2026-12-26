@@ -6,11 +6,23 @@
     {% if unread > 0 %}<form method="post" action="/notifications/read"><button class="btn btn-small">Mark all as read</button></form>{% endif %}
   </div>
   <nav class="state-tabs inbox-tabs">
-    <a href="/notifications"{% if !show_all %} class="active"{% endif %}>Unread{% if unread > 0 %} <span class="count">{{ unread }}</span>{% endif %}</a>
+    <a href="/notifications"{% if !show_all %} class="active"{% endif %}>Unread{% if unread + waiting > 0 %} <span class="count">{{ unread + waiting }}</span>{% endif %}</a>
     <a href="/notifications?all=1"{% if show_all %} class="active"{% endif %}>All</a>
   </nav>
+  {% if let Some(e) = error %}<p class="flash flash-error">{{ e }}</p>{% endif %}
+  {% if !invitations.is_empty() %}
+  <div class="section-head">
+    <h2>Invitations <span class="count">{{ waiting }}</span></h2>
+    {% if decline_all %}<form method="post" action="/notifications/invitations/decline"><button class="btn btn-small" title="They stay under “All” for 30 days, in case you change your mind">Decline all</button></form>{% endif %}
+  </div>
+  <ul class="card-list notification-list">
+    {% for i in invitations %}
+    {% include "invitation.html" %}
+    {% endfor %}
+  </ul>
+  {% endif %}
   {% if items.is_empty() %}
-  <p class="empty">{% if show_all %}No notifications yet.{% else %}All caught up.{% endif %}</p>
+  {% if invitations.is_empty() %}<p class="empty">{% if show_all %}No notifications yet.{% else %}All caught up.{% endif %}</p>{% endif %}
   {% else %}
   <ul class="card-list notification-list">
     {% for n in items %}
@@ -26,6 +38,16 @@
     </li>
     {% endfor %}
   </ul>
+  {% endif %}
+  {% if !declined.is_empty() %}
+  <details class="declined">
+    <summary>Invitations you declined</summary>
+    <ul class="card-list notification-list">
+      {% for i in declined %}
+      {% include "invitation.html" %}
+      {% endfor %}
+    </ul>
+  </details>
   {% endif %}
   <div class="pager">
     {% if let Some(u) = newer_url %}<a class="btn" href="{{ u }}">← Newer</a>{% endif %}

@@ -2,7 +2,7 @@
 {% block settings %}
 <h1>Notifications</h1>
 {% if let Some(n) = notice %}<p class="flash">{{ n }}</p>{% endif %}
-<p class="muted">Your <a href="/notifications">inbox</a> tracks threads you join, are mentioned/assigned in, or watch.</p>
+<p class="muted">Your <a href="/notifications">inbox</a> tracks threads you join, are mentioned/assigned in, or watch, and invitations to organizations and repositories.</p>
 
 <h2>Email</h2>
 {% if !mail_enabled %}
@@ -13,7 +13,7 @@
 <form method="post" action="/settings/notifications" class="form">
   <fieldset class="hook-events">
     <legend>Email notifications</legend>
-    <label class="check"><input type="radio" name="email" value="participating"{% if setting == "participating" %} checked{% endif %}> Participating <span class="hint">Threads you opened, joined, subscribed to, or were assigned/mentioned in.</span></label>
+    <label class="check"><input type="radio" name="email" value="participating"{% if setting == "participating" %} checked{% endif %}> Participating <span class="hint">Threads you opened, joined, subscribed to, or were assigned/mentioned in, and invitations.</span></label>
     <label class="check"><input type="radio" name="email" value="all"{% if setting == "all" %} checked{% endif %}> All inbox activity <span class="hint">Includes watched repositories.</span></label>
     <label class="check"><input type="radio" name="email" value="off"{% if setting == "off" %} checked{% endif %}> Never</label>
   </fieldset>

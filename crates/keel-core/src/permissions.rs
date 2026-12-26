@@ -7,7 +7,7 @@
 //! - the role of a collaborator,
 //! - Read for anyone if the repository is public.
 
-use crate::{Core, Error, Repo, Result, User, invalid, now, validate_username};
+use crate::{Core, Error, Place, Repo, Result, User, invalid, now, validate_username};
 
 const LAST_OWNER: &str = "An organization needs at least one owner (whose account isn’t disabled).";
 
@@ -134,6 +134,15 @@ impl Core {
             .fold(public, Access::max))
     }
 
+    /// The person that somebody entered the name of, to add them somewhere.
+    pub(crate) async fn person_named(&self, username: &str) -> Result<User> {
+        let username = username.trim();
+        match self.user_by_name(username).await?.filter(|u| !u.is_org()) {
+            Some(user) => Ok(user),
+            None => invalid(format!("There is no user named “{username}”.")),
+        }
+    }
+
     // -- Collaborators ------------------------------------------------------
 
     pub async fn collaborators(&self, repo_id: i64) -> Result<Vec<(User, Access)>> {
@@ -153,31 +162,45 @@ impl Core {
         Ok(out)
     }
 
-    /// Adds a collaborator or changes their role.
-    pub async fn set_collaborator(&self, repo: &Repo, username: &str, role: Access) -> Result<()> {
+    /// Whoever was entered as a collaborator with that role.
+    pub(crate) async fn collaborator_named(&self, repo: &Repo, username: &str, role: Access) -> Result<User> {
         if role == Access::None {
             return invalid("Choose a role.");
         }
-        let Some(user) = self.user_by_name(username.trim()).await?.filter(|u| !u.is_org()) else {
-            return invalid(format!("There is no user named “{}”.", username.trim()));
-        };
+        let user = self.person_named(username).await?;
         if user.id == repo.owner_id {
             return invalid("The owner already has full access.");
         }
+        Ok(user)
+    }
+
+    /// Makes somebody a collaborator, or changes their role, without asking
+    /// them. That's for tests: pages use
+    /// [`add_collaborator`](Self::add_collaborator).
+    pub async fn set_collaborator(&self, repo: &Repo, username: &str, role: Access) -> Result<()> {
+        let user = self.collaborator_named(repo, username, role).await?;
+        let mut tx = self.write_tx().await?;
+        Self::set_collaborator_in(&mut tx, repo.id, user.id, role).await?;
+        tx.commit().await?;
+        self.unread_cache.invalidate(&user.id);
+        self.auto_merge_soon(repo.id);
+        Ok(())
+    }
+
+    /// Once it's committed: their reviews may count from now on, or not any
+    /// more ([`auto_merge_soon`](Self::auto_merge_soon)).
+    pub(crate) async fn set_collaborator_in(conn: &mut sqlx::SqliteConnection, repo_id: i64, user_id: i64, role: Access) -> Result<()> {
         sqlx::query(
             "INSERT INTO collaborators (repo_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (repo_id, user_id) DO UPDATE SET role = excluded.role",
         )
-        .bind(repo.id)
-        .bind(user.id)
+        .bind(repo_id)
+        .bind(user_id)
         .bind(role.role_name())
         .bind(now())
-        .execute(&self.db)
+        .execute(&mut *conn)
         .await?;
-        self.unread_cache.invalidate(&user.id);
-        // Their reviews may count from now on, or not any more.
-        self.auto_merge_soon(repo.id);
-        Ok(())
+        Self::end_invitation_in(conn, Place::Repo(repo_id), user_id).await
     }
 
     pub async fn remove_collaborator(&self, repo_id: i64, user_id: i64) -> Result<()> {
@@ -287,30 +310,34 @@ impl Core {
         Ok(out)
     }
 
-    /// Adds a member or changes their role. An organization always keeps at
-    /// least one owner.
+    /// Makes somebody a member, or changes their role, without asking them.
+    /// That's for tests: pages use [`add_org_member`](Self::add_org_member).
     pub async fn set_org_member(&self, org: &User, username: &str, role: OrgRole) -> Result<()> {
-        let Some(user) = self.user_by_name(username.trim()).await?.filter(|u| !u.is_org()) else {
-            return invalid(format!("There is no user named “{}”.", username.trim()));
-        };
+        let user = self.person_named(username).await?;
         let mut tx = self.write_tx().await?;
-        if role == OrgRole::Member && self.is_last_owner_in(&mut *tx, org.id, user.id).await? {
+        self.set_org_member_in(&mut tx, org.id, user.id, role).await?;
+        tx.commit().await?;
+        self.unread_cache.invalidate(&user.id);
+        self.auto_merge_soon_in(Some(org.id));
+        Ok(())
+    }
+
+    /// An organization always keeps at least one owner.
+    pub(crate) async fn set_org_member_in(&self, conn: &mut sqlx::SqliteConnection, org_id: i64, user_id: i64, role: OrgRole) -> Result<()> {
+        if role == OrgRole::Member && self.is_last_owner_in(&mut *conn, org_id, user_id).await? {
             return invalid(LAST_OWNER);
         }
         sqlx::query(
             "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role",
         )
-        .bind(org.id)
-        .bind(user.id)
+        .bind(org_id)
+        .bind(user_id)
         .bind(role.as_str())
         .bind(now())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        tx.commit().await?;
-        self.unread_cache.invalidate(&user.id);
-        self.auto_merge_soon_in(Some(org.id));
-        Ok(())
+        Self::end_invitation_in(conn, Place::Org(org_id), user_id).await
     }
 
     pub async fn remove_org_member(&self, org: &User, user_id: i64) -> Result<()> {
@@ -326,6 +353,7 @@ impl Core {
         // Their mail about repositories they can no longer read: the
         // organization's private ones they don't collaborate on.
         self.revoke_mail_for_lost_access(&mut *tx, Some(user_id), None).await?;
+        Self::end_invitation_in(&mut tx, Place::Org(org.id), user_id).await?;
         tx.commit().await?;
         self.unread_cache.invalidate(&user_id);
         self.auto_merge_soon_in(Some(org.id));

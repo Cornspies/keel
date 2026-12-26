@@ -21,6 +21,7 @@ mod git_output;
 mod githttp;
 mod import;
 mod insights;
+mod invitations;
 mod issue_search;
 mod issues;
 mod kept;
@@ -280,10 +281,10 @@ impl AppState {
         }))
     }
 
-    /// Updates the unread count shown in page headers.
+    /// Updates the number next to the bell in page headers.
     pub(crate) async fn refresh_unread(&self, user_id: i64) -> AppResult<()> {
-        let n = self.core.unread_notifications(user_id).await?;
-        self.unread.insert(user_id, n);
+        let (unread, invitations) = self.core.inbox_counts(user_id).await?;
+        self.unread.insert(user_id, unread + invitations);
         Ok(())
     }
 }
@@ -355,6 +356,7 @@ pub fn router(state: AppState) -> Router {
         .route("/org/{org}/settings", get(orgs::settings))
         .route("/org/{org}/members", post(orgs::set_member))
         .route("/org/{org}/members/{user}/remove", post(orgs::remove_member))
+        .route("/org/{org}/invitations/{id}/withdraw", post(orgs::withdraw_invitation))
         .route("/org/{org}/delete", post(orgs::delete))
         .route("/org/{org}/settings/hooks", get(hooks::org_index).post(hooks::org_create))
         .route("/org/{org}/settings/hooks/{id}", get(hooks::org_show).post(hooks::org_update))
@@ -379,6 +381,9 @@ pub fn router(state: AppState) -> Router {
         .route("/notifications", get(notifications::inbox))
         .route("/notifications/read", post(notifications::mark_all_read))
         .route("/notifications/{id}/read", post(notifications::mark_read))
+        .route("/notifications/invitations/decline", post(invitations::decline_all))
+        .route("/notifications/invitations/{id}/accept", post(invitations::accept))
+        .route("/notifications/invitations/{id}/decline", post(invitations::decline))
         .route("/settings", get(settings::index))
         .route("/settings/profile", get(profile::edit))
         .route("/settings/profile/avatar", post(profile::upload_avatar))
@@ -562,6 +567,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/issues/{number}/comments/{id}/delete", post(issues::delete_comment))
         .route("/{owner}/{repo}/collaborators", post(repo::set_collaborator))
         .route("/{owner}/{repo}/collaborators/{user}/remove", post(repo::remove_collaborator))
+        .route("/{owner}/{repo}/invitations/{id}/withdraw", post(repo::withdraw_invitation))
         .method_not_allowed_fallback(|| async { AppError::NotAPage })
         .fallback(|| async { AppError::NotFound })
         .layer(middleware::from_fn_with_state(state.clone(), web_guard))

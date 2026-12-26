@@ -116,8 +116,10 @@
       <option value="write"{% if collaborator.role == "write" %} selected{% endif %}>Write</option>
       <option value="admin"{% if collaborator.role == "admin" %} selected{% endif %}>Admin</option>
     </select>
-    <button class="btn">Add or update</button>
+    <button class="btn">Invite or update</button>
   </form>
+  <p class="hint">People join once they accept, for which they have 30 days. Changing a collaborator’s role takes effect at once.</p>
+  {% include "invited.html" %}
 
   <h2 class="danger-title">Danger zone</h2>
   <div class="box danger-zone">

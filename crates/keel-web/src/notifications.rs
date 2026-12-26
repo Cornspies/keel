@@ -3,11 +3,14 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::State;
-use axum::response::{IntoResponse, Redirect};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Redirect, Response};
+use keel_core::User;
 use serde::Deserialize;
 
 use crate::error::{AppResult, html};
 use crate::extract::{Path, Query};
+use crate::invitations::InvitationView;
 use crate::issues::{issue_url, load_issue};
 use crate::render::{datetime, relative_time};
 use crate::repo::load;
@@ -15,6 +18,8 @@ use crate::session::{SignedIn, referring_page};
 use crate::{AppState, Page};
 
 const PER_PAGE: i64 = 50;
+/// They're above the notifications, so it's fewer.
+const INVITATIONS_PER_PAGE: i64 = 10;
 
 pub(crate) struct NotificationView {
     pub id: i64,
@@ -48,34 +53,51 @@ fn reason_label(reason: &str) -> &'static str {
 #[template(path = "notifications.html")]
 struct InboxPage {
     page: Page,
+    /// Why an invitation couldn't be answered.
+    error: Option<String>,
+    /// Those that wait for an answer.
+    invitations: Vec<InvitationView>,
+    /// Those declined, among all. They're below the rest: strangers could
+    /// take the top of the page for 30 days otherwise.
+    declined: Vec<InvitationView>,
+    /// How many wait for an answer.
+    waiting: i64,
+    /// More than this page shows.
+    decline_all: bool,
     items: Vec<NotificationView>,
     show_all: bool,
+    /// Without the invitations.
     unread: i64,
     newer_url: Option<String>,
     older_url: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct InboxQuery {
     all: Option<String>,
     page: Option<i64>,
 }
 
 pub async fn inbox(State(state): State<AppState>, SignedIn(user): SignedIn, Query(q): Query<InboxQuery>) -> AppResult {
+    inbox_page(&state, user, q, None).await
+}
+
+pub(crate) async fn inbox_page(state: &AppState, user: User, q: InboxQuery, error: Option<String>) -> AppResult {
     let show_all = q.all.is_some();
     let page_no = q.page.unwrap_or(1).clamp(1, 100_000);
-    let unread = state.core.unread_notifications(user.id).await?;
-    let last = (unread - 1).max(0) / PER_PAGE + 1;
+    let (unread, waiting) = state.core.inbox_counts(user.id).await?;
+    let last = ((unread - 1).max(0) / PER_PAGE).max((waiting - 1).max(0) / INVITATIONS_PER_PAGE) + 1;
     if !show_all && page_no > last {
-        // The last one on the page was read.
+        // The last one on the page was read, or answered.
         return Ok(Redirect::to(&format!("/notifications?page={last}")).into_response());
     }
-    let mut rows = state
-        .core
-        .notifications(user.id, !show_all, page_no.saturating_sub(1).saturating_mul(PER_PAGE), PER_PAGE + 1)
-        .await?;
-    let has_more = rows.len() as i64 > PER_PAGE;
+    let mut rows = state.core.notifications(user.id, !show_all, (page_no - 1) * PER_PAGE, PER_PAGE + 1).await?;
+    let mut invitations =
+        state.core.invitations_of(user.id, show_all, (page_no - 1) * INVITATIONS_PER_PAGE, INVITATIONS_PER_PAGE + 1).await?;
+    let has_more = rows.len() as i64 > PER_PAGE || invitations.len() as i64 > INVITATIONS_PER_PAGE;
     rows.truncate(PER_PAGE as usize);
+    invitations.truncate(INVITATIONS_PER_PAGE as usize);
+    let (declined, invitations): (Vec<_>, Vec<_>) = invitations.into_iter().map(InvitationView::from).partition(|i| i.declined);
     let here = if show_all { "/notifications?all=1&" } else { "/notifications?" };
     let items = rows
         .into_iter()
@@ -101,7 +123,12 @@ pub async fn inbox(State(state): State<AppState>, SignedIn(user): SignedIn, Quer
         })
         .collect();
     html(InboxPage {
-        page: Page::new(&state, Some(user), "Notifications"),
+        page: Page::new(state, Some(user), "Notifications"),
+        error,
+        decline_all: waiting > invitations.len() as i64,
+        invitations,
+        declined,
+        waiting,
         items,
         show_all,
         unread,
@@ -120,13 +147,17 @@ pub async fn mark_read(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
     Path(id): Path<i64>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> AppResult {
     state.core.mark_notification_read(user.id, id).await?;
     state.refresh_unread(user.id).await?;
-    // On with the page that they're working through.
-    let page = referring_page(&state, &headers).filter(|page| page.split('?').next() == Some("/notifications"));
-    Ok(Redirect::to(page.unwrap_or("/notifications")).into_response())
+    Ok(on_with_inbox(&state, &headers))
+}
+
+/// On with the page that they're working through.
+pub(crate) fn on_with_inbox(state: &AppState, headers: &HeaderMap) -> Response {
+    let page = referring_page(state, headers).filter(|page| page.split('?').next() == Some("/notifications"));
+    Redirect::to(page.unwrap_or("/notifications")).into_response()
 }
 
 #[derive(Deserialize)]

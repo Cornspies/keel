@@ -1,0 +1,12 @@
+{% if !invitations.is_empty() %}
+<h3 id="invitations">Invitations</h3>
+<ul class="card-list">
+  {% for i in invitations %}
+  <li class="card-row">
+    <div><a href="/{{ i.username }}"><strong>{{ i.username }}</strong></a> <span class="badge">{{ i.role }}</span>
+      <div class="muted small">{% if i.declined %}declined <time title="{{ i.when_full }}">{{ i.when }}</time>, but can still accept it{% else %}invited by {{ i.inviter }} <time title="{{ i.when_full }}">{{ i.when }}</time>{% endif %}</div></div>
+    <form method="post" action="{{ invited_to }}/invitations/{{ i.id }}/withdraw"><button class="btn btn-small btn-danger">Withdraw</button></form>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}

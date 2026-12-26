@@ -163,6 +163,11 @@ posted() { # posted <jar> <path> <data...>: the page that answers
     form "${@:3}"
     curl -s -b "$1" -H "$O" "${FORM[@]}" "$B$2"
 }
+accept() { # accept <jar>: the invitation on top of their notifications
+    local form
+    form=$(curl -s -b "$1" "$B/notifications" | grep -o 'action="/notifications/invitations/[0-9]*/accept"><input type="hidden" name="role" value="[a-z]*"' | head -1)
+    post "$1" "$(cut -d'"' -f2 <<<"$form")" "role=$(cut -d'"' -f8 <<<"$form")"
+}
 
 echo "== accounts"
 CODE=$(grep -o 'setup code [A-Z0-9-]*' "$T/server.log" | cut -d' ' -f3)
@@ -270,7 +275,12 @@ echo "== collaborators"
 signup eve "$T/eve"
 check "bob can't see ada/secret" is "$(status -b "$T/bob" "$B/ada/secret")" 404
 check "bob can't open settings" is "$(status -b "$T/bob" "$B/ada/engine/settings")" 403
-check "add bob as reader" is "$(post "$T/ada" /ada/secret/collaborators username=bob role=read)" 303
+check "invite bob as a reader" is "$(post "$T/ada" /ada/secret/collaborators username=bob role=read)" 303
+check "who isn't in yet" is "$(status -b "$T/bob" "$B/ada/secret")" 404
+INBOX=$(curl -s -b "$T/bob" "$B/notifications")
+check "but hears of it" contains "$INBOX" 'invited you to <strong>ada/secret</strong> with read access'
+check "also next to the bell" contains "$INBOX" '<span class="unread-count">1</span>'
+check "he accepts" is "$(accept "$T/bob")" 303
 check "unknown collaborator is rejected" contains "$(curl -s -b "$T/ada" -H "$O" -d "username=nobody&role=read" "$B/ada/secret/collaborators")" "no user named"
 check "reader sees private repo" is "$(status -b "$T/bob" "$B/ada/secret")" 200
 check "reader clones private repo" git clone -q "http://bob:password-bob@127.0.0.1:$HTTP_PORT/ada/secret.git" "$T/c4"
@@ -288,7 +298,7 @@ check "org can't sign in" contains "$(curl -s -H "$O" -d "login=acme&password=" 
 check "create private org repo" is "$(post "$T/ada" /new owner=acme name=tool private=on)" 303
 check "non-member can't create org repos" is "$(post "$T/eve" /new owner=acme name=evil)" 403
 check "non-member can't see private org repo" is "$(status -b "$T/eve" "$B/acme/tool")" 404
-check "add eve as member" is "$(post "$T/ada" /org/acme/members username=eve role=member)" 303
+check "invite eve as a member, who accepts" is "$(post "$T/ada" /org/acme/members username=eve role=member)$(accept "$T/eve")" 303303
 check "member sees org repo" is "$(status -b "$T/eve" "$B/acme/tool")" 200
 check "member pushes to org repo" git -C "$W" push -q "http://eve:password-eve@127.0.0.1:$HTTP_PORT/acme/tool.git" main
 check "member can't administer org" is "$(status -b "$T/eve" "$B/org/acme/settings")" 403
@@ -452,7 +462,7 @@ THEIRS=$(git -C "$T/fork" rev-parse HEAD)
 check "their pages there say where they come from" contains "$(curl -s "$B/ada/engine/commit/$THEIRS")" "This commit comes from pull request <a href=\"/ada/engine/pull/$FPR\">"
 check "not in the fork" bash -c "! curl -s '$B/bob/engine/commit/$THEIRS' | grep -q 'comes from pull request'"
 EVE_ID=$(curl -s "$B/api/v1/users/eve" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
-post "$T/bob" /bob/secret/collaborators username=eve role=read >/dev/null
+post "$T/bob" /bob/secret/collaborators username=eve role=read >/dev/null && accept "$T/eve" >/dev/null
 check "someone who reads a private fork" is "$(status -b "$T/eve" "$B/bob/secret")" 200
 check "isn't told a parent they can't see" bash -c "! curl -s -b '$T/eve' '$B/bob/secret' | grep -q 'forked from'"
 check "its owner, who can, is" contains "$(curl -s -b "$T/bob" "$B/bob/secret")" "forked from"
@@ -740,7 +750,7 @@ check "merge box explains the rule" contains "$(curl -s -b "$T/ada" "$B/ada/engi
 check "merging without approval is refused" contains "$(curl -s -b "$T/ada" -H "$O" -d style=merge "$B/ada/engine/pull/$PP/merge")" "main is protected"
 
 echo "== review requests and suggestions"
-check "make bob a writer" is "$(post "$T/ada" /ada/engine/collaborators username=bob role=write)" 303
+check "make bob a writer" is "$(post "$T/ada" /ada/engine/collaborators username=bob role=write)$(accept "$T/bob")" 303303
 BOB_ID=$(curl -s -b "$T/ada" "$B/ada/engine/pull/$PP" | grep -A3 '/reviewers"' | grep -o 'name="user" value="[0-9]*"' | head -1 | grep -o '[0-9]*')
 check "eve can't request reviews" is "$(post "$T/eve2" /ada/engine/issues/$PP/reviewers "user=$BOB_ID")" 403
 check "ask bob to review" is "$(post "$T/ada" /ada/engine/issues/$PP/reviewers "user=$BOB_ID")" 303
@@ -971,9 +981,11 @@ for path in /ada/engine/settings/keys /ada/engine/settings/push-mirrors /ada/eng
     check "so do changes at $path" contains "$(curl -s -b "$T/ada" -H "$O" -d x=1 "$B$path")" "Confirm it’s you"
 done
 check "taking access away doesn't" is "$(post "$T/ada" "/ada/engine/collaborators/$EVE_ID/remove" x=1)" 303
-check "people leave repositories by themselves" is "$(post "$T/ada" /ada/secret/collaborators username=eve role=read confirm_password=password-ada; post "$T/eve2" "/ada/secret/collaborators/$EVE_ID/remove" x=1; status -b "$T/eve2" "$B/ada/secret")" 303303404
+check "people leave repositories by themselves" is "$(post "$T/ada" /ada/secret/collaborators username=eve role=read confirm_password=password-ada; accept "$T/eve2"; post "$T/eve2" "/ada/secret/collaborators/$EVE_ID/remove" x=1; status -b "$T/eve2" "$B/ada/secret")" 303303303404
 check "and organizations" is "$(post "$T/eve2" "/org/acme/members/$EVE_ID/remove" x=1; status -b "$T/eve2" "$B/acme/tool")" 303404
-check "which they can come back to" is "$(post "$T/ada" /org/acme/members username=eve role=member)" 303
+check "they can be invited back" is "$(post "$T/ada" /org/acme/members username=eve role=member)" 303
+check "which is also sent by email" mail_to eve@example.com "Subject: \[keel\] ada invited you to acme"
+check "and accept" is "$(accept "$T/eve2")" 303
 
 echo "== signed out"
 check "pages that need an account come back, with their query" is "$(curl -s -o /dev/null -w '%{redirect_url}' "$B/ada/engine/issues/new?title=Broken")" "$B/login?next=/ada/engine/issues/new%3Ftitle%3DBroken"
@@ -985,7 +997,7 @@ check "as nothing was saved" contains "$LOST" '</html>403$'
 check "addresses that take only forms say so" contains "$(curl -s -w '%{http_code}' "$B/logout")" "Not a page"
 
 echo "== texts that several people change"
-check "a repository to talk in" is "$(post "$T/ada" /new name=talk)$(post "$T/ada" /ada/talk/collaborators username=bob role=write confirm_password=password-ada)" 303303
+check "a repository to talk in" is "$(post "$T/ada" /new name=talk)$(post "$T/ada" /ada/talk/collaborators username=bob role=write confirm_password=password-ada)$(accept "$T/bob")" 303303303
 check "with a webhook" is "$(post "$T/ada" /ada/talk/settings/hooks "url=http://127.0.0.1:$HOOK_PORT/talk" which=all active=on)" 303
 told() { # told <event> <action>: what that webhook got last
     sqlite3 "$T/data/keel.db" "SELECT d.payload FROM webhook_deliveries d JOIN webhooks h ON h.id = d.hook_id
@@ -2072,7 +2084,7 @@ NONE=0000000000000000000000000000000000000000
 RACE="http://ada:password-ada@127.0.0.1:$HTTP_PORT/ada/race.git"
 RACEW=$T/race
 check "create a repository" is "$(post "$T/ada" /new name=race)" 303
-check "with another writer" is "$(post "$T/ada" /ada/race/collaborators username=tia role=write confirm_password=password-ada)" 303
+check "with another writer" is "$(post "$T/ada" /ada/race/collaborators username=tia role=write confirm_password=password-ada)$(accept "$T/tia2")" 303303
 git init -q -b main "$RACEW" && git -C "$RACEW" commit -q --allow-empty -m one && git -C "$RACEW" push -q "$RACE" main main:release/1/hotfix main:topic
 ONE=$(git -C "$RACEW" rev-parse HEAD)
 git -C "$RACEW" commit -q --allow-empty -m two && git -C "$RACEW" push -q "$RACE" main

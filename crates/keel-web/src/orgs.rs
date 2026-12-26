@@ -7,12 +7,13 @@ use axum::Form;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect};
 use bytes::Bytes;
-use keel_core::{OrgRole, Repo, User};
+use keel_core::{OrgRole, Place, Repo, User};
 use serde::Deserialize;
 
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::extract::Path;
+use crate::invitations::{InvitationView, to_place};
 use crate::pages::{ProfileQuery, RepoCard, RepoFilter};
 use crate::session::SignedIn;
 use crate::{AppError, AppState, Page};
@@ -76,6 +77,9 @@ struct OrgSettingsPage {
     page: Page,
     name: String,
     members: Vec<MemberView>,
+    invitations: Vec<InvitationView>,
+    /// The path that withdrawing them starts with.
+    invited_to: String,
     error: Option<String>,
     /// Who to add.
     add: MemberForm,
@@ -101,6 +105,8 @@ async fn settings_page(state: &AppState, user: User, org: &User, error: Option<S
         page: Page::new(state, Some(user), format!("Settings · {}", org.username)),
         name: org.username.clone(),
         members,
+        invitations: to_place(state, Place::Org(org.id)).await?,
+        invited_to: format!("/org/{}", org.username),
         error,
         add,
     })
@@ -124,8 +130,9 @@ pub async fn set_member(
 ) -> AppResult {
     let org = owned_org(&state, &user, &name).await?;
     let role = OrgRole::parse(&f.role).ok_or_else(|| AppError::BadRequest("Unknown role".into()))?;
-    match state.core.set_org_member(&org, &f.username, role).await {
-        Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
+    match state.core.add_org_member(&org, &user, &f.username, role).await {
+        Ok(true) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
+        Ok(false) => Ok(Redirect::to(&format!("/org/{}/settings#invitations", org.username)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg), f).await,
         Err(e) => Err(e.into()),
     }
@@ -142,6 +149,19 @@ pub async fn remove_member(
         Ok(()) if member_id == user.id => Ok(Redirect::to(&format!("/{}", org.username)).into_response()),
         Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => settings_page(&state, user, &org, Some(msg), MemberForm::default()).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub async fn withdraw_invitation(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    Path((name, id)): Path<(String, i64)>,
+) -> AppResult {
+    let org = owned_org(&state, &user, &name).await?;
+    match state.core.withdraw_invitation(Place::Org(org.id), id).await {
+        Ok(()) => Ok(Redirect::to(&format!("/org/{}/settings", org.username)).into_response()),
+        Err(keel_core::Error::Conflict(why)) => settings_page(&state, user, &org, Some(why), MemberForm::default()).await,
         Err(e) => Err(e.into()),
     }
 }

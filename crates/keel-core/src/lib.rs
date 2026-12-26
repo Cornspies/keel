@@ -35,6 +35,7 @@ mod git_process;
 mod identities;
 mod imports;
 mod insights;
+mod invitations;
 mod issue_templates;
 mod issues;
 mod labels;
@@ -99,6 +100,7 @@ pub use data_dir::lock_data_dir;
 pub(crate) use data_dir::{keep_unknown, newer_than_database};
 pub use identities::{Claims, ExternalIdentity, SsoOutcome};
 pub use insights::{Contributor, DAY, RepoActivity};
+pub use invitations::{Invitation, Place, invited_to};
 pub use issues::{Comment, Edited, Issue, IssueCounts, IssueFilter, unchanged, validate_issue};
 pub use labels::{Chosen, LABEL_COLORS, Label, MAX_ASSIGNEES, MAX_ISSUE_LABELS};
 pub use lfs::{LFS_TOKEN_SECS, LfsAccess, LfsLock, parse_pointer, valid_oid};
@@ -253,8 +255,8 @@ pub struct Core {
     contributions: Arc<profiles::Contributions>,
     /// Commit counts for graphs.
     counts: Arc<insights::Counts>,
-    /// Cached unread notification counts per user id.
-    unread_cache: moka::sync::Cache<i64, i64>,
+    /// [`inbox_counts`](Self::inbox_counts) per user id.
+    unread_cache: moka::sync::Cache<i64, (i64, i64)>,
     /// See [`signatures::SignatureCache`].
     signature_cache: Arc<signatures::SignatureCache>,
     /// Instance settings from the admin page, read on every page view.
@@ -645,6 +647,9 @@ impl Core {
                 if let Err(e) = core.prune_notifications().await {
                     tracing::warn!("pruning notifications: {e}");
                 }
+                if let Err(e) = core.prune_invitations().await {
+                    tracing::warn!("pruning invitations: {e}");
+                }
                 if let Err(e) = core.prune_mail().await {
                     tracing::warn!("pruning mail: {e}");
                 }
@@ -971,6 +976,14 @@ mod tests {
             "EXPLAIN QUERY PLAN SELECT owner_id FROM pinned_repos WHERE repo_id = 1",
             "pinned_repos_repo",
             false,
+        )
+        .await;
+        assert_uses_index(
+            &core.db,
+            "invitations_user",
+            concat!("EXPLAIN QUERY PLAN SELECT COUNT(*)", crate::invitations::working_invitations!(), " AND n.user_id = 1 AND n.declined = 0"),
+            "invitations_user",
+            true,
         )
         .await;
         assert_uses_index(

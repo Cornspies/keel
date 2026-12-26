@@ -95,7 +95,7 @@ mod tests {
         let ada = site.user("ada").await;
         let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
         let org = core.create_org(&ada, "acme").await.unwrap();
-        let bobs = async || core.collaborators(repo.id).await.unwrap().len();
+        let bobs = async || core.invitations_to(keel_core::Place::Repo(repo.id)).await.unwrap().len();
         let bob = [("username", "bob"), ("role", "write\"><b>")];
 
         let mut browser = site.signed_in("ada", CONFIRMED_SECS + 1).await;
@@ -123,8 +123,8 @@ mod tests {
         assert_eq!((done.status, done.to(), bobs().await), (303, "/ada/x/settings#collaborators", 1));
 
         // That does for ten minutes, for all of them, in this browser.
-        assert_eq!(browser.post("/org/acme/members", &[("username", "bob"), ("role", "member")]).await.to(), "/org/acme/settings");
-        assert_eq!(core.org_members(org.id).await.unwrap().len(), 2);
+        assert_eq!(browser.post("/org/acme/members", &[("username", "bob"), ("role", "member")]).await.to(), "/org/acme/settings#invitations");
+        assert_eq!(core.invitations_to(keel_core::Place::Org(org.id)).await.unwrap().len(), 1);
         let mut other = site.signed_in("ada", CONFIRMED_SECS + 1).await;
         let deploy_key = [("title", "ci"), ("key", "nonsense")];
         for (path, form) in [

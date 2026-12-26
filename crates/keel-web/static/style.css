@@ -702,6 +702,9 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 }
 .inbox-tabs { margin: 8px 0 16px; }
 .notification-list .card-row { justify-content: flex-start; }
+/* Invitations, and then what else is new. */
+.notification-list + .notification-list, .declined { margin-top: 24px; }
+.declined > summary { margin-bottom: 8px; cursor: pointer; }
 .notification-list .unread { box-shadow: inset 3px 0 0 var(--link); }
 .notification-list .card-row:not(.unread) .issue-title { font-weight: 400; }
 .subscription { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }

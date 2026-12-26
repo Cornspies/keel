@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use keel_core::{Access, GitPipes, GitProcess, Repo, RepoChange, User};
+use keel_core::{Access, GitPipes, GitProcess, Place, Repo, RepoChange, User};
 use keel_git::{BlobInfo, CommitSummary, EntryKind, GitRepo, Oid, Resolved, TreeEntry, Whose};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
@@ -18,6 +18,7 @@ use crate::changes::{self, DiffView};
 use crate::confirm::Confirmed;
 use crate::error::{AppResult, html};
 use crate::extract::{Path, Query};
+use crate::invitations::{InvitationView, to_place};
 use crate::kept::Source;
 use crate::lastcommit;
 use crate::render::{self, datetime, human_size, relative_time, time_until};
@@ -1594,6 +1595,9 @@ struct SettingsPage {
     /// What came along when it was moved here a moment ago.
     moved: Option<String>,
     collaborators: Vec<(i64, String, &'static str)>,
+    invitations: Vec<InvitationView>,
+    /// The path that withdrawing them starts with.
+    invited_to: String,
     owned_by_org: bool,
     /// Accounts the repository can be moved to: you and your organizations.
     transfer_targets: Vec<String>,
@@ -1685,10 +1689,7 @@ async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: 
             },
         },
         new_name: refused.rename.as_ref().map_or_else(|| repo.name.clone(), |(_, form)| form.name.clone()),
-        collaborator: refused
-            .collaborator
-            .as_ref()
-            .map_or_else(|| CollaboratorForm { username: String::new(), role: "write".into() }, |(_, form)| form.clone()),
+        collaborator: refused.collaborator.as_ref().map(|(_, form)| form.clone()).unwrap_or_default(),
         new_push_mirror: refused.push_mirror.as_ref().map(|(_, form)| form.clone()).unwrap_or_default(),
         mirror: mirror.map(|m| {
             let stored = MirrorForm { url: m.url, username: m.username, password: String::new(), interval: m.interval_secs };
@@ -1698,6 +1699,8 @@ async fn settings_page_with(state: &AppState, user: User, repo: &Repo, refused: 
         refused,
         moved,
         collaborators,
+        invitations: to_place(state, Place::Repo(repo.id)).await?,
+        invited_to: format!("/{}/{}", repo.owner, repo.name),
         owned_by_org,
         transfer_targets,
         intervals: keel_core::MIRROR_INTERVALS,
@@ -1743,6 +1746,12 @@ pub struct CollaboratorForm {
     role: String,
 }
 
+impl Default for CollaboratorForm {
+    fn default() -> Self {
+        Self { username: String::new(), role: "write".into() }
+    }
+}
+
 pub async fn set_collaborator(
     State(state): State<AppState>,
     Path((owner, name)): Path<(String, String)>,
@@ -1750,10 +1759,26 @@ pub async fn set_collaborator(
 ) -> AppResult {
     let repo = writable(&state, &user, &owner, &name).await?;
     let role = Access::parse_role(&f.role).ok_or_else(|| AppError::BadRequest("Unknown role".into()))?;
-    match state.core.set_collaborator(&repo, &f.username, role).await {
-        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response()),
+    match state.core.add_collaborator(&repo, &user, &f.username, role).await {
+        Ok(_) => Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response()),
         Err(keel_core::Error::Invalid(msg)) => {
             settings_page(&state, user, &repo, Refused { collaborator: Some((msg, f)), ..Default::default() }).await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub async fn withdraw_invitation(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    Path((owner, name, id)): Path<(String, String, i64)>,
+) -> AppResult {
+    let repo = writable(&state, &user, &owner, &name).await?;
+    match state.core.withdraw_invitation(Place::Repo(repo.id), id).await {
+        Ok(()) => Ok(Redirect::to(&format!("/{}/{}/settings#collaborators", repo.owner, repo.name)).into_response()),
+        Err(keel_core::Error::Conflict(why)) => {
+            let refused = Refused { collaborator: Some((why, CollaboratorForm::default())), ..Default::default() };
+            settings_page(&state, user, &repo, refused).await
         }
         Err(e) => Err(e.into()),
     }
@@ -1808,6 +1833,7 @@ async fn came_along(state: &AppState, repo: &Repo, without_passwords: bool) -> A
         (state.core.webhooks_summary(hooks).await?.len(), "webhook"),
         (state.core.push_mirrors(repo.id).await?.len(), "push mirror"),
         (state.core.collaborators(repo.id).await?.len(), "collaborator"),
+        (state.core.invitations_to(Place::Repo(repo.id)).await?.len(), "invitation"),
     ]
     .into_iter()
     .filter(|(n, _)| *n > 0)
@@ -2178,6 +2204,7 @@ mod tests {
         let site = Site::start("moved-repos", |_| {}).await;
         let core = &site.state.core;
         let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        core.register("eve", "eve@example.com", "password1").await.unwrap();
         core.create_org(&bob, "bobs").await.unwrap();
         let acme = core.create_org(&ada, "acme").await.unwrap();
         core.set_org_member(&acme, "bob", keel_core::OrgRole::Member).await.unwrap();
@@ -2187,6 +2214,7 @@ mod tests {
             let repo = core.create_repo(&bob, name, "", false).await.unwrap();
             if name != "three" {
                 core.set_collaborator(&repo, "ada", Access::Read).await.unwrap();
+                core.add_collaborator(&repo, &bob, "eve", Access::Read).await.unwrap();
             }
         }
         let mut transfer = async |name: &str, to: &str| {
@@ -2197,11 +2225,11 @@ mod tests {
         // Where bob is only a member, nothing comes along.
         assert_eq!(transfer("two", "acme").await, "/acme/two");
         let two = core.repo("acme", "two").await.unwrap().unwrap();
-        assert!(core.collaborators(two.id).await.unwrap().is_empty());
+        assert!(core.collaborators(two.id).await.unwrap().is_empty() && core.invitations_to(Place::Repo(two.id)).await.unwrap().is_empty());
         // Nor is there anything to say here.
         assert_eq!(transfer("three", "bobs").await, "/bobs/three");
-        browser.get("/bobs/one/settings?moved=1").await.has(&["These came along: 1 collaborator."]);
-        browser.get("/bobs/one/settings?moved=passwords").await.has(&["1 collaborator.", "enter them again"]);
+        browser.get("/bobs/one/settings?moved=1").await.has(&["These came along: 1 collaborator, 1 invitation."]);
+        browser.get("/bobs/one/settings?moved=passwords").await.has(&["1 invitation.", "enter them again"]);
         assert!(!browser.get("/bobs/three/settings?moved=1").await.text.contains("came along"));
     }
 

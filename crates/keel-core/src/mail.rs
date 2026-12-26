@@ -125,6 +125,8 @@ enum About<'a> {
         /// The conversation's Message-ID.
         thread: &'a str,
     },
+    /// An invitation: it isn't sent any more once that ended.
+    Invitation { id: i64, inviter_id: i64 },
     /// The account itself: these go before notifications. If they have a
     /// link, there's no use for them after it expires.
     Account { expires_at: Option<i64> },
@@ -200,14 +202,15 @@ impl Core {
         if !self.mail_enabled() || to.email.is_empty() {
             return Ok(());
         }
-        let (priority, repo_id, actor_id, thread, expires_at) = match about {
-            About::Notification { repo_id, actor_id, thread } => (0, Some(repo_id), actor_id, Some(thread), None),
-            About::Account { expires_at } => (PRIORITY_TRANSACTIONAL, None, None, None, expires_at),
+        let (priority, repo_id, actor_id, thread, expires_at, invitation_id) = match about {
+            About::Notification { repo_id, actor_id, thread } => (0, Some(repo_id), actor_id, Some(thread), None, None),
+            About::Invitation { id, inviter_id } => (0, None, Some(inviter_id), None, None, Some(id)),
+            About::Account { expires_at } => (PRIORITY_TRANSACTIONAL, None, None, None, expires_at, None),
         };
         sqlx::query(
             "INSERT INTO mail_outbox (to_addr, subject, body, thread, priority, user_id, repo_id, actor_id, next_attempt_at,
-                created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+                created_at, expires_at, invitation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
         )
         .bind(&to.email)
         .bind(subject)
@@ -219,6 +222,7 @@ impl Core {
         .bind(actor_id)
         .bind(now())
         .bind(expires_at)
+        .bind(invitation_id)
         .execute(db)
         .await?;
         Ok(())
@@ -277,7 +281,7 @@ impl Core {
     ) -> Result<()> {
         sqlx::query(
             "DELETE FROM mail_outbox
-             WHERE status = 'pending' AND priority = 0
+             WHERE status = 'pending' AND priority = 0 AND invitation_id IS NULL
                AND (?1 IS NULL OR user_id = ?1)
                AND (?2 IS NULL OR repo_id = ?2)
                AND NOT EXISTS (
@@ -320,6 +324,18 @@ impl Core {
 
     pub async fn claim_mail(&self, limit: i64) -> Result<Vec<Mail>> {
         let now = now();
+        // Not about invitations that were answered or withdrawn, or that
+        // don't work any more.
+        sqlx::query(concat!(
+            "DELETE FROM mail_outbox INDEXED BY mail_outbox_invitation
+             WHERE status = 'pending' AND next_attempt_at <= ?1 AND invitation_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1",
+            crate::invitations::working_invitations!(),
+            " AND n.declined = 0 AND n.id = mail_outbox.invitation_id)",
+        ))
+        .bind(now)
+        .execute(&self.db)
+        .await?;
         let claimed: Vec<Mail> = sqlx::query_as(
             "UPDATE mail_outbox SET next_attempt_at = ?1 + ?3
              WHERE id IN (SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= ?1
@@ -695,6 +711,61 @@ impl Core {
 
     // -- Notification emails ----------------------------------------------
 
+    /// Counts another email to `to` because of what `by` did. If there's
+    /// room for it, returns how it ends: with a line that says so, if it's
+    /// the last one for now.
+    ///
+    /// Signing up is free, and so are comments that mention others: what
+    /// comes of them must neither fill their mailboxes nor have mail servers
+    /// take this one for a spammer's.
+    fn room_for_mail(&self, to: &User, by: Option<&User>) -> Option<String> {
+        if let Some(by) = by {
+            let caused = self.count_mail(Counted::CausedBy, by.id);
+            if caused == CAUSED_PER_HOUR + 1 {
+                tracing::warn!("{} caused {CAUSED_PER_HOUR} notification emails; no more are sent for an hour", by.username);
+            }
+            if caused > CAUSED_PER_HOUR {
+                return None;
+            }
+        }
+        match self.count_mail(Counted::NotifiedOf, to.id) {
+            ..NOTIFIED_PER_HOUR => Some(String::new()),
+            NOTIFIED_PER_HOUR => Some(format!(
+                "There were many in the last hour. What else comes is only in your inbox for now: {}/notifications\n",
+                self.config.base_url
+            )),
+            _ => None,
+        }
+    }
+
+    /// Emails `to` the invitation `id` to `place` (`acme` or `ada/tool`)
+    /// that `by` just made, under the rules for notifications.
+    pub(crate) async fn email_invitation(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        id: i64,
+        place: &str,
+        role: &str,
+        by: &User,
+        to: &User,
+    ) -> Result<()> {
+        if !self.mail_enabled() || !to.email_verified || to.disabled || to.email_notifications == "off" {
+            return Ok(());
+        }
+        let Some(last) = self.room_for_mail(to, Some(by)) else { return Ok(()) };
+        let (site, base) = (&self.config.site_name, &self.config.base_url);
+        let (as_what, with) = crate::invited_to(role);
+        let body = format!(
+            "{by} invited you {as_what} {place}{with}.\n\n\
+             To accept or decline, within 30 days:\n{base}/notifications\n\n-- \n\
+             You're receiving this because {by} entered your username.\n\
+             Change your email settings: {base}/settings/notifications\n{last}",
+            by = by.username,
+        );
+        let subject = format!("[{site}] {} invited you to {place}", by.username);
+        self.insert_mail(conn, to, &subject, &body, About::Invitation { id, inviter_id: by.id }).await
+    }
+
     /// Emails a notification to `user`, if they want it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn email_notification(
@@ -715,22 +786,7 @@ impl Core {
         if !wanted || !user.email_verified || !self.mail_enabled() {
             return Ok(());
         }
-        // Signing up is free, and so are comments that mention others: what
-        // comes of them must neither fill their mailboxes nor have mail
-        // servers take this one for a spammer's.
-        if let Some(actor) = actor {
-            let caused = self.count_mail(Counted::CausedBy, actor.id);
-            if caused == CAUSED_PER_HOUR + 1 {
-                tracing::warn!("{} caused {CAUSED_PER_HOUR} notification emails; no more are sent for an hour", actor.username);
-            }
-            if caused > CAUSED_PER_HOUR {
-                return Ok(());
-            }
-        }
-        let nth = self.count_mail(Counted::NotifiedOf, user.id);
-        if nth > NOTIFIED_PER_HOUR {
-            return Ok(());
-        }
+        let Some(last) = self.room_for_mail(user, actor) else { return Ok(()) };
         let full = format!("{}/{}", repo.owner, repo.name);
         let kind = if issue.is_pull { "pull" } else { "issues" };
         let url = format!("{}/{full}/{kind}/{}", self.config.base_url, issue.number);
@@ -748,11 +804,6 @@ impl Core {
             quote = if quote.is_empty() { String::new() } else { format!("\n{quote}") },
             why = reason_phrase(reason, &full),
             base = self.config.base_url,
-            last = if nth == NOTIFIED_PER_HOUR {
-                format!("There were many in the last hour. What else comes is only in your inbox for now: {}/notifications\n", self.config.base_url)
-            } else {
-                String::new()
-            },
         );
         let subject = format!("[{full}] {} (#{})", issue.title, issue.number);
         let thread = format!("<{full}/{kind}/{}@{}>", issue.number, self.mail_domain());
@@ -766,7 +817,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, MailConfig};
+    use crate::{Access, Config, MailConfig, OrgRole, Place};
 
     async fn mail_core() -> (Core, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1215,6 +1266,84 @@ mod tests {
         let (bob, _) = core.reset_password(&token, "bobs own password").await.unwrap();
         assert!(bob.email_verified, "choosing the password proved the address");
         assert!(core.authenticate("bob", "bobs own password").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn invited_by_mail() {
+        let (core, _dir) = mail_core().await;
+        let [root, ada, bob, eve] = verified(&core, ["sysop", "ada", "bob", "eve"]).await;
+        let acme = core.create_org(&ada, "acme").await.unwrap();
+        let team = core.create_org(&ada, "team").await.unwrap();
+        let tool = core.create_repo(&ada, "tool", "", true).await.unwrap();
+        // What the mail server gets now.
+        let sent = async || {
+            let mail = core.claim_mail(1000).await.unwrap();
+            for m in &mail {
+                core.finish_mail(m, Ok(()), false).await.unwrap();
+            }
+            mail
+        };
+        let theirs = async |user: &User| core.invitations_of(user.id, true, 0, 1).await.unwrap()[0].id;
+        core.add_collaborator(&tool, &ada, "bob", Access::Write).await.unwrap();
+        // Strangers' invitations don't hold up what people wait for.
+        core.request_password_reset("bob@example.com").await.unwrap();
+        let first = core.claim_mail(1).await.unwrap().remove(0);
+        assert!(first.body.contains("/reset#token="), "{}", first.body);
+        core.finish_mail(&first, Ok(()), false).await.unwrap();
+        let mail = sent().await;
+        assert_eq!((mail.len(), mail[0].to_addr.as_str(), mail[0].thread.as_ref()), (1, "bob@example.com", None));
+        assert_eq!(mail[0].subject, "[keel] ada invited you to ada/tool");
+        assert!(mail[0].body.starts_with("ada invited you to ada/tool with write access.\n\nTo accept or decline, within 30 days:\n"), "{}", mail[0].body);
+
+        // Once, however often they're invited there.
+        let id = theirs(&bob).await;
+        core.withdraw_invitation(Place::Repo(tool.id), id).await.unwrap();
+        core.add_collaborator(&tool, &ada, "bob", Access::Admin).await.unwrap();
+        core.decline_invitation(bob.id, id).await.unwrap();
+        core.add_collaborator(&tool, &ada, "bob", Access::Read).await.unwrap();
+        assert!(sent().await.is_empty());
+
+        // Not if it ended before it was sent, which isn't a failure.
+        core.add_org_member(&acme, &ada, "bob", OrgRole::Member).await.unwrap();
+        core.withdraw_invitation(Place::Org(acme.id), theirs(&bob).await).await.unwrap();
+        core.add_org_member(&acme, &ada, "eve", OrgRole::Member).await.unwrap();
+        core.decline_invitation(eve.id, theirs(&eve).await).await.unwrap();
+        assert!(sent().await.is_empty());
+        core.add_org_member(&team, &ada, "bob", OrgRole::Member).await.unwrap();
+        core.set_org_member(&team, "eve", OrgRole::Owner).await.unwrap();
+        core.set_org_member(&team, "ada", OrgRole::Member).await.unwrap();
+        assert!(sent().await.is_empty(), "ada couldn't invite him any more");
+        let stats = core.site_stats().await.unwrap();
+        assert_eq!((stats.pending_mail, stats.failed_mail), (0, 0));
+
+        // But if they lose access to something else, it's sent.
+        let other = core.create_org(&ada, "other").await.unwrap();
+        core.set_collaborator(&tool, "bob", Access::Read).await.unwrap();
+        core.set_org_member(&team, "bob", OrgRole::Member).await.unwrap();
+        core.add_org_member(&other, &ada, "bob", OrgRole::Member).await.unwrap();
+        core.remove_collaborator(tool.id, bob.id).await.unwrap();
+        core.remove_org_member(&team, bob.id).await.unwrap();
+        assert_eq!(sent().await.len(), 1);
+
+        // Not to those who don't want any, or can't be told.
+        core.set_email_notifications(eve.id, "off").await.unwrap();
+        core.add_org_member(&other, &ada, "eve", OrgRole::Member).await.unwrap();
+        core.register("sam", "sam@example.com", "password1").await.unwrap();
+        core.add_org_member(&other, &ada, "sam", OrgRole::Member).await.unwrap();
+        let [dan] = verified(&core, ["dan"]).await;
+        core.set_disabled(&root, &dan, true).await.unwrap();
+        core.add_org_member(&other, &ada, "dan", OrgRole::Member).await.unwrap();
+        assert!(sent().await.is_empty());
+
+        // And not too many.
+        core.set_disabled(&root, &dan, false).await.unwrap();
+        for i in 0..=NOTIFIED_PER_HOUR {
+            let org = core.create_org(&root, &format!("org{i}")).await.unwrap();
+            core.add_org_member(&org, &root, "dan", OrgRole::Member).await.unwrap();
+        }
+        let mail = sent().await;
+        assert_eq!(mail.len(), NOTIFIED_PER_HOUR as usize);
+        assert_eq!(mail.iter().filter(|m| m.body.contains("What else comes is only in your inbox for now")).count(), 1);
     }
 
     #[tokio::test]
