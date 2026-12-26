@@ -142,6 +142,8 @@ pub struct Mail {
     pub attempts: i64,
     /// There's no use for it after this, as the link in it doesn't work.
     pub expires_at: Option<i64>,
+    /// The invitation to an organization or a repository that it's about.
+    pub invitation_id: Option<i64>,
 }
 
 /// Why someone gets a notification, for the email footer.
@@ -324,36 +326,52 @@ impl Core {
         Ok(())
     }
 
+    /// Up to `limit` of the mail that is due, for whoever sends it now. None
+    /// if nothing is.
     pub async fn claim_mail(&self, limit: i64) -> Result<Vec<Mail>> {
-        let now = now();
-        // Not about invitations that were answered or withdrawn, or that
-        // don't work any more.
-        sqlx::query(concat!(
-            "DELETE FROM mail_outbox INDEXED BY mail_outbox_invitation
-             WHERE status = 'pending' AND next_attempt_at <= ?1 AND invitation_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1",
-            crate::invitations::working_invitations!(),
-            " AND n.declined = 0 AND n.id = mail_outbox.invitation_id)",
-        ))
-        .bind(now)
-        .execute(&self.db)
-        .await?;
-        let claimed: Vec<Mail> = sqlx::query_as(
-            "UPDATE mail_outbox SET next_attempt_at = ?1 + ?3
-             WHERE id IN (SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= ?1
-                          ORDER BY priority DESC, next_attempt_at ASC, id ASC LIMIT ?2)
-             RETURNING id, to_addr, subject, body, thread, attempts, expires_at",
-        )
-        .bind(now)
-        .bind(limit)
-        .bind(LEASE_SECS)
-        .fetch_all(&self.db)
-        .await?;
-        let (late, mail): (Vec<_>, Vec<_>) = claimed.into_iter().partition(|m| m.expires_at.is_some_and(|t| t <= now));
-        for m in late {
-            self.finish_mail(&m, Err("the link in it expired before it could be sent".into()), true).await?;
+        loop {
+            let now = now();
+            let claimed: Vec<Mail> = sqlx::query_as(
+                "UPDATE mail_outbox SET next_attempt_at = ?1 + ?3
+                 WHERE id IN (SELECT id FROM mail_outbox WHERE status = 'pending' AND next_attempt_at <= ?1
+                              ORDER BY priority DESC, next_attempt_at ASC, id ASC LIMIT ?2)
+                 RETURNING id, to_addr, subject, body, thread, attempts, expires_at, invitation_id",
+            )
+            .bind(now)
+            .bind(limit)
+            .bind(LEASE_SECS)
+            .fetch_all(&self.db)
+            .await?;
+            if claimed.is_empty() {
+                return Ok(claimed);
+            }
+            let ended = self.forget_ended_invitations(&claimed).await?;
+            let claimed = claimed.into_iter().filter(|m| !ended.contains(&(m.id,)));
+            let (late, mail): (Vec<_>, Vec<_>) = claimed.partition(|m| m.expires_at.is_some_and(|t| t <= now));
+            for m in late {
+                self.finish_mail(&m, Err("the link in it expired before it could be sent".into()), true).await?;
+            }
+            if !mail.is_empty() {
+                return Ok(mail);
+            }
         }
-        Ok(mail)
+    }
+
+    /// Deletes those of `mail` that are about invitations that were answered
+    /// or withdrawn, or that don't work any more. Returns their ids.
+    async fn forget_ended_invitations(&self, mail: &[Mail]) -> Result<Vec<(i64,)>> {
+        let about: Vec<i64> = mail.iter().filter(|m| m.invitation_id.is_some()).map(|m| m.id).collect();
+        if about.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as(concat!(
+            "DELETE FROM mail_outbox WHERE id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1",
+            crate::invitations::working_invitations!(),
+            " AND n.declined = 0 AND n.id = mail_outbox.invitation_id) RETURNING id",
+        ))
+        .bind(serde_json::to_string(&about).map_err(anyhow::Error::from)?)
+        .fetch_all(&self.db)
+        .await?)
     }
 
     pub async fn next_mail_due(&self) -> Result<Option<i64>> {
@@ -1322,6 +1340,20 @@ mod tests {
         assert!(sent().await.is_empty(), "ada couldn't invite him any more");
         let stats = core.site_stats().await.unwrap();
         assert_eq!((stats.pending_mail, stats.failed_mail), (0, 0));
+
+        // They don't keep whoever is invited after them waiting.
+        for name in ["one", "two", "three"] {
+            let org = core.create_org(&ada, name).await.unwrap();
+            core.add_org_member(&org, &ada, "eve", OrgRole::Member).await.unwrap();
+            if name != "three" {
+                core.withdraw_invitation(Place::Org(org.id), theirs(&eve).await).await.unwrap();
+            }
+        }
+        let next = core.claim_mail(1).await.unwrap();
+        assert!(next.len() == 1 && next[0].subject.ends_with("invited you to three"), "{next:?}");
+        assert!(core.claim_mail(1).await.unwrap().is_empty(), "it's being sent");
+        core.finish_mail(&next[0], Ok(()), false).await.unwrap();
+        assert_eq!(core.site_stats().await.unwrap().pending_mail, 0);
 
         // But if they lose access to something else, it's sent.
         let other = core.create_org(&ada, "other").await.unwrap();

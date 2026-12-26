@@ -159,6 +159,7 @@ async fn timed_out_send_does_not_shift_replies() {
         thread: None,
         attempts: 0,
         expires_at: None,
+        invitation_id: None,
     };
 
     // Give up once the server has the whole message, while it holds back
@@ -208,6 +209,7 @@ async fn quit_does_not_decide_a_sent_message() {
         thread: None,
         attempts: 0,
         expires_at: None,
+        invitation_id: None,
     };
 
     for to in ["late@example.com", "hangup@example.com", "grumpy@example.com"] {
@@ -235,6 +237,7 @@ async fn insists_on_starttls_and_login() {
         thread: None,
         attempts: 0,
         expires_at: None,
+        invitation_id: None,
     };
     for (url, why) in [
         (format!("smtp://127.0.0.1:{port}?tls=required"), "STARTTLS"),

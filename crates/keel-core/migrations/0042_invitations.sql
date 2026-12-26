@@ -30,5 +30,3 @@ CREATE INDEX invitations_inviter ON invitations (inviter_id);
 -- The invitation that a mail is about: it isn't sent once that ended, which
 -- is looked up before each mail that's sent.
 ALTER TABLE mail_outbox ADD COLUMN invitation_id INTEGER;
-CREATE INDEX mail_outbox_invitation ON mail_outbox (next_attempt_at)
-    WHERE status = 'pending' AND invitation_id IS NOT NULL;
