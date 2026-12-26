@@ -151,6 +151,9 @@ const MAX_MERGE_STDERR: usize = 256 * 1024;
 /// How git ends if it doesn't know an option, e.g. as it's too old for that.
 const UNKNOWN_OPTION: i32 = 129;
 
+/// A folder without files, which git knows in every repository.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /// So few commits aren't worth asking git which of them it is (see
 /// [`GitRepo::touched`]).
 const FEW: usize = 3;
@@ -367,9 +370,8 @@ impl GitRepo {
     /// bases. The same two always make the same commit.
     fn join(&self, a: Oid, b: Oid, shown: bool, until: Instant) -> Result<Oid> {
         let merge = |options: &[&str]| {
-            let mut cmd = self.command();
-            cmd.args(["merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories"]).args(options);
-            cmd.arg(a.to_string()).arg(b.to_string());
+            let mut cmd = self.merge_command();
+            cmd.arg("--allow-unrelated-histories").args(options).arg(a.to_string()).arg(b.to_string());
             crate::run_bounded(&mut cmd, left(until), MAX_MERGE_STDOUT, MAX_MERGE_STDERR)
         };
         let mut out = merge(if shown { &["-Xours"] } else { &[] })?;
@@ -569,12 +571,23 @@ impl GitRepo {
         Ok(Conflicts { files, more: names.count() })
     }
 
+    /// `git merge-tree`, which goes by no attributes that were pushed. git
+    /// 2.43 to 2.45 would read `.gitattributes` from the default branch.
+    /// What's merged could then differ from what was shown before (that's
+    /// found out where there are no branches), and without the fix for
+    /// CVE-2026-105437 git could write past the end of its memory.
+    fn merge_command(&self) -> std::process::Command {
+        let mut cmd = self.command();
+        cmd.env("GIT_ATTR_SOURCE", EMPTY_TREE).args(["merge-tree", "--write-tree", "--no-messages"]);
+        cmd
+    }
+
     /// Merges commit `theirs` into `ours`, from their merge base or from
     /// `merge_base` if given. `None` if git is too old for that.
     fn merge_tree(&self, merge_base: Option<Oid>, ours: Oid, theirs: Oid, limit: Duration) -> Result<Option<Mergeability>> {
-        let mut cmd = self.command();
+        let mut cmd = self.merge_command();
         // With `-z`, names are as they are.
-        cmd.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"]);
+        cmd.args(["--name-only", "-z"]);
         if let Some(b) = merge_base {
             cmd.arg(format!("--merge-base={b}"));
         }
@@ -1262,6 +1275,25 @@ mod tests {
         repo.update_ref("refs/heads/feature", None, Some(feature)).unwrap();
         assert_eq!(repo.branch_tip("feature"), None);
         assert_eq!(repo.ref_tip("refs/pull/1/head"), Some(feature), "survives branch deletion");
+    }
+
+    /// git 2.43 to 2.45 read them without being told to.
+    #[test]
+    fn pushed_attributes_dont_count() {
+        let (s, repo) = bare_with_branches();
+        s.write(".gitattributes", "* merge=union\n");
+        s.write("a.txt", "main\n");
+        s.commit("main: change a");
+        s.git(&["config", "core.bare", "true"]);
+        s.git(&["config", "attr.tree", "HEAD"]);
+        // With these attributes, git itself merges them.
+        s.git(&["merge-tree", "--write-tree", "main", "feature"]);
+        let (main, feature) = (repo.branch_tip("main").unwrap(), repo.branch_tip("feature").unwrap());
+        let conflicts = Mergeability::Conflicts(Conflicts { files: vec!["a.txt".into()], more: 0 });
+        assert_eq!(repo.mergeability(main, feature).unwrap(), conflicts);
+        assert_eq!(repo.merged(main, feature).unwrap(), conflicts);
+        let who = Identity::new("Ada", "ada@example.com");
+        assert!(matches!(repo.rebase(main, feature, &who), Err(Error::Rebase(_))));
     }
 
     #[test]
