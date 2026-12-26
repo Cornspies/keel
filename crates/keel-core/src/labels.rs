@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use sqlx::{SqliteConnection, SqliteExecutor};
 
 use crate::activity::{Activity, IssueAction};
-use crate::issues::insert_comment;
+use crate::issues::{ensure_issue_unarchived, insert_comment};
 use crate::{Core, Issue, Repo, Result, User, invalid, now, one_line};
 
 /// The colors a label can have. A fixed palette (styled in CSS) keeps
@@ -295,6 +295,7 @@ impl Core {
         }
         let chosen = chosen.into();
         let mut tx = self.write_tx().await?;
+        ensure_issue_unarchived(&mut *tx, issue.id).await?;
         let available: Vec<Available> = sqlx::query_as(
             "SELECT l.id, l.repo_id, l.name, l.color, l.description,
                 EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = ?2 AND il.label_id = l.id) AS was
@@ -384,6 +385,7 @@ impl Core {
     pub async fn set_assignees(&self, repo: &Repo, issue: &Issue, actor: &User, chosen: impl Into<Chosen<'_>>) -> Result<()> {
         let chosen = chosen.into();
         let mut tx = self.write_tx().await?;
+        ensure_issue_unarchived(&mut *tx, issue.id).await?;
         let candidates = writers_and(&mut *tx, repo, Some(issue.id), None).await?;
         let current: Vec<(i64,)> = sqlx::query_as("SELECT user_id FROM issue_assignees WHERE issue_id = ?1")
             .bind(issue.id)

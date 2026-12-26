@@ -454,6 +454,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/pull/{number}/files", get(pulls::files))
         .route("/{owner}/{repo}/pull/{number}/base", get(pulls::base_form).post(pulls::set_base))
         .route("/{owner}/{repo}/pull/{number}/merge", post(pulls::merge))
+        .route("/{owner}/{repo}/pull/{number}/delete", post(pulls::delete))
         .route("/{owner}/{repo}/pull/{number}/ready", post(pulls::ready))
         .route("/{owner}/{repo}/pull/{number}/draft", post(pulls::to_draft))
         .route("/{owner}/{repo}/pull/{number}/auto-merge", post(pulls::auto_merge))

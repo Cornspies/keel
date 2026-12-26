@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use sqlx::SqliteConnection;
 
 use crate::{Core, Error, Issue, Result, User, invalid, now};
 
@@ -155,7 +156,7 @@ impl Core {
 
     /// Checks that `comment_id` is a comment of `issue` that can have
     /// reactions (not an event like "closed").
-    async fn check_reactable(&self, issue: &Issue, comment_id: Option<i64>) -> Result<()> {
+    async fn check_reactable(conn: &mut SqliteConnection, issue: &Issue, comment_id: Option<i64>) -> Result<()> {
         let Some(id) = comment_id else { return Ok(()) };
         let (n,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM comments WHERE id = ?1 AND issue_id = ?2
@@ -163,7 +164,7 @@ impl Core {
         )
         .bind(id)
         .bind(issue.id)
-        .fetch_one(&self.db)
+        .fetch_one(conn)
         .await?;
         if n == 0 {
             return Err(Error::NotFound);
@@ -177,8 +178,10 @@ impl Core {
         let Some(content) = reaction_kind(content) else {
             return invalid(format!("Unknown reaction “{content}”."));
         };
-        self.check_reactable(issue, comment_id).await?;
-        crate::issues::ensure_issue_unarchived(&self.db, issue.id).await?;
+        // At once: what it's for can be deleted at any moment.
+        let mut tx = self.write_tx().await?;
+        Self::check_reactable(&mut tx, issue, comment_id).await?;
+        crate::issues::ensure_issue_unarchived(&mut *tx, issue.id).await?;
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO reactions (issue_id, comment_id, user_id, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
@@ -187,7 +190,7 @@ impl Core {
         .bind(user.id)
         .bind(content)
         .bind(now())
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
             > 0;
@@ -200,8 +203,9 @@ impl Core {
         .bind(comment_id)
         .bind(user.id)
         .bind(content)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok((reaction, inserted))
     }
 

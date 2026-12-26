@@ -138,6 +138,11 @@ impl Core {
         if packed != Repacked::Nothing {
             self.count_arrived(repo_id, None).await;
         }
+        // After that: what git has deleted would count for the repository's
+        // owner until it was measured again.
+        if is_repo && let Err(e) = self.finish_deleted_pulls(repo_id).await {
+            tracing::warn!(repo = repo_id, "looking for the commits of deleted pull requests: {e}");
+        }
     }
 }
 

@@ -770,7 +770,14 @@ pub(crate) async fn conversation_head(
 
 /// Loads an issue or pull request by number (either kind).
 pub(crate) async fn load_issue(state: &AppState, repo: &Repo, number: i64) -> AppResult<Issue> {
-    state.core.issue(repo.id, number).await?.ok_or(AppError::NotFound)
+    if let Some(issue) = state.core.issue(repo.id, number).await? {
+        return Ok(issue);
+    }
+    // Others may still have links to it.
+    if state.core.pull_deleted(repo.id, number).await? {
+        return Err(AppError::Gone(format!("Pull request #{number} was deleted.")));
+    }
+    Err(AppError::NotFound)
 }
 
 // ---------------------------------------------------------------------------

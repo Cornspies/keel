@@ -331,7 +331,8 @@ pub(crate) async fn ensure_unarchived<'c>(db: impl sqlx::SqliteExecutor<'c>, rep
     if archived.is_some_and(|(a,)| a) { invalid(ARCHIVED) } else { Ok(()) }
 }
 
-/// [`ensure_unarchived`] for the repository of an issue.
+/// [`ensure_unarchived`] for the repository of an issue. Not found if it was
+/// deleted meanwhile.
 pub(crate) async fn ensure_issue_unarchived<'c>(db: impl sqlx::SqliteExecutor<'c>, issue_id: i64) -> Result<()> {
     let archived: Option<(bool,)> = sqlx::query_as(
         "SELECT r.archived_at IS NOT NULL FROM issues i JOIN repositories r ON r.id = i.repo_id WHERE i.id = ?1",
@@ -339,7 +340,8 @@ pub(crate) async fn ensure_issue_unarchived<'c>(db: impl sqlx::SqliteExecutor<'c
     .bind(issue_id)
     .fetch_optional(db)
     .await?;
-    if archived.is_some_and(|(a,)| a) { invalid(ARCHIVED) } else { Ok(()) }
+    let (archived,) = archived.ok_or(Error::NotFound)?;
+    if archived { invalid(ARCHIVED) } else { Ok(()) }
 }
 
 /// Inserts an issue with the next number in the repository. A single
@@ -357,7 +359,8 @@ pub(crate) async fn insert_issue(
     let now = now();
     Ok(sqlx::query_as(
         "INSERT INTO issues (repo_id, number, author_id, title, body, is_pull, created_at, updated_at)
-         VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM issues WHERE repo_id = ?1),
+         VALUES (?1, MAX((SELECT COALESCE(MAX(number), 0) FROM issues WHERE repo_id = ?1),
+                         (SELECT COALESCE(MAX(number), 0) FROM deleted_pulls WHERE repo_id = ?1)) + 1,
                  ?2, ?3, ?4, ?5, ?6, ?6)
          RETURNING id, number",
     )

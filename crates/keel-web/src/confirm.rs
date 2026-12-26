@@ -135,6 +135,7 @@ mod tests {
             ("/ada/x/transfer", &[("new_owner", "acme"), ("confirm", "ada/x")]),
             ("/ada/x/delete", &[("confirm", "ada/x")]),
             ("/ada/x/settings/unused", &[]),
+            ("/ada/x/pull/1/delete", &[]),
             ("/org/acme/members", &[("username", "bob"), ("role", "owner")]),
             ("/org/acme/delete", &[]),
         ] {

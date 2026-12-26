@@ -567,8 +567,9 @@ impl Core {
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO issues (repo_id, number, author_id, original_author, title, body, is_pull, state, created_at,
                 updated_at, closed_at, milestone_id)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                (SELECT id FROM milestones WHERE repo_id = ?1 AND title = ?11))
+             SELECT ?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                (SELECT id FROM milestones WHERE repo_id = ?1 AND title = ?11)
+             WHERE NOT EXISTS (SELECT 1 FROM deleted_pulls WHERE repo_id = ?1 AND number = ?2)
              ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(repo_id)

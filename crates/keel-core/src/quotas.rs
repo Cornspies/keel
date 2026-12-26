@@ -135,7 +135,8 @@ impl Drop for Reservation {
 /// than when they were copied, so it's never below 0.
 macro_rules! own_bytes {
     () => {
-        "MAX(r.disk_bytes - COALESCE((SELECT SUM(c.bytes) FROM pull_copies c WHERE c.repo_id = r.id), 0), 0)"
+        "MAX(r.disk_bytes - COALESCE((SELECT SUM(c.bytes) FROM pull_copies c WHERE c.repo_id = r.id), 0)
+            - COALESCE((SELECT SUM(d.bytes) FROM deleted_pulls d WHERE d.repo_id = r.id), 0), 0)"
     };
 }
 
@@ -147,6 +148,7 @@ async fn used_by<'c>(db: impl sqlx::SqliteExecutor<'c>, owner_id: i64) -> Result
         own_bytes!(),
         "), 0) FROM repositories r WHERE r.owner_id = ?1)
           + (SELECT COALESCE(SUM(bytes), 0) FROM pull_copies WHERE user_id = ?1)
+          + (SELECT COALESCE(SUM(bytes), 0) FROM deleted_pulls WHERE user_id = ?1)
           + (SELECT COALESCE(SUM(",
         file_bytes!("size"),
         "), 0) FROM (
@@ -319,7 +321,8 @@ impl Core {
         let quota = self.config.quota_bytes.unwrap_or(0);
         invalid(format!(
             "{owner} is out of storage: this server allows {} MiB per account. \
-             Delete repositories, large files or release files to make room.",
+             Delete repositories, release files or closed pull requests to make room \
+             (the commits of pull requests count for two to four more weeks).",
             quota >> 20
         ))
     }

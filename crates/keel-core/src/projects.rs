@@ -233,8 +233,9 @@ async fn place(conn: &mut SqliteConnection, card: i64, column: i64, position: i6
     let (old_column, old_position): (i64, i64) =
         sqlx::query_as("SELECT column_id, position FROM project_cards WHERE id = ?1")
             .bind(card)
-            .fetch_one(&mut *conn)
-            .await?;
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(Error::NotFound)?;
     sqlx::query("UPDATE project_cards SET position = position - 1 WHERE column_id = ?1 AND position > ?2")
         .bind(old_column)
         .bind(old_position)
@@ -258,6 +259,32 @@ async fn place(conn: &mut SqliteConnection, card: i64, column: i64, position: i6
         .bind(position)
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// Takes a card off its board. Those below it move up.
+async fn take_off(conn: &mut SqliteConnection, card_id: i64) -> Result<()> {
+    let card: Option<(i64, i64, i64)> =
+        sqlx::query_as("DELETE FROM project_cards WHERE id = ?1 RETURNING project_id, column_id, position")
+            .bind(card_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((project_id, column, position)) = card else { return Ok(()) };
+    sqlx::query("UPDATE project_cards SET position = position - 1 WHERE column_id = ?1 AND position > ?2")
+        .bind(column)
+        .bind(position)
+        .execute(&mut *conn)
+        .await?;
+    touch(conn, project_id).await
+}
+
+/// Takes an issue that is deleted next off all boards.
+pub(crate) async fn take_off_boards(conn: &mut SqliteConnection, issue_id: i64) -> Result<()> {
+    let cards: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM project_cards WHERE issue_id = ?1").bind(issue_id).fetch_all(&mut *conn).await?;
+    for (card,) in cards {
+        take_off(conn, card).await?;
+    }
     Ok(())
 }
 
@@ -621,6 +648,8 @@ impl Core {
         .await;
         let (id,) = match inserted {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return invalid("That’s already on this board."),
+            // The issue or the column was deleted at this moment.
+            Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => return Err(Error::NotFound),
             r => r?,
         };
         touch(&mut tx, project.id).await?;
@@ -734,18 +763,8 @@ impl Core {
         self.ensure_board_writable(project).await?;
         let card = self.card_row(project, card_id).await?;
         self.ensure_card_issue_readable(&card, user).await?;
-        let (column, position): (i64, i64) = sqlx::query_as("SELECT column_id, position FROM project_cards WHERE id = ?1")
-            .bind(card_id)
-            .fetch_one(&self.db)
-            .await?;
         let mut tx = self.write_tx().await?;
-        sqlx::query("DELETE FROM project_cards WHERE id = ?1").bind(card_id).execute(&mut *tx).await?;
-        sqlx::query("UPDATE project_cards SET position = position - 1 WHERE column_id = ?1 AND position > ?2")
-            .bind(column)
-            .bind(position)
-            .execute(&mut *tx)
-            .await?;
-        touch(&mut tx, project.id).await?;
+        take_off(&mut tx, card_id).await?;
         tx.commit().await?;
         self.changed(project, Change::Card(&card, CardChange::Deleted), Some(user.id)).await;
         Ok(())

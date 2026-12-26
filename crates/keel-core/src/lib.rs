@@ -26,6 +26,7 @@ mod cache;
 mod config;
 mod conversation;
 mod data_dir;
+mod deleted_pulls;
 mod deploy_keys;
 #[macro_use]
 mod events;

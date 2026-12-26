@@ -99,7 +99,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/repos/{owner}/{repo}/issues/{number}", get(issue).patch(update_issue))
         .route("/api/v1/repos/{owner}/{repo}/issues/{number}/comments", get(comments).post(create_comment))
         .route("/api/v1/repos/{owner}/{repo}/pulls", get(list_pulls).post(create_pull))
-        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull).patch(update_pull))
+        .route("/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull).patch(update_pull).delete(delete_pull))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/comments", get(line_comments))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews", get(reviews).post(review))
         .route("/api/v1/repos/{owner}/{repo}/pulls/{number}/reviews/{id}/dismissals", put(dismiss_review))
@@ -151,6 +151,7 @@ impl From<AppError> for ApiError {
     fn from(e: AppError) -> Self {
         match e {
             AppError::NotFound | AppError::NotAPage => not_found_error(),
+            AppError::Gone(msg) => error(StatusCode::GONE, msg),
             AppError::Forbidden => error(StatusCode::FORBIDDEN, "Forbidden"),
             AppError::BadRequest(msg) | AppError::TooLarge(msg) => error(StatusCode::UNPROCESSABLE_ENTITY, msg),
             AppError::Conflict(msg) => error(StatusCode::CONFLICT, msg),
@@ -325,7 +326,7 @@ fn need(caller: &Caller, repo: &Repo, access: Access, level: Access) -> ApiResul
 }
 
 async fn find_issue(state: &AppState, repo: &Repo, number: i64) -> ApiResult<Issue> {
-    state.core.issue(repo.id, number).await?.ok_or_else(not_found_error)
+    Ok(crate::issues::load_issue(state, repo, number).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,6 +2112,22 @@ async fn pull_value(state: &AppState, caller: &Caller, r: &Repo, number: i64) ->
     Ok(Json(v))
 }
 
+async fn delete_pull(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+) -> ApiResult {
+    let user = caller.writer()?;
+    let (r, access) = find_repo(&state, &caller, &owner, &name).await?;
+    let i = find_pull(&state, &r, number).await?;
+    // Its author may as well, sometimes.
+    if !i.is_author(user) {
+        need(&caller, &r, access, Access::Admin)?;
+    }
+    state.core.delete_pull(&r, &i, user).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[derive(Deserialize)]
 pub struct PullUpdate {
     #[serde(flatten)]
@@ -2519,6 +2536,31 @@ mod tests {
         assert!(!more);
         let p2 = Paging { page: Some(-5), per_page: Some(0) };
         assert_eq!((p2.page(), p2.per_page(), p2.offset()), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn deleting_pull_requests() {
+        let site = crate::tests::Site::start("api-delete", |_| {}).await;
+        let core = &site.state.core;
+        crate::pulls::tests::pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        let mut tokens = Vec::new();
+        for (name, write) in [("ada", true), ("ada", false), ("bob", true)] {
+            tokens.push(core.create_token(site.user(name).await.id, "t", write, false, false, None).await.unwrap().1);
+        }
+        let api = async |method, path: &str, token: &str| site.browser().api(method, path, token, &json!({ "state": "closed" })).await;
+        let (issue, pull) = ("/repos/ada/x/issues/1", "/repos/ada/x/pulls/1");
+        let answer = api(Method::DELETE, pull, &tokens[0]).await;
+        assert!(answer.status == 422 && answer.text.contains("Only closed pull requests"), "{}", answer.text);
+        assert_eq!(api(Method::PATCH, issue, &tokens[0]).await.status, 200);
+        for (token, status) in [(&*tokens[1], 403), (&tokens[2], 403), ("wrong", 401), (&tokens[0], 204), (&tokens[0], 410)] {
+            let answer = api(Method::DELETE, pull, token).await;
+            assert_eq!(answer.status, status, "{}", answer.text);
+        }
+        for path in [issue, pull] {
+            let answer = api(Method::GET, path, &tokens[2]).await;
+            assert_eq!((answer.status, answer.text.as_str()), (410.try_into().unwrap(), r#"{"message":"Pull request #1 was deleted."}"#));
+        }
+        assert_eq!(api(Method::GET, "/repos/ada/x/pulls/2", &tokens[2]).await.status, 404);
     }
 
     /// An answer that says no means that nothing happened.

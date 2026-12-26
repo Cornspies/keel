@@ -19,7 +19,7 @@ pub const WEBHOOK_EVENTS: &[(&str, &str)] = &[
     ("push", "Pushes to branches and tags, including their creation and deletion"),
     ("issues", "Issues opened, closed, reopened, edited, labeled or assigned"),
     ("issue_comment", "Comments on issues and pull requests"),
-    ("pull_request", "Pull requests opened, closed, merged, reopened, edited, labeled, assigned or updated"),
+    ("pull_request", "Pull requests opened, closed, merged, reopened, edited, labeled, assigned, updated or deleted"),
     ("pull_request_review", "Pull request approvals and change requests"),
     ("pull_request_review_comment", "Comments on lines of a pull request's diff"),
     ("status", "Commit statuses set by CI and other services"),

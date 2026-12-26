@@ -146,8 +146,8 @@ pub(crate) struct PullSync {
     pushed: Mutex<Pushed>,
     /// Held from when a pull request is merged in git until that's written
     /// down, and by whoever finds that one was merged: it would be taken for
-    /// a merge by somebody else. Also while one gets another base branch.
-    /// Whoever holds it waits for no other lock.
+    /// a merge by somebody else. Also while one gets another base branch, or
+    /// is deleted. Whoever holds it waits for no other lock.
     pub(crate) merging: tokio::sync::Mutex<()>,
 }
 
@@ -1468,7 +1468,7 @@ pub(crate) mod tests {
         std::iter::repeat_with(next).take(len).collect()
     }
 
-    async fn with_branches(names: &[&str]) -> (Core, tempfile::TempDir, Work, User, Repo) {
+    pub(crate) async fn with_branches(names: &[&str]) -> (Core, tempfile::TempDir, Work, User, Repo) {
         let (core, dir) = Core::for_tests().await;
         let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
         let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
@@ -1482,7 +1482,7 @@ pub(crate) mod tests {
         (core, dir, work, ada, repo)
     }
 
-    async fn pull_head(core: &Core, repo: &Repo, number: i64) -> Option<Oid> {
+    pub(crate) async fn pull_head(core: &Core, repo: &Repo, number: i64) -> Option<Oid> {
         core.git(repo.id, move |g| Ok(g.ref_tip(&pull_ref(number)))).await.unwrap()
     }
 

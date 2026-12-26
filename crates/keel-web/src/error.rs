@@ -8,6 +8,8 @@ use crate::unsaved::Written;
 #[derive(Debug)]
 pub enum AppError {
     NotFound,
+    /// What was here was deleted.
+    Gone(String),
     /// There's something here, but only for forms.
     NotAPage,
     Forbidden,
@@ -117,6 +119,7 @@ impl IntoResponse for AppError {
                 "Not found",
                 "This page doesn’t exist, or you don’t have access to it.",
             ),
+            Self::Gone(msg) => (StatusCode::GONE, "Deleted", msg.as_str()),
             Self::NotAPage => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Not a page",

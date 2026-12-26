@@ -152,6 +152,10 @@ const UNKNOWN_OPTION: i32 = 129;
 /// [`GitRepo::touched`]).
 const FEW: usize = 3;
 
+/// How many commits that nothing has git lists at most, for
+/// [`GitRepo::used`].
+const MAX_UNUSED: usize = 100_000;
+
 fn left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now())
 }
@@ -358,6 +362,29 @@ impl GitRepo {
     /// Whether the commit `id` is here.
     pub fn has_commit(&self, id: Oid) -> bool {
         self.repo.find_commit(id).is_ok()
+    }
+
+    /// Those of `commits`, which are here, that a branch, a tag or a pull
+    /// request has. None if nothing has more commits than git lists for that.
+    pub fn used(&self, commits: &[Oid]) -> Result<HashSet<Oid>> {
+        self.used_if_fewer(commits, MAX_UNUSED)
+    }
+
+    fn used_if_fewer(&self, commits: &[Oid], unused: usize) -> Result<HashSet<Oid>> {
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "--ignore-missing", &format!("--max-count={unused}"), "--stdin", "--not", "--all"]);
+        let asked: String = commits.iter().map(|id| format!("{id}\n")).collect();
+        let out = crate::run_watched(&mut cmd, asked.into_bytes(), GIT_MERGE_TIMEOUT, unused * 41, MAX_MERGE_STDERR, || Ok(()))?;
+        if !out.status.success() {
+            return Err(Error::Other(format!("git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        // Those that nothing has, with all they build on.
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let listed: HashSet<&str> = listed.lines().collect();
+        if listed.len() == unused {
+            return Ok(HashSet::new());
+        }
+        Ok(commits.iter().copied().filter(|id| !listed.contains(id.to_string().as_str())).collect())
     }
 
     pub fn is_ancestor(&self, ancestor: Oid, of: Oid) -> Result<bool> {
@@ -1347,6 +1374,37 @@ mod tests {
         for name in ["/main", "main/", "./main", "", "gone"] {
             assert_eq!(repo.branch_tip(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn commits_that_something_has() {
+        let (s, repo) = bare_with_branches();
+        s.git(&["checkout", "-q", "--detach", "feature"]);
+        let mut commit = |name: &str| {
+            s.write(name, "x\n");
+            s.commit(name)
+        };
+        // Nothing has the last two.
+        let [tagged, one, two] = ["tagged", "one", "two"].map(&mut commit);
+        s.git(&["tag", "-a", "-m", "v1", "v1", &tagged.to_string()]);
+        s.git(&["checkout", "-q", "main"]);
+        let feature = repo.branch_tip("feature").unwrap();
+        let of = |commits: &[Oid], unused: usize| {
+            let mut used: Vec<Oid> = repo.used_if_fewer(commits, unused).unwrap().into_iter().collect();
+            used.sort_by_key(|id| [feature, tagged].iter().position(|used| used == id));
+            used
+        };
+        assert_eq!(of(&[two, one, feature, tagged], 100), [feature, tagged]);
+        assert_eq!(of(&[one, feature], 100), [feature]);
+        assert_eq!(of(&[two], 100), []);
+        // There may be more that git didn't list.
+        assert_eq!(of(&[two, feature], 3), [feature]);
+        assert_eq!(of(&[two, feature], 2), []);
+        s.git(&["update-ref", "refs/pull/1/head", &one.to_string()]);
+        assert_eq!(repo.used(&[one, two]).unwrap(), HashSet::from([one]));
+        // One that is gone in this moment.
+        let gone = Oid::from_str(&"12".repeat(20)).unwrap();
+        assert!(!repo.used(&[gone, two]).unwrap().contains(&two));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! show what was copied before.
 //!
 //! What was copied counts towards the storage of whoever opened the pull
-//! request, until it's merged (the table `pull_copies`).
+//! request, until it's merged (the table `pull_copies`) or, if it's deleted,
+//! until git has deleted the commits (see `deleted_pulls`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,7 +42,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(600);
 /// after they were copied, once everything was packed again: they're found
 /// within a week, set aside for two, and deleted within another one (see
 /// [`keel_git::repack_if_due`]).
-const LEFTOVERS_KEPT: i64 = 29 * 86_400;
+pub(crate) const LEFTOVERS_KEPT: i64 = 29 * 86_400;
 
 /// Where the branches of an open pull request are, as far as the repository
 /// it's for has their commits.
@@ -80,10 +81,17 @@ pub(crate) struct ForkCopies {
     authors: PerId<tokio::sync::Mutex<()>>,
     slots: Semaphore,
     /// The pull requests (ids of their issues) whose commits are being
-    /// copied, or wait for their turn. What's received ends when it's over.
-    under_way: Mutex<HashMap<i64, watch::Receiver<()>>>,
+    /// copied, or wait for their turn.
+    under_way: Mutex<HashMap<i64, Copying>>,
     /// Why a commit of a pull request couldn't be copied lately.
     failed: moka::sync::Cache<(i64, Oid), Arc<str>>,
+}
+
+struct Copying {
+    /// It doesn't wait any more.
+    has_turn: bool,
+    /// What's received ends when it's over.
+    over: watch::Receiver<()>,
 }
 
 impl Default for ForkCopies {
@@ -98,8 +106,14 @@ impl Default for ForkCopies {
 }
 
 impl ForkCopies {
-    fn under_way(&self) -> MutexGuard<'_, HashMap<i64, watch::Receiver<()>>> {
+    fn under_way(&self) -> MutexGuard<'_, HashMap<i64, Copying>> {
         self.under_way.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a pull request's commits are being copied. Whoever still waits
+    /// for their turn doesn't count: they look at it again then.
+    pub(crate) fn is_copying(&self, issue_id: i64) -> bool {
+        self.under_way().get(&issue_id).is_some_and(|copying| copying.has_turn)
     }
 
     /// Waits until fewer than [`AT_ONCE`] others are copied, and none of
@@ -125,6 +139,14 @@ struct UnderWay {
     copies: Arc<ForkCopies>,
     issue_id: i64,
     _over: watch::Sender<()>,
+}
+
+impl UnderWay {
+    fn begins(&self) {
+        if let Some(copying) = self.copies.under_way().get_mut(&self.issue_id) {
+            copying.has_turn = true;
+        }
+    }
 }
 
 impl Drop for UnderWay {
@@ -233,16 +255,16 @@ impl Core {
     fn copy_soon(&self, issue: &Issue) -> watch::Receiver<()> {
         let mut under_way = self.fork_copies.under_way();
         if let Some(copying) = under_way.get(&issue.id) {
-            return copying.clone();
+            return copying.over.clone();
         }
         let (over, copying) = watch::channel(());
-        under_way.insert(issue.id, copying.clone());
+        under_way.insert(issue.id, Copying { has_turn: false, over: copying.clone() });
         drop(under_way);
         let held = UnderWay { copies: self.fork_copies.clone(), issue_id: issue.id, _over: over };
         let (core, repo_id, number, author) = (self.clone(), issue.repo_id, issue.number, issue.author_id);
         tokio::spawn(async move {
-            let _held = held;
             let _turn = core.fork_copies.turn(author.unwrap_or_default()).await;
+            held.begins();
             if let Err(e) = core.copy_newest(repo_id, number).await {
                 tracing::warn!(repo = repo_id, "copying the commits of pull request #{number}: {e}");
             }
@@ -383,14 +405,14 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pulls::tests::{Work, noise};
     use crate::{Config, Repo, User};
 
     /// Bob's repository with the file `a`, Eve's fork of it, and Ada, who
     /// administers the server. Accounts have `quota` bytes.
-    async fn forked(quota: u64) -> (Core, tempfile::TempDir, Work, [User; 3], Repo, Repo) {
+    pub(crate) async fn forked(quota: u64) -> (Core, tempfile::TempDir, Work, [User; 3], Repo, Repo) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { data_dir: dir.path().to_owned(), quota_bytes: Some(quota), ..Config::default() };
         let core = Core::open(config).await.unwrap();
@@ -407,7 +429,18 @@ mod tests {
         (core, dir, work, [ada, bob, eve], repo, fork)
     }
 
-    async fn has(core: &Core, repo: &Repo, commit: Oid) -> bool {
+    /// As if the newest commits of the pull request `issue` were being
+    /// copied, until it's dropped.
+    pub(crate) fn copying(core: &Core, issue: &Issue) -> impl Sized + use<> {
+        let (sender, over) = watch::channel(());
+        core.fork_copies.under_way().insert(issue.id, Copying { has_turn: false, over });
+        let held = UnderWay { copies: core.fork_copies.clone(), issue_id: issue.id, _over: sender };
+        assert!(!core.fork_copies.is_copying(issue.id), "it waits");
+        held.begins();
+        held
+    }
+
+    pub(crate) async fn has(core: &Core, repo: &Repo, commit: Oid) -> bool {
         core.git(repo.id, move |g| Ok(g.commit_summary(commit).is_ok())).await.unwrap()
     }
 
@@ -416,6 +449,27 @@ mod tests {
         let row: Option<(i64,)> =
             sqlx::query_as("SELECT bytes FROM pull_copies WHERE issue_id = ?1").bind(issue.id).fetch_optional(&core.db).await.unwrap();
         row.map(|(bytes,)| bytes)
+    }
+
+    /// A pull request can't be deleted from when they have their turn until
+    /// they are counted.
+    #[tokio::test]
+    async fn when_they_are_being_copied() {
+        let (core, _dir, work, [_, _, eve], repo, fork) = forked(50 << 20).await;
+        work.branch("one", "main");
+        work.commit("b", "1");
+        work.push(&core, &fork, "one");
+        let issue = core.create_pull(&repo, &eve, "One", "", "main", &fork, "one", false).await.unwrap();
+        let newer = work.commit("c", "1");
+        work.push(&core, &fork, "one");
+        let nothing_is_written = core.write_tx().await.unwrap();
+        let mut copying = core.copy_soon(&issue);
+        while !has(&core, &repo, newer).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(core.fork_copies.is_copying(issue.id));
+        drop(nothing_is_written);
+        assert!(copying.changed().await.is_err() && !core.fork_copies.is_copying(issue.id));
     }
 
     #[tokio::test]

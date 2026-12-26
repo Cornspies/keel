@@ -1036,6 +1036,21 @@ check "error pages give back what was written, too" contains "$(posted "$T/eve2"
 check "a refused label keeps its fields" contains "$(posted "$T/ada" /ada/talk/labels name=bug color=teal "description=Takes too long")" 'value="Takes too long"'
 check "and a refused webhook, but its secret" is "$(posted "$T/ada" /ada/talk/settings/hooks url=ftp://example.com secret=s3cret-hook which=all | grep -c 's3cret-hook\|value="ftp://example.com"')" 1
 
+echo "== deleting pull requests"
+check "there's something to improve" is "$(post "$T/ada" /ada/talk/new/main path=notes.txt text=Hi)" 303
+check "eve forks it" is "$(post "$T/eve2" /ada/talk/fork owner=eve name=talk)" 303
+check "and adds what she didn't mean to" is "$(post "$T/eve2" /eve/talk/new/main path=.env text=hunter2)" 303
+check "she opens a pull request" is "$(post "$T/eve2" /ada/talk/pulls base=main head=eve/talk:main title="My notes" body="All of them")" 303
+LEAK=$(git ls-remote "$B/eve/talk.git" refs/heads/main | cut -f1)
+check "its commits are in ada's repository" is "$(git ls-remote "$B/ada/talk.git" 'refs/pull/*' | cut -f1)" "$LEAK"
+check "ada closes it" is "$(post "$T/ada" /ada/talk/issues/2/comments action=close)" 303
+check "and deletes it" is "$(post "$T/ada" /ada/talk/pull/2/delete confirm_password=password-ada)" 303
+check "links to it say so" contains "$(curl -s -w '%{http_code}' "$B/ada/talk/pull/2" | tr -d '\n')" "Pull request #2 was deleted.*</html>410$"
+check "nothing keeps its commits" is "$(git ls-remote "$B/ada/talk.git" 'refs/pull/*' | wc -l)" 0
+check "webhooks hear of it" is "$(told pull_request deleted | field '["pull_request"]["head"]["sha"]')" "$LEAK"
+check "eve gets back what she wrote" grep -q "^All of them" "$(mail_to eve@example.com "ada deleted pull request #2 in ada/talk")"
+check "its number isn't given out again" is "$(api "$RW" POST /repos/ada/talk/issues -d '{"title":"Next"}' | field '["number"]')" 3
+
 echo "== commit statuses"
 MAIN=$(git ls-remote "$B/ada/engine.git" refs/heads/main | cut -f1)
 check "read-only tokens can't set statuses" is "$(api_status "$RO" POST "/repos/ada/engine/statuses/$MAIN" -d '{"state":"success"}')" 403

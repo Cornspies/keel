@@ -72,6 +72,13 @@
 </div>
 {% endif %}
 {% include "issues/comment_form.html" %}
+{% if can_delete %}
+<h3 class="danger-title">Delete</h3>
+<p class="hint">Deletes the pull request with its whole conversation. Its commits are deleted two to four weeks later, unless a branch, a tag or another pull request has them, and take up storage until then, sometimes more than now.{% if repo.can_admin %} In the <a href="/{{ repo.owner }}/{{ repo.name }}/settings#removed-commits">settings</a> you can have them deleted sooner.{% endif %}</p>
+<details class="dropdown"><summary class="btn btn-danger">Delete this pull request</summary>
+  <form method="post" action="{{ pr.url }}/delete" class="dropdown-menu ask"><p>Delete it and everything written in it for good?</p><button class="btn btn-small btn-danger">Delete pull request</button></form>
+</details>
+{% endif %}
 </div>
 {% include "issues/sidebar.html" %}
 </div>

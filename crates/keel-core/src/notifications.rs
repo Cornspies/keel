@@ -30,7 +30,6 @@ macro_rules! still_readable {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Notification {
-    pub id: i64,
     pub issue_id: i64,
     pub owner: String,
     pub repo: String,
@@ -91,9 +90,10 @@ impl Core {
 
     // -- Subscribing to one issue -------------------------------------------
 
+    /// Does nothing if the issue was deleted meanwhile.
     pub async fn set_subscription(&self, user_id: i64, issue_id: i64, on: bool) -> Result<()> {
         sqlx::query(
-            "INSERT INTO issue_subscriptions (user_id, issue_id, subscribed) VALUES (?1, ?2, ?3)
+            "INSERT INTO issue_subscriptions (user_id, issue_id, subscribed) SELECT ?1, id, ?3 FROM issues WHERE id = ?2
              ON CONFLICT (user_id, issue_id) DO UPDATE SET subscribed = excluded.subscribed",
         )
         .bind(user_id)
@@ -250,7 +250,7 @@ impl Core {
     pub async fn notifications(&self, user_id: i64, unread_only: bool, offset: i64, limit: i64) -> Result<Vec<Notification>> {
         let sql = if unread_only {
             concat!(
-                "SELECT n.id, n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
+                "SELECT n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
                     n.reason, n.activity, a.username AS actor, n.unread, n.updated_at
                  FROM notifications n
                  JOIN issues i ON i.id = n.issue_id
@@ -263,7 +263,7 @@ impl Core {
             )
         } else {
             concat!(
-                "SELECT n.id, n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
+                "SELECT n.issue_id, o.username AS owner, r.name AS repo, i.number, i.title, i.is_pull, i.state,
                     n.reason, n.activity, a.username AS actor, n.unread, n.updated_at
                  FROM notifications n
                  JOIN issues i ON i.id = n.issue_id
@@ -307,8 +307,8 @@ impl Core {
         Ok(counts)
     }
 
-    /// Marks the notification about an issue read (when it is viewed).
-    /// Returns whether there was an unread one.
+    /// Marks the notification about an issue read (when it is viewed, or
+    /// somebody says so). Returns whether there was an unread one.
     pub async fn mark_issue_read(&self, user_id: i64, issue_id: i64) -> Result<bool> {
         let done = sqlx::query("UPDATE notifications SET unread = 0 WHERE user_id = ?1 AND issue_id = ?2 AND unread = 1")
             .bind(user_id)
@@ -319,16 +319,6 @@ impl Core {
             self.unread_cache.invalidate(&user_id);
         }
         Ok(done.rows_affected() > 0)
-    }
-
-    pub async fn mark_notification_read(&self, user_id: i64, id: i64) -> Result<()> {
-        sqlx::query("UPDATE notifications SET unread = 0 WHERE user_id = ?1 AND id = ?2")
-            .bind(user_id)
-            .bind(id)
-            .execute(&self.db)
-            .await?;
-        self.unread_cache.invalidate(&user_id);
-        Ok(())
     }
 
     pub async fn mark_all_read(&self, user_id: i64) -> Result<()> {

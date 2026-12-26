@@ -797,10 +797,15 @@ impl Core {
         if text.trim().chars().count() > MAX_QUOTE {
             quote.push_str("\n[…]");
         }
+        // What was deleted has no page any more.
+        let (view, unsubscribe) = if activity == "deleted" {
+            (String::new(), "You can".into())
+        } else {
+            (format!("View it: {url}\n"), format!("Unsubscribe from this {what} on its page,\nor"))
+        };
         let body = format!(
-            "{happened}: {title}\n{quote}\n\n-- \nView it: {url}\n\
-             You're receiving this because {why}. Unsubscribe from this {what} on its page,\n\
-             or change your email settings: {base}/settings/notifications\n{last}",
+            "{happened}: {title}\n{quote}\n\n-- \n{view}\
+             You're receiving this because {why}. {unsubscribe} change your email settings: {base}/settings/notifications\n{last}",
             happened = what_happened(actor.map(|a| a.username.as_str()), activity, &format!("{what} #{} in {full}", issue.number)),
             title = issue.title,
             quote = if quote.is_empty() { String::new() } else { format!("\n{quote}") },
@@ -1410,6 +1415,55 @@ mod tests {
         let to_ada = sent().await;
         let begins = "bob changed the base branch of pull request #1 in ada/engine: Topic\n\nThe base branch was changed from next to main.\n\n-- \n";
         assert!(to_ada.len() == 1 && to_ada[0].0 == "ada@example.com" && to_ada[0].1.starts_with(begins), "{to_ada:?}");
+    }
+
+    /// Its author hears of it, and gets back what they wrote.
+    #[tokio::test]
+    async fn deleted_pull_requests() {
+        let (core, _dir) = mail_core().await;
+        let [ada, bob, eve] = verified(&core, ["ada", "bob", "eve"]).await;
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        work.push(&core, &repo, "main");
+        let fork = core.fork_repo(&repo, &bob, "engine").await.unwrap();
+        for name in ["one", "two", "three", "four"] {
+            work.branch(name, "main");
+            work.commit(name, "1");
+            work.push(&core, &fork, name);
+        }
+        core.set_watching(eve.id, repo.id, true).await.unwrap();
+        core.set_email_notifications(eve.id, "all").await.unwrap();
+        core.create_issue(repo.id, &bob, "Slower", "").await.unwrap();
+        let closed = async |name: &str| {
+            let issue = core.create_pull(&repo, &bob, "Faster", "By far", "main", &fork, name, false).await.unwrap();
+            core.set_issue_open(&issue, &bob, false).await.unwrap();
+            issue
+        };
+        let one = closed("one").await;
+        sqlx::query("INSERT INTO deleted_pulls (repo_id, number, deleted_at, bytes) VALUES (?1, 20, 0, 0)").bind(repo.id).execute(&core.db).await.unwrap();
+        let two = closed("two").await;
+        core.delete_pull(&repo, &one, &ada).await.unwrap();
+        let (about_21,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mail_outbox WHERE thread LIKE '%/pull/21@%'").fetch_one(&core.db).await.unwrap();
+        assert!(two.number == 21 && about_21 > 0, "that's not about #2");
+        core.delete_pull(&repo, &two, &bob).await.unwrap();
+        // The mail that they were opened and closed hadn't been sent.
+        let mail = core.claim_mail(10).await.unwrap();
+        let sent: Vec<_> = mail.iter().map(|m| (m.to_addr.as_str(), m.subject.as_str())).collect();
+        assert_eq!(sent, [("eve@example.com", "[ada/engine] Slower (#1)"), ("bob@example.com", "[ada/engine] Faster (#2)")]);
+        let body = "ada deleted pull request #2 in ada/engine: Faster\n\nBy far\n\n-- \n\
+                    You're receiving this because you opened it. You can change your email settings: http://";
+        assert!(mail[1].body.starts_with(body), "{}", mail[1].body);
+
+        // Not if they're disabled, or can't see the repository any more.
+        let (three, issue) = (closed("three").await, closed("four").await);
+        core.set_disabled(&ada, &bob, true).await.unwrap();
+        core.delete_pull(&repo, &three, &ada).await.unwrap();
+        core.set_disabled(&ada, &bob, false).await.unwrap();
+        let change = crate::RepoChange { is_private: Some(true), ..Default::default() };
+        core.change_repo(repo.id, change, None).await.unwrap();
+        let repo = core.repo_by_id(repo.id).await.unwrap().unwrap();
+        core.delete_pull(&repo, &issue, &ada).await.unwrap();
+        assert_eq!(pending(&core).await, Vec::<String>::new());
     }
 
     #[tokio::test]

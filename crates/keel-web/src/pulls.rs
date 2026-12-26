@@ -15,6 +15,7 @@ use keel_git::{CommitDiff, Conflicts, DiffLineKind, FileDiff, MergeStyle, Mergea
 use serde::Deserialize;
 
 use crate::changes::{self, DiffView, count, file_query, find_line};
+use crate::confirm::Confirmed;
 use crate::error::{AppResult, html, why};
 use crate::extract::{Path, Query};
 use crate::kept::Source;
@@ -548,6 +549,8 @@ struct PullPage {
     merge_style: &'static str,
     /// May turn auto-merge off.
     can_stop_auto_merge: bool,
+    /// May delete it, now that it's closed.
+    can_delete: bool,
     /// Head commit SHA displayed to guard merge and auto-merge submits.
     head_sha: String,
     error: Option<String>,
@@ -605,6 +608,10 @@ pub(crate) async fn show_page(
         Some(user) if l.issue.is_open() => state.core.head_to_delete(&l.issue, &l.pull, user).await?.is_some(),
         _ => false,
     };
+    let can_delete = match &viewer {
+        Some(user) => state.core.may_delete_pull(repo, &l.issue, user).await?,
+        None => false,
+    };
     let rule = state.core.branch_rule(repo.id, &l.pull.base_ref).await?;
     let statuses = match l.head {
         Some(head) => state.core.statuses(repo.id, &head.to_string()).await?,
@@ -645,6 +652,7 @@ pub(crate) async fn show_page(
         auto_merge,
         merge_style,
         can_stop_auto_merge,
+        can_delete,
         can_delete_branch,
         merge_blocked: protection.as_ref().is_some_and(|c| c.blocked.is_some()),
         protection,
@@ -1472,6 +1480,19 @@ pub async fn merge(
     answer(&state, user, &repo, access, number, done.map(|_| issue_url(&repo, &issue))).await
 }
 
+/// Deletes a closed pull request.
+pub async fn delete(
+    State(state): State<AppState>,
+    Path((owner, name, number)): Path<(String, String, i64)>,
+    Confirmed(user, _): Confirmed<bytes::Bytes>,
+) -> AppResult {
+    let (repo, access) = load(&state, Some(&user), &owner, &name).await?;
+    let issue = load_issue(&state, &repo, number).await?;
+    let done = state.core.delete_pull(&repo, &issue, &user).await;
+    let list = format!("/{}/{}/pulls?state=closed", repo.owner, repo.name);
+    answer(&state, user, &repo, access, number, done.map(|()| list)).await
+}
+
 // ---------------------------------------------------------------------------
 // The base branch
 // ---------------------------------------------------------------------------
@@ -1605,7 +1626,7 @@ pub async fn stop_auto_merge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1733,7 +1754,7 @@ mod tests {
 
     /// A pull request of ada's into `main` of `name`, which has the file
     /// `a.txt`, with `files` on the branch `topic`.
-    async fn pull_with(site: &crate::tests::Site, name: &str, files: &[(String, String)]) -> (Repo, Issue) {
+    pub(crate) async fn pull_with(site: &crate::tests::Site, name: &str, files: &[(String, String)]) -> (Repo, Issue) {
         let ada = site.user("ada").await;
         let repo = site.state.core.create_repo(&ada, name, "", false).await.unwrap();
         let files: Vec<(String, String)> = files.to_vec();
@@ -2141,6 +2162,79 @@ mod tests {
         crate::tests::git(&site.state.core.repo_path(&repo), &["update-ref", "refs/heads/topic", "main"], "");
         ada.post("/ada/x/pulls", &form).await.has(&kept);
         assert!(!ada.get("/ada/x/compare/main...topic").await.text.contains("What you wrote"));
+    }
+
+    #[tokio::test]
+    async fn deleting_them() {
+        let site = crate::tests::Site::start("deleting", |_| ()).await;
+        let core = &site.state.core;
+        let (repo, issue) = pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        core.add_comment(&issue, &site.user("bob").await, "Nice").await.unwrap();
+        let (mut ada, mut bob) = (site.signed_in("ada", 0).await, site.signed_in("bob", 0).await);
+        let (page, delete) = ("/ada/x/pull/1", "/ada/x/pull/1/delete");
+        assert!(!ada.get(page).await.text.contains(delete), "it's open");
+        // Somebody can have reopened it since the page was loaded.
+        ada.post(delete, &[]).await.has(&[">Only closed pull requests can be deleted. Close it first.</p>", "Topic"]);
+        ada.post("/ada/x/issues/1/comments", &[("body", ""), ("action", "close")]).await.to();
+        ada.get(page).await.has(&["action=\"/ada/x/pull/1/delete\"", "href=\"/ada/x/settings#removed-commits\""]);
+        assert!(!bob.get(page).await.text.contains(delete) && !site.browser().get(page).await.text.contains(delete));
+        bob.post(delete, &[]).await.has(&[">Only administrators of the repository can"]);
+        assert_eq!(site.browser().post(delete, &[]).await.status, 403);
+        assert_eq!(ada.post(delete, &[]).await.to(), "/ada/x/pulls?state=closed");
+
+        // Others still have links to it, or its page.
+        let gone = |answer: crate::tests::Answer| {
+            assert_eq!(answer.status, 410);
+            answer.has(&["Deleted", "Pull request #1 was deleted."]);
+            answer
+        };
+        for page in [page, "/ada/x/pull/1/files", "/ada/x/issues/1"] {
+            gone(bob.get(page).await);
+        }
+        gone(bob.post("/ada/x/issues/1/comments", &[("body", "But <why>?"), ("action", "comment")]).await).has(&["But &#60;why&#62;?</textarea>"]);
+        gone(ada.post(delete, &[]).await);
+        assert_eq!(bob.get("/ada/x/pull/2").await.status, 404);
+        // Whoever can't see the repository doesn't hear of it.
+        core.change_repo(repo.id, keel_core::RepoChange { is_private: Some(true), ..Default::default() }, None).await.unwrap();
+        assert_eq!(bob.get(page).await.status, 404);
+    }
+
+    /// Whoever opened one from a fork may delete it too, but not change the
+    /// repository's settings.
+    #[tokio::test]
+    async fn deleting_ones_own() {
+        let site = crate::tests::Site::start("deleting-own", |_| ()).await;
+        let core = &site.state.core;
+        let (repo, _) = pull_with(&site, "x", &[("b.txt".into(), "b\n".into())]).await;
+        let (ada, bob) = (site.user("ada").await, site.user("bob").await);
+        let fork = core.fork_repo(&repo, &bob, "x").await.unwrap();
+        for branch in ["topic", "main"] {
+            with_git(&site.state, &fork, move |g| {
+                let who = keel_git::Identity::new("Bob", "bob@example.com");
+                Ok(g.commit_files(branch, g.branch_tip(branch), &[("c.txt", Some(b"c\n"))], "third", &who)?)
+            })
+            .await
+            .unwrap();
+            let issue = core.create_pull(&repo, &bob, "Mine", "", "main", &fork, branch, false).await.unwrap();
+            core.set_issue_open(&issue, &bob, false).await.unwrap();
+        }
+        let mut browser = site.signed_in("bob", 0).await;
+        let (page, delete, settings) = ("/ada/x/pull/2", "/ada/x/pull/2/delete", "/ada/x/settings");
+        let shown = browser.get(page).await;
+        shown.has(&[delete, "two to four weeks later"]);
+        assert!(!shown.text.contains(settings), "{}", shown.text);
+        site.signed_in("ada", 0).await.get(page).await.has(&[delete, settings]);
+
+        let issue = core.issue(repo.id, 2).await.unwrap().unwrap();
+        core.add_comment(&issue, &ada, "What a pity").await.unwrap();
+        assert!(!browser.get(page).await.text.contains(delete));
+        browser.post(delete, &[]).await.has(&["as long as nobody else has written in it.</p>", "What a pity"]);
+        let (_, token) = core.create_token(bob.id, "t", true, false, false, None).await.unwrap();
+        for (number, status) in [(1, 403), (2, 422), (3, 204)] {
+            let path = format!("/repos/ada/x/pulls/{number}");
+            let answer = browser.api(axum::http::Method::DELETE, &path, &token, &serde_json::Value::Null).await;
+            assert_eq!(answer.status, status, "{}", answer.text);
+        }
     }
 
     #[tokio::test]

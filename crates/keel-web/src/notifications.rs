@@ -22,7 +22,7 @@ const PER_PAGE: i64 = 50;
 const INVITATIONS_PER_PAGE: i64 = 10;
 
 pub(crate) struct NotificationView {
-    pub id: i64,
+    pub issue_id: i64,
     pub repo: String,
     pub url: String,
     pub number: i64,
@@ -106,7 +106,7 @@ pub(crate) async fn inbox_page(state: &AppState, user: User, q: InboxQuery, erro
             NotificationView {
                 url: format!("/{}/{}/{kind}/{}", n.owner, n.repo, n.number),
                 repo: format!("{}/{}", n.owner, n.repo),
-                id: n.id,
+                issue_id: n.issue_id,
                 number: n.number,
                 title: n.title,
                 is_pull: n.is_pull,
@@ -146,10 +146,10 @@ pub async fn mark_all_read(State(state): State<AppState>, SignedIn(user): Signed
 pub async fn mark_read(
     State(state): State<AppState>,
     SignedIn(user): SignedIn,
-    Path(id): Path<i64>,
+    Path(issue_id): Path<i64>,
     headers: HeaderMap,
 ) -> AppResult {
-    state.core.mark_notification_read(user.id, id).await?;
+    state.core.mark_issue_read(user.id, issue_id).await?;
     state.refresh_unread(user.id).await?;
     Ok(on_with_inbox(&state, &headers))
 }
@@ -211,13 +211,15 @@ mod tests {
         let core = &site.state.core;
         let (ada, bob) = (site.user("ada").await, site.user("bob").await);
         let repo = core.create_repo(&ada, "x", "", false).await.unwrap();
+        core.create_issue(repo.id, &ada, "Before", "").await.unwrap();
         core.set_watching(bob.id, repo.id, true).await.unwrap();
         for i in 0..PER_PAGE + 2 {
             core.create_issue(repo.id, &ada, &format!("Issue {i}"), "").await.unwrap();
         }
         let mut browser = site.signed_in("bob", 0).await;
-        let mut ids: Vec<i64> = core.notifications(bob.id, true, 0, 100).await.unwrap().iter().map(|n| n.id).collect();
+        let mut ids: Vec<i64> = core.notifications(bob.id, true, 0, 100).await.unwrap().iter().map(|n| n.issue_id).collect();
         assert_eq!(ids.len() as i64, PER_PAGE + 2);
+        browser.get("/notifications").await.has(&[&format!("action=\"/notifications/{}/read\"", ids[0])]);
         let mut done = async |on: &str| {
             browser.on = on.into();
             let answer = browser.post(&format!("/notifications/{}/read", ids.pop().unwrap()), &[]).await;

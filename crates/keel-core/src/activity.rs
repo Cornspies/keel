@@ -228,21 +228,28 @@ impl Core {
             IssueAction::AutoMergeEnabled => ("auto_merge_enabled", None),
             IssueAction::AutoMergeDisabled(_) => ("auto_merge_disabled", None),
         };
-        let mut payload = json!({
-            "action": name,
-            "repository": self.repo_json(&repo),
-            "sender": self.sender_json(actor).await?,
-        });
-        if issue.is_pull {
-            payload["number"] = json!(issue.number);
-            payload["pull_request"] = self.pull_json(&repo, &issue, None).await?;
-        } else {
-            payload["issue"] = self.issue_json(&repo, &issue).await?;
-        }
+        let mut payload = self.issue_payload(&repo, &issue, actor, name).await?;
         if let Some((key, value)) = extra {
             payload[key] = value;
         }
         self.enqueue_for(&hooks, event, name, &payload).await
+    }
+
+    /// What webhooks get about an issue or pull request that `actor` did
+    /// `action` to.
+    pub(crate) async fn issue_payload(&self, repo: &Repo, issue: &Issue, actor: Option<i64>, action: &str) -> Result<Value> {
+        let mut payload = json!({
+            "action": action,
+            "repository": self.repo_json(repo),
+            "sender": self.sender_json(actor).await?,
+        });
+        if issue.is_pull {
+            payload["number"] = json!(issue.number);
+            payload["pull_request"] = self.pull_json(repo, issue, None).await?;
+        } else {
+            payload["issue"] = self.issue_json(repo, issue).await?;
+        }
+        Ok(payload)
     }
 
     async fn record_comment(&self, issue_id: i64, comment_id: i64) -> Result<()> {
