@@ -25,6 +25,12 @@ cargo build --release
 ./target/release/keel serve
 ```
 
+Releases have the program for Linux on x86_64 and aarch64. [GitHub's CLI](https://cli.github.com) can check that a download was built by this repository's release workflow, and for which version:
+
+```sh
+gh attestation verify keel-0.28.0-x86_64-linux.tar.gz --repo Cornspies/keel
+```
+
 Open `http://localhost:3000`. Creating the first account (admin) requires the startup setup code printed in the logs:
 
 ```
