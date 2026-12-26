@@ -340,6 +340,9 @@ struct Conversation {
     // In the list of pull requests.
     base: Option<Branch>,
     head: Option<Branch>,
+    /// Not on GitHub.
+    #[serde(deserialize_with = "text")]
+    merge_base: String,
     #[serde(deserialize_with = "text")]
     merge_commit_sha: String,
     #[serde(deserialize_with = "time")]
@@ -483,6 +486,8 @@ impl Conversation {
                 base_ref: base.name,
                 head_ref: head.name,
                 head_commit: some(head.sha),
+                merge_base: some(self.merge_base),
+                base_commit: some(base.sha),
                 merge_commit: merged_at.and(some(self.merge_commit_sha)),
                 merged_at,
                 draft: self.draft || elsewhere.draft,
@@ -860,11 +865,16 @@ impl<'a> Importing<'a> {
         // Whatever ended that, what has come is kept.
         if issues {
             self.store_comments(comments).await?;
+            // Some of these may have been merged meanwhile.
+            self.find_beginnings(true).await?;
         }
         let large_files = self.large_files(wanted).await;
         if releases {
             self.store_releases(published, read.is_ok()).await?;
         }
+        // Everything else goes before that: if there's no time left, it's done
+        // when somebody looks at one.
+        self.find_beginnings(false).await?;
         read.and(large_files)
     }
 
@@ -1048,7 +1058,6 @@ impl<'a> Importing<'a> {
             }
             self.core.import_comments(self.repo.id, &comments).await?;
         }
-        self.core.finish_imported_pulls(self.repo.id).await?;
         Ok(())
     }
 
@@ -1084,6 +1093,26 @@ impl<'a> Importing<'a> {
                 }
             }
         }
+    }
+
+    /// Finds out where pull requests began, the `open` ones or the others, so
+    /// that their changes can be shown: for as long as there's time, and
+    /// room for what that adds to the texts.
+    async fn find_beginnings(&mut self, open: bool) -> Result<(), Stopped> {
+        let numbers = self.core.without_beginning(self.repo.id, open).await?;
+        for (n, number) in numbers.iter().enumerate() {
+            if n % 100 == 0 {
+                self.progress(format!("Changes: {n} of {} pull requests", numbers.len())).await?;
+            }
+            if self.clock.is_up() || self.kept > MAX_TEXTS {
+                break;
+            }
+            match self.core.find_beginning(self.repo.id, *number).await {
+                Ok(bytes) => self.kept += bytes,
+                Err(e) => tracing::warn!(repo = self.repo.id, "where pull request #{number} began: {e}"),
+            }
+        }
+        Ok(())
     }
 
     /// Downloads a release's file and attaches it.

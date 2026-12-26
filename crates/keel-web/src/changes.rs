@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use keel_core::Traces;
 use keel_git::{CommitDiff, DiffLineKind, DiffStatus, EntryKind, FileDiff, GitRepo, LineMap, Mergeability, Oid, Range};
 
 use crate::error::AppResult;
@@ -42,6 +43,8 @@ type Since = (Vec<Oid>, Oid);
 
 pub(crate) struct Comparisons {
     merge_bases: Kept<(Oid, Oid), Arc<Vec<Oid>>>,
+    /// See [`branched_off`].
+    beginnings: Kept<Traces, Arc<Vec<Oid>>>,
     commits: Kept<Since, Arc<Range>>,
     /// What changed in all files, or in one.
     pub diffs: Kept<(Since, Option<String>), Arc<CommitDiff>>,
@@ -59,6 +62,8 @@ impl Comparisons {
         let (reading, merging) = (turns(cores.div_ceil(2)), turns(MERGES_AT_ONCE));
         Self {
             merge_bases: Kept::new(mib(8), &reading, |_: &(Oid, Oid), bases: &Arc<Vec<Oid>>| 32 * bases.len()),
+            // What's found is also recorded, so few are needed again.
+            beginnings: Kept::new(mib(1), &reading, |_: &Traces, bases: &Arc<Vec<Oid>>| 200 + 32 * bases.len()),
             commits: Kept::new(mib(16), &reading, |since: &Since, commits: &Arc<Range>| {
                 32 * since.0.len() + commits.newest.iter().map(|c| c.summary.len() + 200).sum::<usize>()
             }),
@@ -87,6 +92,14 @@ pub(crate) fn count(total: usize, more: bool) -> String {
 pub(crate) async fn merge_bases(state: &AppState, source: Source<'_>, base: Oid, head: Oid) -> AppResult<Option<Arc<Vec<Oid>>>> {
     let find = |g: &GitRepo, &(base, head): &(Oid, Oid)| Ok(Arc::new(g.merge_bases(base, head)?));
     state.comparisons.merge_bases.get(state, source, (base, head), find).await
+}
+
+/// What a pull request's newest commit branched off from: see
+/// [`GitRepo::branched_off`]. None in it if nothing tells; `None` if it
+/// couldn't be found out.
+pub(crate) async fn branched_off(state: &AppState, source: Source<'_>, traces: Traces) -> AppResult<Option<Arc<Vec<Oid>>>> {
+    let find = |g: &GitRepo, (head, was): &Traces| Ok(Arc::new(g.branched_off(*head, was)?));
+    state.comparisons.beginnings.get(state, source, traces, find).await
 }
 
 /// The commits of `head` since `bases`, its merge bases with a branch: the
@@ -390,6 +403,38 @@ mod tests {
             (Some(Submodule), None, Some("submodule")),
         ] {
             assert_eq!(kind_note(old, new), note, "{old:?} -> {new:?}");
+        }
+    }
+
+    /// The tabs of a pull request say so if they have nothing to show, once.
+    #[tokio::test]
+    async fn what_cant_be_shown() {
+        let site = crate::tests::Site::start("cant-be-shown", |_| ()).await;
+        let (state, kept) = (&site.state, &site.state.comparisons);
+        let pull = async |name: &str| {
+            let (repo, _) = crate::pulls::tests::pull_with(&site, name, &[(format!("{name}.txt"), "b\n".into()), ("c.txt".into(), "c\n".into())]).await;
+            let g = GitRepo::open(&state.core.repo_path(&repo)).unwrap();
+            let since = (vec![g.branch_tip("main").unwrap()], g.branch_tip("topic").unwrap());
+            (repo, since)
+        };
+        let mut ada = site.signed_in("ada", 0).await;
+        // One file, the list of commits, or everything takes too long.
+        let (one, since) = pull("one").await;
+        kept.diffs.get(state, Source::of(&one), (since, Some("one.txt".into())), |_, _| Err(keel_git::Error::TimedOut)).await.unwrap();
+        let sentence = "The changes can’t be shown. They may be too much to compare.";
+        ada.get("/ada/one/pull/1/files?file=one.txt").await.has(&[sentence, "Files changed <span class=\"count\">2</span>"]);
+        assert!(!ada.get("/ada/one/pull/1/files?file=c.txt").await.text.contains("can’t be"));
+        let (list, since) = pull("list").await;
+        kept.commits.get(state, Source::of(&list), since, |_, _| Err(keel_git::Error::TimedOut)).await.unwrap();
+        let page = ada.get("/ada/list/pull/1/commits").await;
+        page.has(&["The commits can’t be listed."]);
+        assert!(!page.text.contains("No commits."));
+        let (all, since) = pull("all").await;
+        kept.diffs.get(state, Source::of(&all), (since, None), |_, _| Err(keel_git::Error::TimedOut)).await.unwrap();
+        for tab in ["/commits", "/files"] {
+            let page = ada.get(&format!("/ada/all/pull/1{tab}")).await;
+            page.has(&["or comparing them failed.</p>"]);
+            assert!(!page.text.contains("listed") && !page.text.contains(sentence));
         }
     }
 }

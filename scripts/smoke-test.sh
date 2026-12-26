@@ -392,6 +392,7 @@ git -C "$W" push -q "$ADA_HTTP" :apart
 git -C "$W" checkout -q -b manual && echo "manual" >"$W/manual.txt" && git -C "$W" add -A && git -C "$W" commit -qm "Manual"
 git -C "$W" push -q "$ADA_HTTP" manual
 check "open pull request to merge by hand" is "$(post "$T/ada" /ada/engine/pulls base=main head=manual title=Manual)" 303
+MANUAL=$(curl -s "$B/ada/engine/pulls" | grep -o 'href="/ada/engine/pull/[0-9]*"' | head -1 | grep -o '[0-9]*')
 PR3=$((PR + 2))
 git -C "$W" push -q "$ADA_HTTP" manual:main
 merged() { for _ in $(seq 1 50); do curl -s "$B/ada/engine/pull/$PR3" | grep -q "merged 1 commit" && return 0; sleep 0.1; done; return 1; }
@@ -1610,6 +1611,7 @@ IPULL=$(curl -s "$B/ada/imported/pull/2")
 check "pull requests too" contains "$IPULL" "Faster start"
 check "merged ones stay merged" contains "$IPULL" "state-merged"
 check "with reviews" contains "$IPULL" ">hubot@127.0.0.1:$GITEA_PORT</a> approved these changes"
+check "and what they changed" contains "$IPULL" 'Files changed <span class="count">'
 IRELEASES=$(curl -s "$B/ada/imported/releases")
 check "releases" contains "$IRELEASES" "Imported release"
 check "by those who made them" contains "$IRELEASES" ">octo@127.0.0.1:$GITEA_PORT</a> released this"
@@ -1631,6 +1633,18 @@ check "with reviews" contains "$MPULL" ">ada@127.0.0.1:$HTTP_PORT</a> approved t
 check "and comments on lines" contains "$MPULL" "Why bob?"
 check "those from forks say so" contains "$MPULL" "unknown:topic"
 check "and their commits are there" is "$(git ls-remote "$B/ada/moved.git" "refs/pull/$FPR/head" | cut -f1)" "$(git ls-remote "$B/ada/engine.git" "refs/pull/$FPR/head" | cut -f1)"
+changes() { # changes <repository>: the number, commits and files of each pull request of ada/engine as they are there
+    for n in $(curl -s "$API/repos/ada/engine/pulls?state=all&per_page=100" | python3 -c 'import json,sys; print(*(p["number"] for p in json.load(sys.stdin)))'); do
+        echo "$n" $(curl -s "$B/ada/$1/pull/$n" | grep -oE "/pull/$n/(commits|files)\">[A-Za-z ]+<span class=\"count\">[0-9]+" | grep -oE '[0-9]+$')
+    done
+}
+CHANGES=$(changes engine)
+check "all of them show what they change" bash -c "! grep -vE '^[0-9]+ [0-9]+ [0-9]+$' <<<'$CHANGES'"
+check "and it's the same there" is "$(changes moved)" "$CHANGES"
+sqlite3 "$T/data/keel.db" "UPDATE pull_requests SET base_commit = NULL WHERE issue_id IN
+    (SELECT i.id FROM issues i JOIN repositories r ON r.id = i.repo_id WHERE r.name = 'moved' AND i.state != 'open')"
+check "also after an import by an earlier version" is "$(changes moved)" "$(sed "s/^$MANUAL .*/$MANUAL/" <<<"$CHANGES")"
+check "unless nothing tells" contains "$(curl -s "$B/ada/moved/pull/$MANUAL")" "known which commit it branched off from"
 check "with files of releases" is "$(curl -s "$B/ada/moved/releases/download/v1.1/notes.txt")" "release notes"
 
 echo "== drafts and auto-merge"

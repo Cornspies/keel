@@ -24,12 +24,20 @@ pub struct PullRequest {
     /// `owner/name` of the head repository.
     pub head_repo: Option<String>,
     /// The merge base, or several with spaces between them (see
-    /// [`merge_bases`](Self::merge_bases)). `None` if there's none. If it's
-    /// `head_commit` itself, the base branch has all of its commits.
+    /// [`merge_bases`](Self::merge_bases)). If it's `head_commit` itself,
+    /// the base branch has all of its commits. `None` if there's none, or if
+    /// nobody has looked: before 0.28, that wasn't done for closed ones that
+    /// were imported. Empty if nothing tells: see
+    /// [`traces_of`](Core::traces_of).
     pub base_commit: Option<String>,
     /// The newest commit of the head. While it's open, that's announced
     /// when it changes; until then the head can be ahead of it.
     pub head_commit: Option<String>,
+    /// Of an imported one, until `base_commit` is known: what the source
+    /// said about where it began, true or not. That's the commit it branched
+    /// off from, and one that its base branch was at then.
+    pub told_merge_base: Option<String>,
+    pub told_base: Option<String>,
     pub merge_commit: Option<String>,
     pub merged_by: Option<String>,
     pub merged_at: Option<i64>,
@@ -109,6 +117,11 @@ fn base_commit(bases: &[Oid]) -> Option<String> {
     let ids: Vec<String> = bases.iter().take(keel_git::MAX_MERGE_BASES + 1).map(Oid::to_string).collect();
     (!ids.is_empty()).then(|| ids.join(" "))
 }
+
+/// The newest commit of a pull request, and commits that its base branch had
+/// at some time: what [`GitRepo::branched_off`] goes by. All of them are
+/// here.
+pub type Traces = (Oid, Vec<Oid>);
 
 /// Whether pull requests from `head` into `base` are allowed: within one
 /// repository, or between a repository and a fork of it.
@@ -555,12 +568,87 @@ impl Core {
         Ok(self.pulls_of(&[issue_id]).await?.remove(&issue_id))
     }
 
+    /// What tells where a pull request began, if nobody recorded that.
+    /// `None` if its commits aren't here.
+    pub async fn traces_of(&self, issue: &Issue, pull: &PullRequest) -> Result<Option<Traces>> {
+        let (number, base_ref) = (issue.number, pull.base_ref.clone());
+        let ids = [&pull.head_commit, &pull.merge_commit, &pull.told_merge_base, &pull.told_base];
+        let [head, merged, began, base] = ids.map(|id| Oid::from_str(id.as_deref()?).ok());
+        self.git(issue.repo_id, move |g| {
+            // What the source said can be where its branch was later.
+            let head = g.ref_tip(&pull_ref(number)).or(head).filter(|head| g.has_commit(*head));
+            let now = match merged {
+                // If the merge commit doesn't tell, the branch doesn't
+                // either: it was just moved forward to it, or written anew
+                // since.
+                Some(_) => None,
+                // Many a `master` is called `main` by now. Of others that
+                // are gone, nobody knows where their commits went.
+                None => g.branch_tip(&base_ref).or_else(|| g.branch_tip("main").filter(|_| base_ref == "master")),
+            };
+            // GitHub's `base` is from when somebody pushed to it last. Since
+            // then, the branch can have got some of its commits.
+            let was = [merged, began, base, now].into_iter().flatten().filter(|tip| g.has_commit(*tip)).collect();
+            Ok(head.map(|head| (head, was)))
+        })
+        .await
+    }
+
+    /// Records where a pull request began, going by its [`Traces`], so that
+    /// nobody has to look for it again: also if they don't tell (`bases` is
+    /// empty then). Not if somebody else has recorded something meanwhile,
+    /// or if it was deleted.
+    pub async fn record_beginning(&self, issue: &Issue, pull: &mut PullRequest, head: Oid, bases: &[Oid]) {
+        let before = pull.head_commit.clone();
+        // While it's open, `record_head` does that, and announces it.
+        if !issue.is_open() {
+            pull.head_commit = Some(head.to_string());
+        }
+        pull.base_commit = Some(base_commit(bases).unwrap_or_default());
+        let recorded = sqlx::query(
+            "UPDATE pull_requests SET base_commit = ?2, head_commit = ?3, told_merge_base = NULL, told_base = NULL
+             WHERE issue_id = ?1 AND base_commit IS NULL AND head_commit IS ?4",
+        )
+        .bind(pull.issue_id)
+        .bind(&pull.base_commit)
+        .bind(&pull.head_commit)
+        .bind(before)
+        .execute(&self.db)
+        .await;
+        if let Err(e) = recorded {
+            tracing::warn!(issue = pull.issue_id, "recording where a pull request began: {e}");
+        }
+    }
+
+    /// Finds out where an imported pull request began, unless somebody who
+    /// looked at it did. An open one that was merged meanwhile is marked so.
+    /// Returns how many bytes that takes in the database.
+    pub async fn find_beginning(&self, repo_id: i64, number: i64) -> Result<usize> {
+        let load = async || -> Result<Option<(Issue, PullRequest)>> {
+            let Some(issue) = self.issue(repo_id, number).await? else { return Ok(None) };
+            Ok(self.pull(issue.id).await?.map(|pull| (issue, pull)))
+        };
+        let Some((mut issue, mut pull)) = load().await? else { return Ok(0) };
+        if issue.is_open() {
+            self.sync_pull(repo_id, number, &pull.base_ref, repo_id, &Pushed::default()).await;
+            let Some(now) = load().await? else { return Ok(0) };
+            (issue, pull) = now;
+        }
+        if pull.base_commit.is_none()
+            && let Some((head, was)) = self.traces_of(&issue, &pull).await?
+        {
+            let bases = self.git(repo_id, move |g| g.branched_off(head, &was)).await?;
+            self.record_beginning(&issue, &mut pull, head, &bases).await;
+        }
+        Ok(pull.base_commit.map_or(0, |ids| ids.len()))
+    }
+
     /// The pull requests among `issues`, by issue id.
     pub(crate) async fn pulls_of(&self, issues: &[i64]) -> Result<HashMap<i64, PullRequest>> {
         let pulls: Vec<PullRequest> = sqlx::query_as(
             "SELECT p.issue_id, p.base_ref, p.head_ref, p.head_repo_id,
                 hu.username || '/' || hr.name AS head_repo,
-                p.base_commit, p.head_commit, p.merge_commit, u.username AS merged_by, p.merged_at,
+                p.base_commit, p.head_commit, p.told_merge_base, p.told_base, p.merge_commit, u.username AS merged_by, p.merged_at,
                 p.is_draft, au.username AS auto_merge_by, p.auto_merge_style, p.auto_merge_delete, p.auto_merge_head
              FROM pull_requests p
              LEFT JOIN users u ON u.id = p.merged_by
@@ -603,7 +691,7 @@ impl Core {
             return invalid("This pull request is not open.");
         }
         sqlx::query(
-            "UPDATE pull_requests SET base_commit = COALESCE(?2, base_commit), head_commit = ?3,
+            "UPDATE pull_requests SET base_commit = COALESCE(?2, NULLIF(base_commit, '')), head_commit = ?3,
                 merge_commit = ?4, merged_by = ?5, merged_at = ?6,
                 auto_merge_by = NULL, auto_merge_head = NULL
              WHERE issue_id = ?1",
@@ -1480,6 +1568,115 @@ pub(crate) mod tests {
             work.push(&core, &repo, name);
         }
         (core, dir, work, ada, repo)
+    }
+
+    /// A closed pull request that nobody recorded the beginning of, its
+    /// newest commit, and that of `main`.
+    async fn without_beginning() -> (Core, tempfile::TempDir, Work, Repo, Issue, Oid, Oid) {
+        let (core, dir, work, ada, repo) = with_branches(&["topic"]).await;
+        let main = Oid::from_str(&work.git(&["rev-parse", "main"])).unwrap();
+        let issue = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        core.set_issue_open(&issue, &ada, false).await.unwrap();
+        core.finish().await;
+        sqlx::query("UPDATE pull_requests SET base_commit = NULL, head_commit = 'later'").execute(&core.db).await.unwrap();
+        let (issue, head) = (core.issue(repo.id, 1).await.unwrap().unwrap(), work.tip());
+        (core, dir, work, repo, issue, head, main)
+    }
+
+    #[tokio::test]
+    async fn what_tells_where_it_began() {
+        let (core, _dir, work, repo, issue, head, main) = without_beginning().await;
+        let [merge, began, base] = ["merge", "began", "base"].map(|file| work.commit(file, "1"));
+        work.push(&core, &repo, "HEAD:elsewhere");
+        let tree = Oid::from_str(&work.git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+        let gone = Oid::from_str(&"12".repeat(20)).unwrap();
+        let nothing = core.pull(issue.id).await.unwrap().unwrap();
+        let told = |merge_base: Oid, base: Oid| {
+            PullRequest { told_merge_base: Some(merge_base.to_string()), told_base: Some(base.to_string()), ..nothing.clone() }
+        };
+        let something = told(began, base);
+        let was = async |pull: &PullRequest| {
+            let (tip, was) = core.traces_of(&issue, pull).await.unwrap().unwrap();
+            assert_eq!(tip, head, "not where its branch was later");
+            was
+        };
+        assert_eq!(was(&nothing).await, [main]);
+        assert_eq!(was(&something).await, [began, base, main]);
+        // The source can say anything.
+        assert_eq!(was(&told(tree, gone)).await, [main]);
+        // `master` is `main` by now, but others aren't.
+        let into = |branch: &str, pull: &PullRequest| PullRequest { base_ref: branch.into(), ..pull.clone() };
+        assert_eq!(was(&into("master", &nothing)).await, [main]);
+        assert_eq!(was(&into("develop", &nothing)).await, []);
+        assert_eq!(was(&into("develop", &something)).await, [began, base]);
+        // If the merge doesn't tell, the branch would mislead.
+        let merged = |by: Oid, pull: &PullRequest| PullRequest { merge_commit: Some(by.to_string()), ..pull.clone() };
+        assert_eq!(was(&merged(merge, &something)).await, [merge, began, base]);
+        assert_eq!(was(&merged(gone, &nothing)).await, []);
+
+        // Without its commits, nobody can say.
+        core.git(repo.id, |g| g.update_ref(&pull_ref(1), None, None)).await.unwrap();
+        assert_eq!(core.traces_of(&issue, &something).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn beginnings_are_recorded_once() {
+        let (core, _dir, _, repo, issue, head, main) = without_beginning().await;
+        let load = async || core.pull(issue.id).await.unwrap().unwrap();
+        let recorded = async || {
+            let (pull, json) = (load().await, core.pull_json(&repo, &issue, None).await.unwrap());
+            assert_eq!(pull.head_commit, Some(head.to_string()));
+            (pull.base_commit, json["merge_base"].as_str().map(str::to_owned))
+        };
+        let main_id = Some(main.to_string());
+        let forget = async || sqlx::query("UPDATE pull_requests SET base_commit = NULL, told_merge_base = 'a', told_base = 'b'").execute(&core.db).await.unwrap();
+        forget().await;
+        let (mut first, mut second) = (load().await, load().await);
+        assert_eq!((first.told_merge_base.as_deref(), first.told_base.as_deref()), (Some("a"), Some("b")));
+        core.record_beginning(&issue, &mut first, head, &[main]).await;
+        assert_eq!((recorded().await, first.merge_bases()), ((main_id.clone(), main_id.clone()), vec![main]));
+        let now = load().await;
+        assert_eq!((now.told_merge_base, now.told_base), (None, None), "nobody needs that any more");
+        // Whoever comes later goes on with what they found.
+        second.head_commit = Some(head.to_string());
+        core.record_beginning(&issue, &mut second, head, &[main, head]).await;
+        assert_eq!((recorded().await, second.merge_bases()), ((main_id.clone(), main_id), vec![main, head]));
+        // Also that nothing tells.
+        forget().await;
+        core.record_beginning(&issue, &mut second, head, &[]).await;
+        assert_eq!((recorded().await, second.merge_bases()), ((Some(String::new()), None), vec![]));
+        core.record_beginning(&issue, &mut load().await, head, &[main]).await;
+        assert_eq!(recorded().await, (Some(String::new()), None));
+
+        // Somebody opened it again meanwhile, and pushed to it.
+        forget().await;
+        let mut late = PullRequest { head_commit: Some("before".into()), ..load().await };
+        core.record_beginning(&issue, &mut late, head, &[main]).await;
+        assert_eq!(recorded().await, (None, None));
+        // What's pushed then is announced by whoever records it.
+        let open = Issue { state: "open".into(), ..issue.clone() };
+        let mut now = load().await;
+        core.record_beginning(&open, &mut now, main, &[main, head]).await;
+        assert_eq!(now.head_commit, Some(head.to_string()));
+        assert_eq!(recorded().await, (Some(format!("{main} {head}")), None), "there's only room for one");
+    }
+
+    /// Its base branch was gone when somebody looked at it. Then that came
+    /// back, with its commits.
+    #[tokio::test]
+    async fn merged_into_a_branch_that_was_gone() {
+        let (core, _dir, work, ada, repo) = with_branches(&["topic"]).await;
+        let main = work.git(&["rev-parse", "main"]);
+        let issue = core.create_pull(&repo, &ada, "Topic", "", "main", &repo, "topic", false).await.unwrap();
+        core.finish().await;
+        sqlx::query("UPDATE pull_requests SET base_ref = 'develop', base_commit = ''").execute(&core.db).await.unwrap();
+        work.branch("develop", "main");
+        work.git(&["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "topic"]);
+        work.push(&core, &repo, "develop");
+        core.sync_pulls(repo.id, Some(ada.id)).await.unwrap();
+        assert_eq!(core.issue(repo.id, 1).await.unwrap().unwrap().state, "merged");
+        let bytes = core.find_beginning(repo.id, 1).await.unwrap();
+        assert_eq!((core.pull(issue.id).await.unwrap().unwrap().base_commit, bytes), (Some(main), 40));
     }
 
     pub(crate) async fn pull_head(core: &Core, repo: &Repo, number: i64) -> Option<Oid> {

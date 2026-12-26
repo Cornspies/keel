@@ -156,6 +156,10 @@ pub struct ImportedPull {
     /// here means nothing then.
     pub from_fork: bool,
     pub head_commit: Option<String>,
+    /// What the source says about where it began, true or not: the commit
+    /// it branched off from, and one that its base branch was at then.
+    pub merge_base: Option<String>,
+    pub base_commit: Option<String>,
     pub merge_commit: Option<String>,
     pub merged_at: Option<i64>,
     pub draft: bool,
@@ -441,6 +445,7 @@ impl Core {
         .bind(now())
         .execute(&self.db)
         .await?;
+        sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1").bind(repo_id).bind(now()).execute(&self.db).await?;
         if let Some(e) = error {
             tracing::info!(repo = repo_id, "import failed: {e}");
         }
@@ -599,8 +604,9 @@ impl Core {
         }
         if let Some(p) = &i.pull {
             sqlx::query(
-                "INSERT INTO pull_requests (issue_id, base_ref, head_ref, head_repo_id, head_commit, merge_commit, merged_at, is_draft)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO pull_requests (issue_id, base_ref, head_ref, head_repo_id, head_commit, merge_commit, merged_at, is_draft,
+                    told_merge_base, told_base)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .bind(id)
             .bind(first(250, &p.base_ref))
@@ -610,6 +616,8 @@ impl Core {
             .bind(p.merge_commit.as_deref().and_then(commit_id))
             .bind(p.merged_at)
             .bind(p.draft)
+            .bind(p.merge_base.as_deref().and_then(commit_id))
+            .bind(p.base_commit.as_deref().and_then(commit_id))
             .execute(&mut *tx)
             .await?;
         }
@@ -684,17 +692,25 @@ impl Core {
         }
     }
 
-    /// After issues and pull requests are in: pull requests get their merge
-    /// bases, and those merged meanwhile are marked so.
-    pub async fn finish_imported_pulls(&self, repo_id: i64) -> Result<()> {
-        self.sync_pulls(repo_id, None).await?;
-        sqlx::query("UPDATE repositories SET updated_at = ?2 WHERE id = ?1").bind(repo_id).bind(now()).execute(&self.db).await?;
-        Ok(())
+    /// The numbers of the pull requests that nobody has [found the beginning
+    /// of](Self::find_beginning) yet: of the `open` ones, or of the others.
+    pub async fn without_beginning(&self, repo_id: i64, open: bool) -> Result<Vec<i64>> {
+        let numbers: Vec<(i64,)> = sqlx::query_as(
+            "SELECT i.number FROM issues i JOIN pull_requests p ON p.issue_id = i.id
+             WHERE i.repo_id = ?1 AND (i.state = 'open') = ?2 AND p.base_commit IS NULL ORDER BY i.number",
+        )
+        .bind(repo_id)
+        .bind(open)
+        .fetch_all(&self.db)
+        .await?;
+        Ok(numbers.into_iter().map(|(number,)| number).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use keel_git::Oid;
+
     use super::*;
 
     #[test]
@@ -849,6 +865,8 @@ mod tests {
                 head_ref: "main".into(),
                 from_fork: true,
                 head_commit: Some(theirs.to_string()),
+                merge_base: None,
+                base_commit: None,
                 merge_commit: None,
                 merged_at: None,
                 draft: false,
@@ -856,7 +874,7 @@ mod tests {
         };
         core.import_issue(repo.id, &pull(1, "open")).await.unwrap();
         core.import_issue(repo.id, &pull(2, "closed")).await.unwrap();
-        core.finish_imported_pulls(repo.id).await.unwrap();
+        core.find_beginning(repo.id, 1).await.unwrap();
 
         // Commits of `main` aren't theirs.
         work.git(&["checkout", "-q", "main"]);
@@ -878,6 +896,132 @@ mod tests {
         core.set_issue_open(&closed, &ada, true).await.unwrap();
         core.finish().await;
         assert_eq!(core.issue(repo.id, 2).await.unwrap().unwrap().state, "merged");
+    }
+
+    /// Where pull requests began, however they ended, and whatever the
+    /// source says about it.
+    #[tokio::test]
+    async fn beginnings() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let repo = core.create_repo(&ada, "engine", "", false).await.unwrap();
+        let work = crate::pulls::tests::Work::new();
+        let first = work.tip();
+        work.branch("one", "main");
+        let one = work.commit("b", "1");
+        work.git(&["checkout", "-q", "main"]);
+        work.commit("a", "2");
+        work.git(&["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "one"]);
+        let merge = work.tip();
+        // `main` was moved forward to this one, and went on.
+        let two = work.commit("c", "1");
+        work.git(&["branch", "two"]);
+        // For `develop`, which was merged and deleted.
+        work.branch("develop", "main");
+        let develop = work.commit("d", "1");
+        work.branch("three", "develop");
+        let three = work.commit("e", "1");
+        work.git(&["checkout", "-q", "main"]);
+        work.commit("a", "3");
+        work.git(&["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "develop"]);
+        let main = work.tip();
+        work.branch("four", "main");
+        let four = work.commit("f", "1");
+        // `main` gets the first commit of this one from another.
+        work.branch("part", "main");
+        let part = work.commit("g", "1");
+        work.branch("five", "part");
+        let five = work.commit("h", "1");
+        work.git(&["checkout", "-q", "main"]);
+        work.git(&["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge", "part"]);
+        for branch in ["main", "one", "two", "three", "four", "five"] {
+            work.push(&core, &repo, branch);
+        }
+        let there = keel_git::GitRepo::open(&core.repo_path(&repo)).unwrap();
+        let tree = Oid::from_str(&work.git(&["rev-parse", "main^{tree}"])).unwrap();
+        let gone = Oid::from_str(&"12".repeat(20)).unwrap();
+
+        let id = |id: Oid| Some(id.to_string());
+        let merged = ImportedPull {
+            base_ref: "main".into(),
+            head_ref: "topic".into(),
+            from_fork: true,
+            head_commit: None,
+            merge_base: None,
+            base_commit: None,
+            merge_commit: None,
+            merged_at: Some(200),
+            draft: false,
+        };
+        let by = |commit: Oid| ImportedPull { merge_commit: id(commit), ..merged.clone() };
+        let into = |branch: &str| ImportedPull { base_ref: branch.into(), merged_at: None, ..merged.clone() };
+        let head = |head: Oid| ImportedPull { head_commit: id(head), ..merged.clone() };
+        let told = |merge_base: Oid, base: Oid, pull: ImportedPull| ImportedPull { merge_base: id(merge_base), base_commit: id(base), ..pull };
+        let unknown = Some(String::new());
+        // What's kept of it, what the source says, and what's found out.
+        let cases = [
+            ("merged by a commit", "merged", Some(one), by(merge), (id(first), id(one))),
+            ("without one", "merged", Some(one), merged.clone(), (id(first), id(one))),
+            ("moved forward to it", "merged", Some(two), by(two), (unknown.clone(), id(two))),
+            ("where it branched off", "merged", Some(two), told(merge, main, by(two)), (id(merge), id(two))),
+            ("where the branch was", "merged", Some(two), told(gone, merge, by(two)), (id(merge), id(two))),
+            ("nonsense", "merged", Some(two), told(tree, gone, by(tree)), (unknown.clone(), id(two))),
+            ("only what's there anyway", "merged", Some(two), told(two, main, by(two)), (unknown.clone(), id(two))),
+            ("no commits at all", "merged", Some(two), ImportedPull { merge_base: Some("12".repeat(1_000)), base_commit: Some("?".into()), ..by(two) }, (unknown.clone(), id(two))),
+            ("written anew since", "merged", Some(one), by(gone), (unknown.clone(), id(one))),
+            ("into a branch that's gone", "open", Some(three), into("develop"), (unknown.clone(), id(three))),
+            ("that's told", "open", Some(three), told(develop, gone, into("develop")), (id(develop), id(three))),
+            ("the same, but closed", "closed", Some(three), told(develop, gone, into("develop")), (id(develop), id(three))),
+            ("into `main`, as it's called now", "closed", Some(four), into("master"), (id(main), id(four))),
+            ("with another commit", "merged", Some(four), head(first), (id(main), id(four))),
+            ("without a ref", "merged", None, head(four), (id(main), id(four))),
+            ("without its commits", "closed", None, told(main, main, head(gone)), (None, id(gone))),
+            ("open", "open", Some(four), told(first, first, into("main")), (id(main), id(four))),
+            ("got in unnoticed", "open", Some(one), ImportedPull { head_commit: id(one), ..into("main") }, (id(first), id(one))),
+            ("a part got in", "closed", Some(five), into("main"), (id(part), id(five))),
+            ("after that", "closed", Some(five), told(gone, main, into("main")), (id(main), id(five))),
+        ];
+        let numbers = 1..=cases.len() as i64;
+        for (number, (what, state, kept, pull, _)) in numbers.clone().zip(&cases) {
+            if let Some(kept) = kept {
+                there.update_ref(&crate::pull_ref(number), Some(*kept), None).unwrap();
+            }
+            let issue = ImportedIssue {
+                number,
+                title: what.to_string(),
+                body: String::new(),
+                author: "https://github.com/octocat".into(),
+                state: state.to_string(),
+                created_at: 100,
+                updated_at: 200,
+                closed_at: Some(200),
+                labels: Vec::new(),
+                milestone: None,
+                pull: Some(pull.clone()),
+            };
+            assert!(core.import_issue(repo.id, &issue).await.unwrap());
+        }
+        let mut all = [core.without_beginning(repo.id, true).await.unwrap(), core.without_beginning(repo.id, false).await.unwrap()].concat();
+        assert_eq!(all[..5], [10, 11, 17, 18, 1], "the open ones first");
+        let eighth = core.issue(repo.id, 8).await.unwrap().unwrap();
+        let eighth = core.pull(eighth.id).await.unwrap().unwrap();
+        assert_eq!((eighth.told_merge_base, eighth.told_base), (None, None));
+        for number in &all {
+            let bytes = core.find_beginning(repo.id, *number).await.unwrap();
+            let found = cases[*number as usize - 1].4.0.as_ref();
+            assert_eq!(bytes, found.map_or(0, String::len));
+        }
+        all.sort_unstable();
+        assert!(all.iter().copied().eq(numbers.clone()));
+        for (number, (what, state, .., found)) in numbers.zip(cases) {
+            let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+            let pull = core.pull(issue.id).await.unwrap().unwrap();
+            assert_eq!((pull.base_commit, pull.head_commit), found, "{what}");
+            assert_eq!(issue.state, if what == "got in unnoticed" { "merged" } else { state }, "{what}");
+        }
+        assert_eq!(core.without_beginning(repo.id, false).await.unwrap(), [16], "its commits may still come");
+        // One that was deleted meanwhile.
+        assert_eq!(core.find_beginning(repo.id, 99).await.unwrap(), 0);
     }
 
     /// What another server sends has the limits of what people enter here.

@@ -732,11 +732,13 @@ impl Core {
             let Some(pull) = pulls.remove(&issue.id) else { continue };
             let (base_sha, head_sha) = tips.get(&issue.id).copied().unwrap_or_default();
             let head_repo = pull.head_repo_id.and_then(|id| heads.get(&id)?.as_ref());
-            let PullRequest { merge_commit, merged_at, merged_by, .. } = &pull;
+            let PullRequest { base_commit, merge_commit, merged_at, merged_by, .. } = &pull;
             v["merged"] = json!(issue.state == "merged");
             v["merged_at"] = merged_at.map_or(Value::Null, time);
             v["merged_by"] = merged_by.as_deref().map_or(Value::Null, |m| self.login_json(Some(m)));
             v["merge_commit_sha"] = json!(merge_commit);
+            // There can be several, but there's only room for one.
+            v["merge_base"] = json!(base_commit.as_ref().filter(|ids| ids.len() == 40));
             v["draft"] = json!(pull.is_draft);
             v["auto_merge"] = match &pull.auto_merge_by {
                 Some(by) => json!({

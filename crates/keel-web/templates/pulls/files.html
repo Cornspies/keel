@@ -9,7 +9,7 @@
 {% endif %}
 {% if outdated > 0 %}<p class="flash">{{ outdated }} outdated {% if outdated == 1 %}comment{% else %}comments{% endif %} shown in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
 {% if more > 0 %}<p class="flash" data-gap>{{ more }} more {% if more == 1 %}comment isn’t{% else %}comments aren’t{% endif %} on this page, but in the <a href="{{ pr.url }}">conversation</a>.</p>{% endif %}
-{% include "repo/diff.html" %}
+{% if diff.is_some() || pr.notice.is_none() %}{% include "repo/diff.html" %}{% endif %}
 {% if let Some(diff) = diff %}{% if let Some(ic) = diff.inline %}{% if ic.can_comment %}
 <template id="inline-form-template">
   <form method="post" action="{{ ic.post_url }}" class="form inline-form">

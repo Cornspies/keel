@@ -122,7 +122,7 @@ pub use events::Event;
 pub use system::StorageUsage;
 pub use profiles::{MAX_BIO, Profile, day_of};
 pub use releases::{Release, ReleaseAction, ReleaseAsset};
-pub use pulls::{PullRequest, Seen, pull_ref, related};
+pub use pulls::{PullRequest, Seen, Traces, pull_ref, related};
 pub use references::{MARKDOWN, with_links};
 pub use repos::{
     ExploreQuery, ExploreSort, IssueHit, IssueQuery, IssueSort, IssuesFound, MAX_PINS, MAX_TOPICS, Repo, RepoChange,

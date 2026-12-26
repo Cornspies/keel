@@ -80,7 +80,7 @@ fn github_json() {
         "user": { "login": "octocat", "html_url": "https://github.com/octocat" },
         "created_at": "2024-01-02T03:04:05Z", "updated_at": "2024-01-03T00:00:00Z", "closed_at": "2024-01-03T00:00:00Z",
         "merged_at": "2024-01-03T00:00:00Z", "merge_commit_sha": "abc", "draft": false,
-        "base": { "ref": "main", "repo": { "id": 1 } }, "head": { "ref": "fast", "sha": "def", "repo": { "id": 1 } },
+        "base": { "ref": "main", "sha": "12".repeat(20), "repo": { "id": 1 } }, "head": { "ref": "fast", "sha": "def", "repo": { "id": 1 } },
         "labels": [{ "name": "perf", "color": "ededed" }], "milestone": { "title": "v1", "number": 1 },
     });
     let i = from::<Conversation>(pull.clone()).into_issue(true, WEB).unwrap();
@@ -90,6 +90,7 @@ fn github_json() {
     let p = i.pull.unwrap();
     assert_eq!((p.base_ref.as_str(), p.head_ref.as_str(), p.from_fork, p.draft), ("main", "fast", false, false));
     assert_eq!((p.head_commit.as_deref(), p.merge_commit.as_deref()), (Some("def"), Some("abc")));
+    assert_eq!((p.merge_base, p.base_commit), (None, Some("12".repeat(20))));
     // Its branch can be in a fork, also one that's gone.
     for fork in [json!({ "id": 2 }), json!(null)] {
         let mut elsewhere = pull.clone();
@@ -176,6 +177,8 @@ fn gitea_json() {
     assert!(m.closed && m.due_on.is_none() && m.closed_at.is_some());
     let issue = json!({ "number": 3, "title": "t", "state": "open", "pull_request": null, "repository": { "id": 1 } });
     assert!(from::<Conversation>(issue).into_issue(false, web).unwrap().pull.is_none());
+    let pull = from::<Conversation>(json!({ "number": 4, "merge_base": "abc", "base": { "sha": "" } })).into_issue(true, web).unwrap().pull.unwrap();
+    assert_eq!((pull.merge_base.as_deref(), pull.base_commit), (Some("abc"), None));
     for (base, head, from_fork) in [
         (json!({ "repo_id": 7, "repo": { "id": 7 } }), json!({ "repo_id": 7, "repo": { "id": 7 } }), false),
         (json!({ "repo_id": 7 }), json!({ "repo_id": 7, "repo": null }), false),
@@ -304,7 +307,7 @@ async fn everything_from_a_gitea() {
     let tip = there.publish(&[("large.bin", &pointer)]);
     there.git(&["commit", "-q", "--allow-empty", "-m", "In a fork"]);
     let in_fork = there.git(&["rev-parse", "HEAD"]);
-    there.git(&["push", "-q", "../octo/engine.git", "HEAD:refs/pull/5/head"]);
+    there.git(&["push", "-q", "../octo/engine.git", "HEAD:refs/pull/2/head", "HEAD:refs/pull/5/head"]);
     let (core, _, bob) = keel(there.root.path(), None).await;
     let client = crate::client(&core.config.outbound());
     // The LFS server wants other credentials than those of imports.
@@ -335,7 +338,11 @@ async fn everything_from_a_gitea() {
     assert_eq!((pull.head_repo_id, pull.head_label(&issue).as_str()), (None, "unknown:main"));
     assert_eq!(pull.head_commit.as_ref(), Some(&in_fork));
     let tips = core.pull_tips(&issue, &pull).await.unwrap();
-    assert_eq!((tips.head.unwrap().to_string(), tips.behind), (in_fork, None));
+    assert_eq!((tips.head.unwrap().to_string(), tips.behind), (in_fork.clone(), None));
+    // What a merged one changed can be seen.
+    let issue = core.issue(repo.id, 2).await.unwrap().unwrap();
+    let pull = core.pull(issue.id).await.unwrap().unwrap();
+    assert_eq!((pull.base_commit, pull.head_commit), (Some(tip), Some(in_fork)));
     let issue = core.issue(repo.id, 4).await.unwrap().unwrap();
     assert_eq!(core.pull(issue.id).await.unwrap().unwrap().head_repo_id, Some(repo.id));
     // In the order in which they were written, wherever they came from.
@@ -512,6 +519,58 @@ async fn imports_that_end_early() {
         third.run().await.unwrap(),
         "Gitea doesn't know the repository; if it's private, give an access token that can read it. What had arrived by then was kept."
     );
+}
+
+/// What a merged pull request branched off from can be known to the source
+/// only. It's looked into once everything else is done, if there's time and
+/// room.
+#[tokio::test]
+async fn beginnings() {
+    let commits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let there = Elsewhere::start(|_| {
+        let commits = commits.clone();
+        let list = async move |Path(name): Path<String>, Query(q): Query<HashMap<String, String>>| {
+            let commits = commits.lock().unwrap();
+            let pull = |number: u32, merge_base: &str| {
+                json!({ "number": number, "title": "x", "state": "closed", "merged_at": AT, "merge_commit_sha": commits[1],
+                    "merge_base": merge_base, "base": { "ref": "main", "sha": commits[1] } })
+            };
+            match name.as_str() {
+                "pulls" if q["page"] == "1" => json!([pull(1, &commits[0]), pull(2, "?")]).to_string(),
+                _ => "[]".into(),
+            }
+        };
+        Router::new().route("/api/v1/repos/octo/engine", get(async || "{}")).route("/api/v1/repos/octo/engine/{*list}", get(list))
+    })
+    .await;
+    // The branch was moved forward to them.
+    let made = [there.publish(&[("a.txt", "a")]), there.publish(&[("a.txt", "b")])];
+    there.git(&["push", "-q", "../octo/engine.git", "HEAD:refs/pull/1/head", "HEAD:refs/pull/2/head"]);
+    commits.lock().unwrap().extend(made.clone());
+    let (core, ada, bob) = keel(there.root.path(), None).await;
+    let client = crate::client(&core.config.outbound());
+    let found = async |repo: i64| {
+        let mut found = Vec::new();
+        for number in [1, 2] {
+            let issue = core.issue(repo, number).await.unwrap().unwrap();
+            found.push(core.pull(issue.id).await.unwrap().unwrap().base_commit);
+        }
+        found
+    };
+    let first = importing(&core, &client, &ada, &there, Clock::start()).await;
+    let repo = first.repo.id;
+    assert_eq!(first.run().await, None);
+    assert_eq!(found(repo).await, [Some(made[0].clone()), Some(String::new())]);
+
+    let mut second = importing(&core, &client, &bob, &there, Clock::start()).await;
+    assert!(second.git().await.is_ok() && second.issues().await.is_ok());
+    second.clock = Clock::of(Duration::ZERO);
+    assert!(second.find_beginnings(false).await.is_ok(), "nothing went wrong");
+    assert_eq!(found(second.repo.id).await, [None, None]);
+    // What the source said is still known then.
+    (second.clock, second.kept) = (Clock::start(), MAX_TEXTS);
+    assert!(second.find_beginnings(false).await.is_ok());
+    assert_eq!((found(second.repo.id).await, second.kept), (vec![Some(made[0].clone()), None], MAX_TEXTS + 40));
 }
 
 #[tokio::test]

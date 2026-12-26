@@ -3,7 +3,7 @@
 {% include "repo/header.html" %}
 {% include "pulls/header.html" %}
 {% if commits.is_empty() %}
-<p class="empty">No commits.</p>
+{% if pr.commit_count.is_some() %}<p class="empty">No commits.</p>{% else if pr.notice.is_none() %}<p class="empty">The commits can’t be listed.</p>{% endif %}
 {% else %}
 {% if more %}{% if let Some(n) = pr.commit_count %}<p class="muted">Showing the newest {{ commits.len() }} of {{ n }} commits.</p>{% endif %}{% endif %}
 <ul class="card-list commit-list">

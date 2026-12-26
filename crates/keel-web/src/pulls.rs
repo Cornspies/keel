@@ -433,10 +433,11 @@ impl Loaded {
 }
 
 /// Whose content the commits of a pull request are: the repository's owner's,
-/// or its author's if they come from elsewhere. Anybody can open those.
-/// Accounts that are gone count as one.
+/// or its author's if they come from elsewhere. Anybody can open those, but
+/// only the owner imports some. Accounts that are gone count as one.
 fn whose(repo: &Repo, issue: &Issue, pull: &PullRequest) -> i64 {
-    if pull.is_cross_repo(issue) { issue.author_id.unwrap_or(0) } else { repo.owner_id }
+    let imported = issue.original_author.is_some();
+    if pull.is_cross_repo(issue) && !imported { issue.author_id.unwrap_or(0) } else { repo.owner_id }
 }
 
 /// Where a commit is, and whose it is, if it's only in the pull request
@@ -456,10 +457,15 @@ pub(crate) async fn source_of<'a>(state: &AppState, repo: &'a Repo, number: Opti
 /// Loads a pull request and what it changes: for an open one, as its
 /// branches are now, and otherwise as they were when it was closed.
 async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loaded> {
-    let pull = state.core.pull(issue.id).await?.ok_or(AppError::NotFound)?;
+    let mut pull = state.core.pull(issue.id).await?.ok_or(AppError::NotFound)?;
     let whose = whose(repo, &issue, &pull);
     let source = Source { whose, ..Source::of(repo) };
     let tips = if issue.is_open() { Some(state.core.pull_tips(&issue, &pull).await?) } else { None };
+    // None if it's closed, or if the base branch is gone.
+    let base = tips.as_ref().and_then(|tips| tips.base);
+    if base.is_none() && pull.base_commit.is_none() {
+        find_beginning(state, source, &issue, &mut pull).await?;
+    }
     // Kept also if the branch was deleted.
     let number = issue.number;
     let kept = with_git(state, repo, move |g| Ok(g.ref_tip(&pull_ref(number)))).await?;
@@ -467,8 +473,8 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
         Some(tips) => tips.head.or(kept),
         None => pull.head_commit.as_deref().and_then(|c| Oid::from_str(c).ok()).or(kept),
     };
-    let bases = match (&tips, head) {
-        (Some(PullTips { base: Some(base), .. }), Some(head)) => changes::merge_bases(state, source, *base, head).await?,
+    let bases = match (base, head) {
+        (Some(base), Some(head)) => changes::merge_bases(state, source, base, head).await?,
         _ => Some(Arc::new(pull.merge_bases())).filter(|b| !b.is_empty()),
     };
     let (mut commits, mut diff) = (None, None);
@@ -481,6 +487,18 @@ async fn load_pull(state: &AppState, repo: &Repo, issue: Issue) -> AppResult<Loa
         }
     }
     Ok(Loaded { issue, pull, whose, tips, head, bases, commits, diff })
+}
+
+/// Finds out where a pull request began, if nobody has looked yet, and
+/// records it: see [`PullRequest::base_commit`].
+async fn find_beginning(state: &AppState, source: Source<'_>, issue: &Issue, pull: &mut PullRequest) -> AppResult<()> {
+    if let Some(traces) = state.core.traces_of(issue, pull).await? {
+        let head = traces.0;
+        if let Some(bases) = changes::branched_off(state, source, traces).await? {
+            state.core.record_beginning(issue, pull, head, &bases).await;
+        }
+    }
+    Ok(())
 }
 
 async fn header(state: &AppState, repo: &Repo, viewer: Option<&User>, l: &Loaded, tab: &'static str) -> AppResult<PullHeader> {
@@ -511,8 +529,11 @@ async fn header(state: &AppState, repo: &Repo, viewer: Option<&User>, l: &Loaded
         file_count: l.diff.as_ref().map(|d| count(d.total, d.incomplete)),
         notice: match behind {
             Some(behind) => Some(behind.message()),
-            None if l.diff.is_none() => Some("The changes of this pull request can’t be shown: its commits are missing here, or comparing them failed.".into()),
-            None => None,
+            None if l.diff.is_some() => None,
+            None if l.pull.base_commit.as_deref() == Some("") => {
+                Some("The changes of this pull request can’t be shown: it isn’t known which commit it branched off from.".into())
+            }
+            None => Some("The changes of this pull request can’t be shown: its commits are missing here, or comparing them failed.".into()),
         },
         tab,
         url: issue_url(repo, &l.issue),
@@ -1627,6 +1648,9 @@ pub async fn stop_auto_merge(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use keel_core::{ImportedIssue, ImportedPull};
+    use keel_git::GitRepo;
+
     use super::*;
 
     #[test]
@@ -1875,6 +1899,98 @@ pub(crate) mod tests {
             assert_eq!(ada.get(&format!("/ada/large/pull/2{tab}")).await.to(), "/ada/large/issues/2");
         }
         assert_eq!(issue.number, 1);
+    }
+
+    /// Closed pull requests that an earlier version imported: nobody recorded
+    /// where they began, until somebody looks at one.
+    #[tokio::test]
+    async fn imported_before() {
+        let site = crate::tests::Site::start("imported-before", |_| ()).await;
+        let core = &site.state.core;
+        let ada = site.user("ada").await;
+        let repo = core.create_repo(&ada, "old", "", false).await.unwrap();
+        let path = core.repo_path(&repo);
+        let git = |args: &[&str]| crate::tests::git(&path, args, "");
+        let g = GitRepo::open(&path).unwrap();
+        let who = keel_git::Identity::new("Ada", "ada@example.com");
+        let on = |branch: &str, file: &str| {
+            g.commit_files(branch, g.branch_tip(branch), &[(file, Some(format!("{file}\n").as_bytes()))], file, &who).unwrap().to_string()
+        };
+        let first = on("main", "first.txt");
+        let mut newest = Vec::new();
+        for (number, branch) in [(1, "merged"), (2, "closed"), (3, "open"), (4, "lost")] {
+            git(&["branch", branch, "main"]);
+            on(branch, &format!("{branch}-1.txt"));
+            newest.push(on(branch, &format!("{branch}-2.txt")));
+            git(&["update-ref", &format!("refs/pull/{number}/head"), branch]);
+        }
+        on("main", "second.txt");
+        let tree = git(&["merge-tree", "--write-tree", "main", "merged"]);
+        let merge = git(&["commit-tree", "-m", "merge", "-p", "main", "-p", "merged", &tree]);
+        git(&["update-ref", "refs/heads/main", &merge]);
+        on("main", "third.txt");
+        for (number, base_ref, state) in [(1, "main", "merged"), (2, "main", "closed"), (3, "master", "open"), (4, "develop", "closed"), (5, "main", "closed")] {
+            let pull = ImportedIssue {
+                number,
+                title: "From before".into(),
+                body: String::new(),
+                author: "https://example.com/octo".into(),
+                state: state.into(),
+                created_at: 1,
+                updated_at: 1,
+                closed_at: Some(2),
+                labels: Vec::new(),
+                milestone: None,
+                pull: Some(ImportedPull {
+                    base_ref: base_ref.into(),
+                    head_ref: "topic".into(),
+                    from_fork: true,
+                    head_commit: None,
+                    merge_base: None,
+                    base_commit: None,
+                    merge_commit: (state == "merged").then(|| merge.clone()),
+                    merged_at: (state == "merged").then_some(2),
+                    draft: false,
+                }),
+            };
+            assert!(core.import_issue(repo.id, &pull).await.unwrap());
+        }
+        let recorded = async |number: i64| {
+            let issue = core.issue(repo.id, number).await.unwrap().unwrap();
+            let pull = core.pull(issue.id).await.unwrap().unwrap();
+            assert_eq!(whose(&repo, &issue, &pull), ada.id, "not that of accounts that are gone");
+            (pull.base_commit, pull.head_commit)
+        };
+        assert_eq!(recorded(1).await, (None, None));
+
+        let (mut browser, mut another) = (site.browser(), site.browser());
+        for (number, branch) in [(1, "merged"), (2, "closed"), (3, "open")] {
+            let words = if number == 1 { "merged 2 commits into" } else { "wants to merge 2 commits into" };
+            let address = format!("/ada/old/pull/{number}");
+            let (page, same) = tokio::join!(browser.get(&address), another.get(&address));
+            for page in [page, same, browser.get(&address).await] {
+                page.has(&[words, "Commits <span class=\"count\">2</span>", "Files changed <span class=\"count\">2</span>"]);
+                assert!(!page.text.contains("can’t be shown"));
+            }
+            let head = newest[number as usize - 1].clone();
+            assert_eq!(recorded(number).await, (Some(first.clone()), (branch != "open").then_some(head)));
+            let page = browser.get(&format!("{address}/files")).await;
+            page.has(&[&format!("{branch}-1.txt"), &format!("{branch}-2.txt")]);
+            assert!(!page.text.contains("second.txt") && !page.text.contains("third.txt"));
+        }
+        // Nobody knows any more where `develop` was. That's found out once,
+        // also if there's a branch of that name again.
+        for tab in ["", "/commits", "/files"] {
+            let page = browser.get(&format!("/ada/old/pull/4{tab}")).await;
+            page.has(&["wants to merge commits into", "can’t be shown: it isn’t known which commit it branched off from.</p>"]);
+            assert_eq!(page.text.matches("can’t be shown").count(), 1, "that's all it says");
+            assert!(!page.text.contains("No commits."));
+            git(&["branch", "-f", "develop", "main"]);
+        }
+        assert_eq!(recorded(4).await, (Some(String::new()), newest.pop()));
+        // The commits of this one didn't come.
+        browser.get("/ada/old/pull/5").await.has(&["can’t be shown: its commits are missing here"]);
+        assert_eq!(recorded(5).await, (None, None));
     }
 
     #[tokio::test]

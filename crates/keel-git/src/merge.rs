@@ -5,7 +5,7 @@
 //! so a concurrent push can't be overwritten.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -142,6 +142,9 @@ fn short(id: Oid) -> String {
 }
 
 const GIT_MERGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long [`GitRepo::branched_off`] may take: a page waits for it, or an
+/// import with thousands of them.
+const LOOK_BACK_TIME: Duration = Duration::from_secs(20);
 const MAX_MERGE_STDOUT: usize = 8 * 1024 * 1024;
 const MAX_MERGE_STDERR: usize = 256 * 1024;
 
@@ -218,17 +221,81 @@ impl GitRepo {
         if a == b {
             return Ok(vec![a]);
         }
+        self.shared(a, &[b], GIT_MERGE_TIMEOUT)
+    }
+
+    /// The newest commits that `a` has and any of `with`, in at most `time`.
+    fn shared(&self, a: Oid, with: &[Oid], time: Duration) -> Result<Vec<Oid>> {
+        if with.is_empty() {
+            return Ok(Vec::new());
+        }
         // git rather than libgit2, which doesn't read the commit-graph as
         // keel writes it: for a branch thousands of commits behind, that
         // takes it most of a second.
         let mut cmd = self.command();
-        cmd.args(["merge-base", "--all"]).arg(a.to_string()).arg(b.to_string());
-        let out = crate::run_bounded(&mut cmd, GIT_MERGE_TIMEOUT, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
+        cmd.args(["merge-base", "--all"]).args([a].iter().chain(with).map(Oid::to_string));
+        let out = crate::run_bounded(&mut cmd, time, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
         match out.status.code() {
             Some(0) => String::from_utf8_lossy(&out.stdout).lines().map(|l| Ok(Oid::from_str(l.trim())?)).collect(),
             Some(1) => Ok(Vec::new()),
             _ => Err(Error::Other(format!("git merge-base: {}", String::from_utf8_lossy(&out.stderr).trim()))),
         }
+    }
+
+    /// What `head` branched off from, also if the branch it was for has it by
+    /// now: its [`merge_bases`](Self::merge_bases) with that branch as it was
+    /// before. `was` are commits that the branch had at some time. The first
+    /// that tells counts.
+    ///
+    /// None if nothing tells: if the branch was just moved forward to
+    /// `head`, say, it doesn't show which of the commits were whose.
+    pub fn branched_off(&self, head: Oid, was: &[Oid]) -> Result<Vec<Oid>> {
+        let until = Instant::now() + LOOK_BACK_TIME;
+        for tip in was {
+            let mut bases = self.shared(head, &[*tip], left(until))?;
+            if bases == [head] {
+                bases = self.shared(head, &self.before(*tip, head, left(until))?, left(until))?;
+            }
+            // It still is if there were too many commits to go back that far.
+            if !bases.is_empty() && bases != [head] {
+                return Ok(bases);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// The branch that ends at `tip` as it was before it got `commit`: what
+    /// that was merged into, going back from `tip`. That can be several, and
+    /// nothing tells which of them was the branch: it can have come with
+    /// another branch, or somebody ran `git pull` and pushed what came of
+    /// it, a merge of the branch into their copy. None if it was never
+    /// merged: then the branch was moved forward to it.
+    fn before(&self, tip: Oid, commit: Oid, time: Duration) -> Result<Vec<Oid>> {
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "--ancestry-path", "--parents"]).arg(format!("{commit}..{tip}"));
+        let out = crate::run_bounded(&mut cmd, time, MAX_MERGE_STDOUT, MAX_MERGE_STDERR)?;
+        if !out.status.success() {
+            return Err(Error::Other(format!("git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        // All that have it, each with its parents. The last line can be cut
+        // off.
+        let lines = String::from_utf8_lossy(&out.stdout);
+        let whole = lines.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        let parents: HashMap<&str, &str> = whole.lines().filter_map(|line| line.split_once(' ')).collect();
+        let (tip, commit) = (tip.to_string(), commit.to_string());
+        let (mut at, mut before) = (tip.as_str(), Vec::new());
+        while before.len() < MAX_MERGE_BASES
+            && let Some(all) = parents.get(at)
+            && let Some(with) = all.split(' ').find(|id| *id == commit || parents.contains_key(id))
+        {
+            before.extend(all.split(' ').next().filter(|first| *first != with));
+            at = with;
+        }
+        // There were too many to go back that far.
+        if at != commit {
+            before.push(at);
+        }
+        before.into_iter().map(|id| Ok(Oid::from_str(id)?)).collect()
     }
 
     /// Which of `heads` have commits that a branch got or lost when it moved
@@ -1365,6 +1432,127 @@ mod tests {
         let bases = repo.merge_bases(main, staging).unwrap();
         assert!(matches!(repo.diff_since(&bases, staging, 10, 100), Err(Error::Refused(_))));
         assert!(matches!(repo.mergeability(main, staging), Err(Error::Refused(_))));
+    }
+
+    /// Each way to bring a pull request's commits into a branch, seen from
+    /// afterwards: by the commit that did it, and by the branch as it is.
+    #[test]
+    fn what_it_branched_off_from() {
+        let s = Scratch::new();
+        let on = |branch: &str, name: &str| {
+            s.git(&["checkout", "-q", branch]);
+            s.write(name, name);
+            s.commit(name)
+        };
+        let new = |branch: &str, from: &str| s.git(&["branch", branch, from]);
+        let merge = |into: &str, what: &str| {
+            s.git(&["checkout", "-q", into]);
+            s.git(&["merge", "-q", "--no-ff", "-m", "merged", what]);
+            Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap()
+        };
+        s.write("a", "a");
+        let first = s.commit("first");
+        let repo = s.open();
+        let off = |head: Oid, was: &[Oid]| repo.branched_off(head, was).unwrap();
+
+        // With a merge commit, after others came.
+        new("one", "main");
+        on("one", "one 1");
+        let one = on("one", "one 2");
+        on("main", "main 1");
+        let merged = merge("main", "one");
+        let base = on("main", "main 2");
+        assert_eq!([off(one, &[merged]), off(one, &[base]), off(one, &[first])], [[first], [first], [first]]);
+
+        // Squashed, and rebased: the branch never got these commits.
+        new("two", "main");
+        on("two", "two 1");
+        let two = on("two", "two 2");
+        on("main", "main 3");
+        s.git(&["merge", "-q", "--squash", "two"]);
+        let squashed = s.commit("squashed");
+        s.git(&["checkout", "-q", "-b", "rebased", "two"]);
+        s.git(&["rebase", "-q", "main~1"]);
+        let rebased = Oid::from_str(&s.git(&["rev-parse", "HEAD"])).unwrap();
+        let tip = on("main", "main 4");
+        assert_eq!([off(two, &[squashed]), off(two, &[rebased]), off(two, &[tip])], [[base], [base], [base]]);
+
+        // The branch was moved forward: nothing tells, but somebody can.
+        new("three", "main");
+        on("three", "three 1");
+        let three = on("three", "three 2");
+        s.git(&["checkout", "-q", "main"]);
+        s.git(&["merge", "-q", "--ff-only", "three"]);
+        let later = on("main", "main 5");
+        assert_eq!(off(three, &[three, later]), []);
+        assert_eq!(off(three, &[three, later, tip]), [tip]);
+        // Also if something else was merged after that.
+        new("other", "main~3");
+        on("other", "other 1");
+        let later = merge("main", "other");
+        assert_eq!(off(three, &[later]), []);
+
+        // The branch was merged into it before.
+        new("four", "main");
+        on("four", "four 1");
+        let newer = on("main", "main 6");
+        merge("four", "main");
+        let four = on("four", "four 2");
+        let merged = merge("main", "four");
+        assert_eq!([off(four, &[merged]), off(four, &[newer])], [[newer], [newer]]);
+
+        // Closed, and its commits came with those of another one, which
+        // went on from there.
+        let tip = on("main", "main 7");
+        new("five", "main");
+        let five = on("five", "five 1");
+        new("six", "five");
+        on("six", "six 1");
+        on("main", "main 8");
+        merge("main", "six");
+        let later = on("main", "main 9");
+        assert_eq!(off(five, &[later]), [tip]);
+
+        // Somebody pulled that into their old copy, with something of their
+        // own in it, and pushed what came of it.
+        new("copy", "main~4");
+        on("copy", "theirs");
+        merge("copy", "main");
+        s.git(&["checkout", "-q", "main"]);
+        s.git(&["merge", "-q", "--ff-only", "copy"]);
+        let pulled = on("main", "main 10");
+        assert_eq!(off(five, &[pulled]), [tip]);
+
+        // They came with an older branch that they were merged into.
+        new("eight", "main");
+        let eight = on("eight", "eight 1");
+        new("older", "main~5");
+        on("older", "older 1");
+        merge("older", "eight");
+        on("main", "main 11");
+        let merged = merge("main", "older");
+        assert_eq!(off(eight, &[merged]), [pulled]);
+
+        // Merged both ways: with all merge bases.
+        new("seven", "main");
+        let seven = on("seven", "seven 1");
+        let main = on("main", "main 12");
+        merge("main", "seven");
+        s.git(&["checkout", "-q", "seven"]);
+        s.git(&["merge", "-q", "--no-ff", "-m", "both ways", &main.to_string()]);
+        let head = on("seven", "seven 2");
+        let merged = merge("main", "seven");
+        let bases = off(head, &[merged]);
+        assert!(bases.len() == 2 && bases.contains(&seven) && bases.contains(&main), "{bases:?}");
+
+        // Whoever tells can be wrong, or tell something else.
+        s.git(&["checkout", "-q", "--orphan", "elsewhere"]);
+        let elsewhere = s.commit("elsewhere");
+        assert_eq!(off(two, &[elsewhere, two, squashed]), [base]);
+        assert_eq!(off(two, &[elsewhere, two]), []);
+
+        // The first counts, also if another one knows better.
+        assert_eq!([off(four, &[tip, first]), off(four, &[elsewhere, first, tip])], [[newer], [first]]);
     }
 
     #[test]
