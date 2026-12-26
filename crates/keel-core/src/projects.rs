@@ -227,54 +227,57 @@ fn validate_column(name: &str) -> Result<()> {
     }
 }
 
-/// Puts card `card` at `position` (clamped) of `column`, closing the gap
-/// it leaves.
+/// Puts card `card` at `position` (clamped) of `column`.
 async fn place(conn: &mut SqliteConnection, card: i64, column: i64, position: i64) -> Result<()> {
-    let (old_column, old_position): (i64, i64) =
-        sqlx::query_as("SELECT column_id, position FROM project_cards WHERE id = ?1")
-            .bind(card)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or(Error::NotFound)?;
-    sqlx::query("UPDATE project_cards SET position = position - 1 WHERE column_id = ?1 AND position > ?2")
-        .bind(old_column)
-        .bind(old_position)
-        .execute(&mut *conn)
-        .await?;
-    let (others,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM project_cards WHERE column_id = ?1 AND id != ?2")
-        .bind(column)
+    let (old_column,): (i64,) = sqlx::query_as("SELECT column_id FROM project_cards WHERE id = ?1")
         .bind(card)
-        .fetch_one(&mut *conn)
-        .await?;
-    let position = position.clamp(0, others);
-    sqlx::query("UPDATE project_cards SET position = position + 1 WHERE column_id = ?1 AND position >= ?2 AND id != ?3")
-        .bind(column)
-        .bind(position)
-        .bind(card)
-        .execute(&mut *conn)
-        .await?;
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(Error::NotFound)?;
+    // To the bottom, then up from there.
     sqlx::query("UPDATE project_cards SET column_id = ?2, position = ?3 WHERE id = ?1")
         .bind(card)
         .bind(column)
-        .bind(position)
+        .bind(i64::MAX)
         .execute(&mut *conn)
         .await?;
+    for column in [old_column, column] {
+        close_gaps(conn, column).await?;
+    }
+    sqlx::query(
+        "UPDATE project_cards SET position = CASE id WHEN ?1 THEN ?3 ELSE position + 1 END
+         WHERE column_id = ?2 AND position >= ?3",
+    )
+    .bind(card)
+    .bind(column)
+    .bind(position.max(0))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Numbers the cards of a column from 0 on again. Those that went leave gaps,
+/// also all of a repository that was deleted or given to somebody else.
+async fn close_gaps(conn: &mut SqliteConnection, column: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE project_cards SET position = n.position
+         FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY position, id) - 1 AS position FROM project_cards WHERE column_id = ?1) n
+         WHERE n.id = project_cards.id AND n.position != project_cards.position",
+    )
+    .bind(column)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
 /// Takes a card off its board. Those below it move up.
 async fn take_off(conn: &mut SqliteConnection, card_id: i64) -> Result<()> {
-    let card: Option<(i64, i64, i64)> =
-        sqlx::query_as("DELETE FROM project_cards WHERE id = ?1 RETURNING project_id, column_id, position")
-            .bind(card_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((project_id, column, position)) = card else { return Ok(()) };
-    sqlx::query("UPDATE project_cards SET position = position - 1 WHERE column_id = ?1 AND position > ?2")
-        .bind(column)
-        .bind(position)
-        .execute(&mut *conn)
+    let card: Option<(i64, i64)> = sqlx::query_as("DELETE FROM project_cards WHERE id = ?1 RETURNING project_id, column_id")
+        .bind(card_id)
+        .fetch_optional(&mut *conn)
         .await?;
+    let Some((project_id, column)) = card else { return Ok(()) };
+    close_gaps(conn, column).await?;
     touch(conn, project_id).await
 }
 
@@ -486,7 +489,9 @@ impl Core {
     /// The board's cards, by column and position.
     pub async fn project_cards(&self, project_id: i64) -> Result<Vec<ProjectCard>> {
         Ok(sqlx::query_as(
-            "SELECT c.id, c.column_id, c.position, c.note, c.issue_id, i.number AS issue_number, i.title AS issue_title,
+            // Until the next change, there can be gaps.
+            "SELECT c.id, c.column_id, ROW_NUMBER() OVER (PARTITION BY c.column_id ORDER BY c.position, c.id) - 1 AS position,
+                c.note, c.issue_id, i.number AS issue_number, i.title AS issue_title,
                 i.state AS issue_state, i.is_pull AS issue_is_pull, pr.is_draft AS issue_is_draft,
                 i.repo_id AS issue_repo_id, o.username AS issue_owner, r.name AS issue_repo
              FROM project_cards c LEFT JOIN issues i ON i.id = c.issue_id LEFT JOIN pull_requests pr ON pr.issue_id = c.issue_id
@@ -636,7 +641,7 @@ impl Core {
         }
         let inserted = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO project_cards (project_id, column_id, position, issue_id, note, creator_id, created_at)
-             VALUES (?1, ?2, (SELECT COUNT(*) FROM project_cards WHERE column_id = ?2), ?3, ?4, ?5, ?6) RETURNING id",
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position) + 1, 0) FROM project_cards WHERE column_id = ?2), ?3, ?4, ?5, ?6) RETURNING id",
         )
         .bind(project.id)
         .bind(column_id)
@@ -1138,6 +1143,47 @@ mod tests {
         let count = |event: &str| sent.iter().filter(|d| d.event == event && d.action == "deleted").count();
         assert_eq!((count("project_card"), count("project_column")), (CARD_DELIVERIES, 1));
         assert_eq!(sent[0].event, "project_column", "the column after its cards");
+    }
+
+    /// When a repository is deleted or given to somebody else, its cards go,
+    /// too. The others stay in their order.
+    #[tokio::test]
+    async fn without_a_repository() {
+        let (core, _dir) = Core::for_tests().await;
+        let ada = core.register("ada", "ada@example.com", "password1").await.unwrap();
+        let org = core.create_org(&ada, "acme").await.unwrap();
+        let p = core.create_project(ProjectOwner::Org(org.id), &ada, "Launch", "", true).await.unwrap();
+        let cols = core.project_columns(p.id).await.unwrap();
+        let (todo, doing) = (cols[0].id, cols[1].id);
+        let mut repos = Vec::new();
+        for name in ["old", "given", "tool"] {
+            let repo = core.create_repo(&org, name, "", false).await.unwrap();
+            for n in [1, 2] {
+                let issue = core.create_issue(repo.id, &ada, &format!("{name} {n}"), "").await.unwrap();
+                core.add_issue_card(&p, todo, &issue, &ada).await.unwrap();
+            }
+            repos.push(repo);
+        }
+        let cards = async || -> Vec<String> {
+            let cards: Vec<_> = core.project_cards(p.id).await.unwrap().into_iter().filter(|c| c.column_id == todo).collect();
+            let positions: Vec<i64> = cards.iter().map(|c| c.position).collect();
+            assert_eq!(positions, (0..cards.len() as i64).collect::<Vec<_>>());
+            cards.into_iter().map(|c| c.issue_title.or(c.note).unwrap()).collect()
+        };
+        core.delete_repo(&repos[0]).await.unwrap();
+        assert_eq!(cards().await, ["given 1", "given 2", "tool 1", "tool 2"]);
+        let note = core.add_note_card(&p, todo, "Last", &ada).await.unwrap();
+        assert_eq!(cards().await, ["given 1", "given 2", "tool 1", "tool 2", "Last"]);
+        core.transfer_repo(&repos[1], &ada, &ada).await.unwrap();
+        assert_eq!(cards().await, ["tool 1", "tool 2", "Last"]);
+        let moved = async |column: i64, position: i64| {
+            core.move_card(&p, note, column, position, &ada).await.unwrap();
+            cards().await
+        };
+        assert_eq!(moved(todo, 1).await, ["tool 1", "Last", "tool 2"]);
+        assert_eq!(moved(doing, 7).await, ["tool 1", "tool 2"]);
+        assert_eq!(moved(todo, -7).await, ["Last", "tool 1", "tool 2"]);
+        assert_eq!(moved(todo, 7).await, ["tool 1", "tool 2", "Last"]);
     }
 
     #[tokio::test]
