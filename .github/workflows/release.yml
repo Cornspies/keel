@@ -11,7 +11,9 @@
 # until it's listed in .cargo/audit.toml with the reason).
 #
 # The actions are pinned to commits (the tag is in the comment), so a tag
-# that's moved later can't change what builds a release.
+# that's moved later can't change what builds a release. Nothing comes from
+# a cache, where one job could leave something for the builds: a new tag
+# finds none anyway.
 name: Release
 
 on:
@@ -53,7 +55,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install smoke test tools
         run: sudo apt-get update && sudo apt-get install -y sqlite3 git-lfs gnupg
       - name: Unit tests
@@ -78,7 +79,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: cargo build --release --locked
       - name: Check that it runs
