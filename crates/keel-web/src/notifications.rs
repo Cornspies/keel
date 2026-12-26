@@ -219,10 +219,10 @@ mod tests {
         let mut browser = site.signed_in("bob", 0).await;
         let mut ids: Vec<i64> = core.notifications(bob.id, true, 0, 100).await.unwrap().iter().map(|n| n.issue_id).collect();
         assert_eq!(ids.len() as i64, PER_PAGE + 2);
-        browser.get("/notifications").await.has(&[&format!("action=\"/notifications/{}/read\"", ids[0])]);
+        browser.get("/notifications").await.has(&[&format!("action=\"/notifications/issues/{}/read\"", ids[0])]);
         let mut done = async |on: &str| {
             browser.on = on.into();
-            let answer = browser.post(&format!("/notifications/{}/read", ids.pop().unwrap()), &[]).await;
+            let answer = browser.post(&format!("/notifications/issues/{}/read", ids.pop().unwrap()), &[]).await;
             let to = answer.to().to_owned();
             (browser.get(&to).await, to)
         };

@@ -401,6 +401,9 @@ function restoreDrafts() {
       if (again.length) {
         cameBack.add(again.find((f) => draftKey(f) === last) ?? again[0]);
         tab.drop(last);
+      } else if ([...document.querySelectorAll("textarea[readonly]")].some((t) => t.value && t.value === draft.body)) {
+        // There's no form for it any more. The page has the text, to copy.
+        tab.drop(last);
       }
     }
   }

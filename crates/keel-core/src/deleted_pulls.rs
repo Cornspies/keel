@@ -198,7 +198,7 @@ impl Core {
     /// nothing left that their inbox could show.
     async fn tell_author(&self, repo: &Repo, issue: &Issue, user: &User) -> Result<()> {
         let Some(author) = issue.author_id.filter(|id| *id != user.id) else { return Ok(()) };
-        let Some(author) = self.user_by_id(author).await?.filter(|u| !u.disabled) else { return Ok(()) };
+        let Some(author) = self.user_by_id(author).await? else { return Ok(()) };
         if self.access(repo, Some(&author)).await? == Access::None {
             return Ok(());
         }

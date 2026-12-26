@@ -277,25 +277,8 @@ impl GitRepo {
         if !out.status.success() {
             return Err(Error::Other(format!("git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
-        // All that have it, each with its parents. The last line can be cut
-        // off.
         let lines = String::from_utf8_lossy(&out.stdout);
-        let whole = lines.rsplit_once('\n').map_or("", |(whole, _)| whole);
-        let parents: HashMap<&str, &str> = whole.lines().filter_map(|line| line.split_once(' ')).collect();
-        let (tip, commit) = (tip.to_string(), commit.to_string());
-        let (mut at, mut before) = (tip.as_str(), Vec::new());
-        while before.len() < MAX_MERGE_BASES
-            && let Some(all) = parents.get(at)
-            && let Some(with) = all.split(' ').find(|id| *id == commit || parents.contains_key(id))
-        {
-            before.extend(all.split(' ').next().filter(|first| *first != with));
-            at = with;
-        }
-        // There were too many to go back that far.
-        if at != commit {
-            before.push(at);
-        }
-        before.into_iter().map(|id| Ok(Oid::from_str(id)?)).collect()
+        merged_into(&lines, &tip.to_string(), &commit.to_string()).into_iter().map(|id| Ok(Oid::from_str(id)?)).collect()
     }
 
     /// Which of `heads` have commits that a branch got or lost when it moved
@@ -814,6 +797,27 @@ impl GitRepo {
     pub fn ref_target(&self, name: &str) -> Option<Oid> {
         self.repo.find_reference(name).ok()?.target()
     }
+}
+
+/// What `commit` was merged into, going back from `tip`: see
+/// [`GitRepo::before`]. `lines` has all commits between them that have it,
+/// each with its parents; the last line can be cut off.
+fn merged_into<'a>(lines: &'a str, tip: &'a str, commit: &str) -> Vec<&'a str> {
+    let whole = lines.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    let parents: HashMap<&str, &str> = whole.lines().filter_map(|line| line.split_once(' ')).collect();
+    let (mut at, mut into) = (tip, Vec::new());
+    while into.len() < MAX_MERGE_BASES
+        && let Some(all) = parents.get(at)
+        && let Some(with) = all.split(' ').find(|id| *id == commit || parents.contains_key(id))
+    {
+        into.extend(all.split(' ').next().filter(|first| *first != with));
+        at = with;
+    }
+    // There were too many to go back that far. This one still has it.
+    if at != commit {
+        into.push(at);
+    }
+    into
 }
 
 #[cfg(test)]
@@ -1436,6 +1440,22 @@ mod tests {
 
     /// Each way to bring a pull request's commits into a branch, seen from
     /// afterwards: by the commit that did it, and by the branch as it is.
+    #[test]
+    fn what_it_was_merged_into() {
+        let lines = "f e x\ne d\nd b c\nc a\n";
+        assert_eq!(merged_into(lines, "f", "a"), ["b"]);
+        assert_eq!(merged_into(lines, "d", "a"), ["b"]);
+        assert_eq!(merged_into(lines, "a", "a"), [""; 0]);
+        // Merged twice, the second time as part of another branch.
+        assert_eq!(merged_into("h f g\ng e d\nd a b\n", "h", "b"), ["f", "e", "a"]);
+        // The last line is cut off: `g` is the last that surely has it.
+        assert_eq!(merged_into("h f g\ng e d\nd a", "h", "b"), ["f", "g"]);
+        assert_eq!(merged_into("", "h", "b"), ["h"]);
+        let many: String = (0..MAX_MERGE_BASES + 5).map(|n| format!("m{n} other m{}\n", n + 1)).collect();
+        let into = merged_into(&many, "m0", "gone");
+        assert_eq!((into.len(), into.last()), (MAX_MERGE_BASES + 1, Some(&&*format!("m{MAX_MERGE_BASES}"))));
+    }
+
     #[test]
     fn what_it_branched_off_from() {
         let s = Scratch::new();

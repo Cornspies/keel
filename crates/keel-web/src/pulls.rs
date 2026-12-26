@@ -1153,8 +1153,9 @@ struct FilesTab<'a> {
 enum Unsaved {
     /// With the verdict that was picked.
     Review(NotSaved, String),
-    /// On the line of the changes as they were when it was written.
-    Comment(NotSaved, ThreadPlace),
+    /// On the line of the changes as they were when it was written, and
+    /// whether they're others by now.
+    Comment(NotSaved, ThreadPlace, bool),
 }
 
 #[derive(Default, Deserialize)]
@@ -1210,8 +1211,16 @@ async fn files_page(
     match unsaved {
         Some(Unsaved::Review(text, picked)) if conv.can_comment && l.issue.is_open() => (review, verdict) = (Some(text), picked),
         Some(Unsaved::Review(text, _)) => lost = Some(("Your review".into(), text)),
-        Some(Unsaved::Comment(text, place)) => {
+        Some(Unsaved::Comment(mut text, place, changed)) => {
             let spot = place_threads(state, l.source(repo), shown, std::slice::from_ref(&place)).await?.remove(&place.id);
+            if changed {
+                text.why += match spot {
+                    Some((Spot::Shown(..), _)) if conv.can_comment => " Does it still fit? Then send it again.",
+                    Some((Spot::Shown(..), _)) => "",
+                    Some((Spot::Hidden, _)) => " Its line isn’t among those that are shown now.",
+                    None => " Its line can’t be found in the changes as they are now.",
+                };
+            }
             match (spot, &diff) {
                 (Some((Spot::Shown(file, hunk, line), _)), Some(diff)) if conv.can_comment => {
                     form = (diff.files[file].hunks[hunk].lines[line].anchor.clone(), Some(text));
@@ -1307,13 +1316,23 @@ pub struct InlineForm {
 /// The version of a file that somebody commented on when `head` was the
 /// newest commit, as its blob: the new one, or the one it had before.
 async fn version_seen(state: &AppState, repo: &Repo, l: &Loaded, head: &str, path: &str, new: bool) -> AppResult<Option<Oid>> {
-    let (Ok(head), Some(base)) = (Oid::from_str(head), l.tips.as_ref().and_then(|tips| tips.base)) else { return Ok(None) };
+    let Ok(head) = Oid::from_str(head) else { return Ok(None) };
+    let base = match (l.tips.as_ref().and_then(|tips| tips.base), l.bases.as_deref().map(Vec::as_slice)) {
+        // If it was closed or merged meanwhile, where its last commits
+        // branched off: older ones did there, or earlier.
+        (Some(base), _) | (None, Some(&[base])) => Some(base),
+        _ => None,
+    };
     // Kept for a while, also if the branch was replaced.
-    if !with_git(state, repo, move |g| Ok(g.has_commit(head))).await? {
+    if !with_git(state, repo, move |g| Ok(g.has_commit(head) && base.is_none_or(|base| g.has_commit(base)))).await? {
         return Ok(None);
     }
     let source = l.source(repo);
-    let Some(bases) = changes::merge_bases(state, source, base, head).await? else { return Ok(None) };
+    let bases = match base {
+        Some(base) => changes::merge_bases(state, source, base, head).await?,
+        None => l.bases.clone(),
+    };
+    let Some(bases) = bases else { return Ok(None) };
     let Some(whole) = changes::diff(state, source, &bases, head).await? else { return Ok(None) };
     let one = match whole.position(path, new) {
         Some(_) => Some(whole),
@@ -1344,11 +1363,21 @@ pub async fn inline_comment(
     };
     let l = load_pull(&state, &repo, issue).await?;
     let one_file = f.back == "file";
-    // The page again, if it isn't saved.
     let mut place = ThreadPlace { id: 0, path: Some(f.path.clone()), side: Some(f.side), line: Some(f.line.into()), blob_id: None };
-    let refused = async |user: User, place: ThreadPlace, why: String, text: String| {
-        let q = FilesQuery { file: one_file.then(|| f.path.clone()), ..FilesQuery::default() };
-        files_page(&state, Some(user), (&repo, access), &l, q, Some(Unsaved::Comment(NotSaved { why, text }, place))).await
+    // The page again, if it isn't saved. If that's the one with all files,
+    // but it doesn't show this one's lines now, the file's own.
+    let shown = |all: &CommitDiff| all.position(&f.path, new_side).is_some_and(|at| !all.files[at].collapsed);
+    let refused = async |user: User, place: ThreadPlace, why: String, text: String, changed: bool| {
+        let mut q = FilesQuery::default();
+        if one_file || !l.diff.as_deref().is_some_and(shown) {
+            q.file = match l.file(&state, &repo, &f.path).await {
+                Ok(found) => found.map(|_| f.path.clone()),
+                // It's no change any more.
+                Err(AppError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+        }
+        files_page(&state, Some(user), (&repo, access), &l, q, Some(Unsaved::Comment(NotSaved { why, text }, place, changed))).await
     };
     let same_base = f.base.as_ref().is_none_or(|base| *base == l.pull.base_ref);
     let Some(head) = l.head.filter(|head| same_base && head.to_string() == f.head) else {
@@ -1357,8 +1386,8 @@ pub async fn inline_comment(
             place.blob_id = version_seen(&state, &repo, &l, &f.head, &f.path, new_side).await?.map(|id| id.to_string());
         }
         let what = if same_base { "New commits were pushed" } else { "The base branch was changed" };
-        let why = format!("{what} while you were writing, so this wasn’t saved. Does it still fit? Then send it again.");
-        return refused(user, place, why, f.body).await;
+        let why = format!("{what} while you were writing, so this wasn’t saved.");
+        return refused(user, place, why, f.body, true).await;
     };
     let one = if one_file { l.file(&state, &repo, &f.path).await? } else { None };
     let anchor = one.as_deref().or(l.diff.as_deref()).and_then(|diff| {
@@ -1378,14 +1407,14 @@ pub async fn inline_comment(
     });
     let Some((blob_id, hunk)) = anchor else {
         let why = "That line isn’t part of this pull request’s changes, so this wasn’t saved.";
-        return refused(user, place, why.into(), f.body).await;
+        return refused(user, place, why.into(), f.body, false).await;
     };
     place.blob_id = Some(blob_id.to_string());
     let anchor = InlineAnchor { path: f.path.clone(), new_side, line: i64::from(f.line), commit_id: head, blob_id, hunk };
     let tab = tab_of(if one_file { "file" } else { "files" }, Some(&anchor.path));
     match state.core.add_inline_comment(&l.issue, &user, &anchor, &f.body).await {
         Ok(id) => Ok(Redirect::to(&comment_url(&repo, &l.issue, &tab, id)).into_response()),
-        Err(e) => refused(user, place, why(e)?, f.body).await,
+        Err(e) => refused(user, place, why(e)?, f.body, false).await,
     }
 }
 
@@ -1893,6 +1922,17 @@ pub(crate) mod tests {
             assert!(!answer.text.contains("add-comment"));
             assert_eq!(ada.get(&format!("{page}?file=a.txt")).await.status, 404, "{compared}");
         }
+        // If the page with all changes doesn't show a file any more, whoever
+        // was writing about it there gets the file's own.
+        with_git(&site.state, &repo, |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("topic", g.branch_tip("topic"), &[("f000", Some(b"0\n1\n"))], "third", &who)?)
+        })
+        .await
+        .unwrap();
+        let page = ada.post("/ada/large/pull/1/comments", &line("files")).await;
+        page.has(&["Showing <strong>1 of 302 changed files</strong>", "Does it still fit? Then send it again.", "data-for=\"new:10500:long &#38; wide.txt\""]);
+
         // An address with the number of an issue leads to that.
         site.state.core.create_issue(repo.id, &site.user("ada").await, "Two", "").await.unwrap();
         for tab in ["", "/files", "/commits"] {
@@ -2122,17 +2162,19 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let page = bob.post(post, &comment("10", &first, "Is <this> right?")).await;
-        page.has(&["New commits were pushed while you were writing", "data-for=\"new:13:b.txt\"", "Is &#60;this&#62; right?</textarea>"]);
+        page.has(&["New commits were pushed while you were writing, so this wasn’t saved. Does it still fit? Then send it again.</p>"]);
+        page.has(&["data-for=\"new:13:b.txt\"", "Is &#60;this&#62; right?</textarea>"]);
         let now = page.field("head").to_owned();
         assert_ne!(now, first);
         assert!(bob.post(post, &comment("13", &now, "Is <this> right?")).await.to().starts_with("/ada/moving/pull/1/files#comment-"));
         // What it was on is gone.
         let page = bob.post(post, &comment("20", &first, "And this?")).await;
+        page.has(&["so this wasn’t saved. Its line can’t be found in the changes as they are now.</p>"]);
         page.has(&["New commits were pushed", "Your comment on line 20 of b.txt <textarea rows=\"6\" readonly>\nAnd this?</textarea>"]);
         assert!(!page.text.contains("data-for="));
         // Nor was it ever there.
         let page = bob.post(post, &comment("300", &now, "Or this?")).await;
-        page.has(&["That line isn’t part of this pull request’s changes", "Your comment on line 300 of b.txt", "Or this?</textarea>"]);
+        page.has(&["That line isn’t part of this pull request’s changes, so this wasn’t saved.</p>", "Your comment on line 300 of b.txt", "Or this?</textarea>"]);
 
         // A review is about what was looked at, too.
         fn review<'a>(head: &'a str, body: &'a str, verdict: &'a str) -> [(&'a str, &'a str); 3] {
@@ -2152,6 +2194,84 @@ pub(crate) mod tests {
         let page = bob.post(&format!("/ada/moving/pull/1/comments/{to}/reply"), &[("body", &long)]).await;
         assert_eq!(page.status, 400);
         page.has(&["That comment is too long.", "to copy before you go on", "x&#60;end&#62;</textarea>"]);
+
+        // It was closed after that push.
+        site.state.core.sync_pulls(repo.id, None).await.unwrap();
+        site.state.core.set_issue_open(&issue, &site.user("ada").await, false).await.unwrap();
+        let page = bob.post(post, &comment("10", &first, "And now?")).await;
+        page.has(&["Does it still fit? Then send it again.</p>", "data-for=\"new:13:b.txt\"", "And now?</textarea>"]);
+        assert!(bob.post(post, &comment("13", page.field("head"), "And now?")).await.to().contains("#comment-"));
+        let closed = site.state.core.issue(repo.id, 1).await.unwrap().unwrap();
+        site.state.core.set_issue_open(&closed, &site.user("ada").await, true).await.unwrap();
+        // The page that the file had is gone with its changes.
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("topic", g.branch_tip("topic"), &[("b.txt", None), ("c.txt", Some(b"c\n"))], "fourth", &who)?)
+        })
+        .await
+        .unwrap();
+        let mut on_its_page = comment("13", &now, "Too late?");
+        on_its_page[5].1 = "file";
+        let page = bob.post(post, &on_its_page).await;
+        page.has(&["New commits were pushed", "Its line can’t be found", "Your comment on line 13 of b.txt", "Too late?</textarea>", "c.txt"]);
+        assert_eq!(page.status, 200);
+
+        // The line is as it was, but none near it is changed any more.
+        let path = site.state.core.repo_path(&repo);
+        let changed = |from: &str| lines(1..=30).replace(from, "changed").replace("line 28\n", "changed\n");
+        let (long, both, one) = (lines(1..=30), changed("line 2\n"), changed("none"));
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            let main = g.commit_files("main", g.branch_tip("main"), &[("b.txt", Some(long.as_bytes()))], "long", &who)?;
+            crate::tests::git(&path, &["branch", "apart", "main"], "");
+            Ok(g.commit_files("apart", Some(main), &[("b.txt", Some(both.as_bytes()))], "both", &who)?)
+        })
+        .await
+        .unwrap();
+        site.state.core.create_pull(&repo, &site.user("ada").await, "Apart", "", "main", &repo, "apart", false).await.unwrap();
+        let head = bob.get("/ada/moving/pull/2/files").await.field("head").to_owned();
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("apart", g.branch_tip("apart"), &[("b.txt", Some(one.as_bytes()))], "one", &who)?)
+        })
+        .await
+        .unwrap();
+        let post = "/ada/moving/pull/2/comments";
+        let page = bob.post(post, &comment("4", &head, "Here?")).await;
+        page.has(&["so this wasn’t saved. Its line isn’t among those that are shown now.</p>", "Your comment on line 4 of b.txt", "Here?</textarea>"]);
+
+        // Too much is changed to show it with the other files: it's on its own page.
+        let seen = page.field("head").to_owned();
+        let (path, short) = (site.state.core.repo_path(&repo), lines(1..=30));
+        let changed = short.replace("line 28\n", "changed\n");
+        let (much, top) = (format!("{changed}{}", lines(31..=10_100)), [format!("top\n{short}"), format!("top\n{changed}")]);
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            Ok(g.commit_files("apart", g.branch_tip("apart"), &[("b.txt", Some(much.as_bytes()))], "much", &who)?)
+        })
+        .await
+        .unwrap();
+        let page = bob.post(post, &comment("28", &seen, "This one?")).await;
+        page.has(&["Does it still fit? Then send it again.</p>", "data-for=\"new:28:b.txt\"", "This one?</textarea>"]);
+        assert_eq!(page.field("back"), "file");
+
+        // It started over from where main is now, with a line more, and was
+        // closed: a removed line is one further down.
+        with_git(&site.state, &repo, move |g| {
+            let who = keel_git::Identity::new("Ada", "ada@example.com");
+            let main = g.commit_files("main", g.branch_tip("main"), &[("b.txt", Some(top[0].as_bytes()))], "top", &who)?;
+            crate::tests::git(&path, &["update-ref", "refs/heads/apart", "main"], "");
+            Ok(g.commit_files("apart", Some(main), &[("b.txt", Some(top[1].as_bytes()))], "again", &who)?)
+        })
+        .await
+        .unwrap();
+        site.state.core.sync_pulls(repo.id, None).await.unwrap();
+        let apart = site.state.core.issue(repo.id, 2).await.unwrap().unwrap();
+        site.state.core.set_issue_open(&apart, &site.user("ada").await, false).await.unwrap();
+        let mut removed = comment("28", &seen, "Why?");
+        removed[1].1 = "old";
+        let page = bob.post(post, &removed).await;
+        page.has(&["Does it still fit? Then send it again.</p>", "data-for=\"old:29:b.txt\"", "Why?</textarea>"]);
     }
 
     /// A suggestion goes where whoever applies it saw its line.

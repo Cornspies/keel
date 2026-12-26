@@ -380,7 +380,7 @@ pub fn router(state: AppState) -> Router {
         .route("/pulls", get(issue_search::pulls))
         .route("/notifications", get(notifications::inbox))
         .route("/notifications/read", post(notifications::mark_all_read))
-        .route("/notifications/{id}/read", post(notifications::mark_read))
+        .route("/notifications/issues/{id}/read", post(notifications::mark_read))
         .route("/notifications/invitations/decline", post(invitations::decline_all))
         .route("/notifications/invitations/{id}/accept", post(invitations::accept))
         .route("/notifications/invitations/{id}/decline", post(invitations::decline))

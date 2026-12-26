@@ -828,6 +828,10 @@ mod tests {
             let odd = ImportedRelease { tag: tag.into(), ..release.clone() };
             assert!(core.import_release(repo.id, &odd).await.unwrap().is_none(), "{tag}");
         }
+        // It's among the repositories that were changed last.
+        sqlx::query("UPDATE repositories SET updated_at = 1").execute(&core.db).await.unwrap();
+        core.finish_import(repo.id, None).await.unwrap();
+        assert!(core.repo_by_id(repo.id).await.unwrap().unwrap().updated_at > 1);
     }
 
     /// The branch of an imported pull request can be in a fork that's not

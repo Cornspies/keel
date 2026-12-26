@@ -1,7 +1,7 @@
 <li class="card-row{% if !i.declined %} unread{% endif %}">
   <div class="issue-main">
     <a href="/{{ i.inviter }}">{{ i.inviter }}</a> invited you {{ i.to }} {% if i.is_private %}<strong>{{ i.place }}</strong>{% else %}<a href="/{{ i.place }}"><strong>{{ i.place }}</strong></a>{% endif %}{{ i.with }}{% if i.is_private %} <span class="badge">Private</span>{% endif %}
-    <div class="muted small">{{ i.means }} {% if i.declined %}You declined <time title="{{ i.when_full }}">{{ i.when }}</time>.{% else %}<time title="{{ i.when_full }}">{{ i.when }}</time>{% endif %}</div>
+    <div class="muted small">{{ i.means }} {% if i.declined %}You declined <time title="{{ i.when_full }}">{{ i.when }}</time>.{% else %}Invited <time title="{{ i.when_full }}">{{ i.when }}</time>.{% endif %}</div>
   </div>
   <div class="row-actions">
     <form method="post" action="/notifications/invitations/{{ i.id }}/accept"><input type="hidden" name="role" value="{{ i.role }}"><button class="btn btn-small{% if !i.declined %} btn-primary{% endif %}">Accept</button></form>

@@ -430,6 +430,7 @@ mod tests {
         page.has(&["The commits can’t be listed."]);
         assert!(!page.text.contains("No commits."));
         let (all, since) = pull("all").await;
+        kept.commits.get(state, Source::of(&all), since.clone(), |_, _| Err(keel_git::Error::TimedOut)).await.unwrap();
         kept.diffs.get(state, Source::of(&all), (since, None), |_, _| Err(keel_git::Error::TimedOut)).await.unwrap();
         for tab in ["/commits", "/files"] {
             let page = ada.get(&format!("/ada/all/pull/1{tab}")).await;

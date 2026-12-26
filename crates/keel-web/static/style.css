@@ -143,7 +143,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .wrap { max-width: 1200px; margin: 0 auto; padding: 0 16px; }
 main.wrap { padding-bottom: 64px; }
 .narrow { max-width: 480px; margin: 0 auto; }
-.narrow-left { max-width: 640px; }
+.narrow-left { max-width: 640px; overflow-wrap: break-word; }
 
 /* Top bar */
 .topbar { background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
@@ -702,8 +702,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 }
 .inbox-tabs { margin: 8px 0 16px; }
 .notification-list .card-row { justify-content: flex-start; }
-/* Invitations, and then what else is new. */
-.notification-list + .notification-list, .declined { margin-top: 24px; }
+.declined { margin-top: 24px; }
 .declined > summary { margin-bottom: 8px; cursor: pointer; }
 .notification-list .unread { box-shadow: inset 3px 0 0 var(--link); }
 .notification-list .card-row:not(.unread) .issue-title { font-weight: 400; }

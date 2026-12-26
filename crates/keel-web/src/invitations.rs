@@ -119,6 +119,7 @@ mod tests {
             "the last one can’t leave",
             r#"<a href="/eve">eve</a> invited you to <strong>eve/tool</strong> with write access <span class="badge">Private</span>"#,
             r#"<span class="unread-count">2</span>"#,
+            "Your profile will show it. Invited <time",
         ]);
         assert!(!page.text.contains("secret") && !page.text.contains("All caught up"));
         assert_eq!((his.get("/eve/tool").await.status, his.get("/org/acme/settings").await.status), (404, 403));
@@ -178,7 +179,17 @@ mod tests {
         // He can still change his mind about each of them.
         let page = his.get("/notifications?all=1&page=2").await;
         page.has(&["/r0<", "You declined <time", "/accept"]);
-        assert!(!page.text.contains("Decline all"));
+        assert!(!page.text.contains("Decline all") && !page.text.contains("No notifications yet"));
+        // What isn't an invitation has a heading of its own then.
+        let repo = core.repo("ada", "r0").await.unwrap().unwrap();
+        core.create_issue(repo.id, &ada, "Look at this", "@bob").await.unwrap();
+        let page = his.get("/notifications").await;
+        assert!(page.text.contains("Look at this") && !page.text.contains("<h2>"));
+        let repo = core.create_repo(&ada, "r12", "", false).await.unwrap();
+        core.add_collaborator(&repo, &ada, "bob", Access::Read).await.unwrap();
+        let page = his.get("/notifications").await;
+        page.has(&["/r12<", "<h2>Issues and pull requests</h2>"]);
+        assert!(page.text.find("/r12<") < page.text.find("<h2>Issues") && page.text.find("<h2>Issues") < page.text.find("Look at this"));
     }
 
     #[tokio::test]

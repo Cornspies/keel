@@ -2189,9 +2189,13 @@ mod tests {
         let page = browser.get("/bob/tool/settings").await;
         page.has(&[r#"value="good""#, r#"name="private" checked>"#, "can still be opened by their id"]);
 
-        browser.post("/bob/tool/rename", &[("name", "no good")]).await.has(&["flash-error", r#"value="no good""#]);
+        // It's scrolled to where that is.
+        assert!(!page.text.contains(" autofocus>"));
+        browser.post("/bob/tool/rename", &[("name", "no good")]).await.has(&["flash-error", r#"value="no good" aria-label="Repository name" required autofocus>"#]);
         let form = [("username", "nobody"), ("role", "admin")];
-        browser.post("/bob/tool/collaborators", &form).await.has(&["flash-error", r#"value="nobody""#, r#"<option value="admin" selected>"#]);
+        let page = browser.post("/bob/tool/collaborators", &form).await;
+        page.has(&["flash-error", r#"value="nobody""#, r#" aria-label="Username" required autofocus>"#, r#"<option value="admin" selected>"#]);
+        assert_eq!(page.text.matches(" autofocus>").count(), 1);
         let form = [("url", "nonsense"), ("username", "me"), ("password", "hunter22")];
         let page = browser.post("/bob/tool/settings/push-mirrors", &form).await;
         page.has(&["flash-error", r#"value="nonsense""#, r#"value="me""#]);
