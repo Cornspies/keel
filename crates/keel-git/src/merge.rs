@@ -701,12 +701,13 @@ impl GitRepo {
 
     /// The commit a branch points at.
     pub fn branch_tip(&self, branch: &str) -> Option<Oid> {
-        self.repo
-            .find_reference(&format!("refs/heads/{branch}"))
-            .ok()?
-            .peel_to_commit()
-            .ok()
-            .map(|c| c.id())
+        let name = format!("refs/heads/{branch}");
+        // libgit2 also finds `main` as `/main`, but it's no other name for it:
+        // rules, pushes and other pull requests go by the real one.
+        if !crate::valid_ref_name(&name) {
+            return None;
+        }
+        self.ref_tip(&name)
     }
 
     /// The commit any ref points at, e.g. `refs/pull/1/head`.
@@ -1337,6 +1338,15 @@ mod tests {
         let bases = repo.merge_bases(main, staging).unwrap();
         assert!(matches!(repo.diff_since(&bases, staging, 10, 100), Err(Error::Refused(_))));
         assert!(matches!(repo.mergeability(main, staging), Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn branches_by_name() {
+        let (_scratch, repo) = bare_with_branches();
+        assert!(repo.branch_tip("main").is_some());
+        for name in ["/main", "main/", "./main", "", "gone"] {
+            assert_eq!(repo.branch_tip(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -2449,7 +2449,10 @@ pub(crate) mod tests {
         let _work = push_branches(&core, &repo);
 
         assert!(core.create_pull(&repo, &ada, "Same", "", "main", &repo, "main", false).await.is_err());
-        assert!(core.create_pull(&repo, &ada, "Nope", "", "main", &repo, "nope", false).await.is_err());
+        for (base, head) in [("main", "nope"), ("main", "/feature"), ("/main", "feature")] {
+            let e = core.create_pull(&repo, &ada, "Nope", "", base, &repo, head, false).await.unwrap_err();
+            assert_eq!(e.to_string(), "Both branches must exist.");
+        }
         assert!(core.create_pull(&repo, &ada, "Behind", "", "feature", &repo, "main", false).await.is_err(), "nothing to merge");
         let issue = core.create_pull(&repo, &ada, "Add b", "", "main", &repo, "feature", false).await.unwrap();
         assert!(issue.is_pull);
