@@ -4,7 +4,7 @@
 
 use keel_git::{GitRepo, Identity};
 
-use crate::{Access, Core, Error, Repo, Result, User, now};
+use crate::{Access, Core, Error, Repo, Reservation, Result, User, now};
 
 impl Core {
     /// Templates `viewer` can use, by name.
@@ -59,7 +59,7 @@ impl Core {
                     .fetch_optional(&core.db)
                     .await?;
             let repo = core.create_repo(&owner, &name, &description, is_private).await?;
-            if let Err(e) = core.fill_from_template(&template, &repo, &actor, all_branches).await {
+            if let Err(e) = core.fill_from_template(&template, &repo, &actor, all_branches, &room).await {
                 core.delete_repo(&repo).await?;
                 if let Some((repo_id, created_at)) = redirect {
                     sqlx::query(
@@ -83,12 +83,19 @@ impl Core {
         .map_err(anyhow::Error::from)?
     }
 
-    async fn fill_from_template(&self, template: &Repo, repo: &Repo, actor: &User, all_branches: bool) -> Result<()> {
+    async fn fill_from_template(
+        &self,
+        template: &Repo,
+        repo: &Repo,
+        actor: &User,
+        all_branches: bool,
+        room: &Reservation,
+    ) -> Result<()> {
         let (from, to) = (self.repo_path(template), self.repo_path(repo));
         let (name, email, signer) = (actor.username.clone(), self.commit_email(actor), self.signer());
-        let lfs_oids: Vec<String> = tokio::task::spawn_blocking(move || {
+        let (lfs_oids, bytes) = tokio::task::spawn_blocking(move || {
             let template = GitRepo::open(&from)?;
-            let Some(head) = template.default_branch()? else { return Ok(Vec::new()) };
+            let Some(head) = template.default_branch()? else { return Ok((Vec::new(), 0)) };
             let branches = if all_branches {
                 template.ref_names()?.branches
             } else {
@@ -97,10 +104,12 @@ impl Core {
             let who = Identity::new(&name, &email).signed_by(&*signer);
             let dest = GitRepo::open(&to)?;
             dest.start_from_template(&template, &branches, &head, "Initial commit", &who)?;
-            Ok::<_, crate::Error>(dest.lfs_pointers_in_objects()?.into_iter().map(|(oid, _)| oid).collect())
+            let lfs_oids: Vec<String> = dest.lfs_pointers_in_objects()?.into_iter().map(|(oid, _)| oid).collect();
+            Ok::<_, crate::Error>((lfs_oids, crate::quotas::repo_size(&to)))
         })
         .await
         .map_err(anyhow::Error::from)??;
+        self.hold_copy(room, template.id, bytes, &lfs_oids).await?;
 
         let now = now();
         let mut tx = self.write_tx().await?;

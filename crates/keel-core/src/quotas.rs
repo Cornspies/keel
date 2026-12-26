@@ -311,20 +311,33 @@ impl Core {
         if room.limit.is_none() || bytes <= room.bytes.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let mut left = 0;
         for age in [COUNTED_FOR, JUST_NOW] {
             self.storage_counted(room.owner_id, age).await?;
-            if room.hold(bytes).is_ok() {
-                return Ok(());
+            match room.hold(bytes) {
+                Ok(()) => return Ok(()),
+                Err(most) => left = most.saturating_mul(10) >> 20,
             }
         }
         let owner = self.user_by_id(room.owner_id).await?.map(|u| u.username).unwrap_or_default();
-        let quota = self.config.quota_bytes.unwrap_or(0);
+        // How much this takes in the end isn't always known yet.
         invalid(format!(
-            "{owner} is out of storage: this server allows {} MiB per account. \
-             Delete repositories, release files or closed pull requests to make room \
-             (the commits of pull requests count for two to four more weeks).",
-            quota >> 20
+            "{owner} is out of storage: this takes more than the {}.{} of {} MiB that are left. \
+             Delete repositories, release files or closed pull requests to make room. (Commits of pull requests that \
+             were deleted, or replaced by a forced push, count for two to four more weeks.)",
+            left / 10,
+            left % 10,
+            self.config.quota_bytes.unwrap_or(0) >> 20
         ))
+    }
+
+    /// Makes `room` as large as a copy of the repository `from` turned out:
+    /// `bytes`, and its large files `oids`. What's reserved for it is what
+    /// `from` counts for its owner, and that can be less: commits that
+    /// several pull requests brought count for each of those, say.
+    pub(crate) async fn hold_copy(&self, room: &Reservation, from: i64, bytes: u64, oids: &[String]) -> Result<()> {
+        let files = self.lfs_files_new_to(room.owner_id, from, oids).await?;
+        self.hold_storage(room, bytes + files).await
     }
 
     /// `room` for `bytes` that `repo_id` gets, or if it belongs to somebody
@@ -702,6 +715,51 @@ pub(crate) mod tests {
         assert_eq!((theirs.owner_id, theirs.bytes.load(Ordering::Relaxed)), (team.id, 4096));
         core.count_again();
         assert_eq!(left(&core, &bob).await, 1 << 20);
+    }
+
+    /// What's copied is what has to fit, not what the source counts for its
+    /// owner.
+    #[tokio::test]
+    async fn copies_need_the_room_they_take() {
+        let (core, _dir) = limited(1 << 20, 10).await;
+        let (bob, source) = bob(&core).await;
+        let eve = core.register("eve", "eve@example.com", "password1").await.unwrap();
+        let oid = "a".repeat(64);
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 500000\n");
+        let files = move |g: &keel_git::GitRepo| {
+            let (noise, who) = (crate::pulls::tests::noise(1, 600_000), keel_git::Identity::new("bob", "bob@example.com"));
+            g.commit_files("main", None, &[("big.bin", Some(pointer.as_bytes())), ("noise", Some(&noise))], "big", &who)
+        };
+        core.git(source.id, files).await.unwrap();
+        core.lfs_link(source.id, &oid, 500_000).await.unwrap();
+        core.set_template(source.id, true).await.unwrap();
+        let source = core.repo_by_id(source.id).await.unwrap().unwrap();
+        core.measure_repo(source.id).await.unwrap();
+        // As if there were pull requests with the same commits.
+        let issue = core.create_issue(source.id, &bob, "Big", "").await.unwrap();
+        sqlx::query("INSERT INTO pull_copies (issue_id, repo_id, bytes) VALUES (?1, ?2, 1 << 20)")
+            .bind(issue.id)
+            .bind(source.id)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(core.repo_storage(source.id, false).await.unwrap(), file_bytes(500_000));
+
+        let refused = async |left: &str| {
+            let forked = core.fork_repo(&source, &eve, "copy").await;
+            for copied in [forked, core.generate_repo(&source, &eve, &eve, "copy", "", false, false).await] {
+                let why = copied.unwrap_err().to_string();
+                let expected = format!("eve is out of storage: this takes more than the {left} of 1 MiB that are left");
+                assert!(why.starts_with(&expected), "{why}");
+            }
+        };
+        refused("1.0").await;
+        assert!(core.repos_of(eve.id, Some(&eve)).await.unwrap().is_empty());
+        assert_eq!(left(&core, &eve).await, 1 << 20, "nothing is held any more");
+        // Without the large file there's room for one.
+        sqlx::query("DELETE FROM lfs_objects").execute(&core.db).await.unwrap();
+        core.fork_repo(&source, &eve, "one").await.unwrap();
+        refused("0.3").await;
     }
 
     #[tokio::test]

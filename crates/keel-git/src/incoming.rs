@@ -357,11 +357,13 @@ mod tests {
         let check = crate::command().arg("--git-dir").arg(&base).args(["fsck", "--strict", "--connectivity-only", "--no-dangling", &second.to_string()]).output().unwrap();
         assert!(check.status.success(), "{check:?}");
 
-        // What takes that space is only there for the ref.
-        let taken = || GitRepo::open(&base).unwrap().bytes_only_in("refs/pull/1/head").unwrap();
-        assert_eq!(taken(), 0, "there's no such ref");
-        GitRepo::open(&base).unwrap().update_ref("refs/pull/1/head", Some(second), None).unwrap();
-        assert!((300..bytes).contains(&taken()), "{} of {bytes}, which counts whole files", taken());
+        // What takes that space, no branch has.
+        let taken = |others: &[Oid]| GitRepo::open(&base).unwrap().bytes_only_for(second, others).unwrap();
+        let all = taken(&[]);
+        assert!((300..bytes).contains(&all), "{all} of {bytes}, which counts whole files");
+        let missing = Oid::from_str(&"34".repeat(20)).unwrap();
+        assert_eq!((taken(&[missing]), taken(&[missing, second])), (all, 0));
+        assert!((100..all).contains(&taken(&[first])), "{} of {all}", taken(&[first]));
 
         // What's known isn't copied again, and nor is what's on a branch.
         assert_eq!(copy_commits(&fork, &base, first, &[second], MINUTE, |_| Ok(())).unwrap(), 0);
@@ -373,7 +375,7 @@ mod tests {
         assert!((1..=3 * 4096).contains(&bytes), "{bytes}");
         push(&base, "topic");
         assert_eq!(copy_commits(&fork, &base, third, &[], MINUTE, |_| Ok(())).unwrap(), 0);
-        assert_eq!(taken(), 0, "it's on a branch now");
+        assert_eq!(taken(&[]), 0, "it's on a branch now");
         assert!(copy_commits(&fork, &base, Oid::from_str(&"12".repeat(20)).unwrap(), &[], MINUTE, |_| Ok(())).is_err());
         assert_eq!(quarantines(), 0);
     }

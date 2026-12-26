@@ -170,11 +170,12 @@ impl Core {
         };
         let core = self.clone();
         let (owner, name, description) = (owner.clone(), name.to_owned(), description.to_owned());
-        let (fork_of, room) = fork_of.map(|(repo, room)| (repo.clone(), room)).unzip();
+        let fork_of = fork_of.map(|(repo, room)| (repo.clone(), room));
         tokio::spawn(async move {
             let _held = (name_taken, turn);
-            let repo = core.make_repo(&owner, &name, &description, is_private, fork_of.as_ref()).await?;
-            if let Some(room) = room {
+            let fork_of = fork_of.as_ref().map(|(repo, room)| (repo, room));
+            let repo = core.make_repo(&owner, &name, &description, is_private, fork_of).await?;
+            if let Some((_, room)) = fork_of {
                 room.stored();
             }
             Ok(repo)
@@ -194,8 +195,9 @@ impl Core {
         name: &str,
         description: &str,
         is_private: bool,
-        fork_of: Option<&Repo>,
+        fork_of: Option<(&Repo, &Reservation)>,
     ) -> Result<Repo> {
+        let (fork_of, room) = fork_of.unzip();
         let taken = || invalid(format!("{} already has a repository named “{name}”.", owner.username));
         // Adding the row checks again, but this saves copying a repository for
         // nothing.
@@ -245,6 +247,9 @@ impl Core {
         .await
         .map_err(anyhow::Error::from)?;
         let (lfs_oids, bytes) = made?;
+        if let (Some(parent), Some(room)) = (fork_of, room) {
+            self.hold_copy(room, parent.id, bytes, &lfs_oids).await?;
+        }
 
         let mut tx = self.write_tx().await?;
         // Others may have been made while this one was.

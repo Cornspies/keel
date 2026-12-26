@@ -62,7 +62,7 @@ Every CLI flag has an environment variable equivalent (empty ones count as not s
 | `--ssh-host` / `--ssh-port` | `KEEL_SSH_HOST` / `KEEL_SSH_PORT` | `--base-url` host / `--ssh-addr` port |
 | `--closed-registration` | `KEEL_CLOSED_REGISTRATION` | open (also toggleable in `/admin`) |
 | `--site-name` | `KEEL_SITE_NAME` | `keel` |
-| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases, each LFS or release file as at least 4 KiB; commits of a pull request from a fork count towards whoever opened it until it's merged or, if it's deleted or others took their place, until they're pruned); organizations have one of their own, so set `--max-repos` too |
+| `--quota` | `KEEL_QUOTA` | none; per-account storage limit in MiB (git, wikis, LFS, releases, each LFS or release file as at least 4 KiB; commits of a pull request from a fork count towards whoever opened it until it's merged, or, if it's deleted or a forced push replaced them, until they're pruned); organizations have one of their own, so set `--max-repos` too |
 | `--max-repos` | `KEEL_MAX_REPOS` | none; max repositories per account or organization, and organizations an account can create (they count for it whoever owns them later) |
 | `--lfs-max-file-size` | `KEEL_LFS_MAX_FILE_SIZE` | `2048` MiB (also limits release files) |
 | `--max-push-size` | `KEEL_MAX_PUSH_SIZE` | `4096` MiB per push |

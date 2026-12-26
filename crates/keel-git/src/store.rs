@@ -197,7 +197,7 @@ pub fn run_maintenance(path: &Path) -> Result<()> {
     fix_unborn_head(path)?;
     apply_config(path)?;
     pack_refs_if_due(path)?;
-    git(path, &["commit-graph", "write", "--reachable", "--changed-paths", MAX_FILTERS, "--split"], STEP_TIME)
+    write_commit_graph(path, "--split")
 }
 
 /// Longest that git may take for one of these steps, and for packing all of
@@ -209,6 +209,17 @@ const REPACK_TIME: Duration = Duration::from_secs(3600);
 /// "Bloom filter" each) at once: ten seconds' worth. The histories of single
 /// files take longer without.
 const MAX_FILTERS: &str = "--max-new-filters=100000";
+
+/// Writes the commit-graph for the commits that branches and tags have. Not
+/// for those that only pull requests have: anybody can open those, and it can
+/// take several times the space of their commits, which would count for the
+/// repository's owner.
+fn write_commit_graph(path: &Path, how: &str) -> Result<()> {
+    let tips = matching_refs(path, &["refs/heads/*", "refs/tags/*"])?;
+    let tips: String = tips.values().map(|id| format!("{id}\n")).collect();
+    let args = ["commit-graph", "write", "--stdin-commits", "--changed-paths", MAX_FILTERS, how];
+    run(path, &args, tips.into_bytes(), STEP_TIME, 0).map(drop)
+}
 
 /// Threads that look for differences between files when a repository is
 /// packed, if there are as many processors.
@@ -652,16 +663,15 @@ fn delete_unused(path: &Path, asked: SystemTime) -> Result<()> {
     Ok(std::fs::write(path.join(SEARCHED), "")?)
 }
 
-/// Writes the commit-graph anew when commits were deleted. After a push it's
+/// Writes the commit-graph anew once everything is packed. After a push it's
 /// only extended, and git says that a repository is damaged if there are
-/// commits in it that the repository doesn't have.
+/// commits in it that were deleted. Older versions also put those in that
+/// only pull requests have.
 fn rewrite_commit_graph(path: &Path) {
     let until = Instant::now() + Duration::from_secs(10);
     // A push may be extending it just now. If it can't be written at all,
     // that's said after each push; the repository works without.
-    while git(path, &["commit-graph", "write", "--reachable", "--changed-paths", MAX_FILTERS, "--split=replace"], STEP_TIME).is_err()
-        && Instant::now() < until
-    {
+    while write_commit_graph(path, "--split=replace").is_err() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -700,13 +710,9 @@ fn repack_all(path: &Path) -> Result<()> {
     if deleting_unused_since(path).is_none() {
         renew(path);
     }
-    let before = SystemTime::now() - UNUSED_KEPT;
-    let some_go = set_aside(path).1.is_some_and(|since| since < before);
-    let before = before.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let before = (SystemTime::now() - UNUSED_KEPT).duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     repack(path, &["--cruft", &format!("--cruft-expiration=@{before} +0000"), "-d", "--write-bitmap-index", "-q"])?;
-    if some_go {
-        rewrite_commit_graph(path);
-    }
+    rewrite_commit_graph(path);
     Ok(std::fs::write(path.join(SEARCHED), "")?)
 }
 
@@ -747,16 +753,16 @@ fn fix_unborn_head(path: &Path) -> Result<()> {
 
 /// Runs git in the repository at `path`, for as long as `limit` at most.
 fn git(path: &Path, args: &[&str], limit: Duration) -> Result<()> {
-    run(path, args, limit, 0).map(|_| ())
+    run(path, args, Vec::new(), limit, 0).map(drop)
 }
 
 /// What git writes about the repository at `path`, up to 32 MiB of it.
 fn git_output(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    run(path, args, STEP_TIME, 32 << 20)
+    run(path, args, Vec::new(), STEP_TIME, 32 << 20)
 }
 
-fn run(path: &Path, args: &[&str], limit: Duration, max: usize) -> Result<Vec<u8>> {
-    let out = crate::run_bounded(crate::command().arg("-C").arg(path).args(args), limit, max, 64 << 10)?;
+fn run(path: &Path, args: &[&str], input: Vec<u8>, limit: Duration, max: usize) -> Result<Vec<u8>> {
+    let out = crate::run_watched(crate::command().arg("-C").arg(path).args(args), input, limit, max, 64 << 10, || Ok(()))?;
     if !out.status.success() {
         return Err(Error::Other(format!(
             "git {}: {}",
@@ -1077,6 +1083,41 @@ mod tests {
         assert!(!exists(&bare, one) && exists(&bare, two) && exists(&bare, kept));
         assert_eq!(set_aside(&bare).0, 3);
         git(&bare, &["fsck", "--full", "--strict"], STEP_TIME).unwrap();
+    }
+
+    /// The commit-graph has no commits that strangers brought, until they're
+    /// merged. Those that older versions put there go.
+    #[test]
+    fn whose_commits_are_indexed() {
+        let s = Scratch::new();
+        s.write("a", "1");
+        let ours = s.commit("ours");
+        s.write("a", "2");
+        let theirs = s.commit("theirs");
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("r.git");
+        create_bare(&bare, "main").unwrap();
+        let fetch = |id: git2::Oid, name: &str| {
+            git(&bare, &["fetch", "-q", s.dir.path().to_str().unwrap(), &format!("{id}:{name}")], STEP_TIME).unwrap();
+            run_maintenance(&bare).unwrap();
+        };
+        let indexed = || {
+            let files: Vec<_> = std::fs::read_dir(bare.join("objects/info/commit-graphs")).unwrap().flatten().collect();
+            let has = |id: git2::Oid| {
+                files.iter().any(|file| std::fs::read(file.path()).unwrap().windows(20).any(|bytes| bytes == id.as_bytes()))
+            };
+            (has(ours), has(theirs))
+        };
+        fetch(ours, "refs/heads/main");
+        fetch(theirs, "refs/pull/1/head");
+        assert_eq!(indexed(), (true, false));
+        git(&bare, &["commit-graph", "write", "--reachable", "--split=replace"], STEP_TIME).unwrap();
+        assert_eq!(indexed(), (true, true));
+        repack_all(&bare).unwrap();
+        assert_eq!(indexed(), (true, false));
+        fetch(theirs, "refs/heads/main");
+        assert_eq!(indexed(), (true, true));
+        git(&bare, &["commit-graph", "verify"], STEP_TIME).unwrap();
     }
 
     /// The commit-graph has no commits that aren't there, or git would say

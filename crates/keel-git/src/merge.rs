@@ -398,17 +398,12 @@ impl GitRepo {
         Ok(Scratch { repo: Self::open(&folder.0)?, _folder: folder })
     }
 
-    /// How much space the objects take that the ref `name` needs, but no
-    /// branch and no tag does.
-    pub fn bytes_only_in(&self, name: &str) -> Result<u64> {
-        self.ref_tip(name).map_or(Ok(0), |tip| self.bytes_only_for(tip))
-    }
-
-    /// [`bytes_only_in`](Self::bytes_only_in) for the commit `tip`, which no
-    /// ref has to be at.
-    pub fn bytes_only_for(&self, tip: Oid) -> Result<u64> {
+    /// How much space the objects take that the commit `tip` needs, but no
+    /// branch and no tag does, and none of the commits `others`.
+    pub fn bytes_only_for(&self, tip: Oid, others: &[Oid]) -> Result<u64> {
         let mut cmd = self.command();
         cmd.args(["rev-list", "--objects", "--disk-usage", &tip.to_string(), "--not", "--branches", "--tags"]);
+        cmd.args(others.iter().filter(|id| self.has_commit(**id)).map(Oid::to_string));
         run(&mut cmd)?.parse().map_err(|_| Error::Other("git rev-list printed no size".into()))
     }
 

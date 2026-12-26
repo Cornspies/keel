@@ -384,7 +384,7 @@ impl Core {
         if !large {
             return Ok(None);
         }
-        self.git(issue.repo_id, move |g| Ok(if g.is_ancestor(known, tip)? { None } else { Some((known, g.bytes_only_for(tip)?)) }))
+        self.git(issue.repo_id, move |g| Ok(if g.is_ancestor(known, tip)? { None } else { Some((known, g.bytes_only_for(tip, &[])?)) }))
             .await
     }
 
@@ -461,7 +461,8 @@ impl Core {
         match tokio::task::spawn_blocking(copy).await.map_err(anyhow::Error::from)? {
             Err(keel_git::Error::TooLarge(_)) => {
                 let name = self.user_by_id(author).await?.map(|u| u.username).unwrap_or_default();
-                invalid(format!("they take more storage than {name} has left"))
+                let quota = self.config.quota_bytes.unwrap_or(0) >> 20;
+                invalid(format!("they take more storage than {name} has left (each account has {quota} MiB)"))
             }
             Err(keel_git::Error::TimedOut) => invalid("it takes too long"),
             Err(e @ keel_git::Error::NoMemory) => invalid(e.to_string()),
@@ -493,6 +494,10 @@ impl Core {
     /// forks take in `repo_id`, where that can have changed: when
     /// everything was packed again, those that were replaced long ago are
     /// gone. Also measures those that never were.
+    ///
+    /// Nobody pays for more than they brought. If the base branch got
+    /// another history, only pull requests may still have the old one, and
+    /// that would look like theirs.
     pub(crate) async fn recount_copies(&self, repo_id: i64, repacked: Repacked) -> Result<()> {
         let cleaned = repacked == Repacked::Everything;
         let until = if cleaned { now() - LEFTOVERS_KEPT } else { 0 };
@@ -505,15 +510,25 @@ impl Core {
         .fetch_all(&self.db)
         .await?;
         for (issue_id, copied_at, number) in due {
-            let bytes = self.git(repo_id, move |g| g.bytes_only_in(&pull_ref(number))).await?;
+            // How much was copied before 0.28 isn't known, only where most of
+            // them began: what came after that is theirs.
+            let old = copied_at == 0;
+            let began = if old { self.pull(issue_id).await?.map(|pull| pull.merge_bases()).unwrap_or_default() } else { Vec::new() };
+            let bytes = self.git(repo_id, move |g| {
+                let tip = g.ref_tip(&pull_ref(number)).filter(|_| !old || !began.is_empty());
+                tip.map_or(Ok(0), |tip| g.bytes_only_for(tip, &began))
+            });
             // Unless more were copied meanwhile.
-            sqlx::query("UPDATE pull_copies SET bytes = ?2, copied_at = ?3 WHERE issue_id = ?1 AND copied_at = ?4")
-                .bind(issue_id)
-                .bind(bytes.min(i64::MAX as u64) as i64)
-                .bind((!cleaned).then(now))
-                .bind(copied_at)
-                .execute(&self.db)
-                .await?;
+            sqlx::query(
+                "UPDATE pull_copies SET bytes = CASE copied_at WHEN 0 THEN ?2 ELSE MIN(bytes, ?2) END, copied_at = ?3
+                 WHERE issue_id = ?1 AND copied_at = ?4",
+            )
+            .bind(issue_id)
+            .bind(bytes.await?.min(i64::MAX as u64) as i64)
+            .bind((!cleaned).then(now))
+            .bind(copied_at)
+            .execute(&self.db)
+            .await?;
         }
         Ok(())
     }
@@ -1094,6 +1109,39 @@ pub(crate) mod tests {
         sqlx::query("UPDATE pull_copies SET bytes = 0, copied_at = 0").execute(&core.db).await.unwrap();
         core.recount_copies(repo.id, Repacked::Nothing).await.unwrap();
         assert_eq!(counted(&core, &issue).await, Some(left));
+    }
+
+    /// If the base branch gets another history, only pull requests have the
+    /// old one. Their authors don't pay for that.
+    #[tokio::test]
+    async fn whose_the_old_history_is() {
+        let (core, _dir, work, [_, _, eve], repo, fork) = forked(50 << 20).await;
+        work.commit("big.bin", noise(5, 3 << 20));
+        work.push(&core, &repo, "main");
+        work.branch("one", "main");
+        work.commit("b", "1");
+        work.push(&core, &fork, "one");
+        let issue = core.create_pull(&repo, &eve, "One", "", "main", &fork, "one", false).await.unwrap();
+        core.set_issue_open(&issue, &eve, false).await.unwrap();
+        let copied = counted(&core, &issue).await.unwrap();
+        assert!((1..100 << 10).contains(&copied), "{copied}");
+        work.branch("main", "main~1");
+        work.commit("c", "1");
+        work.push(&core, &repo, "main");
+        core.sync_pulls(repo.id, None).await.unwrap();
+
+        let recount = async |set: &str, repacked| {
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE pull_copies SET {set}"))).execute(&core.db).await.unwrap();
+            core.recount_copies(repo.id, repacked).await.unwrap();
+            counted(&core, &issue).await.unwrap()
+        };
+        assert_eq!(recount("copied_at = 1", Repacked::Everything).await, copied);
+        // From before they were counted, where it's known where it began and
+        // where it isn't.
+        let old = recount("bytes = 0, copied_at = 0", Repacked::Nothing).await;
+        assert!((1..=copied).contains(&old), "{old} of {copied}");
+        sqlx::query("UPDATE pull_requests SET base_commit = NULL").execute(&core.db).await.unwrap();
+        assert_eq!(recount("bytes = 0, copied_at = 0", Repacked::Nothing).await, 0);
     }
 
     #[tokio::test]
